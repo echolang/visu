@@ -16,6 +16,7 @@
 namespace visu::debugserver;
 
 use std::thread;
+use std::time;
 use visu::app::info;
 use visu::dcapture::DumpQueue;
 use visu::graphics::{Frame, Pool};
@@ -84,10 +85,13 @@ public class DebugServer
     public function start() : status<DebugServerError>
     {
         string $address = "{$this->host}:{$this->requested}";
-        tcp::Listener $listener = guard tcp::Listener::open($this->host, $this->requested) else ($e) {
+        tcp::Listener $listener = guard tcp::Listener::bind(
+            host: $this->host,
+            $this->requested as uint16
+        ) else ($e) {
             return .error(.bind($address, $e->message()));
         }
-        $this->bound = $listener->port();
+        $this->bound = $listener->local->port as int32;
         DebugMailbox $mail = $this->mailbox;
         DebugGate $gate = $this->gate;
         thread::handle $handle = guard thread::spawn(function() : void {
@@ -180,7 +184,7 @@ public class DebugServer
 internal function acceptLoop(tcp::Listener $listener, DebugMailbox $mail, DebugGate $gate) : void
 {
     while ($gate->running()) {
-        tcp::Stream? $maybe = guard $listener->accept(DEBUG_POLL_MS) else ($e) {
+        tcp::Stream? $maybe = guard $listener->accept(tcp::Deadline(ms: DEBUG_POLL_MS)) else ($e) {
             // a failed accept (out of descriptors) must not spin
             thread::sleep(DEBUG_POLL_MS as usize);
             continue;
@@ -194,7 +198,11 @@ internal function acceptLoop(tcp::Listener $listener, DebugMailbox $mail, DebugG
             int32 $most = DEBUG_CONNECTIONS_MAX;
             string $busy = replyJson(0, DebugReply(.busy, error: "the debug server serves {$most} connections at most"));
             // best effort: the connection closes either way
-            status<tcp::Error> $sent = tcp::writeFrame($stream, $busy, DEBUG_WRITE_MS);
+            status<tcp::frame::Error> $sent = tcp::frame::write(
+                $stream,
+                $busy,
+                tcp::Deadline(ms: DEBUG_WRITE_MS)
+            );
             $stream->close();
             continue;
         }
@@ -220,11 +228,14 @@ internal function acceptLoop(tcp::Listener $listener, DebugMailbox $mail, DebugG
  */
 internal function serveConnection(tcp::Stream $stream, DebugMailbox $mail, DebugGate $gate) : void
 {
-    tcp::FrameReader $reader = tcp::FrameReader(DEBUG_FRAME_MAX, DEBUG_IDLE_MS);
+    tcp::frame::Reader $reader = tcp::frame::Reader(
+        max: DEBUG_FRAME_MAX,
+        idle: time::duration::millis(DEBUG_IDLE_MS)
+    );
     bool $greeted = false;
     while ($gate->running()) {
         // closed, truncated, oversized (an HTTP client), idle or broken: the conversation is over
-        string? $next = guard $reader->read($stream, DEBUG_POLL_MS) else {
+        string? $next = guard $reader->read($stream, tcp::Deadline(ms: DEBUG_POLL_MS)) else {
             return;
         }
         if ($next == null) {
@@ -235,10 +246,14 @@ internal function serveConnection(tcp::Stream $stream, DebugMailbox $mail, Debug
         if (!$greeted) {
             int64 $protocol = guard parseHello($text) else ($why) {
                 // best effort: the connection closes either way
-                status<tcp::Error> $sent = tcp::writeFrame($stream, replyJson(0, DebugReply(.badRequest, error: $why)), DEBUG_WRITE_MS);
+                status<tcp::frame::Error> $sent = tcp::frame::write(
+                    $stream,
+                    replyJson(0, DebugReply(.badRequest, error: $why)),
+                    tcp::Deadline(ms: DEBUG_WRITE_MS)
+                );
                 return;
             }
-            guard tcp::writeFrame($stream, helloJson(), DEBUG_WRITE_MS) else {
+            guard tcp::frame::write($stream, helloJson(), tcp::Deadline(ms: DEBUG_WRITE_MS)) else {
                 return;
             }
             $greeted = true;
@@ -246,7 +261,7 @@ internal function serveConnection(tcp::Stream $stream, DebugMailbox $mail, Debug
         }
 
         string $reply = answerFrame($text, $mail);
-        guard tcp::writeFrame($stream, $reply, DEBUG_WRITE_MS) else {
+        guard tcp::frame::write($stream, $reply, tcp::Deadline(ms: DEBUG_WRITE_MS)) else {
             return;
         }
     }
