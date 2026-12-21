@@ -1,0 +1,92 @@
+/**
+ * Console grammar and handler for how glass is shaded (`DeferredRenderer.glazing`).
+ */
+
+namespace visu::console;
+
+use visu::graphics::{DeferredRenderer, Glazing};
+use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
+use visu::signal::ConsoleCommandSignal;
+
+internal const GLASS_USAGE = 'usage: glass [on|off|rough <0..1>|rough off]';
+
+/**
+ * Write the words after `glass` onto `$to`; false when they are none it knows. Pure, so the
+ * grammar is testable without a renderer.
+ */
+internal function applyGlass(const array<string>& $parts, Glazing& $to) : bool
+{
+    usize $n = $parts->count();
+    if ($n == 1) {
+        return true;
+    }
+
+    string $verb = $parts[1];
+    if ($n == 2 && ($verb == 'on' || $verb == 'off')) {
+        $to->reflect = $verb == 'on';
+        return true;
+    }
+
+    if ($n != 3 || $verb != 'rough') {
+        return false;
+    }
+
+    if ($parts[2] == 'off') {
+        $to->roughness = -1.0f;
+        return true;
+    }
+
+    float64 $x = guard str::float($parts[2]) else {
+        return false;
+    }
+    if ($x < 0.0 || $x > 1.0) {
+        return false;
+    }
+
+    $to->roughness = $x as float32;
+    return true;
+}
+
+public class GlassConsole : ConsoleCommandHandler
+{
+    public DeferredRenderer $renderer;
+
+    public constructor(DeferredRenderer $renderer)
+    {
+        $this->renderer = $renderer;
+    }
+
+    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    {
+        $registry->add('glass', $this, 'on|off|rough <x>|rough off');
+        array<string> $names = array<string>();
+        $names[] = 'glass';
+        return $names;
+    }
+
+    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
+    {
+        if (!$cmd->isAction('glass')) {
+            return;
+        }
+
+        Glazing $glazing = $this->renderer->glazing;
+        if (!applyGlass($cmd->parts, $glazing)) {
+            $console->writeLine(GLASS_USAGE);
+            return;
+        }
+
+        $this->renderer->glazing = $glazing;
+        string $state = 'constant sky';
+        if ($glazing->reflect) {
+            $state = 'reflects';
+        }
+
+        string $rough = 'by material';
+        if ($glazing->roughness >= 0.0f) {
+            $rough = "{$glazing->roughness:.2f}";
+        }
+
+        $console->writeLine("glass: {$state}, roughness {$rough}");
+    }
+}

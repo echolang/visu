@@ -1,0 +1,55 @@
+/**
+ * How glass over the lit scene is shaded (`TransparentPass`): what it reflects and how rough it
+ * is. The panes themselves are materials with an `opacity` under 1; their `roughnessFactor` blurs
+ * the reflection, and past `PANE_CLEAR` what stands behind them too.
+ */
+
+namespace visu::graphics;
+
+/**
+ * The roughest a pane may be and still be blended over the sharp scene. A rougher one reads the
+ * opaque scene blurred (`BehindGlassPass`), which a frame without one never makes. Mirrors
+ * `PANE_CLEAR` in pane.glsl.
+ */
+public const float32 PANE_CLEAR = 0.2f;
+
+public struct Glazing
+{
+    /**
+     * Reflect the sky's probe, the sun and the moon, less what the building round the pane keeps
+     * out, and draw panes far to near. Off, glass mixes two constant sky colours into its tint.
+     */
+    public bool $reflect = true;
+
+    /**
+     * One roughness for every pane, for looking at it; under 0 each keeps its material's.
+     */
+    public float32 $roughness = -1.0f;
+
+    /**
+     * Whether a pane of roughness `$own` needs the scene behind it blurred.
+     */
+    public const function blurs(float32 $own) : bool
+    {
+        if (!$this->reflect) {
+            return false;
+        }
+
+        if ($this->roughness >= 0.0f) {
+            return $this->roughness > PANE_CLEAR;
+        }
+        return $own > PANE_CLEAR;
+    }
+}
+
+test only_a_rough_pane_asks_for_the_scene_behind_it
+{
+    $glass = Glazing();
+    assert(!$glass->blurs(0.12f) && $glass->blurs(0.5f));
+    $glass->roughness = 0.0f;
+    assert(!$glass->blurs(0.5f), 'the one for all wins');
+    $glass->roughness = 0.4f;
+    assert($glass->blurs(0.12f));
+    $glass->reflect = false;
+    assert(!$glass->blurs(0.5f));
+}

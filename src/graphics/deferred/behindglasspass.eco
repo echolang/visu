@@ -1,0 +1,79 @@
+/**
+ * The lit opaque scene at half size with its mips, for rough glass to read what stands behind it
+ * (`pane_behind` in pane.glsl). It holds no glass, so a rough pane never shows another pane.
+ * Added only in a frame a drawer asked for it (`SCENE_VIEW_BEHIND`). dcapture:
+ * `pool:behindglass.attachment.color_output`.
+ */
+
+namespace visu::graphics;
+
+/**
+ * Halvings kept: the last one of a 1440 line frame is eleven texels high.
+ */
+internal const int32 BEHIND_GLASS_MIPS = 7;
+
+public class BehindGlassData
+{
+    public const TargetRef $target;
+    public const TextureRef $output;
+    public const int32 $mips;
+
+    public constructor(TargetRef $target, TextureRef $output, int32 $mips)
+    {
+        $this->target = $target;
+        $this->output = $output;
+        $this->mips = $mips;
+    }
+}
+
+public class BehindGlassPass : Pass
+{
+    private DeferredGpu $gpu;
+
+    public constructor(DeferredGpu $gpu)
+    {
+        $this->gpu = $gpu;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.behindglass';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        LightPassData $light = $frame->get<LightPassData>();
+        // a step in the lit scene's order: a reader would wait for the glass, which waits for this
+        $io->writes($light->target);
+        int32 $w = std::math::max($light->target->width / 2, 1);
+        int32 $h = std::math::max($light->target->height / 2, 1);
+        int32 $mips = 1;
+        while ($mips < BEHIND_GLASS_MIPS && (std::math::min($w, $h) >> $mips) > 0) {
+            $mips++;
+        }
+
+        TargetRef $target = $pipeline->createTarget('behindglass', $w, $h);
+        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .rgba16f, $mips: $mips));
+        $frame->set(BehindGlassData($target, $output, $mips));
+        $io->writes($target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        BehindGlassData $data = $ctx->frame->get<BehindGlassData>();
+        Texture $scene = guard $ctx->pool->getTexture($ctx->frame->get<LightPassData>()->output) else ($e) {
+            return .error(.pool($e));
+        }
+        $ctx->device->transitionTexture($scene, .shaderRead);
+        RenderEncoder $enc = guard $ctx->beginRender($data->target, overwrite: true) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->blit->draw($enc, $this->gpu->quad, $scene, $this->gpu->linear);
+        $enc->endRender();
+        Texture $output = guard $ctx->pool->getTexture($data->output) else ($e) {
+            return .error(.pool($e));
+        }
+        $ctx->device->generateMipmaps($output);
+        return .ok;
+    }
+}
