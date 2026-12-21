@@ -1,0 +1,369 @@
+/**
+ * The frame's ray tracing top level. Every frame its sources (`RaySource`: the GPU scene's
+ * casters, a game's grass) write their rows on the GPU, one after another from the running row
+ * count, and the top level is rebuilt over them; nothing on the CPU walks an instance. Each frame
+ * slot has its own rows, count and structure, so a rebuild never touches what the frame still in
+ * flight traces. The capacity is the sum of what the sources reserve, sized when the sources or
+ * their reservations change (a load step or a settings apply), never per frame. A frame whose
+ * scene has nothing to trace publishes nothing.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4};
+
+/**
+ * Instance mask bits (`visu/ray_mask.glsl`): what a trace may see.
+ */
+public const uint32 RAY_MASK_OPAQUE = 1;
+public const uint32 RAY_MASK_CUTOUT = 2;
+public const uint32 RAY_MASK_GRASS = 4;
+public const uint32 RAY_MASK_SKINNED = 8;
+public const uint32 RAY_MASK_ALL = 0xFF;
+
+/**
+ * Most rows a top level holds, whatever the sources reserve.
+ */
+public const int32 RAY_ROWS_MAX = 1048576;
+
+/**
+ * What writes top-level rows: a GPU-side list of things to trace. `rayRows` is the most rows it
+ * writes in a frame, asked when the scene sizes itself. `prepareRays` runs before the scene's
+ * compute encoder opens (its own uploads and scatters go there) and says whether it writes this
+ * frame; `writeRays` then records the kernels that write its rows into that encoder, from the
+ * running count `$write.count[0]` on, and adds how many it wrote (`RayWrite.advance`). Meshes of
+ * its own it hands to `RayTracing.addMesh` once.
+ */
+public interface RaySource
+{
+    function rayRows() : int32;
+
+    function prepareRays(RenderContext $ctx) : bool;
+
+    function writeRays(RenderContext $ctx, ComputeEncoder $enc, RayWrite $write) : void;
+}
+
+/**
+ * Where a frame's rows go and what a source needs to write them: the native rows buffer, the
+ * count (x the rows so far, y the rows dropped past the capacity), the layout
+ * (`RayRowLayout.code`) and capacity, the ball casters must touch to matter (centre, radius) and
+ * the play eye. One per frame slot, refilled each frame.
+ */
+public class RayWrite
+{
+    private Device $device;
+    public Buffer $rows;
+    public Buffer $count;
+    public const uint32 $layout;
+    public const uint32 $capacity;
+    public Vec4 $reach;
+    public Vec3 $eye;
+
+    public constructor(Device $device, Buffer $rows, Buffer $count, uint32 $capacity)
+    {
+        $this->device = $device;
+        $this->rows = $rows;
+        $this->count = $count;
+        $this->layout = $device->limits()->rayRowLayout->code();
+        $this->capacity = $capacity;
+        $this->reach = Vec4(0.0f);
+        $this->eye = Vec3(0.0f);
+    }
+
+    /**
+     * Add the total a source's scan left at word `$word` of `$counts` to the running count, in
+     * the open encoder after the source's write.
+     */
+    public function advance(ComputeEncoder $enc, Buffer $counts, uint32 $word) : void
+    {
+        $enc->barrier();
+        $enc->setKernel(rayKernel($this->device, 'ray_advance'));
+        $enc->upload(RayAdvanceParams($word: $word, $capacity: $this->capacity), slot: 0);
+        $enc->bindStorage(0, $counts);
+        $enc->bindStorage(1, $this->count);
+        $enc->dispatch(1);
+    }
+}
+
+/**
+ * `ray_advance.comp` and `ray_tail.comp`'s uniform (std140 uvec4).
+ */
+internal struct RayAdvanceParams
+{
+    public uint32 $word;
+    public uint32 $capacity;
+    public uint32 $pad0 = 0;
+    public uint32 $pad1 = 0;
+}
+
+/**
+ * One frame slot's rows and count, and the top level over them.
+ */
+internal class RaySlot
+{
+    public RayWrite $write;
+    public AccelStructure $tlas;
+
+    public constructor(RayWrite $write, AccelStructure $tlas)
+    {
+        $this->write = $write;
+        $this->tlas = $tlas;
+    }
+
+    public function destroy() : void
+    {
+        $this->write->rows->destroy();
+        $this->write->count->destroy();
+        $this->tlas->destroy();
+    }
+}
+
+public class RayScene
+{
+    private Device $device;
+    private array<RaySource> $sources;
+    private array<int32> $sourceIds;
+    private int32 $nextSource;
+
+    /**
+     * One per frame in flight once sized; empty while there is nothing to hold.
+     */
+    private array<RaySlot> $slots;
+    private array<bool> $ready;
+    private Buffer? $scratch;
+    private uint32 $capacity;
+    private bool $dirty;
+
+    /**
+     * The ball casters must touch this frame (centre, radius), set by the feature that traces.
+     */
+    public Vec4 $reach;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->sources = array<RaySource>();
+        $this->sourceIds = array<int32>();
+        $this->nextSource = 1;
+        $this->ready = arr::room<bool>(8);
+        $this->slots = arr::room<RaySlot>(FRAMES_IN_FLIGHT as usize);
+        $this->scratch = null;
+        $this->capacity = 0;
+        $this->dirty = true;
+        $this->reach = Vec4(0.0f, 0.0f, 0.0f, 150.0f);
+    }
+
+    /**
+     * Trace what `$source` writes from the next frame on. Its rows join the capacity. Sources
+     * write in the order they were added. The id takes it out again (`remove`).
+     */
+    public function add(RaySource $source) : int32
+    {
+        int32 $id = $this->nextSource;
+        $this->nextSource = $this->nextSource + 1;
+        $this->sources->push($source);
+        $this->sourceIds->push($id);
+        $this->dirty = true;
+        return $id;
+    }
+
+    public function remove(int32 $id) : void
+    {
+        usize $n = $this->sourceIds->count();
+        usize $i = 0;
+        while ($i < $n) {
+            if ($this->sourceIds[$i] == $id) {
+                $this->sources->remove($i);
+                $this->sourceIds->remove($i);
+                $this->dirty = true;
+                return;
+            }
+
+            $i = $i + 1;
+        }
+    }
+
+    /**
+     * A source's `rayRows` changed: size the capacity again before the next build.
+     */
+    public function resize() : void
+    {
+        $this->dirty = true;
+    }
+
+    public const function capacity() : uint32
+    {
+        return $this->capacity;
+    }
+
+    /**
+     * Rows this frame slot's buffers hold, for the `ray` verb.
+     */
+    public const function bytes() : uint64
+    {
+        uint64 $rows = ($this->capacity as uint64) * ($this->device->limits()->rayInstanceBytes as uint64);
+        uint64 $tlas = 0;
+        foreach ($this->slots as $slot) {
+            $tlas = $tlas + $slot->tlas->bytes;
+        }
+
+        return $rows * (FRAMES_IN_FLIGHT as uint64) + $tlas;
+    }
+
+    /**
+     * Write this frame's rows through every source and build the top level over them; the frame's
+     * structure, or null when there is nothing to trace. One compute encoder for the sources and
+     * one acceleration structure encoder for the build, in order with the passes around them.
+     */
+    public function build(RenderContext $ctx, RayBank $bank, Vec3 $eye) : AccelStructure?
+    {
+        if ($this->sources->count() == 0 || $bank->empty()) {
+            return null;
+        }
+
+        if ($this->dirty) {
+            $this->size();
+        }
+
+        if ($this->capacity == 0) {
+            return null;
+        }
+
+        RaySlot $slot = $this->slots[$this->device->frameSlot() as usize];
+        RayWrite $write = $slot->write;
+        $write->reach = $this->reach;
+        $write->eye = $eye;
+        Buffer $scratch = guard $this->scratch else {
+            return null;
+        }
+
+        visu::profile::begin('rows');
+        // a source that writes nothing this frame stays out of the encoder; the readiness is
+        // read before it opens, so no source opens its own encoder inside it
+        usize $n = $this->sources->count();
+        $this->ready->clear();
+        foreach ($this->sources as $source) {
+            $this->ready->push($source->prepareRays($ctx));
+        }
+
+        $this->device->fillBuffer($write->count, 0, 8, 0);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        usize $i = 0;
+        while ($i < $n) {
+            if ($this->ready[$i]) {
+                $this->sources[$i]->writeRays($ctx, $enc, $write);
+                $enc->barrier();
+            }
+
+            $i = $i + 1;
+        }
+
+        // a build that takes its whole capacity must find the rows past the count masked out
+        if (!$this->device->limits()->rayIndirectCount) {
+            $enc->setKernel(rayKernel($this->device, 'ray_tail'));
+            $enc->upload(RayAdvanceParams($word: 0, $capacity: $this->capacity), slot: 0);
+            $enc->bindStorage(0, $write->count);
+            $enc->bindStorage(1, $write->rows);
+            $enc->dispatch($this->capacity);
+        }
+
+        $enc->endCompute();
+        visu::profile::end();
+
+        visu::profile::begin('tlas');
+        AccelEncoder $accel = $this->device->beginAccel();
+        $accel->build($slot->tlas, TlasDesc($instances: $write->rows, $capacity: $this->capacity, $count: $write->count), $scratch);
+        $accel->endAccel();
+        visu::profile::end();
+        return $slot->tlas;
+    }
+
+    /**
+     * Read this slot's live and dropped row counts back, for the `ray` verb. A readback stall,
+     * debug only.
+     */
+    public function counts() : uint32[2]
+    {
+        uint32[2] $out;
+        $out[0] = 0;
+        $out[1] = 0;
+        if ($this->capacity == 0) {
+            return $out;
+        }
+
+        Buffer $count = $this->slots[$this->device->frameSlot() as usize]->write->count;
+        array<uint8> $bytes = guard $this->device->readbackBuffer($count, 0, 8) else {
+            return $out;
+        }
+        $words = ptr<uint8>(&$bytes[0]) as ptr<uint32>;
+        $out[0] = $words:$[0];
+        $out[1] = $words:$[1];
+        return $out;
+    }
+
+    /**
+     * Free the rows and the structures; the sources stay, and the next build sizes it again.
+     */
+    public function destroy() : void
+    {
+        foreach ($this->slots as $slot) {
+            $slot->destroy();
+        }
+
+        $this->slots->clear();
+        $this->scratch = dropBuffer($this->scratch);
+        $this->capacity = 0;
+        $this->dirty = true;
+    }
+
+    /**
+     * Size every slot to the rows the sources reserve. Allocates: a load step or the frame right
+     * after an apply that changed what is traced.
+     */
+    private function size() : void
+    {
+        $this->dirty = false;
+        int64 $want = 0;
+        foreach ($this->sources as $source) {
+            $want = $want + ($source->rayRows() as int64);
+        }
+
+        if ($want > (RAY_ROWS_MAX as int64)) {
+            $want = RAY_ROWS_MAX as int64;
+        }
+
+        uint32 $capacity = $want as uint32;
+        if ($capacity == $this->capacity) {
+            return;
+        }
+
+        $this->destroy();
+        $this->dirty = false;
+        $this->capacity = $capacity;
+        if ($capacity == 0) {
+            return;
+        }
+
+        uint64 $rowBytes = ($capacity as uint64) * ($this->device->limits()->rayInstanceBytes as uint64);
+        uint64 $scratchBytes = 0;
+        int32 $i = 0;
+        while ($i < (FRAMES_IN_FLIGHT as int32)) {
+            Buffer $rows = Buffer($this->device, BufferDesc(BUFFER_STORAGE | BUFFER_RAY_INPUT, $rowBytes, "ray.rows.{$i}"));
+            Buffer $count = Buffer($this->device, BufferDesc(BUFFER_STORAGE | BUFFER_RAY_INPUT, 16, "ray.count.{$i}"));
+            AccelSizes $sizes = $this->device->accelSizes(TlasDesc($instances: $rows, $capacity: $capacity, $count: $count));
+            $this->slots[] = RaySlot(
+                RayWrite($this->device, $rows, $count, $capacity),
+                AccelStructure($this->device, .top, $sizes->bytes, "ray.scene.{$i}")
+            );
+            $scratchBytes = std::math::max($scratchBytes, $sizes->buildScratch);
+            $i = $i + 1;
+        }
+
+        $this->scratch = Buffer($this->device, BufferDesc(BUFFER_RAY_SCRATCH, $scratchBytes, 'ray.scene.scratch'));
+    }
+}
+
+internal function rayKernel(Device $device, const string& $name) : ComputeProgram
+{
+    return sceneKernel($device, $device->gpuShaders, $name);
+}

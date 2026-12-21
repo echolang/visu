@@ -129,6 +129,12 @@ public class ModelBank
     public MeshArena $arena;
 
     /**
+     * Every model's ray tracing bottom levels while ray tracing is on (`enableRays`); null while
+     * it is off, so a bank that never traces builds nothing.
+     */
+    public RayBank? $rays;
+
+    /**
      * False once `dropClassicMeshes` ran: every model's classic mesh is freed as its form reaches
      * the arena.
      */
@@ -170,6 +176,7 @@ public class ModelBank
         $this->flatNormal = null;
         $this->sampler = null;
         $this->arena = MeshArena($device);
+        $this->rays = null;
         $this->table = null;
         $this->tableSlots = map<string, int32>();
         $this->materialRows = array<ModelMaterialGpu>();
@@ -250,6 +257,12 @@ public class ModelBank
         Model $model = $this->models[$id];
         $this->models->remove($id);
         $this->adopted->remove($id);
+        RayBank? $rays = $this->rays;
+        if ($rays != null) {
+            RayBank $bank = guard $rays;
+            $bank->remove($model);
+        }
+
         ArenaModel? $placed = $model->arena;
         if ($placed != null) {
             ArenaModel $held = guard $placed;
@@ -258,6 +271,45 @@ public class ModelBank
         }
 
         $model->destroy();
+    }
+
+    /**
+     * Switch the ray tracing bottom levels on or off. On builds every model already in the arena
+     * (a one-off at the apply that turns it on) and every model that reaches it later; off frees
+     * them all. Needs `limits.rayQuery`.
+     */
+    public function enableRays(bool $on) : void
+    {
+        if ($on == ($this->rays != null)) {
+            return;
+        }
+
+        if (!$on) {
+            $this->dropRays();
+            return;
+        }
+
+        assert($this->device->limits()->rayQuery, 'bank: enableRays on a device without ray queries');
+        RayBank $bank = RayBank($this->device);
+        $this->rays = $bank;
+        visu::profile::begin('ray/enable');
+        foreach ($this->models as $model) {
+            $bank->add($model, $this->arena);
+        }
+        visu::profile::end();
+    }
+
+    private function dropRays() : void
+    {
+        RayBank $bank = guard $this->rays else {
+            return;
+        }
+        foreach ($this->models as $model) {
+            $bank->remove($model);
+        }
+
+        $bank->destroy();
+        $this->rays = null;
     }
 
     public const function adoptedCount() : int32
@@ -338,6 +390,7 @@ public class ModelBank
             $doubleSided: $m->doubleSided,
             $parallax: $m->parallax,
             $cutout: $m->material->alphaCutoff > 0.0f,
+            $glass: $m->material->opacity < 1.0f,
             $depthBias: $m->material->depthBias,
             $depthSlope: $m->material->depthSlope
         );
@@ -394,6 +447,7 @@ public class ModelBank
      */
     public function destroy() : void
     {
+        $this->dropRays();
         $this->dropAcquired();
         $this->dropTable();
         Texture? $white = $this->white;
@@ -440,6 +494,15 @@ public class ModelBank
             $live[] = $model;
         }
 
+        // the bottom levels go with the models; the bank stays on for the next scene's models
+        RayBank? $rays = $this->rays;
+        if ($rays != null) {
+            RayBank $bank = guard $rays;
+            foreach ($live as $model) {
+                $bank->remove($model);
+            }
+        }
+
         $this->models->clear();
         $this->adopted->clear();
         foreach ($live as $model) {
@@ -473,6 +536,9 @@ public class ModelBank
         Texture $alpha = $this->mapOr($material->alpha, $white, MODEL_MAP_ALPHA, $flags);
         Texture $emissive = $this->mapOr($material->emissive, $white, 0, $flags);
         Vec3 $glow = $material->emissiveFactor;
+        if ($material->duskEmission) {
+            $flags = $flags | MODEL_DUSK_EMISSION;
+        }
         // the height map is only loaded for a surface that marches it
         Texture $height = $white;
         float32 $depth = 0.0f;
@@ -488,7 +554,7 @@ public class ModelBank
             Vec4($material->diffuseColor->x, $material->diffuseColor->y, $material->diffuseColor->z, $material->alphaCutoff),
             Vec4($material->roughnessFactor, $material->metallicFactor, $flags as float32, $depth),
             Vec4($scale->x, $scale->y, $material->parallaxSteps, $material->parallaxFade),
-            Vec4($glow->x, $glow->y, $glow->z, 0.0f)
+            Vec4($glow->x, $glow->y, $glow->z, $material->opacity)
         );
         int32 $index = $this->byIndex->count() as int32;
         MaterialGpu $gpu = MaterialGpu(
@@ -506,7 +572,7 @@ public class ModelBank
             $this->modelSampler(),
             $params
         );
-        if ($material->castShadow) {
+        if ($material->castShadow && $material->opacity >= 1.0f) {
             // the depth programs only discard with a cutoff, so every other caster is opaque
             $gpu->shadowBucket = SCENE_BUCKET_OPAQUE as int32;
             if ($material->alphaCutoff > 0.0f) {
@@ -643,6 +709,11 @@ public class ModelBank
 
         $model->arena = $this->arena->add($form, $slots, $skinned);
         $model->form = null;
+        RayBank? $rays = $this->rays;
+        if ($rays != null) {
+            RayBank $bank = guard $rays;
+            $bank->add($model, $this->arena);
+        }
         if (!$this->classic) {
             $model->dropMesh();
         }

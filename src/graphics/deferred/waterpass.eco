@@ -158,11 +158,8 @@ public class MirrorLightPass : Pass
             $this->water->camera,
             $fog,
             $quiet,
-            true,
-            true,
             Vec4(0.0f, 0.0f, 0.0f, 0.0f),
-            false,
-            true,
+            mirror: true,
             cull: $this->water->cull
         );
     }
@@ -255,7 +252,7 @@ public class MirrorSkyPass : Pass
         Texture $depth = guard $ctx->pool->getTexture($gbuffer->depth) else ($e) {
             return .error(.pool($e));
         }
-        RenderEncoder $enc = guard openColorDepth($ctx, $color, $depth, .load, .load) else ($e) {
+        RenderEncoder $enc = guard openColorDepth($ctx, $color, $depth, .load, .load, false) else ($e) {
             return .error($e);
         }
         Mesh $mesh = $this->gpu->skyCube;
@@ -380,7 +377,7 @@ public class WaterPass : Pass
         Texture $scene = guard $ctx->pool->getTexture($light->output) else ($e) {
             return .error(.pool($e));
         }
-        RenderEncoder $enc = guard openColorDepth($ctx, $color, $depth, .dontCare, .load) else ($e) {
+        RenderEncoder $enc = guard openColorDepth($ctx, $color, $depth, .dontCare, .load, $gbuffer->depthRead) else ($e) {
             return .error($e);
         }
         Device $device = $ctx->device;
@@ -486,14 +483,16 @@ internal function waterQuad(Device $device) : Mesh
 
 /**
  * Colour plus a depth that belongs to another target. `$colorLoad` is `.dontCare` when the
- * first draw covers every pixel.
+ * first draw covers every pixel. The depth is discarded after the pass unless `$keepDepth`
+ * (a pass later in the frame reads it: `GBufferData.depthRead`).
  */
 internal function openColorDepth(
     RenderContext $ctx,
     Texture $color,
     Texture $depth,
     LoadOp $colorLoad,
-    LoadOp $depthLoad
+    LoadOp $depthLoad,
+    bool $keepDepth
 ) : result<RenderEncoder, PipelineError>
 {
     ColorTarget $colorTarget = ColorTarget($color);
@@ -503,6 +502,9 @@ internal function openColorDepth(
     DepthTarget $depthTarget = DepthTarget($depth);
     $depthTarget->load = $depthLoad;
     $depthTarget->store = .dontCare;
+    if ($keepDepth) {
+        $depthTarget->store = .store;
+    }
     $depthTarget->clearDepth = 1.0f;
     RenderPassDesc $desc = RenderPassDesc();
     $desc->colors[] = $colorTarget;

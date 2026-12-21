@@ -15,6 +15,8 @@ struct CameraUniforms
     float4x4 u_inverse_projection_view;
     float4 u_camera_position;
     float4 u_resolution;
+    float4x4 u_prev_projection_view;
+    float4 u_jitter;
 };
 
 struct GodRayUniforms
@@ -54,9 +56,9 @@ float3 godrays_view_dir(thread const float2& uv, constant CameraUniforms& _71)
 }
 
 static inline __attribute__((always_inline))
-float godrays_ign(thread const float2& pixel)
+float interleaved_gradient_noise(thread const float2& p)
 {
-    return fract(52.98291778564453125 * fract(dot(pixel, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+    return fract(52.98291778564453125 * fract(dot(p, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
 }
 
 static inline __attribute__((always_inline))
@@ -89,25 +91,25 @@ float2 uv_from_ndc(thread const float2& ndc)
 }
 
 static inline __attribute__((always_inline))
-float godrays_transmittance(thread const float& dy, thread const float& t, constant GodRayUniforms& _139)
+float godrays_transmittance(thread const float& dy, thread const float& t, constant GodRayUniforms& _150)
 {
-    float k = _139.u_gr_medium.x;
-    float d0 = _139.u_gr_march.w;
+    float k = _150.u_gr_medium.x;
+    float d0 = _150.u_gr_march.w;
     float x = fast::max((k * dy) * t, -60.0);
-    float _159;
+    float _170;
     if (abs(x) < 9.9999997473787516355514526367188e-05)
     {
-        _159 = (d0 * t) * (1.0 - (0.5 * x));
+        _170 = (d0 * t) * (1.0 - (0.5 * x));
     }
     else
     {
-        _159 = (d0 * (1.0 - exp(-x))) / (k * dy);
+        _170 = (d0 * (1.0 - exp(-x))) / (k * dy);
     }
-    float optical = _159;
+    float optical = _170;
     return exp(-optical);
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant GodRayUniforms& _139 [[buffer(2)]], constant CameraUniforms& _71 [[buffer(3)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d_array<float> shadowmap [[texture(11)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler shadowmapSmplr [[sampler(11)]], float4 gl_FragCoord [[position]])
+fragment fs_out fs(fs_in in [[stage_in]], constant GodRayUniforms& _150 [[buffer(2)]], constant CameraUniforms& _71 [[buffer(3)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d_array<float> shadowmap [[texture(11)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler shadowmapSmplr [[sampler(11)]], float4 gl_FragCoord [[position]])
 {
     fs_out out = {};
     int2 full = int2(gbuffer_position.get_width(), gbuffer_position.get_height());
@@ -122,20 +124,20 @@ fragment fs_out fs(fs_in in [[stage_in]], constant GodRayUniforms& _139 [[buffer
     }
     float3 viewZ = float3(_71.u_view[0].z, _71.u_view[1].z, _71.u_view[2].z);
     float zRate = dot(dir, viewZ);
-    float tMax = fast::min(dist, _139.u_gr_march.y);
+    float tMax = fast::min(dist, _150.u_gr_march.y);
     if (zRate < (-9.9999997473787516355514526367188e-05))
     {
-        tMax = fast::min(tMax, _139.u_gr_key.w / zRate);
+        tMax = fast::min(tMax, _150.u_gr_key.w / zRate);
     }
     tMax = fast::max(tMax, 0.0);
-    float tStart = fast::min(_139.u_gr_prev_camera.w, tMax);
-    int steps = int(_139.u_gr_march.x + 0.5);
+    float tStart = fast::min(_150.u_gr_prev_camera.w, tMax);
+    int steps = int(_150.u_gr_march.x + 0.5);
     float dt = (tMax - tStart) / float(steps);
     float2 param_1 = gl_FragCoord.xy;
-    float jitter = fract(godrays_ign(param_1) + _139.u_gr_march.z);
+    float jitter = fract(interleaved_gradient_noise(param_1) + _150.u_gr_march.z);
     float dy = dir.y;
-    float d0 = _139.u_gr_march.w;
-    float k = _139.u_gr_medium.x;
+    float d0 = _150.u_gr_march.w;
+    float k = _150.u_gr_medium.x;
     float lit = 0.0;
     float total = 0.0;
     int cascade = -1;
@@ -149,13 +151,13 @@ fragment fs_out fs(fs_in in [[stage_in]], constant GodRayUniforms& _139 [[buffer
         }
         float t = tStart + ((float(i) + jitter) * dt);
         float param_2 = zRate * t;
-        float4 param_3 = _139.u_gr_splits;
+        float4 param_3 = _150.u_gr_splits;
         int c = csm_index(param_2, param_3);
         if (c != cascade)
         {
             cascade = c;
-            origin = _139.u_gr_light_space[c] * float4(_71.u_camera_position.xyz, 1.0);
-            along = _139.u_gr_light_space[c] * float4(dir, 0.0);
+            origin = _150.u_gr_light_space[c] * float4(_71.u_camera_position.xyz, 1.0);
+            along = _150.u_gr_light_space[c] * float4(dir, 0.0);
         }
         float4 clip = origin + (along * t);
         float3 proj = clip.xyz / float3(fast::max(clip.w, 9.9999999747524270787835121154785e-07));
@@ -207,7 +209,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant GodRayUniforms& _139 [[buffer
         }
         float param_5 = dy;
         float param_6 = t;
-        float w = (d0 * exp(((-k) * dy) * t)) * godrays_transmittance(param_5, param_6, _139);
+        float w = (d0 * exp(((-k) * dy) * t)) * godrays_transmittance(param_5, param_6, _150);
         lit += (w * vis);
         total += w;
     }
@@ -223,10 +225,10 @@ fragment fs_out fs(fs_in in [[stage_in]], constant GodRayUniforms& _139 [[buffer
     float share = _477;
     float param_7 = dy;
     float param_8 = tMax;
-    float nearT = godrays_transmittance(param_7, param_8, _139);
+    float nearT = godrays_transmittance(param_7, param_8, _150);
     float param_9 = dy;
     float param_10 = tStart;
-    float s = share * (godrays_transmittance(param_9, param_10, _139) - nearT);
+    float s = share * (godrays_transmittance(param_9, param_10, _150) - nearT);
     out.frag_rays = float4(s, share, dist, 1.0);
     return out;
 }

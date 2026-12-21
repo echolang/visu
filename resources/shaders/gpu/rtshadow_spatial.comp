@@ -1,0 +1,129 @@
+#version 450
+
+// visu::graphics::RayShadows, one spatial pass: a 5 x 5 a-trous filter (Dammertz et al. 2010,
+// edge stopping as in SVGF) whose step shrinks with the penumbra the blocker's distance makes
+// (SIGMA's idea): a contact shadow keeps its edge, a far blocker's soft edge is smoothed wide.
+// Taps weigh by distance from the eye, normal and visibility against the variance; a pixel whose
+// history has settled (no variance) is left as it is, which is most of a frame. The first pass
+// reads the temporal moments and takes the blocker distance from the trace's neighbourhood; the
+// last writes what the light pass reads: visibility and the share to take.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std140, set = 0, binding = 0) uniform RayShadowSpatialParams {
+    // xy the image size, z this pass's widest step in pixels, w 1 on the first pass
+    vec4 u_size;
+    // x penumbra width per metre of blocker distance, y a pixel's width per metre from the eye,
+    // z 1 on the last pass, w the visibility edge stop in standard deviations
+    vec4 u_cone;
+};
+
+// first pass: the temporal history (mean, second moment, frames, distance); after it the last
+// pass's output (visibility, variance, blocker distance, share)
+layout(set = 1, binding = 0) uniform sampler2D u_in;
+layout(set = 1, binding = 1) uniform sampler2D u_raw;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_position;
+layout(set = 1, binding = 3) uniform sampler2D gbuffer_normal;
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_out;
+
+// visibility and variance of texel `q` of `u_in`
+vec2 rtshadow_tap(ivec2 q, bool first)
+{
+    vec4 v = texelFetch(u_in, q, 0);
+    if (first) {
+        // a young history has not seen enough frames to know its spread: assume a wide one
+        float variance = max(v.g - v.r * v.r, 0.0);
+        if (v.b < 4.0) {
+            variance = max(variance, 0.25 / max(v.b, 1.0));
+        }
+        return vec2(v.r, variance);
+    }
+    return v.rg;
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(u_size.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+
+    bool first = u_size.w > 0.5;
+    bool last = u_cone.z > 0.5;
+    vec4 position = texelFetch(gbuffer_position, p, 0);
+    vec4 raw = texelFetch(u_raw, p, 0);
+    vec2 centre = rtshadow_tap(p, first);
+    float weight = raw.b;
+    float blocker;
+    if (first) {
+        // the nearest blocker any traced neighbour saw: a lit pixel beside an edge has none
+        blocker = 0.0;
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                float h = texelFetch(u_raw, clamp(p + ivec2(x, y), ivec2(0), size - 1), 0).g;
+                if (h > 0.0 && (blocker <= 0.0 || h < blocker)) {
+                    blocker = h;
+                }
+            }
+        }
+    } else {
+        blocker = texelFetch(u_in, p, 0).b;
+    }
+
+    if (position.a < 0.5 || weight <= 0.0) {
+        vec4 kept = last ? vec4(centre.x, 0.0, 0.0, 0.0) : vec4(centre, blocker, 0.0);
+        imageStore(u_out, p, kept);
+        return;
+    }
+
+    float dist = length(position.xyz);
+    vec3 normal = normalize(texelFetch(gbuffer_normal, p, 0).xyz);
+
+    // the penumbra in pixels; with no blocker near, the widest step (the variance is ~0 there)
+    float step = u_size.z;
+    if (blocker > 0.0) {
+        float pixels = blocker * u_cone.x / max(dist * u_cone.y, 1e-6);
+        step = clamp(pixels * 0.5, 0.0, u_size.z);
+    }
+
+    vec2 result = centre;
+    if (step >= 1.0 && centre.y > 1e-5) {
+        int s = int(step);
+        float edge = u_cone.w * sqrt(centre.y) + 1e-3;
+        float sum = 0.0;
+        float vis = 0.0;
+        float variance = 0.0;
+        const float kernel[3] = float[3](0.375, 0.25, 0.0625);
+        for (int y = -2; y <= 2; y++) {
+            for (int x = -2; x <= 2; x++) {
+                ivec2 q = p + ivec2(x, y) * s;
+                if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) {
+                    continue;
+                }
+
+                // the trace's distance and share: sky and pixels past the range take no part
+                vec4 qr = texelFetch(u_raw, q, 0);
+                if (qr.b <= 0.0) {
+                    continue;
+                }
+
+                vec2 tap = rtshadow_tap(q, first);
+                float wd = exp(-abs(qr.a - dist) / (0.01 * dist + 0.05));
+                float wn = pow(max(dot(normal, normalize(texelFetch(gbuffer_normal, q, 0).xyz)), 0.0), 32.0);
+                float wv = exp(-abs(tap.x - centre.x) / edge);
+                float w = kernel[abs(x)] * kernel[abs(y)] * wd * wn * wv;
+                sum += w;
+                vis += w * tap.x;
+                variance += w * w * tap.y;
+            }
+        }
+
+        if (sum > 1e-6) {
+            result = vec2(vis / sum, variance / (sum * sum));
+        }
+    }
+
+    vec4 out_value = last ? vec4(result.x, weight, 0.0, 0.0) : vec4(result, blocker, weight);
+    imageStore(u_out, p, out_value);
+}

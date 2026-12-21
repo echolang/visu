@@ -24,16 +24,16 @@ struct ScenePose
     float4 r2;
 };
 
+struct Poses
+{
+    ScenePose poses[1];
+};
+
 struct ScenePose_1
 {
     float4 r0;
     float4 r1;
     float4 r2;
-};
-
-struct Poses
-{
-    ScenePose_1 poses[1];
 };
 
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
@@ -56,7 +56,7 @@ float4 scene_slerp(thread const float4& a, thread const float4& b, thread const 
     return ((a * sin((1.0 - t) * angle)) + (end * sin(t * angle))) / float4(sin(angle));
 }
 
-kernel void cs(constant ResolveParams& _81 [[buffer(2)]], device Poses& _108 [[buffer(6)]], const device Moving& _95 [[buffer(7)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(constant ResolveParams& _81 [[buffer(2)]], device Poses& _105 [[buffer(6)]], device Moving& _95 [[buffer(7)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     uint i = gl_GlobalInvocationID.x;
     if (i >= _81.u_count.x)
@@ -64,18 +64,19 @@ kernel void cs(constant ResolveParams& _81 [[buffer(2)]], device Poses& _108 [[b
         return;
     }
     uint p = _95.moving[i];
-    uint _111 = p + 1u;
-    ScenePose _115;
-    _115.r0 = _108.poses[_111].r0;
-    _115.r1 = _108.poses[_111].r1;
-    _115.r2 = _108.poses[_111].r2;
-    ScenePose was = _115;
-    uint _119 = p + 2u;
-    ScenePose _122;
-    _122.r0 = _108.poses[_119].r0;
-    _122.r1 = _108.poses[_119].r1;
-    _122.r2 = _108.poses[_119].r2;
-    ScenePose now = _122;
+    _105.poses[p + 3u] = _105.poses[p];
+    uint _119 = p + 1u;
+    ScenePose_1 _122;
+    _122.r0 = _105.poses[_119].r0;
+    _122.r1 = _105.poses[_119].r1;
+    _122.r2 = _105.poses[_119].r2;
+    ScenePose_1 was = _122;
+    uint _126 = p + 2u;
+    ScenePose_1 _129;
+    _129.r0 = _105.poses[_126].r0;
+    _129.r1 = _105.poses[_126].r1;
+    _129.r2 = _105.poses[_126].r2;
+    ScenePose_1 now = _129;
     float t = _81.u_alpha.x;
     float3 position = mix(was.r0.xyz, now.r0.xyz, float3(t));
     float4 param = was.r1;
@@ -95,11 +96,11 @@ kernel void cs(constant ResolveParams& _81 [[buffer(2)]], device Poses& _108 [[b
     float3 c0 = float3(1.0 - (2.0 * (yy + zz)), 2.0 * (xy + wz), 2.0 * (xz - wy)) * s.x;
     float3 c1 = float3(2.0 * (xy - wz), 1.0 - (2.0 * (xx + zz)), 2.0 * (yz + wx)) * s.y;
     float3 c2 = float3(2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - (2.0 * (xx + yy))) * s.z;
-    ScenePose _298 = ScenePose{ float4(c0.x, c1.x, c2.x, position.x), float4(c0.y, c1.y, c2.y, position.y), float4(c0.z, c1.z, c2.z, position.z) };
-    ScenePose_1 _300;
-    _300.r0 = _298.r0;
-    _300.r1 = _298.r1;
-    _300.r2 = _298.r2;
-    _108.poses[p] = _300;
+    ScenePose_1 _304 = ScenePose_1{ float4(c0.x, c1.x, c2.x, position.x), float4(c0.y, c1.y, c2.y, position.y), float4(c0.z, c1.z, c2.z, position.z) };
+    ScenePose _306;
+    _306.r0 = _304.r0;
+    _306.r1 = _304.r1;
+    _306.r2 = _304.r2;
+    _105.poses[p] = _306;
 }
 

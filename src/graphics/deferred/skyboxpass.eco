@@ -82,35 +82,42 @@ public class SkyboxPass : Pass
 }
 
 /**
- * Opens the light target for load with the GBuffer depth attached.
+ * Opens the light target over the lit scene for the sky, which the transparent surfaces and the
+ * water draw after.
  */
 internal function beginSkyPass(RenderContext $ctx) : result<RenderEncoder, PipelineError>
 {
-    LightPassData $light = $ctx->frame->get<LightPassData>();
-    GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
-    Texture $color = guard $ctx->pool->getTexture($light->output) else ($e) {
+    bool $keep = $ctx->frame->get<GBufferData>()->transparent || sceneDepthRead($ctx->frame);
+    return openLitScene($ctx, $keep);
+}
+
+/**
+ * Whether the water or a resolve reads the G-buffer's depth after the lit scene is drawn.
+ */
+internal function sceneDepthRead(Frame $frame) : bool
+{
+    if ($frame->get<GBufferData>()->depthRead) {
+        return true;
+    }
+
+    WaterFrame $water = guard $frame->find<WaterFrame>() else {
+        return false;
+    }
+    return $water->active;
+}
+
+/**
+ * The lit scene for load with the G-buffer's depth attached, stored after only with `$keepDepth`.
+ */
+internal function openLitScene(RenderContext $ctx, bool $keepDepth) : result<RenderEncoder, PipelineError>
+{
+    Texture $color = guard $ctx->pool->getTexture($ctx->frame->get<LightPassData>()->output) else ($e) {
         return .error(.pool($e));
     }
-    Texture $depth = guard $ctx->pool->getTexture($gbuffer->depth) else ($e) {
+    Texture $depth = guard $ctx->pool->getTexture($ctx->frame->get<GBufferData>()->depth) else ($e) {
         return .error(.pool($e));
     }
-    ColorTarget $target = ColorTarget($color);
-    $target->load = .load;
-    $target->store = .store;
-    DepthTarget $depthTarget = DepthTarget($depth);
-    $depthTarget->load = .load;
-    $depthTarget->store = .dontCare;
-    WaterFrame? $water = $ctx->frame->find<WaterFrame>();
-    if ($water != null) {
-        WaterFrame $held = guard $water;
-        if ($held->active) {
-            $depthTarget->store = .store;
-        }
-    }
-    RenderPassDesc $desc = RenderPassDesc();
-    $desc->colors[] = $target;
-    $desc->depth = $depthTarget;
-    return .ok($ctx->device->beginRender($desc));
+    return openColorDepth($ctx, $color, $depth, .load, .load, $keepDepth);
 }
 
 internal function skyRaster() : Raster

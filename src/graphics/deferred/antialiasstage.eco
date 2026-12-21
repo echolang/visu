@@ -1,0 +1,114 @@
+/**
+ * The frame's anti-aliasing as the renderer sees it, whichever method runs: `begin` before the
+ * G-buffer (TAA jitters the camera there), `resolve` between the lit scene and the tone map,
+ * `target` for what the tone map writes and `finish` into the output. Each call is a no-op for a
+ * method that has no work there, so the renderer never asks which one it is. A new method is a
+ * case here and an `AaMethod`, not a branch in the frame.
+ */
+
+namespace visu::graphics;
+
+internal class AntiAliasStage
+{
+    private DeferredGpu $gpu;
+
+    /**
+     * FXAA and SMAA's passes, built at load.
+     */
+    private AntiAliasChain $chain;
+
+    /**
+     * TAA's history and jitter, built the first frame it runs and freed when it is switched off.
+     */
+    private TemporalAa? $taa;
+
+    /**
+     * This frame resolves TAA: the camera is jittered and the G-buffer carries motion.
+     */
+    public bool $temporal;
+
+    public constructor(DeferredGpu $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->chain = AntiAliasChain($gpu);
+        $this->taa = null;
+        $this->temporal = false;
+    }
+
+    /**
+     * Ready the method for this frame, before any pass uploads the camera. Another method than
+     * TAA frees its history; a frame that shades no scene keeps it and forgets its content.
+     */
+    public function begin(RenderContext $ctx, const AntiAliasing& $aa, TargetRef $output, bool $scene) : void
+    {
+        $this->temporal = false;
+        if ($aa->method != AaMethod::taa) {
+            $this->dropTaa();
+            return;
+        }
+
+        CameraData? $found = $ctx->frame->find<CameraData>();
+        if (!$scene || $found == null) {
+            $this->taa?->idle();
+            return;
+        }
+
+        if ($this->taa == null) {
+            $this->taa = TemporalAa($this->gpu, $output->width, $output->height);
+        }
+
+        CameraData $camera = guard $found;
+        TemporalAa $taa = guard $this->taa;
+        $taa->begin($camera, $aa, $output->width, $output->height);
+        $this->temporal = true;
+    }
+
+    /**
+     * The lit HDR scene the tone map should read: `$scene`, or TAA's resolve of it.
+     */
+    public function resolve(RenderContext $ctx, const AntiAliasing& $aa, TextureRef $scene) : TextureRef
+    {
+        if (!$this->temporal) {
+            return $scene;
+        }
+
+        TemporalAa $taa = guard $this->taa;
+        return $taa->add($ctx->pipeline, $aa, $scene, $ctx->frame);
+    }
+
+    /**
+     * Where the tone map writes: `$output`, or the target a post method reads.
+     */
+    public function target(RenderContext $ctx, const AntiAliasing& $aa, TargetRef $output) : TargetRef
+    {
+        if (!$aa->method->post()) {
+            return $output;
+        }
+
+        return $this->chain->input($ctx, $aa, $output);
+    }
+
+    /**
+     * A post method's passes from `target` into `$output`.
+     */
+    public function finish(RenderContext $ctx, const AntiAliasing& $aa, TargetRef $output) : void
+    {
+        if ($aa->method->post()) {
+            $this->chain->add($ctx->pipeline, $aa, $output);
+        }
+    }
+
+    public function destroy() : void
+    {
+        $this->dropTaa();
+    }
+
+    private function dropTaa() : void
+    {
+        TemporalAa $held = guard $this->taa else {
+            return;
+        }
+        $held->destroy();
+        $this->taa = null;
+    }
+}

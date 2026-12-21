@@ -7,6 +7,14 @@
 #pragma visu variant spot VISU_SPOTS=1
 #pragma visu variant ibl_spot USE_IBL=1 VISU_SPOTS=1
 #pragma visu variant env_cubemap_spot USE_ENV_CUBEMAP=1 VISU_SPOTS=1
+// a frame with ray-traced key light shadows (visu::graphics::RayShadows): within its range the
+// traced visibility replaces the cascades, which then only run where it fades out
+#pragma visu variant rtshadow VISU_RTSHADOW=1
+#pragma visu variant ibl_rtshadow USE_IBL=1 VISU_RTSHADOW=1
+#pragma visu variant env_cubemap_rtshadow USE_ENV_CUBEMAP=1 VISU_RTSHADOW=1
+#pragma visu variant spot_rtshadow VISU_SPOTS=1 VISU_RTSHADOW=1
+#pragma visu variant ibl_spot_rtshadow USE_IBL=1 VISU_SPOTS=1 VISU_RTSHADOW=1
+#pragma visu variant env_cubemap_spot_rtshadow USE_ENV_CUBEMAP=1 VISU_SPOTS=1 VISU_RTSHADOW=1
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 fragment_color;
@@ -67,6 +75,12 @@ layout(set = 1, binding = 10) uniform samplerCube ibl_prefilter_map_b;
 
 layout(set = 1, binding = 11) uniform sampler2DArray shadowmap;
 
+#ifdef VISU_RTSHADOW
+// the key light's denoised traced visibility (r) and the share of it to take (g: 1 inside the
+// range, fading to 0 at its edge, 0 where nothing was traced)
+layout(set = 1, binding = 13) uniform sampler2D rtshadow;
+#endif
+
 int csm_pick(vec3 world)
 {
     if (u_shadow.w > 0.5) {
@@ -99,7 +113,12 @@ void main()
     // the cascades belong to whichever of sun and moon is brighter; the other goes unshadowed
     bool moonKey = u_moon_color.w > 0.5;
     float keyVis = 1.0;
+#ifdef VISU_RTSHADOW
+    vec2 traced = texture(rtshadow, v_uv).rg;
+    if (u_shadow.y > 0.5 && traced.y < 1.0) {
+#else
     if (u_shadow.y > 0.5) {
+#endif
         int cascade = csm_pick(s.P);
         vec3 keyDir = moonKey ? u_moon_direction.xyz : u_sun_direction.xyz;
         keyVis = 1.0 - shadow_sample(
@@ -111,6 +130,9 @@ void main()
             cascade
         );
     }
+#ifdef VISU_RTSHADOW
+    keyVis = mix(keyVis, traced.x, traced.y);
+#endif
 
     if (u_sun_direction.w > 0.0) {
         vec3 L = normalize(-u_sun_direction.xyz);

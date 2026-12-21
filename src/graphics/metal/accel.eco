@@ -1,0 +1,347 @@
+/**
+ * Metal acceleration structures. Every structure joins the device's residency set when it is
+ * made, so a top level reaches its bottom levels in any kernel without a `useResources` walk;
+ * a destroyed one waits in a grave until no frame in flight can trace it. The encoder records on
+ * the scene command buffer inside a frame, or on a command buffer of its own at load.
+ */
+
+namespace visu::graphics;
+
+/**
+ * Open acceleration structure encoder. endAccel() must run; the destructor asserts it did. A
+ * `barrier` ends the Metal encoder and opens the next on the same command buffer: Metal orders
+ * encoders and tracks the structures between them, so a top level built after it sees the bottom
+ * levels built before.
+ */
+public class AccelEncoder : AccelEncoderProtocol
+{
+    private Device $device;
+    private mtl::CommandBuffer $cmd;
+    private mtl::AccelerationStructureCommandEncoder $enc;
+    private mtl::PrimitiveAccelerationStructureDescriptor $prim;
+
+    /**
+     * True when the encoder owns its command buffer (opened outside a frame): endAccel submits
+     * and waits.
+     */
+    private bool $once;
+    private bool $labelled;
+    private bool $ended;
+
+    public constructor(
+        Device $device,
+        mtl::CommandBuffer $cmd,
+        mtl::AccelerationStructureCommandEncoder $enc,
+        bool $once,
+        bool $labelled
+    )
+    {
+        $this->device = $device;
+        $this->cmd = $cmd;
+        $this->enc = $enc;
+        $this->prim = $device->rayPrimitive;
+        $this->once = $once;
+        $this->labelled = $labelled;
+        $this->ended = false;
+    }
+
+    destructor()
+    {
+        assert($this->ended, 'AccelEncoder dropped without endAccel');
+    }
+
+    public function build(AccelStructure $accel, const BlasDesc& $desc, Buffer $scratch, uint64 $offset = 0) : void
+    {
+        assert(!$this->ended, 'build after endAccel');
+        assert($accel->kind == AccelKind::bottom, 'build: a BlasDesc builds a bottom level');
+        mtlFillPrimitive($this->prim, $desc);
+        $this->enc->build(mtlAccel($accel), $this->prim, mtlBuffer($scratch), $offset as usize);
+    }
+
+    public function build(AccelStructure $accel, const TlasDesc& $desc, Buffer $scratch, uint64 $offset = 0) : void
+    {
+        assert(!$this->ended, 'build after endAccel');
+        assert($accel->kind == AccelKind::top, 'build: a TlasDesc builds a top level');
+        mtl::InstanceAccelerationStructureDescriptor $top = mtlInstances($this->device, $desc);
+        $this->enc->build(mtlAccel($accel), $top, mtlBuffer($scratch), $offset as usize);
+    }
+
+    public function refit(AccelStructure $accel, const BlasDesc& $desc, Buffer $scratch, uint64 $offset = 0) : void
+    {
+        assert(!$this->ended, 'refit after endAccel');
+        assert(($desc->flags & RAY_BUILD_REFIT) != 0, 'refit: the build needs RAY_BUILD_REFIT');
+        mtlFillPrimitive($this->prim, $desc);
+        $this->enc->refit(mtlAccel($accel), $this->prim, mtlBuffer($scratch), $offset as usize);
+    }
+
+    public function barrier() : void
+    {
+        assert(!$this->ended, 'barrier after endAccel');
+        if ($this->labelled) {
+            $this->enc->popDebugGroup();
+        }
+
+        $this->enc->endEncoding();
+        $this->enc = mtlOpenAccel($this->device, $this->cmd, $this->once);
+        if ($this->labelled) {
+            $this->enc->pushDebugGroup($this->device->slots[$this->device->slot]->stamps->name);
+        }
+    }
+
+    public function endAccel() : void
+    {
+        assert(!$this->ended, 'AccelEncoder.endAccel twice');
+        $this->ended = true;
+        if ($this->labelled) {
+            $this->enc->popDebugGroup();
+        }
+
+        $this->enc->endEncoding();
+        if ($this->once) {
+            $this->cmd->commit();
+            $this->cmd->waitUntilCompleted();
+        }
+
+        $this->device->encoderClosed();
+    }
+}
+
+/**
+ * The Metal encoder on `$cmd`, with this frame's timestamp pair when it records on the scene
+ * command buffer.
+ */
+internal function mtlOpenAccel(Device $device, mtl::CommandBuffer $cmd, bool $once) : mtl::AccelerationStructureCommandEncoder
+{
+    if ($once) {
+        mtl::AccelerationStructureCommandEncoder $plain = guard $cmd->accelerationStructureCommandEncoder() else {
+            die('metal: accelerationStructureCommandEncoder failed');
+        }
+        return $plain;
+    }
+
+    mtl::ComputePassDescriptor $pass = mtl::ComputePassDescriptor();
+    mtlTimestampsAttachCompute($device->slots[$device->slot]->stamps, $pass);
+    mtl::AccelerationStructureCommandEncoder $enc = guard $cmd->accelerationStructureCommandEncoder($pass) else {
+        die('metal: accelerationStructureCommandEncoder failed');
+    }
+    return $enc;
+}
+
+internal function mtlBeginAccel(Device $device) : AccelEncoder
+{
+    assert($device->limits->rayQuery, 'beginAccel on a device without ray queries');
+    assert(!$device->encoderOpen, 'beginAccel while an encoder is open');
+    if (!$device->inFrame) {
+        mtl::CommandQueue $queue = guard $device->queue else {
+            die('metal: beginAccel without a command queue');
+        }
+        mtl::CommandBuffer $once = guard $queue->commandBuffer() else {
+            die('metal: beginAccel command buffer');
+        }
+        $device->encoderOpen = true;
+        return AccelEncoder($device, $once, mtlOpenAccel($device, $once, true), true, false);
+    }
+
+    $device->endBlit();
+    mtl::CommandBuffer $cmd = guard $device->cmd else {
+        die('beginAccel without a command buffer');
+    }
+    mtl::AccelerationStructureCommandEncoder $enc = mtlOpenAccel($device, $cmd, false);
+    GpuTimestamps $stamps = $device->slots[$device->slot]->stamps;
+    bool $labelled = $stamps->gpuOpen && !$stamps->name->empty();
+    if ($labelled) {
+        $enc->setLabel($stamps->name);
+        $enc->pushDebugGroup($stamps->name);
+    }
+
+    $device->encoderOpen = true;
+    return AccelEncoder($device, $cmd, $enc, false, $labelled);
+}
+
+/**
+ * Refill the device's one primitive descriptor from `$desc`. Its arrays keep their room, so a
+ * refit every frame (a skin) allocates nothing.
+ */
+internal function mtlFillPrimitive(mtl::PrimitiveAccelerationStructureDescriptor $prim, const BlasDesc& $desc) : void
+{
+    $prim->clear();
+    uint32 $usage = mtl::ACCEL_USAGE_NONE;
+    if (($desc->flags & RAY_BUILD_REFIT) != 0) {
+        $usage = $usage | mtl::ACCEL_USAGE_REFIT;
+    }
+
+    if (($desc->flags & RAY_BUILD_FAST_BUILD) != 0) {
+        $usage = $usage | mtl::ACCEL_USAGE_PREFER_FAST_BUILD;
+    }
+
+    $prim->usage = $usage;
+    foreach ($desc->geometries as const &$g) {
+        $prim->add(mtl::AccelerationStructureTriangles(
+            $vertexBuffer: mtlBuffer($g->vertices),
+            $indexBuffer: mtlBuffer($g->indices),
+            $triangles: $g->triangles as usize,
+            $vertexOffset: $g->vertexOffset as usize,
+            $vertexStride: $g->vertexStride as usize,
+            $indexOffset: $g->indexOffset as usize,
+            $opaque: $g->opaque
+        ));
+    }
+}
+
+internal function mtlInstances(Device $device, const TlasDesc& $desc) : mtl::InstanceAccelerationStructureDescriptor
+{
+    mtl::Buffer? $count = null;
+    Buffer? $held = $desc->count;
+    if ($held != null) {
+        Buffer $b = guard $held;
+        $count = mtlBuffer($b);
+    }
+
+    uint32 $usage = mtl::ACCEL_USAGE_NONE;
+    if (($desc->flags & RAY_BUILD_FAST_BUILD) != 0) {
+        $usage = mtl::ACCEL_USAGE_PREFER_FAST_BUILD;
+    }
+
+    return mtl::InstanceAccelerationStructureDescriptor(
+        $instances: mtlBuffer($desc->instances),
+        $maxInstances: $desc->capacity,
+        $countBuffer: $count,
+        $countOffset: $desc->countOffset as usize,
+        $usage: $usage,
+        $instanceStride: $device->limits->rayInstanceBytes as usize
+    );
+}
+
+internal function mtlAccelSizes(Device $device, const BlasDesc& $desc) : AccelSizes
+{
+    mtl::Device $gpu = guard $device->gpu else {
+        die('metal: accelSizes before initialize');
+    }
+    mtlFillPrimitive($device->rayPrimitive, $desc);
+    mtl::AccelerationStructureSizes $s = $gpu->accelerationStructureSizes($device->rayPrimitive);
+    return AccelSizes($s->size as uint64, $s->buildScratch as uint64, $s->refitScratch as uint64);
+}
+
+internal function mtlTopSizes(Device $device, const TlasDesc& $desc) : AccelSizes
+{
+    mtl::Device $gpu = guard $device->gpu else {
+        die('metal: accelSizes before initialize');
+    }
+    mtl::InstanceAccelerationStructureDescriptor $top = mtlInstances($device, $desc);
+    mtl::AccelerationStructureSizes $s = $gpu->accelerationStructureSizes($top);
+    return AccelSizes($s->size as uint64, $s->buildScratch as uint64, $s->refitScratch as uint64);
+}
+
+internal function mtlCreateAccel(Device $device, uint64 $bytes, const string& $label) : result<AccelHandle, DeviceError>
+{
+    mtl::Device $gpu = guard $device->gpu else {
+        return .error(.noDevice);
+    }
+    mtl::AccelerationStructure $accel = guard $gpu->newAccelerationStructure($bytes as usize, $label) else {
+        return .error(.outOfMemory($bytes));
+    }
+    mtl::ResidencySet? $resident = $device->resident;
+    if ($resident != null) {
+        mtl::ResidencySet $set = guard $resident;
+        $set->add($accel);
+        $set->commit();
+    }
+
+    return .ok(AccelHandle($accel, $accel->resourceId()));
+}
+
+internal function mtlDestroyAccel(Device $device, AccelHandle $handle) : void
+{
+    if ($handle->accel == null) {
+        return;
+    }
+
+    $device->graveAccels->push($handle);
+    $device->graveAccelFrames->push($device->frames);
+}
+
+/**
+ * Drop the buried structures no frame in flight can still trace (all of them with `$all`, after a
+ * wait), and take them out of the residency set in one commit.
+ */
+internal function mtlSweepAccels(Device $device, bool $all) : void
+{
+    usize $n = $device->graveAccels->count();
+    if ($n == 0) {
+        return;
+    }
+
+    mtl::ResidencySet? $resident = $device->resident;
+    bool $changed = false;
+    usize $keep = 0;
+    usize $i = 0;
+    while ($i < $n) {
+        AccelHandle $h = $device->graveAccels[$i];
+        uint64 $at = $device->graveAccelFrames[$i];
+        if ($all || $at + (FRAMES_IN_FLIGHT as uint64) <= $device->frames) {
+            mtl::AccelerationStructure? $dead = $h->accel;
+            if ($resident != null && $dead != null) {
+                mtl::ResidencySet $set = guard $resident;
+                mtl::AccelerationStructure $gone = guard $dead;
+                $set->remove($gone);
+                $changed = true;
+            }
+        } else {
+            $device->graveAccels[$keep] = $h;
+            $device->graveAccelFrames[$keep] = $at;
+            $keep = $keep + 1;
+        }
+
+        $i = $i + 1;
+    }
+
+    $device->graveAccels->truncate($keep);
+    $device->graveAccelFrames->truncate($keep);
+    if ($changed) {
+        mtl::ResidencySet $set = guard $resident;
+        $set->commit();
+    }
+}
+
+/**
+ * The residency set every acceleration structure joins, attached to the queue. Null before
+ * macOS 15, where ray queries are off.
+ */
+internal function mtlCreateResidency(Device $device, mtl::Device $gpu, mtl::CommandQueue $queue) : void
+{
+    if (!$gpu->supportsRaytracing()) {
+        return;
+    }
+
+    result<mtl::ResidencySet, mtl::Error> $made = $gpu->newResidencySet(256, 'visu.rayscene');
+    if ($made->failed()) {
+        return;
+    }
+
+    mtl::ResidencySet $set = $made->unwrap();
+    $queue->addResidencySet($set);
+    $device->resident = $set;
+    $device->limits->rayQuery = true;
+    $device->limits->rayQueryInRender = $gpu->supportsRaytracingFromRender();
+    $device->limits->rayHardware = $gpu->supportsFamily(mtl::GPU_FAMILY_APPLE9);
+    $device->limits->rayInstanceBytes = mtl::ACCEL_INDIRECT_INSTANCE_BYTES as uint32;
+    $device->limits->rayRowLayout = .columnMajor;
+    $device->limits->rayIndirectCount = true;
+    $device->limits->rayScratchAlign = 256;
+}
+
+internal function mtlAccel(AccelStructure $accel) : mtl::AccelerationStructure
+{
+    mtl::AccelerationStructure $a = guard $accel->handle->accel else {
+        die("metal: acceleration structure '{$accel->label}' has no handle");
+    }
+    return $a;
+}
+
+internal function mtlBuffer(Buffer $buffer) : mtl::Buffer
+{
+    mtl::Buffer $b = guard $buffer->handle->buffer else {
+        die('metal: buffer handle is empty');
+    }
+    return $b;
+}

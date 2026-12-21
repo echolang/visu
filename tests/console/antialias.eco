@@ -1,0 +1,64 @@
+/**
+ * The `aa` grammar and its edits.
+ */
+
+use visu::console::{AaEdit, applyAntiAliasing, parseAntiAliasing};
+use visu::graphics::{AaDebug, AaMethod, AaQuality, AntiAliasing};
+
+function aaWords(const string& $line) : array<string>
+{
+    str::parts $split = str::split($line, ' ');
+    return $split->owned();
+}
+
+function aaApplied(const string& $line) : AntiAliasing
+{
+    AntiAliasing $aa = AntiAliasing();
+    applyAntiAliasing($aa, parseAntiAliasing(aaWords($line)));
+    return $aa;
+}
+
+function aaInvalid(const string& $line) : bool
+{
+    return match (parseAntiAliasing(aaWords($line))) {
+        AaEdit::invalid => true,
+        else => false,
+    };
+}
+
+test anti_aliasing_console_edits
+{
+    assert(aaApplied('aa fxaa')->method == AaMethod::fxaa, 'fxaa');
+    assert(aaApplied('aa smaa')->method == AaMethod::smaa, 'smaa');
+    assert(aaApplied('aa taa')->method == AaMethod::taa, 'taa');
+    assert(aaApplied('aa off')->method == AaMethod::off, 'off');
+    assert(aaApplied('aa quality ultra')->quality == AaQuality::ultra, 'quality');
+    assert(aaApplied('aa subpixel 0.5')->fxaaSubpixel == 0.5f, 'subpixel');
+    assert(aaApplied('aa history 0.9')->taaHistory == 0.9f, 'history');
+    assert(aaApplied('aa sharpen 0')->taaSharpen == 0.0f, 'sharpen');
+    assert(aaApplied('aa jitter 16')->taaJitter == 16, 'jitter');
+    assert(aaApplied('aa debug velocity')->taaDebug == AaDebug::velocity, 'debug view');
+    AntiAliasing $shown = aaApplied('aa');
+    assert($shown->method == AaMethod::off && $shown->quality == AaQuality::medium, 'status changes nothing');
+}
+
+test anti_aliasing_console_refuses_nonsense
+{
+    assert(aaInvalid('aa msaa'), 'unknown method');
+    assert(aaInvalid('aa quality extreme'), 'unknown tier');
+    assert(aaInvalid('aa subpixel 2'), 'subpixel at most one');
+    assert(aaInvalid('aa fxaa smaa'), 'two methods');
+    assert(aaInvalid('aa history 0.99'), 'history cap');
+    assert(aaInvalid('aa jitter 0'), 'at least one jitter position');
+    assert(aaInvalid('aa sharpen -1'), 'not negative');
+}
+
+test anti_aliasing_methods_round_trip
+{
+    assert((AaMethod::parse('smaa') ?? AaMethod::off) == AaMethod::smaa, 'parse');
+    assert(AaMethod::parse('msaa') == null, 'no msaa');
+    assert(AaMethod::fxaa->post() && AaMethod::smaa->post(), 'post methods');
+    assert(!AaMethod::taa->post() && !AaMethod::off->post(), 'not post');
+    assert(AaQuality::high->smaaProgram('smaa_edges') == 'smaa_edges', 'smaa high is plain');
+    assert(AaQuality::medium->fxaaProgram() == 'fxaa', 'fxaa medium is plain');
+}

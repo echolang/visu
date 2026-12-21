@@ -92,6 +92,12 @@ public class LightPass : Pass
             $io->reads($found->map);
         }
 
+        RayShadowData? $traced = $frame->find<RayShadowData>();
+        if ($traced != null) {
+            RayShadowData $found = guard $traced;
+            $io->reads($found->visibility);
+        }
+
         TargetRef $target = $pipeline->createTarget(
             'lightpass',
             $gbuffer->target->width,
@@ -108,17 +114,15 @@ public class LightPass : Pass
         LightPassData $data = $ctx->frame->get<LightPassData>();
         GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
         CameraData $camera = $ctx->frame->get<CameraData>();
-        return $this->shade($ctx, $data->target, $gbuffer, $camera, $this->fog, $this->fogLighting, false, true, $this->clear, $godRays: true);
+        return $this->shade($ctx, $data->target, $gbuffer, $camera, $this->fog, $this->fogLighting, $this->clear);
     }
 
     /**
-     * Shade `$gbuffer` into `$target` with the light-pass program.
-     * `$uploadCamera` writes `$camera` at slot 1. Otherwise the shared camera buffer is bound,
-     * which the G-buffer pass already pushed for the main view.
-     * `$cull` is the view's cull of the light table; the main view's when null.
-     * `$sampleSsao` is the play-view occlusion. A mirror leaves it off and binds white.
-     * `$worldCascades` picks the sun cascade from the receiver's place in each map.
-     * `$godRays` composites this frame's light shafts; only the main view has them.
+     * Clear `$target` to `$clear` and shade `$gbuffer` into it with the light-pass program.
+     * The main view takes the camera the G-buffer pass already pushed, the occlusion, the light
+     * shafts and the key light's traced shadow where the frame has them. A `mirror` has none of
+     * those: it uploads `$camera` at slot 1 and picks the sun cascade from the receiver's place
+     * in each map. `$cull` is the view's cull of the light table; the main view's when null.
      */
     public function shade(
         RenderContext $ctx,
@@ -127,21 +131,18 @@ public class LightPass : Pass
         CameraData $camera,
         HeightFog $fog,
         FogLighting $fogLighting,
-        bool $uploadCamera,
-        bool $doClear,
         Vec4 $clear,
-        bool $sampleSsao = true,
-        bool $worldCascades = false,
-        bool $godRays = false,
+        mirror: bool $mirror = false,
         cull: LightCull? $cull = null
     ) : status<PipelineError>
     {
-        if ($doClear) {
-            $ctx->pipeline->requestClear($target, ClearPassOptions(color: $clear));
-        }
-
+        $ctx->pipeline->requestClear($target, ClearPassOptions(color: $clear));
         Lighting $mode = lightingOf($this->environment);
-        ShaderProgram $program = guard lightProgram($this->gpu, $mode, frameSpots($ctx->frame->find<LightClusterData>())) else ($e) {
+        RayShadowData? $rayShadow = null;
+        if (!$mirror) {
+            $rayShadow = $ctx->frame->find<RayShadowData>();
+        }
+        ShaderProgram $program = guard lightProgram($this->gpu, $mode, frameSpots($ctx->frame->find<LightClusterData>()), $rayShadow != null) else ($e) {
             return .error(.shader($e));
         }
 
@@ -156,14 +157,14 @@ public class LightPass : Pass
         Mesh $mesh = $this->gpu->quad;
         GpuPass $pass = $this->gpu->quadPass($program, Raster::none());
         $pass->bind($enc);
-        if ($uploadCamera) {
+        if ($mirror) {
             $enc->upload($camera->uniforms(), slot: 1);
         } else {
             $this->gpu->camera->bind($enc);
         }
 
         LightUniforms $lights = lightUniforms($this->sun, $this->moon, $this->sky, $this->environment, $ctx->frame->find<ShadowMapData>());
-        if ($worldCascades) {
+        if ($mirror) {
             $lights->shadow = Vec4(
                 $lights->shadow->x,
                 $lights->shadow->y,
@@ -176,7 +177,7 @@ public class LightPass : Pass
 
         $enc->upload($lights, slot: 2);
         FogUniforms $fogUniforms = fogUniforms($fog, $camera->position, $fogLighting);
-        guard bindGodRays($ctx, $enc, $this->gpu, $fogUniforms, $godRays) else ($e) {
+        guard bindGodRays($ctx, $enc, $this->gpu, $fogUniforms, !$mirror) else ($e) {
             $enc->endRender();
             return .error($e);
         }
@@ -191,7 +192,7 @@ public class LightPass : Pass
             $enc->endRender();
             return .error($e);
         }
-        if ($sampleSsao) {
+        if (!$mirror) {
             guard bindSsaoOrWhite($ctx, $enc, $this->gpu, $point) else ($e) {
                 $enc->endRender();
                 return .error($e);
@@ -206,6 +207,13 @@ public class LightPass : Pass
         guard bindShadowOrDummy($ctx, $enc, $this->gpu) else ($e) {
             $enc->endRender();
             return .error($e);
+        }
+        if ($rayShadow != null) {
+            RayShadowData $found = guard $rayShadow;
+            guard bindPooled($ctx, $enc, LIGHT_RAY_SHADOW_SLOT, $found->visibility, $point) else ($e) {
+                $enc->endRender();
+                return .error($e);
+            }
         }
         $mesh->draw($enc);
         $enc->endRender();

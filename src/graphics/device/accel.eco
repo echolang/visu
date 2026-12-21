@@ -1,0 +1,230 @@
+/**
+ * Acceleration structures: what a ray query walks. A bottom level holds triangles in model
+ * space; a top level holds instance rows (a transform, a mask and the bottom level they place),
+ * written by the CPU or a kernel. Both backends build them on the GPU with an `AccelEncoder`
+ * (`Device.beginAccel`) and kernels trace them through `visu/ray.glsl`. Only where
+ * `DeviceLimits.rayQuery` holds.
+ */
+
+namespace visu::graphics;
+
+/**
+ * Build hints, a set of bits. Refit lets a later `refit` move the vertices of a bottom level
+ * without a rebuild; fast build suits a structure rebuilt every frame (a top level, a skin);
+ * without it the build favours trace speed.
+ */
+public const uint32 RAY_BUILD_REFIT = 1;
+public const uint32 RAY_BUILD_FAST_BUILD = 2;
+
+/**
+ * How a native top-level instance row holds its transform (`DeviceLimits.rayRowLayout`).
+ */
+public enum RayRowLayout
+{
+    /**
+     * A 3x4 row-major matrix, 64 bytes a row (Vulkan).
+     */
+    case rowMajor;
+
+    /**
+     * A packed 4x3 column-major matrix, 72 bytes a row (Metal).
+     */
+    case columnMajor;
+
+    /**
+     * The value `visu/ray_rows.glsl` picks its packer by.
+     */
+    public const function code() : uint32
+    {
+        return match ($this) {
+            RayRowLayout::rowMajor => 0,
+            RayRowLayout::columnMajor => 1,
+        };
+    }
+}
+
+public enum AccelKind
+{
+    case bottom;
+    case top;
+}
+
+/**
+ * One triangle geometry of a bottom level: `$triangles` triangles of uint32 indices at
+ * `$indexOffset` into float3 positions read every `$vertexStride` bytes from `$vertexOffset`.
+ * `$vertexCount` bounds the indices. A geometry that is not opaque sends every hit through the
+ * query's candidate loop, where `visu/ray.glsl` alpha tests it; opaque ones never pay for that.
+ */
+public struct RayTriangles
+{
+    public Buffer $vertices;
+    public uint64 $vertexOffset;
+    public uint32 $vertexStride;
+    public uint32 $vertexCount;
+    public Buffer $indices;
+    public uint64 $indexOffset;
+    public uint32 $triangles;
+    public bool $opaque;
+
+    public constructor(
+        Buffer $vertices,
+        uint32 $vertexCount,
+        Buffer $indices,
+        uint32 $triangles,
+        uint32 $vertexStride = 12,
+        uint64 $vertexOffset = 0,
+        uint64 $indexOffset = 0,
+        bool $opaque = true
+    )
+    {
+        $this->vertices = $vertices;
+        $this->vertexOffset = $vertexOffset;
+        $this->vertexStride = $vertexStride;
+        $this->vertexCount = $vertexCount;
+        $this->indices = $indices;
+        $this->indexOffset = $indexOffset;
+        $this->triangles = $triangles;
+        $this->opaque = $opaque;
+    }
+}
+
+/**
+ * The geometries of one bottom level, in the order a query reports as the geometry index.
+ */
+public class BlasDesc
+{
+    public uint32 $flags;
+    public array<RayTriangles> $geometries;
+
+    public constructor(uint32 $flags = 0)
+    {
+        $this->flags = $flags;
+        $this->geometries = array<RayTriangles>();
+    }
+
+    public function add(const RayTriangles& $geometry) : void
+    {
+        $this->geometries->push($geometry);
+    }
+
+    public const function count() : usize
+    {
+        return $this->geometries->count();
+    }
+
+    public function clear() : void
+    {
+        $this->geometries->clear();
+    }
+}
+
+/**
+ * A top level over `$capacity` native instance rows (`DeviceLimits.rayInstanceBytes` each) in
+ * `$instances`, packed by `visu/ray_rows.glsl`. With `$count` the GPU-written uint32 at `$countOffset`
+ * says how many rows are live: Metal builds only those; Vulkan builds the capacity and the packer
+ * masks the rest to zero, so they are never hit.
+ */
+public struct TlasDesc
+{
+    public Buffer $instances;
+    public uint32 $capacity;
+    public Buffer? $count;
+    public uint64 $countOffset;
+    public uint32 $flags;
+
+    public constructor(
+        Buffer $instances,
+        uint32 $capacity,
+        Buffer? $count = null,
+        uint64 $countOffset = 0,
+        uint32 $flags = RAY_BUILD_FAST_BUILD
+    )
+    {
+        $this->instances = $instances;
+        $this->capacity = $capacity;
+        $this->count = $count;
+        $this->countOffset = $countOffset;
+        $this->flags = $flags;
+    }
+}
+
+/**
+ * Bytes a structure, its build and its refit need (`Device.accelSizes`).
+ */
+public struct AccelSizes
+{
+    public uint64 $bytes = 0;
+    public uint64 $buildScratch = 0;
+    public uint64 $refitScratch = 0;
+}
+
+/**
+ * Storage for one acceleration structure of `$bytes` (from `Device.accelSizes`). A build fills
+ * it; until then a query must not reach it. `address` is what an instance row names a bottom
+ * level by: Metal's resource id, Vulkan's device address.
+ */
+public class AccelStructure : GpuObject
+{
+    public Device $device;
+    public const AccelHandle $handle;
+    public const AccelKind $kind;
+    public const uint64 $bytes;
+    public const string $label;
+    private bool $dead;
+
+    public constructor(Device $device, AccelKind $kind, uint64 $bytes, string $label)
+    {
+        assert($device->limits()->rayQuery, 'AccelStructure on a device without ray queries');
+        result<AccelHandle, DeviceError> $made = $device->createAccel($kind, $bytes, $label);
+        AccelHandle $handle = guard $made else ($e) {
+            die($e->message());
+        }
+        $this->device = $device;
+        $this->handle = $handle;
+        $this->kind = $kind;
+        $this->bytes = $bytes;
+        $this->label = $label;
+        $this->dead = false;
+    }
+
+    destructor()
+    {
+        $this->destroy();
+    }
+
+    public const function address() : uint64
+    {
+        return $this->handle->address;
+    }
+
+    public const function destroyed() : bool
+    {
+        return $this->dead;
+    }
+
+    /**
+     * Bury the structure: the device frees it once no frame in flight can still trace it.
+     */
+    public function destroy() : void
+    {
+        if ($this->dead) {
+            return;
+        }
+
+        $this->dead = true;
+        $this->device->destroyAccel($this->handle);
+    }
+}
+
+/**
+ * Destroys an owned structure if there is one; always returns null.
+ */
+public function dropAccel(AccelStructure? $accel) : AccelStructure?
+{
+    AccelStructure $held = guard $accel else {
+        return null;
+    }
+
+    $held->destroy();
+    return null;
+}

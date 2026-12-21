@@ -1,0 +1,73 @@
+namespace visu::system;
+
+use visu::components::{DuskLight, PointLight};
+use visu::ecs::{Entities, Entity, EntityHook, Schedule, System};
+use visu::graphics::{DeferredRenderer, RenderContext, lampsLit};
+
+public class DuskLightSystem : System
+{
+    private DeferredRenderer $renderer;
+    private EntityHook $hook;
+    private bool $night;
+
+    public constructor(DeferredRenderer $renderer)
+    {
+        $this->renderer = $renderer;
+        $this->hook = EntityHook::none();
+        $this->night = false;
+    }
+
+    public function schedule(Schedule& $schedule) : void
+    {
+        $schedule->render = false;
+    }
+
+    public function register(Entities $world) : void
+    {
+        $sys = $this;
+        $this->hook = $world->onAttach<DuskLight>(function(Entities $w, Entity $e, const DuskLight& $lamp) : void {
+            $sys->apply($w, $e, $lamp->intensity);
+        });
+        $this->night = !$this->dark();
+        $this->update($world);
+    }
+
+    public function unregister(Entities $world) : void
+    {
+        $world->release($this->hook);
+    }
+
+    private const function dark() : bool
+    {
+        return lampsLit($this->renderer->sun);
+    }
+
+    public function update(Entities $world) : void
+    {
+        if ($this->night == $this->dark()) {
+            return;
+        }
+        $this->night = $this->dark();
+        visu::profile::begin('dusk');
+        foreach ($world->view<DuskLight>() as $e => &$lamp) {
+            $this->apply($world, $e, $lamp->intensity);
+        }
+        visu::profile::end();
+    }
+
+    internal function apply(Entities $world, Entity $e, float32 $intensity) : void
+    {
+        if ($world->has<PointLight>($e)) {
+            float32 $value = 0.0f;
+            if ($this->night) {
+                $value = $intensity;
+            }
+            $world->get<PointLight>($e)->intensity = $value;
+            $world->changed<PointLight>($e);
+        }
+    }
+
+    public function render(Entities $world, RenderContext $ctx) : void
+    {
+    }
+}

@@ -75,6 +75,45 @@ public struct ArenaSlot
 }
 
 /**
+ * One stretch of a level's triangles that shares a material and a shadow bucket, as
+ * `MeshArena.rayLevel` cuts it: `$triangles` triangles from index `$first` (three indices each).
+ */
+public struct ArenaTriangles
+{
+    public uint32 $material;
+    public uint32 $bucket;
+    public int32 $first;
+    public int32 $triangles;
+}
+
+/**
+ * Whether a meshlet of `$material` and `$bucket` extends the last stretch of `$runs` rather than
+ * opening one: only a stretch of the level being cut (from `$levelStart` on) is extended, so each
+ * level keeps its own stretches even when it repeats the previous level's material.
+ */
+internal function arenaJoins(const array<ArenaTriangles>& $runs, usize $levelStart, uint32 $material, uint32 $bucket) : bool
+{
+    usize $open = $runs->count();
+    if ($open <= $levelStart) {
+        return false;
+    }
+
+    return $runs[$open - 1]->material == $material && $runs[$open - 1]->bucket == $bucket;
+}
+
+test arena_joins_only_within_a_level
+{
+    array<ArenaTriangles> $runs = array<ArenaTriangles>();
+    assert(!arenaJoins($runs, 0, 3, 1));
+    $runs[] = ArenaTriangles(3, 1, 0, 12);
+    assert(arenaJoins($runs, 0, 3, 1));
+    assert(!arenaJoins($runs, 0, 4, 1));
+    assert(!arenaJoins($runs, 0, 3, 2));
+    // the next level starts after the first stretch: the same material opens its own
+    assert(!arenaJoins($runs, 1, 3, 1));
+}
+
+/**
  * Where one model sits in the arena. Level `l` is runs `lodRun[l] .. lodRun[l + 1]`, global run
  * indices.
  */
@@ -304,6 +343,58 @@ public class MeshArena
     public const function meshletCount() : int32
     {
         return $this->meshletRanges->top;
+    }
+
+    /**
+     * Level `$level` of `$model` as triangles for a ray tracing bottom level, read from the
+     * mirror: three vertex indices each (into the model's own vertices, `firstWord` on at
+     * `stride` words a vertex) appended to `$indices`, in arena order, and one `ArenaTriangles` a
+     * stretch of one material and bucket appended to `$runs`. A load step: it walks the level.
+     */
+    public const function rayLevel(
+        const ArenaModel& $model,
+        int32 $level,
+        array<uint32>& $indices,
+        array<ArenaTriangles>& $runs
+    ) : void
+    {
+        uint32 $base = $model->firstWord as uint32;
+        uint32 $stride = $model->stride as uint32;
+        int32 $run = $model->lodRun[$level as usize];
+        int32 $end = $model->lodRun[($level + 1) as usize];
+        // a stretch joins only one this level opened; `$runs` may hold earlier levels' stretches
+        usize $levelStart = $runs->count();
+        while ($run < $end) {
+            SceneRunGpu $r = $this->runs[$run as usize];
+            uint32 $m = $r->firstMeshlet;
+            uint32 $mEnd = $r->firstMeshlet + $r->meshlets;
+            while ($m < $mEnd) {
+                SceneMeshletGpu $meshlet = $this->meshlets[$m as usize];
+                if (!arenaJoins($runs, $levelStart, $meshlet->material, $meshlet->bucket)) {
+                    $runs[] = ArenaTriangles($meshlet->material, $meshlet->bucket, $indices->count() as int32, 0);
+                }
+
+                uint32 $t = 0;
+                while ($t < $meshlet->triangles) {
+                    uint32 $packed = $this->detail[($meshlet->firstTriangle + $t) as usize];
+                    uint32 $k = 0;
+                    while ($k < 3) {
+                        uint32 $corner = ($packed >> (8 * $k)) & 0xFF;
+                        uint32 $word = $this->detail[($meshlet->firstVertex + $corner) as usize];
+                        $indices[] = ($word - $base) / $stride;
+                        $k = $k + 1;
+                    }
+
+                    $t = $t + 1;
+                }
+
+                ArenaTriangles& $last = $runs->at($runs->count() - 1);
+                $last->triangles = $last->triangles + ($meshlet->triangles as int32);
+                $m = $m + 1;
+            }
+
+            $run = $run + 1;
+        }
     }
 
     /**
@@ -693,5 +784,11 @@ internal function arenaNeeds(Buffer? $have, int64 $bytes) : bool
 internal function arenaBuffer(Device $device, Buffer? $old, int64 $bytes, string $label) : Buffer?
 {
     dropBuffer($old);
-    return Buffer($device, BufferDesc(BUFFER_STORAGE, $bytes as uint64, $label));
+    // a ray tracing bottom level reads its vertices from the words in place
+    uint32 $usage = BUFFER_STORAGE;
+    if ($device->limits()->rayQuery) {
+        $usage = $usage | BUFFER_RAY_INPUT;
+    }
+
+    return Buffer($device, BufferDesc($usage, $bytes as uint64, $label));
 }

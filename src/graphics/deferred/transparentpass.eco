@@ -1,0 +1,77 @@
+/**
+ * What the scene drawers blend over the lit opaque scene (`TransparentCaster`): one encoder on
+ * the linear HDR target, tested against the opaque depth, before the water samples the scene and
+ * before exposure. The renderer keeps one, refills it as the drawers answer and adds it only in a
+ * frame someone does.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+internal class TransparentPass : Pass
+{
+    private DeferredGpu $gpu;
+    private array<TransparentCaster> $casters;
+
+    /**
+     * xyz the way the sun's light travels, w 1 while lamps burn (`lampsLit`).
+     */
+    private Vec4 $light;
+
+    public constructor(DeferredGpu $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->casters = arr::room<TransparentCaster>(8);
+        $this->light = Vec4(0.0f);
+    }
+
+    /**
+     * Start a frame lit by `$sun` with nothing to blend.
+     */
+    public function reset(const DirectionalLight& $sun) : void
+    {
+        $this->casters->clear();
+        float32 $lamps = 0.0f;
+        if (lampsLit($sun)) {
+            $lamps = 1.0f;
+        }
+        $this->light = Vec4($sun->direction, $lamps);
+    }
+
+    public function join(TransparentCaster $caster) : void
+    {
+        $this->casters->push($caster);
+    }
+
+    public const function empty() : bool
+    {
+        return $this->casters->count() == 0;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.transparent';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        $io->reads($frame->get<GBufferData>()->depth);
+        $io->writes($frame->get<LightPassData>()->target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        RenderEncoder $enc = guard openLitScene($ctx, sceneDepthRead($ctx->frame)) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->camera->bind($enc);
+        $enc->upload($this->light, slot: 3);
+        foreach ($this->casters as $caster) {
+            $caster->blend($ctx, $enc);
+        }
+
+        $enc->endRender();
+        return .ok;
+    }
+}

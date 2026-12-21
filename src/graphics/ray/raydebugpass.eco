@@ -1,0 +1,94 @@
+/**
+ * The ray tracing debug view (`ray debug hits`): a camera ray through every pixel of a half-size
+ * image, traced into the frame's top level with the alpha test, shaded by its hit distance (sky
+ * blue where it meets nothing). Shows what the scene's rows hold against what the G-buffer draws;
+ * dcapture dumps it as `pool:ray.debug.attachment.color`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec4};
+
+/**
+ * `ray_debug.comp`'s uniform (std140).
+ */
+internal struct RayDebugParams
+{
+    public Mat4 $inverse;
+    public Vec4 $eye;
+    public Vec4 $size;
+}
+
+public class RayDebugPass : Pass
+{
+    private TargetRef? $target;
+
+    public constructor()
+    {
+        $this->target = null;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.ray.debug';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        CameraData $camera = $frame->get<CameraData>();
+        int32 $w = std::math::max($camera->resolutionX / 2, 1);
+        int32 $h = std::math::max($camera->resolutionY / 2, 1);
+        TargetRef $target = $pipeline->createTarget('ray.debug', $w, $h);
+        TextureOptions $opt = TextureOptions($format: .rgba8);
+        $opt->storage = true;
+        $pipeline->createColor($target, 'color', $opt);
+        $io->writes($target);
+        $this->target = $target;
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        RaySceneData $data = $ctx->frame->get<RaySceneData>();
+        if (!$data->ready()) {
+            return .ok;
+        }
+
+        TargetRef $ref = guard $this->target else {
+            return .ok;
+        }
+        RenderTarget $target = guard $ctx->pool->getTarget($ref) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $out = $target->colors[0];
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        ComputeProgram $kernel = rayKernel($ctx->device, 'ray_debug');
+        $ctx->device->transitionTexture($out, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel($kernel);
+        $enc->upload(RayDebugParams(
+            $camera->inverseProjectionView,
+            Vec4($camera->position, 0.0f),
+            Vec4($target->width as float32, $target->height as float32, rayPixelSpread($camera, $target->height), 0.0f)
+        ), slot: 0);
+        $data->bind($enc);
+        $enc->bindStorageTexture(0, $out);
+        $enc->dispatch($target->width as uint32, $target->height as uint32);
+        $enc->endCompute();
+        $ctx->device->transitionTexture($out, .shaderRead);
+        return .ok;
+    }
+}
+
+/**
+ * A camera ray's cone width per metre at `$height` rows: the vertical field of view over the rows.
+ */
+internal function rayPixelSpread(CameraData $camera, int32 $height) : float32
+{
+    // projection row 1 holds 1 / tan(fov / 2)
+    float32 $focal = $camera->projection->c1->y;
+    if ($focal <= 0.0f) {
+        return 0.001f;
+    }
+
+    return 2.0f / ($focal * ($height as float32));
+}

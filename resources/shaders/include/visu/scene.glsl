@@ -29,6 +29,11 @@
 #define SCENE_INSTANCE_SKINNED 4u
 // the pose block holds a previous and a current pose the frame resolves between
 #define SCENE_INSTANCE_MOVING 8u
+// the pose block's fourth row holds last frame's world matrix (an exact write that knew it),
+// and the instance's third extra word last frame's palette row plus one (0 none)
+#define SCENE_INSTANCE_PREVIOUS 128u
+// the pose row of a four-row block holding last frame's world matrix (after was and now)
+#define SCENE_POSE_PREVIOUS 3u
 // drawn in the main view and the mirror
 #define SCENE_INSTANCE_MAIN 16u
 // drawn into the outline mask, in the style slot of bits 8..10
@@ -173,6 +178,28 @@ uint scene_lod_start(SceneModel m, uint i)
         return m.start0[i];
     }
     return m.start1[i - 4u];
+}
+
+// metres from `eye` to the box, 0 inside it
+float scene_box_distance(vec3 eye, vec3 lo, vec3 hi)
+{
+    return length(clamp(eye, lo, hi) - eye);
+}
+
+// the level the model draws at `dist` metres: `lodScale` is the frame's bias, `rowScale` the row's
+uint scene_lod_pick(SceneModel m, float dist, float rowScale, float lodScale)
+{
+    float d = dist * (m.bias.x * rowScale * lodScale);
+    uint levels = m.head.x;
+    uint level = 0u;
+    for (uint i = 1u; i < levels; i++) {
+        if (d < scene_lod_distance(m, i)) {
+            break;
+        }
+        level = i;
+    }
+
+    return level;
 }
 
 // whether the box has a corner on the front of plane `p`: the p-vertex test

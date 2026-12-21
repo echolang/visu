@@ -7,10 +7,14 @@
  *   3 rgba8    r roughness, g metallic, b AO
  *   4 rgba16f  rgb emissive
  *   5 r8       GBufferId code / 255
+ *   6 rg16f    object motion in last frame's uv (only while TAA runs; zero by default)
  *
  * Callers pass world position; this subtracts the camera so fp16 error
  * tracks distance from the eye instead of world origin. The 7-argument
- * write is opaque models.
+ * write is opaque models. A writer whose geometry moves calls
+ * `gbuffer_motion` after `gbuffer_write`; every other fragment leaves zero
+ * motion, and the camera's own motion comes from the depth. Without the
+ * velocity attachment (TAA off, the water mirror) location 6 is discarded.
  */
 #ifndef VISU_GBUFFER_LAYOUT_GLSL
 #define VISU_GBUFFER_LAYOUT_GLSL
@@ -24,6 +28,7 @@ layout(location = 2) out vec4 gbuffer_out_albedo;
 layout(location = 3) out vec4 gbuffer_out_material;
 layout(location = 4) out vec4 gbuffer_out_emissive;
 layout(location = 5) out vec4 gbuffer_out_id;
+layout(location = 6) out vec4 gbuffer_out_velocity;
 
 void gbuffer_write(
     vec3 position,
@@ -42,6 +47,21 @@ void gbuffer_write(
     gbuffer_out_material = vec4(roughness, metallic, clamp(ao, 0.0, 1.0), 1.0);
     gbuffer_out_emissive = vec4(emissive, 1.0);
     gbuffer_out_id = vec4(gbuffer_id_encode(id), 0.0, 0.0, 1.0);
+    gbuffer_out_velocity = vec4(0.0);
+}
+
+/**
+ * The motion of this fragment's surface that the camera does not explain: where last frame's
+ * view saw it now (`position`, world) against where it was (`previous`, world), in uv. TAA adds
+ * it to the camera's motion it rebuilds from the depth.
+ */
+void gbuffer_motion(vec3 position, vec3 previous)
+{
+    vec4 now = u_prev_projection_view * vec4(position, 1.0);
+    vec4 was = u_prev_projection_view * vec4(previous, 1.0);
+    vec2 delta = now.xy / max(now.w, 1e-6) - was.xy / max(was.w, 1e-6);
+    // NDC to uv: half the span, v runs down
+    gbuffer_out_velocity = vec4(delta * vec2(0.5, -0.5), 0.0, 0.0);
 }
 
 void gbuffer_write(

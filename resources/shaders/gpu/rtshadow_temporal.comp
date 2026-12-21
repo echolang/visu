@@ -1,0 +1,84 @@
+#version 450
+
+// visu::graphics::RayShadows, the temporal stage: the trace's visibility accumulated into last
+// frame's history at the pixel's reprojected place. History is dropped where the distance it
+// stored does not match the reprojected point (a disocclusion) and clamped to the 3 x 3 raw
+// neighbourhood's spread, so a moving shadow does not ghost. Writes the first and second moments,
+// the frames accumulated and the pixel's distance from the eye, for the next frame and the
+// spatial stage.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/screen.glsl"
+
+layout(std140, set = 0, binding = 0) uniform RayShadowTemporalParams {
+    mat4 u_prev_projection_view;
+    // xyz the eye, w 1 when last frame's history may be read
+    vec4 u_eye;
+    // xyz last frame's eye, w the distance mismatch (a share of the distance) that drops history
+    vec4 u_prev_eye;
+    // xy the image size, z most frames a history holds, w the neighbourhood clamp in sigmas
+    vec4 u_size;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D u_raw;
+layout(set = 1, binding = 1) uniform sampler2D u_previous;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_position;
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_history;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(u_size.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+
+    vec4 raw = texelFetch(u_raw, p, 0);
+    if (raw.b <= 0.0) {
+        imageStore(u_history, p, vec4(raw.r, raw.r * raw.r, 0.0, raw.a));
+        return;
+    }
+
+    // the traced neighbourhood's mean and spread
+    float m1 = 0.0;
+    float m2 = 0.0;
+    float n = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec4 q = texelFetch(u_raw, clamp(p + ivec2(x, y), ivec2(0), size - 1), 0);
+            if (q.b > 0.0) {
+                m1 += q.r;
+                m2 += q.r * q.r;
+                n += 1.0;
+            }
+        }
+    }
+    m1 /= n;
+    float sigma = sqrt(max(m2 / n - m1 * m1, 0.0));
+
+    float mean = raw.r;
+    float moment = raw.r * raw.r;
+    float frames = 1.0;
+    if (u_eye.w > 0.5) {
+        vec3 world = texelFetch(gbuffer_position, p, 0).xyz + u_eye.xyz;
+        vec4 clip = u_prev_projection_view * vec4(world, 1.0);
+        if (clip.w > 0.0) {
+            vec2 uv = uv_from_ndc(clip.xy / clip.w);
+            if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)))) {
+                vec4 prev = textureLod(u_previous, uv, 0.0);
+                float expect = length(world - u_prev_eye.xyz);
+                if (prev.b > 0.0 && abs(prev.a - expect) < u_prev_eye.w * max(expect, 1.0)) {
+                    frames = min(prev.b + 1.0, u_size.z);
+                    float spread = u_size.w * sigma + 0.02;
+                    float held = clamp(prev.r, m1 - spread, m1 + spread);
+                    float a = 1.0 / frames;
+                    mean = mix(held, raw.r, a);
+                    moment = mix(max(prev.g, held * held), raw.r * raw.r, a);
+                }
+            }
+        }
+    }
+
+    imageStore(u_history, p, vec4(mean, moment, frames, raw.a));
+}

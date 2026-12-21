@@ -1,0 +1,150 @@
+/**
+ * What a pass that accumulates over frames keeps between them: two textures written in turn and
+ * the camera the older was seen from. Light shafts, the traced key light shadow and TAA each own
+ * one. It lives on its feature, never in the pool. A frame asks `kept` before it reads last
+ * frame's side, takes `prevProjectionView`, `prevEye` and `frame`, then calls `advance`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec3, distance};
+
+/**
+ * Metres the eye may move between two frames before it counts as a cut and the history is dropped.
+ */
+public const float32 HISTORY_CUT_METRES = 12.0f;
+
+internal class TemporalHistory
+{
+    private Device $device;
+    private string $label;
+
+    /**
+     * How the owner writes it: `TEXTURE_RENDER_TARGET` or `TEXTURE_STORAGE`.
+     */
+    private uint32 $usage;
+    private TexturePair $textures;
+    public int32 $width;
+    public int32 $height;
+
+    /**
+     * The texture the next frame reads holds the frame before it.
+     */
+    public bool $filled;
+    public Mat4 $prevProjectionView;
+    public Vec3 $prevEye;
+
+    /**
+     * The moon, not the sun, lit what was last written. An owner no key light touches leaves it.
+     */
+    private bool $moonKey;
+
+    /**
+     * Frames written so far: the index a jitter walks by.
+     */
+    public int64 $frame;
+
+    public constructor(Device $device, string $label, uint32 $usage, int32 $width, int32 $height)
+    {
+        $this->device = $device;
+        $this->label = $label;
+        $this->usage = $usage;
+        $this->textures = TexturePair(
+            historyTexture($device, "{$label}.a", $usage, $width, $height),
+            historyTexture($device, "{$label}.b", $usage, $width, $height)
+        );
+        $this->width = $width;
+        $this->height = $height;
+        $this->filled = false;
+        $this->prevProjectionView = Mat4();
+        $this->prevEye = Vec3(0.0f, 0.0f, 0.0f);
+        $this->moonKey = false;
+        $this->frame = 0;
+    }
+
+    /**
+     * Recreate both textures when the size changed. The device buries the old ones until no
+     * frame in flight samples them.
+     */
+    public function fit(int32 $width, int32 $height) : void
+    {
+        if ($width == $this->width && $height == $this->height) {
+            return;
+        }
+
+        $this->textures->replace(
+            historyTexture($this->device, "{$this->label}.a", $this->usage, $width, $height),
+            historyTexture($this->device, "{$this->label}.b", $this->usage, $width, $height)
+        );
+        $this->width = $width;
+        $this->height = $height;
+        $this->filled = false;
+    }
+
+    /**
+     * Whether a frame seen from `$eye` may read what the last one wrote.
+     */
+    public const function kept(Vec3 $eye, bool $moonKey = false) : bool
+    {
+        return historyKept($this->filled, $this->moonKey, $moonKey, $this->prevEye, $eye);
+    }
+
+    /**
+     * This frame writes: swap the textures and keep the camera for the next frame.
+     */
+    public function advance(CameraData $camera, bool $moonKey = false) : void
+    {
+        $this->textures->flip();
+        $this->prevProjectionView = $camera->projectionView;
+        $this->prevEye = $camera->position;
+        $this->moonKey = $moonKey;
+        $this->frame = $this->frame + 1;
+        $this->filled = true;
+    }
+
+    /**
+     * A frame that did not write: keep the textures, drop their content.
+     */
+    public function forget() : void
+    {
+        $this->filled = false;
+    }
+
+    public function written() : Texture
+    {
+        return $this->textures->written();
+    }
+
+    public function read() : Texture
+    {
+        return $this->textures->read();
+    }
+
+    public function destroy() : void
+    {
+        $this->textures->destroy();
+    }
+}
+
+internal function historyTexture(Device $device, string $label, uint32 $usage, int32 $width, int32 $height) : Texture
+{
+    TextureDesc $desc = TextureDesc($format: .rgba16f, $width: $width, $height: $height);
+    // transfer so dcapture can read a history back; the play path never copies it
+    $desc->usage = TEXTURE_SAMPLED | $usage | TEXTURE_TRANSFER_SRC;
+    $desc->label = $label;
+    return Texture($device, $label, $desc);
+}
+
+/**
+ * Whether last frame's history can feed this one: it was written, under the same key light, and
+ * the eye did not jump.
+ */
+public function historyKept(bool $filled, bool $wasMoonKey, bool $moonKey, Vec3 $prevEye, Vec3 $eye) : bool
+{
+    // sun to moon swaps the light underneath: last frame's shadows are another light's
+    if (!$filled || $wasMoonKey != $moonKey) {
+        return false;
+    }
+
+    return distance($eye, $prevEye) <= HISTORY_CUT_METRES;
+}

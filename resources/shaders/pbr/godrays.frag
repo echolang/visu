@@ -11,6 +11,7 @@ layout(location = 0) out vec4 frag_rays;
 
 #include "visu/godrays_uniforms.glsl"
 #include "visu/shadow.glsl"
+#include "visu/noise.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
 layout(set = 1, binding = 11) uniform sampler2DArray shadowmap;
@@ -26,12 +27,6 @@ float godrays_transmittance(float dy, float t)
     float x = max(k * dy * t, -60.0);
     float optical = abs(x) < 1e-4 ? d0 * t * (1.0 - 0.5 * x) : d0 * (1.0 - exp(-x)) / (k * dy);
     return exp(-optical);
-}
-
-// interleaved gradient noise: a per-pixel offset the frame jitter walks
-float godrays_ign(vec2 pixel)
-{
-    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
 
 void main()
@@ -58,7 +53,7 @@ void main()
     float tStart = min(u_gr_prev_camera.w, tMax);
     int steps = int(u_gr_march.x + 0.5);
     float dt = (tMax - tStart) / float(steps);
-    float jitter = fract(godrays_ign(gl_FragCoord.xy) + u_gr_march.z);
+    float jitter = fract(interleaved_gradient_noise(gl_FragCoord.xy) + u_gr_march.z);
     float dy = dir.y;
     float d0 = u_gr_march.w;
     float k = u_gr_medium.x;

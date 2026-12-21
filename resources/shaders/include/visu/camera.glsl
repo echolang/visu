@@ -16,6 +16,10 @@ layout(std140, set = 0, binding = 1) uniform CameraUniforms {
     vec4 u_camera_position;
     // width, height, 1/width, 1/height in device pixels
     vec4 u_resolution;
+    // last frame's unjittered projection-view (this frame's without a history), for reprojection
+    mat4 u_prev_projection_view;
+    // the projection's sub-pixel shift in NDC in xy (zero without TAA); zw unused
+    vec4 u_jitter;
 };
 
 #endif

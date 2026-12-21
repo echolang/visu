@@ -1,0 +1,73 @@
+/**
+ * Console grammar and handler for the renderer's ray tracing: the switch, the reach round the eye
+ * when no feature sets one, the camera-ray debug view, and the scene's numbers (a readback stall,
+ * debug only).
+ */
+
+namespace visu::console;
+
+use visu::graphics::DeferredRenderer;
+use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
+use visu::signal::ConsoleCommandSignal;
+
+internal const RAY_USAGE = 'usage: ray [on|off|range <m>|debug hits on|off]';
+
+public class RayConsole : ConsoleCommandHandler
+{
+    public DeferredRenderer $renderer;
+
+    public constructor(DeferredRenderer $renderer)
+    {
+        $this->renderer = $renderer;
+    }
+
+    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    {
+        $registry->add('ray', $this, 'on|off|range <m>|debug hits on|off');
+        array<string> $names = array<string>();
+        $names[] = 'ray';
+        return $names;
+    }
+
+    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
+    {
+        if (!$cmd->isAction('ray')) {
+            return;
+        }
+
+        usize $n = $cmd->parts->count();
+        if ($n == 1) {
+            $console->writeLine($this->renderer->rays->stats());
+            return;
+        }
+
+        string $verb = $cmd->parts[1];
+        if ($n == 2 && ($verb == 'on' || $verb == 'off')) {
+            $this->renderer->rays->pin($verb == 'on');
+            $console->writeLine($this->renderer->rays->stats());
+            return;
+        }
+
+        if ($n == 3 && $verb == 'range') {
+            float32 $m = guard consoleFloat($cmd, 2) else {
+                $console->writeLine(RAY_USAGE);
+                return;
+            }
+            $this->renderer->rays->range = $m;
+            $console->writeLine("ray: range {$m} m");
+            return;
+        }
+
+        if ($n == 4 && $verb == 'debug' && $cmd->parts[2] == 'hits') {
+            bool $show = guard consoleSwitch($cmd->parts[3]) else {
+                $console->writeLine(RAY_USAGE);
+                return;
+            }
+            $this->renderer->rays->debugHits = $show;
+            $console->writeLine("ray: debug hits {$cmd->parts[3]}");
+            return;
+        }
+
+        $console->writeLine(RAY_USAGE);
+    }
+}

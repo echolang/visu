@@ -20,7 +20,7 @@
 
 namespace visu::graphics;
 
-use visu::geo::{AABB, Frustum, Plane, Pose};
+use visu::geo::{AABB, Frustum, Plane, Pose, poseMatrix};
 use visu::math::{Mat4, Vec3, Vec4};
 
 /**
@@ -63,6 +63,18 @@ public const uint32 SCENE_INSTANCE_MOVING = 8;
 public const uint32 SCENE_INSTANCE_MAIN = 16;
 public const uint32 SCENE_INSTANCE_OUTLINE = 32;
 public const uint32 SCENE_INSTANCE_ACTIVE = 64;
+
+/**
+ * The pose block's fourth row holds last frame's world matrix (an exact write that knew it), and
+ * the instance may name last frame's palette (`SceneRow.previousPalette`), for the G-buffer's
+ * motion. A mover's fourth row is last frame's by `scene_resolve`, flag or not.
+ */
+public const uint32 SCENE_INSTANCE_PREVIOUS = 128;
+
+/**
+ * The pose row of a four-row block that holds last frame's world matrix.
+ */
+internal const int32 SCENE_POSE_PREVIOUS = 3;
 internal const uint32 SCENE_OUTLINE_SHIFT = 8;
 
 public const uint32 SCENE_VIEW_CLIP = 1;
@@ -81,9 +93,11 @@ internal const int32 SCENE_HOME_ACTIVE = -2;
 public const uint32 SCENE_CHUNK_NONE = 0xFFFFFFFF;
 
 /**
- * Pose rows a moving instance holds: the frame's matrix, then its previous and current pose.
+ * Pose rows a moving instance holds: the frame's matrix, its previous and current pose, then
+ * last frame's matrix (`scene_resolve` copies it before it mixes), which the G-buffer's motion
+ * reads.
  */
-internal const int32 SCENE_MOVING_POSE_ROWS = 3;
+internal const int32 SCENE_MOVING_POSE_ROWS = 4;
 
 /**
  * Boxes `GpuScene.changed` keeps one frame before it folds the rest into the last.
@@ -94,6 +108,11 @@ public const int32 SCENE_CHANGED_MAX = 64;
  * The pass of a GPU-written view that holds nothing this frame; the cull skips it.
  */
 public const uint32 SCENE_PASS_NONE = 0xFFFFFFFF;
+
+/**
+ * A model row with no ray tracing bottom levels.
+ */
+public const uint32 SCENE_RAY_NONE = 0xFFFFFFFF;
 
 /**
  * The counter and argument words, as `visu/scenecull.glsl` lays them out.
@@ -146,7 +165,11 @@ public struct SceneInstanceGpu
     public uint32 $chunk;
     public uint32 $tintRG;
     public uint32 $tintBA;
-    public uint32 $pad0 = 0;
+
+    /**
+     * Last frame's first palette row plus one, for a skin's motion; 0 for none.
+     */
+    public uint32 $previousPalette = 0;
     public uint32 $pad1 = 0;
 }
 
@@ -178,6 +201,11 @@ public struct SceneRow
     public bool $live;
     public bool $main = true;
     public int32 $outline = -1;
+
+    /**
+     * Last frame's first palette row of a skin, for the G-buffer's motion; -1 for none.
+     */
+    public float32 $previousPalette = -1.0f;
 }
 
 /**
@@ -201,7 +229,12 @@ public struct SceneModelGpu
     public uint32 $lodCount;
     public uint32 $flags;
     public uint32 $stride;
-    public uint32 $pad0;
+
+    /**
+     * The model's first ray tracing bottom row (`RayBank`), level `l` at `rayBottom + l`;
+     * `SCENE_RAY_NONE` while it has none.
+     */
+    public uint32 $rayBottom;
     public float32 $lodBias;
     public float32 $cullDistance;
     public float32 $pad1;
@@ -214,7 +247,7 @@ public struct SceneModelGpu
         $this->lodCount = 0;
         $this->flags = 0;
         $this->stride = 0;
-        $this->pad0 = 0;
+        $this->rayBottom = SCENE_RAY_NONE;
         $this->lodBias = 1.0f;
         $this->cullDistance = 0.0f;
         $this->pad1 = 0.0f;
@@ -443,9 +476,9 @@ public class GpuScene
      * last clear: the `scene` verb.
      */
     public int32 $transitions;
-    private GpuTable<SceneModelGpu> $models;
-    private GpuTable<SceneInstanceGpu> $instances;
-    private GpuTable<ScenePoseGpu> $poses;
+    internal GpuTable<SceneModelGpu> $models;
+    internal GpuTable<SceneInstanceGpu> $instances;
+    internal GpuTable<ScenePoseGpu> $poses;
 
     /**
      * The first pose row of every moving instance, packed: `scene_resolve` walks this many.
@@ -485,6 +518,14 @@ public class GpuScene
     private GpuPass? $alpha;
     private GpuScan? $scan;
     private array<SceneCullJob> $jobs;
+
+    /**
+     * The model each model row was written from, so the rows can be written again when ray
+     * tracing switches on (`refreshRays`).
+     */
+    private array<Model?> $modelRefs;
+
+    private bool $raysWanted;
 
     public constructor(Device $device, GpuSceneSettings $settings = GpuSceneSettings())
     {
@@ -533,6 +574,8 @@ public class GpuScene
         $this->alpha = null;
         $this->scan = null;
         $this->jobs = arr::room<SceneCullJob>(3);
+        $this->modelRefs = array<Model?>();
+        $this->raysWanted = false;
     }
 
     /**
@@ -554,6 +597,24 @@ public class GpuScene
     {
         $this->bank = $bank;
         $this->mainViews = $mainViews;
+        if ($this->raysWanted && $this->device->limits()->rayQuery) {
+            $bank->enableRays(true);
+        }
+    }
+
+    /**
+     * Whether the bank builds ray tracing bottom levels for every model (`RayTracing.enable`).
+     * With a bank already owned it switches now, every model row written again; otherwise the
+     * bank switches when it is handed over, before its models load.
+     */
+    public function wantRays(bool $on) : void
+    {
+        $this->raysWanted = $on;
+        ModelBank $bank = guard $this->bank else {
+            return;
+        }
+        $bank->enableRays($on && $this->device->limits()->rayQuery);
+        $this->refreshRays();
     }
 
     /**
@@ -648,7 +709,37 @@ public class GpuScene
             $row->start[$levels] = $arena->lodRun[$levels as usize] as uint32;
         }
 
+        RayModel? $ray = $model->ray;
+        if ($ray != null) {
+            RayModel $bottoms = guard $ray;
+            $row->rayBottom = $bottoms->ranges->firstBottom as uint32;
+        }
+
+        while ($this->modelRefs->count() <= ($index as usize)) {
+            $this->modelRefs->push(null);
+        }
+
+        $this->modelRefs[$index as usize] = $model;
         $this->models->set($index, $row);
+    }
+
+    /**
+     * Write every model row again: ray tracing switched on or off, so their bottom rows changed.
+     * O(models), at the apply that switched it.
+     */
+    private function refreshRays() : void
+    {
+        usize $n = $this->modelRefs->count();
+        usize $i = 0;
+        while ($i < $n) {
+            Model? $held = $this->modelRefs[$i];
+            if ($held != null) {
+                Model $model = guard $held;
+                $this->setModel($i as int32, $model);
+            }
+
+            $i = $i + 1;
+        }
     }
 
     /**
@@ -749,6 +840,30 @@ public class GpuScene
     }
 
     /**
+     * Row `$id` shows `$row` at exactly `$world`, and stood at `$previous` last frame: the exact
+     * write of a row redrawn every frame (a skin), with the motion the G-buffer reads. Its pose
+     * block has four rows, the first `$world` and the fourth `$previous`.
+     */
+    public function write(int32 $id, const SceneRow& $row, const Mat4& $world, previous: const Mat4& $previous) : void
+    {
+        $this->leaveMoving($id);
+        int32 $pose = $this->poseOf[$id as usize];
+        if ($pose >= 0 && $this->poseRows[$id as usize] < SCENE_MOVING_POSE_ROWS) {
+            $this->freePose($id);
+            $pose = -1;
+        }
+
+        if ($pose < 0) {
+            $pose = $this->takePose($id, SCENE_MOVING_POSE_ROWS);
+        }
+
+        $this->poses->set($pose, scenePose($world));
+        $this->poses->set($pose + SCENE_POSE_PREVIOUS, scenePose($previous));
+        int32 $home = $this->place($id, $this->pinnedTo[$id as usize], $row);
+        $this->instances->set($id, sceneInstance($row, $pose, SCENE_INSTANCE_PREVIOUS, $home));
+    }
+
+    /**
      * Row `$id` shows `$row` moving from `$was` to `$now` (world poses) over the frames until its
      * next write: its pose block holds both and `scene_resolve` mixes them at each frame's alpha.
      * It is in the active set while it moves. `$row.bounds` has to cover the whole way.
@@ -763,6 +878,9 @@ public class GpuScene
 
         if ($pose < 0) {
             $pose = $this->takePose($id, SCENE_MOVING_POSE_ROWS);
+            // a fresh block's frame matrix is what the resolve keeps as last frame's: the pose
+            // it starts from, which is where it stood
+            $this->poses->set($pose, scenePose(poseMatrix($was)));
         }
 
         $this->poses->set($pose + 1, scenePose(trs: $was));
@@ -859,6 +977,7 @@ public class GpuScene
      */
     public function clear() : void
     {
+        $this->modelRefs->clear();
         $this->models->clear();
         $this->instances->clear();
         $this->poses->clear();
@@ -1576,11 +1695,12 @@ public class GpuScene
     }
 
     /**
-     * The scan every stage compacts through, sized once for the largest list any set scans.
+     * The scan every stage compacts through, sized once for the largest list any set scans,
+     * or `$least` (a ray source's counts).
      */
-    private function ensureScan() : GpuScan
+    internal function ensureScan(int32 $least = 0) : GpuScan
     {
-        int32 $most = sceneScanNeed($this->cascades);
+        int32 $most = std::math::max(sceneScanNeed($this->cascades), $least);
         int32 $pages = sceneScanNeed($this->pages);
         if ($pages > $most) {
             $most = $pages;
@@ -2002,8 +2122,21 @@ internal function sceneInstance(const SceneRow& $row, int32 $pose, uint32 $extra
         $pose: $pose as uint32,
         $chunk: $chunk,
         $tintRG: scenePackHalves($row->tint->x, $row->tint->y),
-        $tintBA: scenePackHalves($row->tint->z, $row->tint->w)
+        $tintBA: scenePackHalves($row->tint->z, $row->tint->w),
+        $previousPalette: scenePreviousPalette($row)
     );
+}
+
+/**
+ * A row's previous palette for the instance's third extra word: the first row plus one, 0 for
+ * none, so a row written without one keeps the zero it always had.
+ */
+internal function scenePreviousPalette(const SceneRow& $row) : uint32
+{
+    if ($row->previousPalette < 0.0f) {
+        return 0;
+    }
+    return ($row->previousPalette as uint32) + 1;
 }
 
 /**
@@ -2054,4 +2187,3 @@ test scene_local_side_walks_everything_when_the_window_is_no_smaller {
     assert(sceneLocalSide(25.0f, 0.0f, 64.0f, 4) == 0);
     assert(sceneLocalSide(1000000.0f, 0.0f, 64.0f, 100000) == 0);
 }
-

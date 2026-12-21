@@ -14,6 +14,9 @@ internal struct ExtNames
     public static string $sync2 = 'VK_KHR_synchronization2';
     public static string $copy2 = 'VK_KHR_copy_commands2';
     public static string $debugUtils = 'VK_EXT_debug_utils';
+    public static string $deferredHost = 'VK_KHR_deferred_host_operations';
+    public static string $accel = 'VK_KHR_acceleration_structure';
+    public static string $rayQuery = 'VK_KHR_ray_query';
     public static string $validation = 'VK_LAYER_KHRONOS_validation';
 }
 
@@ -380,7 +383,7 @@ internal function vkCreateDevice(Device $device) : status<DeviceError>
     $qci->queueCount = 1;
     $qci->pQueuePriorities:$ = &$prio;
 
-    ptr<const uint8>[8] $devBuf;
+    ptr<const uint8>[12] $devBuf;
     uint32 $devN = 0;
     $devBuf[$devN]:$ = ExtNames::$swapchain->cstr();
     $devN = $devN + 1;
@@ -416,6 +419,17 @@ internal function vkCreateDevice(Device $device) : status<DeviceError>
     vk::PhysicalDeviceVulkan12Features $has12 = vk::PhysicalDeviceVulkan12Features();
     vk::PhysicalDeviceFeatures2 $query = vk::PhysicalDeviceFeatures2();
     $query->pNext:$ = ptr<uint8>(&$has12);
+    // ray queries: acceleration structures plus ray query in shaders, read by device address
+    bool $rayExts = deviceHas($device->physical, ExtNames::$deferredHost)
+        && deviceHas($device->physical, ExtNames::$accel)
+        && deviceHas($device->physical, ExtNames::$rayQuery);
+    vk::PhysicalDeviceAccelerationStructureFeaturesKHR $hasAccel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR();
+    vk::PhysicalDeviceRayQueryFeaturesKHR $hasRayQuery = vk::PhysicalDeviceRayQueryFeaturesKHR();
+    if ($rayExts) {
+        $has12->pNext:$ = ptr<uint8>(&$hasAccel);
+        $hasAccel->pNext:$ = ptr<uint8>(&$hasRayQuery);
+    }
+
     vk::GetPhysicalDeviceFeatures2($device->physical, &$query);
     vk::PhysicalDeviceVulkan12Features $want12 = vk::PhysicalDeviceVulkan12Features();
     $device->descriptorIndexing = $has12->descriptorIndexing == vk::TRUE
@@ -432,6 +446,25 @@ internal function vkCreateDevice(Device $device) : status<DeviceError>
     }
 
     $dyn->pNext:$ = ptr<uint8>(&$want12);
+    vk::PhysicalDeviceAccelerationStructureFeaturesKHR $wantAccel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR();
+    vk::PhysicalDeviceRayQueryFeaturesKHR $wantRayQuery = vk::PhysicalDeviceRayQueryFeaturesKHR();
+    bool $rays = $rayExts
+        && $has12->bufferDeviceAddress == vk::TRUE
+        && $hasAccel->accelerationStructure == vk::TRUE
+        && $hasRayQuery->rayQuery == vk::TRUE;
+    if ($rays) {
+        $want12->bufferDeviceAddress = vk::TRUE;
+        $wantAccel->accelerationStructure = vk::TRUE;
+        $wantRayQuery->rayQuery = vk::TRUE;
+        $want12->pNext:$ = ptr<uint8>(&$wantAccel);
+        $wantAccel->pNext:$ = ptr<uint8>(&$wantRayQuery);
+        $devBuf[$devN]:$ = ExtNames::$deferredHost->cstr();
+        $devN = $devN + 1;
+        $devBuf[$devN]:$ = ExtNames::$accel->cstr();
+        $devN = $devN + 1;
+        $devBuf[$devN]:$ = ExtNames::$rayQuery->cstr();
+        $devN = $devN + 1;
+    }
 
     vk::PhysicalDeviceFeatures $available = vk::PhysicalDeviceFeatures();
     vk::GetPhysicalDeviceFeatures($device->physical, &$available);
@@ -455,5 +488,31 @@ internal function vkCreateDevice(Device $device) : status<DeviceError>
 
     vk::loadDevice($device->logical);
     vk::GetDeviceQueue($device->logical, $device->family, 0, &$device->queue);
+    if ($rays) {
+        vkRayLimits($device);
+    }
+
     return .ok;
+}
+
+/**
+ * Ray queries are on: what a build's scratch alignment and an instance row are on this device.
+ * Vulkan traces in hardware wherever the extensions exist.
+ */
+internal function vkRayLimits(Device $device) : void
+{
+    vk::PhysicalDeviceAccelerationStructurePropertiesKHR $accel = vk::PhysicalDeviceAccelerationStructurePropertiesKHR();
+    vk::PhysicalDeviceProperties2 $props = vk::PhysicalDeviceProperties2();
+    $props->pNext:$ = ptr<uint8>(&$accel);
+    vk::GetPhysicalDeviceProperties2($device->physical, &$props);
+    $device->limits->rayQuery = true;
+    $device->limits->rayQueryInRender = true;
+    $device->limits->rayHardware = true;
+    $device->limits->rayInstanceBytes = 64;
+    $device->limits->rayRowLayout = .rowMajor;
+    $device->limits->rayIndirectCount = false;
+    $device->limits->rayScratchAlign = 256;
+    if ($accel->minAccelerationStructureScratchOffsetAlignment > 256) {
+        $device->limits->rayScratchAlign = $accel->minAccelerationStructureScratchOffsetAlignment as uint64;
+    }
 }

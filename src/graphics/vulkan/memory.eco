@@ -185,7 +185,8 @@ internal function vkFindMemoryType(Device $device, uint32 $typeBits, uint32 $fla
 internal function vkAllocMemory(
     Device $device,
     const vk::MemoryRequirements& $req,
-    uint32 $flags
+    uint32 $flags,
+    address: bool $address = false
 ) : result<vk::DeviceMemory, DeviceError>
 {
     uint32 $type = guard vkFindMemoryType($device, $req->memoryTypeBits, $flags) else ($e) {
@@ -195,6 +196,12 @@ internal function vkAllocMemory(
     vk::MemoryAllocateInfo $ai = vk::MemoryAllocateInfo();
     $ai->allocationSize = $req->size;
     $ai->memoryTypeIndex = $type;
+    // a buffer an acceleration structure build reads by address needs memory that has one
+    vk::MemoryAllocateFlagsInfo $addressed = vk::MemoryAllocateFlagsInfo();
+    $addressed->flags = vk::MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    if ($address) {
+        $ai->pNext:$ = ptr<const uint8>(&$addressed);
+    }
     vk::DeviceMemory $mem = vk::DeviceMemory::none();
     guard vkCheck(
         vk::AllocateMemory($device->logical, &$ai, null, &$mem),
@@ -210,7 +217,8 @@ internal function vkCreateBoundBuffer(
     Device $device,
     uint64 $bytes,
     uint32 $usage,
-    uint32 $memFlags
+    uint32 $memFlags,
+    address: bool $address = false
 ) : result<BufferHandle, DeviceError>
 {
     assert($bytes > 0, 'buffer size');
@@ -228,7 +236,7 @@ internal function vkCreateBoundBuffer(
 
     vk::MemoryRequirements $req = vk::MemoryRequirements();
     vk::GetBufferMemoryRequirements($device->logical, $buffer, &$req);
-    vk::DeviceMemory $mem = guard vkAllocMemory($device, $req, $memFlags) else ($e) {
+    vk::DeviceMemory $mem = guard vkAllocMemory($device, $req, $memFlags, address: $address) else ($e) {
         vk::DestroyBuffer($device->logical, $buffer, null);
         return .error($e);
     }
@@ -242,7 +250,14 @@ internal function vkCreateBoundBuffer(
         return .error($e);
     }
 
-    return .ok(BufferHandle($buffer, $mem, 0 as uint64, $bytes));
+    BufferHandle $handle = BufferHandle($buffer, $mem, 0 as uint64, $bytes);
+    if ($address) {
+        vk::BufferDeviceAddressInfo $info = vk::BufferDeviceAddressInfo();
+        $info->buffer = $buffer;
+        $handle->address = vk::GetBufferDeviceAddress($device->logical, &$info);
+    }
+
+    return .ok($handle);
 }
 
 internal function vkBufferUsage(uint32 $usage) : uint32
@@ -264,7 +279,22 @@ internal function vkBufferUsage(uint32 $usage) : uint32
     if (($usage & BUFFER_INDIRECT) != 0) {
         $bits = $bits | vk::BUFFER_USAGE_INDIRECT_BUFFER_BIT;
     }
+    if (($usage & BUFFER_RAY_INPUT) != 0) {
+        $bits = $bits | vk::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+            | vk::BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
+    if (($usage & BUFFER_RAY_SCRATCH) != 0) {
+        $bits = $bits | vk::BUFFER_USAGE_STORAGE_BUFFER_BIT | vk::BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
     return $bits;
+}
+
+/**
+ * Whether a buffer of `$usage` is read by device address, so its memory needs one.
+ */
+internal function vkBufferAddressed(uint32 $usage) : bool
+{
+    return ($usage & (BUFFER_RAY_INPUT | BUFFER_RAY_SCRATCH)) != 0;
 }
 
 /**

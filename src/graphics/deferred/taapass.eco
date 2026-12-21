@@ -1,0 +1,91 @@
+/**
+ * TAA's resolve: this frame's jittered HDR scene blended with last frame's history,
+ * reprojected through the depth and clipped to the current neighbourhood, into this frame's
+ * history. The tone map reads the result as the scene.
+ */
+
+namespace visu::graphics;
+
+public class TaaPass : Pass
+{
+    private DeferredGpu $gpu;
+
+    /**
+     * The resolve per tier: low reads the history bilinearly, the others with a five-tap
+     * Catmull-Rom. Built once.
+     */
+    private GpuPass $bilinear;
+    private GpuPass $sharp;
+
+    /**
+     * The tier this frame resolves with; `TemporalAa.add` sets it before each add.
+     */
+    internal AaQuality $quality;
+
+    internal constructor(DeferredGpu $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->bilinear = tonePass($gpu, 'taa+bilinear');
+        $this->sharp = tonePass($gpu, 'taa');
+        $this->quality = .medium;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.aa.taa';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        TaaData $data = $frame->get<TaaData>();
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($data->scene);
+        $io->reads($gbuffer->depth);
+        TextureRef $velocity = guard $gbuffer->velocity;
+        $io->reads($velocity);
+        $io->reads($data->previous);
+        $io->writes($data->resolved);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        TaaData $data = $ctx->frame->get<TaaData>();
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        Texture $out = guard $ctx->pool->getTexture($data->resolved) else ($e) {
+            return .error(.pool($e));
+        }
+
+        ColorTarget $color = ColorTarget($out);
+        $color->load = .dontCare;
+        $color->store = .store;
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->colors[] = $color;
+        RenderEncoder $enc = $ctx->device->beginRender($desc);
+        if ($this->quality == AaQuality::low) {
+            $enc->setGpuPass($this->bilinear);
+        } else {
+            $enc->setGpuPass($this->sharp);
+        }
+        $enc->upload($data->uniforms, slot: 0);
+        guard bindPooled($ctx, $enc, 0, $data->scene, $this->gpu->point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        guard bindPooled($ctx, $enc, 1, $gbuffer->depth, $this->gpu->point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        guard bindPooled($ctx, $enc, 2, $data->previous, $this->gpu->linear) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        TextureRef $velocity = guard $gbuffer->velocity;
+        guard bindPooled($ctx, $enc, 3, $velocity, $this->gpu->point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+}

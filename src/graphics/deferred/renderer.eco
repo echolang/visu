@@ -61,6 +61,12 @@ public class DeferredRenderer
     public Exposure $exposure;
 
     /**
+     * How the frame is anti-aliased: FXAA or SMAA after the tone map, TAA before it. Off by
+     * default, which adds nothing. Starts from the `RendererSettings` it was built with.
+     */
+    public AntiAliasing $antiAliasing;
+
+    /**
      * Which two probe states light the scene and how far towards the second. Apps that drive a
      * time of day set this every frame; a single-state environment ignores it.
      */
@@ -105,12 +111,23 @@ public class DeferredRenderer
      */
     public bool $splitGeometry;
 
-
     /**
      * What the GPU-driven depth views draw: model LOD tables, placed statics and this frame's
      * movers, filled by `ModelSystem`. The shadow cascades draw its models from it.
      */
     public GpuScene $scene;
+
+    /**
+     * Ray tracing over the GPU scene: off until a feature or a flag switches it on, where the
+     * device has ray queries.
+     */
+    public RayTracing $rays;
+
+    /**
+     * The key light's ray-traced shadow over the cascades (`RenderQuality.rayShadows`).
+     */
+    public RayShadows $rayShadows;
+
     public Device $device;
     private DeferredGpu? $gpu;
     private Environment? $environment;
@@ -121,6 +138,16 @@ public class DeferredRenderer
      */
     private Atmosphere? $atmosphere;
     private PostChain $post;
+
+    /**
+     * The anti-aliasing stages of the frame, built at `load`.
+     */
+    private AntiAliasStage? $aa;
+
+    /**
+     * What drawers blend over the lit scene, built at `load` and refilled every frame.
+     */
+    private TransparentPass? $transparent;
     private SunShadows $sunShadows;
     private GeometryFillers $geometry;
 
@@ -133,6 +160,7 @@ public class DeferredRenderer
     private array<ShadowCaster?> $casters;
     private array<ReflectionCaster?> $reflectors;
     private array<OutlineCaster?> $outliners;
+    private array<TransparentCaster?> $blenders;
     private SceneViews $views;
     private OutlineData $outline;
     private OutlineStyle[4] $outlineStyles;
@@ -150,6 +178,8 @@ public class DeferredRenderer
         $this->toneMap->curve = $settings->toneCurve;
         $this->exposure = Exposure();
         $this->exposure->auto = $settings->exposureAuto;
+        $this->antiAliasing = AntiAliasing();
+        $this->antiAliasing->method = $settings->antiAliasing;
         $this->iblBlend = IblBlend();
         $this->background = Vec4(0.05f, 0.05f, 0.06f, 1.0f);
         $this->renderSkybox = true;
@@ -163,6 +193,8 @@ public class DeferredRenderer
         $this->environment = null;
         $this->atmosphere = null;
         $this->post = PostChain($device, $this->background);
+        $this->aa = null;
+        $this->transparent = null;
         $this->sunShadows = SunShadows($device);
         $this->geometry = GeometryFillers();
         $this->drawers = arr::room<SceneDrawer>(8);
@@ -170,9 +202,14 @@ public class DeferredRenderer
         $this->casters = arr::room<ShadowCaster?>(8);
         $this->reflectors = arr::room<ReflectionCaster?>(8);
         $this->outliners = arr::room<OutlineCaster?>(8);
+        $this->blenders = arr::room<TransparentCaster?>(8);
         $this->views = SceneViews();
         $this->splitGeometry = $settings->splitGeometry;
         $this->scene = GpuScene($device, $settings->scene);
+        $this->rays = RayTracing($device, $this->scene, pinned: $settings->rayScene);
+        $this->rays->debugHits = $settings->rayDebug;
+        $this->rayShadows = RayShadows($device, $this->rays, pinned: $settings->rayShadows);
+        $this->rays->request($this->rayShadows->enabled);
         $this->outline = OutlineData();
         OutlineStyle[4] $styles;
         int32 $i = 0;
@@ -194,6 +231,7 @@ public class DeferredRenderer
         $this->toneMap->local = $settings->toneLocal;
         $this->toneMap->curve = $settings->toneCurve;
         $this->exposure->auto = $settings->exposureAuto;
+        $this->antiAliasing->method = $settings->antiAliasing;
         $this->splitGeometry = $settings->splitGeometry;
         $this->scene->configure($settings->scene);
     }
@@ -206,7 +244,8 @@ public class DeferredRenderer
     public function applyQuality(const RenderQuality& $q) : void
     {
         $this->applySsao($q);
-        $this->applyShadows($q);
+        $this->rayShadows->apply($q);
+        $this->shadows = appliedCascades($q, $this->rayShadows->enabled, $this->shadowLayout, $this->shadows);
         GodRays $rays = $this->godRays;
         $rays->enabled = $q->godRays;
         $rays->scale = $q->godRayScale;
@@ -218,6 +257,10 @@ public class DeferredRenderer
         ToneMap $map = $this->toneMap;
         $map->local = $q->toneMapping;
         $this->toneMap = $map;
+        AntiAliasing $aa = $this->antiAliasing;
+        $aa->method = $q->antiAliasing;
+        $aa->quality = $q->antiAliasingQuality;
+        $this->antiAliasing = $aa;
     }
 
     private function applySsao(const RenderQuality& $q) : void
@@ -240,28 +283,6 @@ public class DeferredRenderer
         $now->radius = $q->ssaoRadius;
         $now->strength = $q->ssaoStrength;
         $this->ssao = $now;
-    }
-
-    private function applyShadows(const RenderQuality& $q) : void
-    {
-        if (!$q->shadows) {
-            $this->shadows = null;
-            return;
-        }
-
-        ShadowQuality $now = $this->shadows ?? $this->shadowLayout->copy();
-        if ($this->shadows != null
-            && $now->resolution == $q->shadowResolution
-            && $now->maxLength == $q->shadowDistance
-            && $now->stabilize == $q->shadowStabilize
-        ) {
-            return;
-        }
-
-        $now->resolution = $q->shadowResolution;
-        $now->maxLength = $q->shadowDistance;
-        $now->stabilize = $q->shadowStabilize;
-        $this->shadows = $now;
     }
 
     /**
@@ -288,6 +309,8 @@ public class DeferredRenderer
         $this->casters->push($caster);
         $this->reflectors->push($reflector);
         $this->outliners->push($outliner);
+        TransparentCaster? $blender = $drawer as TransparentCaster?;
+        $this->blenders->push($blender);
     }
 
     /**
@@ -300,6 +323,8 @@ public class DeferredRenderer
         }
         $this->gpu = $gpu;
         $this->atmosphere = Atmosphere($this->device, $gpu);
+        $this->aa = AntiAliasStage($gpu);
+        $this->transparent = TransparentPass($gpu);
         return .ok;
     }
 
@@ -414,11 +439,18 @@ public class DeferredRenderer
     ) : void
     {
         Pipeline $pipeline = $ctx->pipeline;
-        $pipeline->add(GBufferPass($gpu->camera, $output->width, $output->height));
-        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
         bool $scene = $this->view->isScene();
+        // before the G-buffer pass, so every upload of the camera this frame carries the jitter
+        AntiAliasStage $aa = guard $this->aa;
+        $aa->begin($ctx, $this->antiAliasing, $output, $scene);
+        $pipeline->add(GBufferPass($gpu->camera, $output->width, $output->height, velocity: $aa->temporal));
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        $gbuffer->depthRead = $aa->temporal;
+        DirectionalLight $key = keyLight($this->sun, $this->moon);
+        // with neither sun nor moon up the cascades and the traced shadow would shade nothing
+        bool $keyed = $scene && $this->shadows != null && $key->intensity > 0.0f && $ctx->frame->find<CameraData>() != null;
         if ($scene) {
-            $this->addDepthViews($ctx);
+            $this->addDepthViews($ctx, $key, $keyed);
             $this->outline->reset();
             $ctx->frame->set($this->outline);
             WaterFrame? $water = $ctx->frame->find<WaterFrame>();
@@ -437,6 +469,13 @@ public class DeferredRenderer
         if ($scene && $ctx->frame->find<LightClusterData>() != null) {
             $pipeline->add(VsmPass($this->scene, $gbuffer));
             $pipeline->add(VsmRasterPass($this->scene, $gbuffer, $gpu));
+        }
+
+        // the key light's traced shadow: after the G-buffer and the ray scene, before the light
+        if ($keyed && $this->rayShadows->enabled) {
+            $this->rayShadows->add($ctx, $gpu, $key, moonKeyed($this->sun, $this->moon));
+        } else {
+            $this->rayShadows->idle();
         }
 
         // only a frame with something highlighted pays for the mask and the composite
@@ -484,6 +523,9 @@ public class DeferredRenderer
         $views->shadows = $ctx->frame->find<ShadowMapData>();
         $views->mirror = null;
         $views->outline = $scene;
+        $views->motion = $gbuffer->velocity != null;
+        TransparentPass $transparent = guard $this->transparent;
+        $transparent->reset($this->sun);
         WaterFrame? $water = $ctx->frame->find<WaterFrame>();
         if ($scene && $water != null) {
             WaterFrame $held = guard $water;
@@ -499,6 +541,8 @@ public class DeferredRenderer
             $this->join($i, $wants, $views);
             $i = $i + 1;
         }
+
+        $gbuffer->transparent = !$transparent->empty();
     }
 
     private function join(usize $i, int32 $wants, SceneViews $views) : void
@@ -538,24 +582,35 @@ public class DeferredRenderer
                 $this->outline->add($o, $o->outlineBounds());
             }
         }
+
+        if (($wants & SCENE_VIEW_TRANSPARENT) != 0) {
+            TransparentCaster? $blender = $this->blenders[$i];
+            if ($blender != null) {
+                TransparentCaster $b = guard $blender;
+                TransparentPass $transparent = guard $this->transparent;
+                $transparent->join($b);
+            }
+        }
     }
 
     /**
-     * The GPU scene's cull, when it has views to cull for, and the key light's cascades, which
-     * the cull reads and which run first.
+     * The GPU scene's cull, when it has views to cull for, the top level when something traces
+     * this frame, and the cascades of the key light `$key`, which the cull reads and which run
+     * first. `$keyed` says the frame has a key light and shadows for it.
      */
-    private function addDepthViews(RenderContext $ctx) : void
+    private function addDepthViews(RenderContext $ctx, const DirectionalLight& $key, bool $keyed) : void
     {
-        ShadowQuality? $shadows = $this->shadows;
-        // with neither sun nor moon up the cascades would shade nothing: skip all five
-        DirectionalLight $key = keyLight($this->sun, $this->moon);
-        bool $cascades = $shadows != null && $key->intensity > 0.0f && $ctx->frame->find<CameraData>() != null;
-        if ($this->scene->active() && ($cascades || $this->scene->mainViews)) {
-            $ctx->pipeline->add(SceneCullPass($this->scene));
+        if ($this->scene->active()) {
+            if ($keyed || $this->scene->mainViews) {
+                $ctx->pipeline->add(SceneCullPass($this->scene));
+            }
+
+            // after the cull's scatter and resolve and before anything traces
+            $this->rays->addPasses($ctx, wanted: $keyed && $this->rayShadows->enabled);
         }
 
-        if ($cascades) {
-            ShadowQuality $quality = guard $shadows;
+        if ($keyed) {
+            ShadowQuality $quality = guard $this->shadows;
             $this->sunShadows->add($ctx->pipeline, $key, $quality);
         }
     }
@@ -585,6 +640,11 @@ public class DeferredRenderer
             }
         }
 
+        TransparentPass $transparent = guard $this->transparent;
+        if (!$transparent->empty()) {
+            $pipeline->add($transparent);
+        }
+
         TextureRef $present = $ctx->frame->get<LightPassData>()->output;
         WaterFrame? $waterNow = $ctx->frame->find<WaterFrame>();
         if ($waterNow != null) {
@@ -602,7 +662,11 @@ public class DeferredRenderer
             }
         }
 
-        $this->post->addToneMap($ctx, $gpu, $this->toneMap, $this->exposure, $this->sun, $this->moon, $this->sky, $output, $present);
+        AntiAliasStage $aa = guard $this->aa;
+        $present = $aa->resolve($ctx, $this->antiAliasing, $present);
+        TargetRef $resolved = $aa->target($ctx, $this->antiAliasing, $output);
+        $this->post->addToneMap($ctx, $gpu, $this->toneMap, $this->exposure, $this->sun, $this->moon, $this->sky, $resolved, $present);
+        $aa->finish($ctx, $this->antiAliasing, $output);
     }
 
     /**
@@ -701,10 +765,15 @@ public class DeferredRenderer
 
     public function destroy() : void
     {
+        $this->rayShadows->destroy();
+        $this->rays->destroy();
         $this->scene->destroy();
         $this->dropEnvironment();
         $this->sunShadows->destroy();
         $this->post->destroy();
+        $this->aa?->destroy();
+        $this->aa = null;
+        $this->transparent = null;
         Atmosphere? $air = $this->atmosphere;
         if ($air != null) {
             Atmosphere $held = guard $air;

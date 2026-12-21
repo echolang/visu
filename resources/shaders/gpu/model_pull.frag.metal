@@ -15,6 +15,8 @@ struct CameraUniforms
     float4x4 u_inverse_projection_view;
     float4 u_camera_position;
     float4 u_resolution;
+    float4x4 u_prev_projection_view;
+    float4 u_jitter;
 };
 
 struct ModelMaterial
@@ -56,6 +58,7 @@ struct fs_out
     float4 gbuffer_out_material [[color(3)]];
     float4 gbuffer_out_emissive [[color(4)]];
     float4 gbuffer_out_id [[color(5)]];
+    float4 gbuffer_out_velocity [[color(6)]];
 };
 
 struct fs_in
@@ -83,7 +86,7 @@ float gbuffer_id_encode(thread const uint& id)
 }
 
 static inline __attribute__((always_inline))
-void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread const uint& id, thread float4& gbuffer_out_position, constant CameraUniforms& _84, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id)
+void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread const uint& id, thread float4& gbuffer_out_position, constant CameraUniforms& _84, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id, thread float4& gbuffer_out_velocity)
 {
     gbuffer_out_position = float4(position - _84.u_camera_position.xyz, 1.0);
     gbuffer_out_normal = float4(normal, 0.0);
@@ -92,10 +95,11 @@ void gbuffer_write(thread const float3& position, thread const float3& normal, t
     gbuffer_out_emissive = float4(emissive, 1.0);
     uint param = id;
     gbuffer_out_id = float4(gbuffer_id_encode(param), 0.0, 0.0, 1.0);
+    gbuffer_out_velocity = float4(0.0);
 }
 
 static inline __attribute__((always_inline))
-void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread float4& gbuffer_out_position, constant CameraUniforms& _84, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id)
+void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread float4& gbuffer_out_position, constant CameraUniforms& _84, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id, thread float4& gbuffer_out_velocity)
 {
     float3 param = position;
     float3 param_1 = normal;
@@ -105,20 +109,20 @@ void gbuffer_write(thread const float3& position, thread const float3& normal, t
     float3 param_5 = emissive;
     float param_6 = ao;
     uint param_7 = 1u;
-    gbuffer_write(param, param_1, param_2, param_3, param_4, param_5, param_6, param_7, gbuffer_out_position, _84, gbuffer_out_normal, gbuffer_out_albedo, gbuffer_out_material, gbuffer_out_emissive, gbuffer_out_id);
+    gbuffer_write(param, param_1, param_2, param_3, param_4, param_5, param_6, param_7, gbuffer_out_position, _84, gbuffer_out_normal, gbuffer_out_albedo, gbuffer_out_material, gbuffer_out_emissive, gbuffer_out_id, gbuffer_out_velocity);
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _84 [[buffer(3)]], const device MaterialTable& _152 [[buffer(14)]], bool gl_FrontFacing [[front_facing]])
+fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _84 [[buffer(3)]], const device MaterialTable& _154 [[buffer(14)]], bool gl_FrontFacing [[front_facing]])
 {
     fs_out out = {};
-    ModelMaterial _160;
-    _160.base_color = _152.materials[in.v_material].base_color;
-    _160.factors = _152.materials[in.v_material].factors;
-    _160.uv_scale = _152.materials[in.v_material].uv_scale;
-    _160.emissive = _152.materials[in.v_material].emissive;
-    _160.maps0 = _152.materials[in.v_material].maps0;
-    _160.maps1 = _152.materials[in.v_material].maps1;
-    ModelMaterial mat = _160;
+    ModelMaterial _162;
+    _162.base_color = _154.materials[in.v_material].base_color;
+    _162.factors = _154.materials[in.v_material].factors;
+    _162.uv_scale = _154.materials[in.v_material].uv_scale;
+    _162.emissive = _154.materials[in.v_material].emissive;
+    _162.maps0 = _154.materials[in.v_material].maps0;
+    _162.maps1 = _154.materials[in.v_material].maps1;
+    ModelMaterial mat = _162;
     float2 uv = in.v_uv * mat.uv_scale.xy;
     int flags = int(mat.factors.z + 0.5);
     float3 n = fast::normalize(in.v_normal);
@@ -147,17 +151,17 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float2 param_5 = uv;
         alpha = table_sample(param_3, param_4, param_5, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
     }
-    bool _257 = mat.base_color.w > 0.0;
-    bool _264;
-    if (_257)
+    bool _259 = mat.base_color.w > 0.0;
+    bool _266;
+    if (_259)
     {
-        _264 = alpha < mat.base_color.w;
+        _266 = alpha < mat.base_color.w;
     }
     else
     {
-        _264 = _257;
+        _266 = _259;
     }
-    if (_264)
+    if (_266)
     {
         discard_fragment();
     }
@@ -209,7 +213,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     float param_25 = roughness;
     float3 param_26 = emissive;
     float param_27 = ao;
-    gbuffer_write(param_21, param_22, param_23, param_24, param_25, param_26, param_27, out.gbuffer_out_position, _84, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id);
+    gbuffer_write(param_21, param_22, param_23, param_24, param_25, param_26, param_27, out.gbuffer_out_position, _84, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
     return out;
 }
 

@@ -1,12 +1,22 @@
 #version 450
 
 #pragma visu variant skinned SKINNED=1
+#pragma visu variant glass GLASS=1
+#pragma visu variant skinned_glass SKINNED=1 GLASS=1
 #pragma visu variant parallax MODEL_PARALLAX=1
 #pragma visu variant skinned_parallax SKINNED=1 MODEL_PARALLAX=1
 // the depth pre-pass reuses this program unchanged (PREPASS is the fragment's): the same code
 // gives the same positions, which the shading pass's depth-equal test relies on
 #pragma visu variant prepass PREPASS=1
 #pragma visu variant skinned_prepass SKINNED=1 PREPASS=1
+// TAA's G-buffer: the same draws, plus each vertex's place last frame for the velocity
+// attachment (VISU_GBUFFER_MOTION). The plain programs stay the frame without it, bit for bit
+#pragma visu variant motion VISU_GBUFFER_MOTION=1
+#pragma visu variant skinned_motion SKINNED=1 VISU_GBUFFER_MOTION=1
+#pragma visu variant parallax_motion MODEL_PARALLAX=1 VISU_GBUFFER_MOTION=1
+#pragma visu variant skinned_parallax_motion SKINNED=1 MODEL_PARALLAX=1 VISU_GBUFFER_MOTION=1
+#pragma visu variant prepass_motion PREPASS=1 VISU_GBUFFER_MOTION=1
+#pragma visu variant skinned_prepass_motion SKINNED=1 PREPASS=1 VISU_GBUFFER_MOTION=1
 
 // visu::graphics::GpuScene's G-buffer draw: no vertex streams. Every index the triangle stage
 // wrote is `(item << 6) | local`: the draw item, whose record (SceneDrawItem) names the meshlet's
@@ -19,6 +29,10 @@ layout(location = 2) out vec4 v_tangent;
 layout(location = 3) out vec2 v_uv;
 layout(location = 4) out vec4 v_tint;
 layout(location = 5) flat out uint v_material;
+#ifdef VISU_GBUFFER_MOTION
+// where this vertex was last frame (world): the previous pose row of a mover, else this pose
+layout(location = 6) out vec3 v_previous;
+#endif
 
 #include "visu/camera.glsl"
 #ifdef SKINNED
@@ -59,11 +73,27 @@ void main()
     vec4 tangent = vec4(word3(at + SCENE_WORD_TANGENT), uintBitsToFloat(words[at + SCENE_WORD_TANGENT + 3u]));
 
     mat4 model = scene_world(poses[item.head.y]);
+#ifdef VISU_GBUFFER_MOTION
+    // a mover's pose block keeps last frame's matrix in its fourth row (scene_resolve), and so
+    // does a row whose writer knew it (a skin)
+    mat4 previous = model;
+    if ((item.extra.z & (SCENE_INSTANCE_MOVING | SCENE_INSTANCE_PREVIOUS)) != 0u) {
+        previous = scene_world(poses[item.head.y + SCENE_POSE_PREVIOUS]);
+    }
+#endif
 #ifdef SKINNED
     uint j = words[at + SCENE_WORD_JOINTS];
     uvec4 joints = uvec4(j & 0xFFu, (j >> 8u) & 0xFFu, (j >> 16u) & 0xFFu, j >> 24u);
     vec4 weights = unpackUnorm4x8(words[at + SCENE_WORD_WEIGHTS]);
     model = model * skin_matrix(joints, weights, uintBitsToFloat(item.head.w));
+#ifdef VISU_GBUFFER_MOTION
+    // last frame's pose of the joints when it rode after this frame's palette
+    float before = uintBitsToFloat(item.head.w);
+    if (item.extra.w != 0u) {
+        before = float(item.extra.w - 1u);
+    }
+    previous = previous * skin_matrix(joints, weights, before);
+#endif
 #endif
     vec4 world = model * vec4(position, 1.0);
     mat3 rotation = mat3(model);
@@ -75,6 +105,9 @@ void main()
     v_uv = uv;
     v_tint = vec4(unpackHalf2x16(item.extra.x), unpackHalf2x16(item.extra.y));
     v_material = item.head.z;
+#ifdef VISU_GBUFFER_MOTION
+    v_previous = (previous * vec4(position, 1.0)).xyz;
+#endif
 
     gl_Position = u_projection_view * world;
 }

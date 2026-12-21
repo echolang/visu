@@ -1,0 +1,58 @@
+/**
+ * The frame's ray tracing fact, set by `RayScenePass` in setup: the top level its execute built
+ * (null until then, and on a frame with nothing to trace) and the tables a trace reads a hit back
+ * through. A pass that traces binds all of it with `bind`.
+ */
+
+namespace visu::graphics;
+
+public class RaySceneData
+{
+    public AccelStructure? $tlas;
+    public ModelBank $models;
+
+    /**
+     * The terrain's heightfield (`RayHeightfield`), or a header with no levels.
+     */
+    public Buffer $height;
+
+    public constructor(ModelBank $models, Buffer $height)
+    {
+        $this->tlas = null;
+        $this->models = $models;
+        $this->height = $height;
+    }
+
+    /**
+     * Whether this frame has a top level to trace.
+     */
+    public const function ready() : bool
+    {
+        return $this->tlas != null;
+    }
+
+    /**
+     * Bind the top level (set 2, binding 12), the bank's bottom, geometry and index rows, the
+     * arena's words and the material table (bindings 4 to 8), the heightfield (binding 11) and the
+     * texture table (set 3), as `visu/ray.glsl` reads them. The frame must be `ready`.
+     */
+    public function bind(ComputeEncoder $enc) : void
+    {
+        AccelStructure $tlas = guard $this->tlas else {
+            die('ray: bind before the top level was built');
+        }
+        RayBank $rays = guard $this->models->rays else {
+            die('ray: bind without bottom levels');
+        }
+        $enc->bindAccel($tlas);
+        $enc->bindStorage(4, $rays->bottomBuffer());
+        $enc->bindStorage(5, $rays->geometryBuffer());
+        $enc->bindStorage(6, $rays->indexBuffer());
+        $enc->bindStorage(7, $this->models->arena->vertices());
+        $enc->bindStorage(8, $this->models->materialTable());
+        $enc->bindStorage(11, $this->height);
+        TextureTable $table = $this->models->textureTable();
+        $table->refresh();
+        $enc->bindTextureTable($table);
+    }
+}

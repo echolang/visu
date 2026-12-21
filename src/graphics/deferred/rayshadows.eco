@@ -1,0 +1,275 @@
+/**
+ * Ray-traced shadows of the key light (the sun, or the moon once it owns the cascades): within
+ * `range` metres of the eye every pixel traces one ray toward a point of the light's disk through
+ * the frame's top level and the terrain's heightfield (`RayTracing`), a temporal stage
+ * accumulates it and spatial passes sized by the penumbra filter it, and the light pass takes the
+ * result over the cascades, fading back to them at the range's edge. The cascades stay for what
+ * the rays do not cover: the far field, the light shafts, the water and its mirror.
+ *
+ * Off (`enabled` false, no ray queries, no key light, no cascades) adds no pass and frees the
+ * history, and the light pass runs its old programs.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4, normalize};
+
+/**
+ * How far past the traced range the first cascade reaches, as a share of the range: it must
+ * cover the whole fade back to the cascades.
+ */
+public const float32 RAY_SHADOW_NEAR_REACH = 1.05f;
+
+/**
+ * The first cascade's far while the shadow is traced within `$range` metres.
+ */
+public function rayShadowNear(float32 $range) : float32
+{
+    return $range * RAY_SHADOW_NEAR_REACH;
+}
+
+/**
+ * The cascade fars while the key light's shadow is traced within `$range` metres of the eye,
+ * from the layout's own `$fars`: the near detail is the rays', so the first cascade spans the
+ * whole range (the light shafts, the water, the mirror and the fade at its edge read it), and
+ * the other four split what is left out to the layout's last far, logarithmically.
+ */
+public function rayShadowSplits(float32[5] $fars, float32 $range) : array<float32>
+{
+    float32 $near = rayShadowNear(std::math::max($range, 1.0f));
+    float32 $last = std::math::max($fars[4], $near * 16.0f);
+    float32 $ratio = $last / $near;
+    array<float32> $out = arr::room<float32>(SHADOW_CASCADES as usize);
+    $out[] = $near;
+    int32 $i = 1;
+    while ($i < SHADOW_CASCADES) {
+        float32 $t = ($i as float32) / ((SHADOW_CASCADES - 1) as float32);
+        $out[] = $near * std::math::pow($ratio, $t);
+        $i = $i + 1;
+    }
+
+    return $out;
+}
+
+test ray_shadow_splits_start_past_the_range_and_keep_the_far
+{
+    float32[5] $fars;
+    $fars[0] = 50.0f;
+    $fars[1] = 200.0f;
+    $fars[2] = 500.0f;
+    $fars[3] = 2000.0f;
+    $fars[4] = 5000.0f;
+    array<float32> $s = rayShadowSplits($fars, 150.0f);
+    assert($s->count() == 5);
+    assert($s[0] > 157.0f && $s[0] < 158.0f);
+    assert($s[4] > 4999.0f && $s[4] < 5001.0f);
+    int32 $i = 1;
+    while ($i < 5) {
+        assert($s[$i as usize] > $s[($i - 1) as usize]);
+        $i = $i + 1;
+    }
+}
+
+public class RayShadows
+{
+    public bool $enabled;
+
+    /**
+     * Metres from the eye the shadow is traced; `fade` of it (a share) blends back to the
+     * cascades at the edge.
+     */
+    public float32 $range;
+    public float32 $fade;
+
+    /**
+     * Spatial passes (0 to 4); each doubles the widest step, which the penumbra caps.
+     */
+    public int32 $denoisePasses;
+
+    /**
+     * The light's angular radius in radians: the sun's and the moon's are both about 0.266°.
+     */
+    public float32 $angularRadius;
+
+    /**
+     * How far a ray starts off its surface: metres, plus metres per metre from the eye.
+     */
+    public float32 $normalOffset;
+    public float32 $offsetPerMetre;
+
+    /**
+     * Most frames the history averages, and how many standard deviations of the neighbourhood
+     * it may stray from the current trace before it is pulled back.
+     */
+    public int32 $historyFrames;
+    public float32 $clampSigma;
+
+    /**
+     * The spatial filter's visibility edge stop, in standard deviations.
+     */
+    public float32 $edgeSigma;
+
+    /**
+     * Metres of extra reach toward the light for the casters that become rows, so a tall caster
+     * outside the range still throws its shadow into it at a low sun.
+     */
+    public float32 $casterReach;
+
+    /**
+     * Held on by a flag (`shadow.raytraced`) whatever a settings apply says.
+     */
+    private bool $pinned;
+    private Device $device;
+    private RayTracing $rays;
+    private TemporalHistory? $history;
+
+    /**
+     * The shadow traced through `$rays`, on from the start and for good with `$pinned`.
+     */
+    public constructor(Device $device, RayTracing $rays, pinned: bool $pinned = false)
+    {
+        $this->device = $device;
+        $this->rays = $rays;
+        $this->pinned = $pinned;
+        $this->enabled = $pinned && $rays->supported();
+        $this->range = 150.0f;
+        $this->fade = 0.1f;
+        $this->denoisePasses = 2;
+        $this->angularRadius = 0.00465f;
+        $this->normalOffset = 0.02f;
+        $this->offsetPerMetre = 0.0015f;
+        $this->historyFrames = 32;
+        $this->clampSigma = 1.5f;
+        $this->edgeSigma = 4.0f;
+        $this->casterReach = 60.0f;
+        $this->history = null;
+    }
+
+    /**
+     * Take what `$q` asks of the traced shadow and switch the ray tracing under it; off frees the
+     * history (and the ray scene, unless it is pinned).
+     */
+    public function apply(const RenderQuality& $q) : void
+    {
+        $this->enabled = ($q->rayShadows || $this->pinned) && $this->rays->supported();
+        $this->range = $q->rayRange;
+        $this->denoisePasses = $q->rayDenoisePasses;
+        if (!$this->enabled) {
+            $this->drop();
+        }
+
+        $this->rays->request($this->enabled);
+    }
+
+    /**
+     * Add this frame's pass for the key light `$key` (`$moonKey` when the moon owns it), after
+     * the G-buffer and the ray scene pass; a frame without a ray scene adds none. Sets the ray
+     * scene's reach: the range round the eye, pushed toward the light by `casterReach`.
+     */
+    public function add(RenderContext $ctx, DeferredGpu $gpu, const DirectionalLight& $key, bool $moonKey) : void
+    {
+        if ($ctx->frame->find<RaySceneData>() == null) {
+            $this->idle();
+            return;
+        }
+
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        Vec3 $toLight = normalize(-$key->direction);
+        float32 $half = $this->casterReach * 0.5f;
+        $this->rays->reach(Vec4($camera->position + $toLight * $half, $this->range + $half));
+        TemporalHistory $history = $this->ensureHistory($camera->resolutionX, $camera->resolutionY);
+        $ctx->pipeline->add(RayShadowPass($this, $history, $gpu->point, $gpu->linear, $toLight, $moonKey));
+    }
+
+    /**
+     * A frame without the pass: the history is stale after it.
+     */
+    public function idle() : void
+    {
+        TemporalHistory $history = guard $this->history else {
+            return;
+        }
+        $history->forget();
+    }
+
+    /**
+     * Free the history; the next frame that traces makes a fresh one.
+     */
+    public function drop() : void
+    {
+        TemporalHistory $history = guard $this->history else {
+            return;
+        }
+        $history->destroy();
+        $this->history = null;
+    }
+
+    public function destroy() : void
+    {
+        $this->drop();
+    }
+
+    private function ensureHistory(int32 $width, int32 $height) : TemporalHistory
+    {
+        int32 $w = std::math::max($width, 1);
+        int32 $h = std::math::max($height, 1);
+        TemporalHistory $have = guard $this->history else {
+            TemporalHistory $fresh = TemporalHistory($this->device, 'deferred.rtshadow', TEXTURE_STORAGE, $w, $h);
+            $this->history = $fresh;
+            return $fresh;
+        }
+        $have->fit($w, $h);
+        return $have;
+    }
+}
+
+/**
+ * The cascades `$q` asks for, over the live ones (`$have`) and the app's `$layout`; null when it
+ * asks for none. Traced, they take `rayCascadeResolution` and the traced layout
+ * (`rayShadowSplits`) over `$layout`'s fars; otherwise the layout as it is. Switching tracing on
+ * or off lays them out again from `$layout`; anything else edits the live ones, so a console
+ * tweak of them survives an apply.
+ */
+internal function appliedCascades(const RenderQuality& $q, bool $traced, ShadowQuality $layout, ShadowQuality? $have) : ShadowQuality?
+{
+    if (!$q->shadows) {
+        return null;
+    }
+
+    int32 $resolution = $q->shadowResolution;
+    float32 $range = 0.0f;
+    if ($traced) {
+        $resolution = $q->rayCascadeResolution;
+        $range = $q->rayRange;
+    }
+
+    ShadowQuality $now = $layout->copy();
+    if ($have != null) {
+        ShadowQuality $live = guard $have;
+        if (($live->tracedRange > 0.0f) == $traced) {
+            if ($live->resolution == $resolution
+                && $live->maxLength == $q->shadowDistance
+                && $live->stabilize == $q->shadowStabilize
+                && $live->tracedRange == $range
+            ) {
+                return $live;
+            }
+
+            $now = $live;
+        } else {
+            $now->debug = $live->debug;
+        }
+    }
+
+    $now->resolution = $resolution;
+    $now->maxLength = $q->shadowDistance;
+    $now->stabilize = $q->shadowStabilize;
+    $now->tracedRange = $range;
+    if ($traced) {
+        ShadowQuality $base = $layout->copy();
+        $base->maxLength = $q->shadowDistance;
+        $now->splits = rayShadowSplits(shadowCascadeFars($base), $range);
+    }
+
+    return $now;
+}

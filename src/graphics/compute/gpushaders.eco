@@ -58,7 +58,12 @@ internal class GpuShaders
      */
     public function warm(Device $device) : status<ShaderError>
     {
+        bool $rays = $device->limits()->rayQuery;
         foreach (gpuKernels() as $name) {
+            if (!$rays && rayTraced($name)) {
+                continue;
+            }
+
             guard $this->kernel($device, $name) else ($e) {
                 return .error($e);
             }
@@ -82,4 +87,20 @@ internal class GpuShaders
         $this->kernels = map<string, ComputeProgram>();
         $this->programs->drop();
     }
+}
+
+/**
+ * Whether the baked program or kernel `$name` only runs with ray tracing: the ray scene's kernels
+ * and whatever traces or reads a traced shadow. A device without ray queries never links them.
+ */
+internal function rayTraced(const string& $name) : bool
+{
+    return $name->starts('ray_') || $name->contains('rtshadow') || $name == 'scene_rays';
+}
+
+test ray_traced_programs_are_told_by_name
+{
+    assert(rayTraced('ray_tail') && rayTraced('scene_rays'));
+    assert(rayTraced('rtshadow_trace') && rayTraced('lightpass+ibl_spot_rtshadow'));
+    assert(!rayTraced('scene_cull') && !rayTraced('lightpass+ibl_spot'));
 }

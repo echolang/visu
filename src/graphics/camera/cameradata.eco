@@ -8,7 +8,7 @@
 namespace visu::graphics;
 
 use visu::geo::{Frustum, Ray};
-use visu::math::{Mat4, Vec2, Vec3, Vec4, normalize};
+use visu::math::{Mat4, Vec2, Vec3, Vec4, normalize, translate};
 
 public class CameraData
 {
@@ -49,6 +49,19 @@ public class CameraData
     public const Viewport $viewport;
     public const bool $hasViewport;
 
+    /**
+     * The renderer's sub-pixel shift of the projection this frame, in NDC, while it runs TAA;
+     * zero otherwise. Only `uniforms()` applies it, so culling, picks, `project` and every CPU
+     * matrix here stay on the unjittered camera.
+     */
+    private Vec2 $jitter;
+
+    /**
+     * Last frame's unjittered projection-view while the renderer keeps a history, this frame's
+     * otherwise. The GPU reads it for reprojection.
+     */
+    private Mat4 $previousProjectionView;
+
     public constructor(
         Mat4 $projection,
         Mat4 $view,
@@ -84,6 +97,8 @@ public class CameraData
         $this->cullPosition = $position;
         $this->cullInverseProjectionView = $inverseProjectionView;
         $this->cullFrozen = false;
+        $this->jitter = Vec2(0.0f, 0.0f);
+        $this->previousProjectionView = $projectionView;
     }
 
     /**
@@ -110,6 +125,8 @@ public class CameraData
         $this->cullPosition = $cull->position;
         $this->cullInverseProjectionView = $cull->inverseProjectionView;
         $this->cullFrozen = true;
+        $this->jitter = $render->jitter;
+        $this->previousProjectionView = $render->previousProjectionView;
     }
 
     /**
@@ -188,21 +205,48 @@ public class CameraData
     }
 
     /**
-     * Slot 1 payload for the camera uniform block. std140 needs mat4 and vec4 only.
+     * Shift this frame's uniforms by `$ndc` and hand the GPU `$previousProjectionView`, last
+     * frame's unjittered camera, to reproject with. The renderer calls it before any pass
+     * uploads the camera.
+     */
+    internal function jitterBy(Vec2 $ndc, Mat4 $previousProjectionView) : void
+    {
+        $this->jitter = $ndc;
+        $this->previousProjectionView = $previousProjectionView;
+    }
+
+    /**
+     * Slot 1 payload for the camera uniform block. std140 needs mat4 and vec4 only. With a
+     * jitter the projection, the projection-view and both inverses carry it; without one the
+     * matrices are this fact's own, bit for bit.
      */
     public const function uniforms() : CameraUniforms
     {
         float32 $w = $this->resolutionX as float32;
         float32 $h = $this->resolutionY as float32;
-        return CameraUniforms(
+        CameraUniforms $u = CameraUniforms(
             $this->projection,
             $this->view,
             $this->projectionView,
             $this->inverseProjection,
             $this->inverseProjectionView,
-            Vec4($this->position->x, $this->position->y, $this->position->z, 1.0f),
-            Vec4($w, $h, 1.0f / $w, 1.0f / $h)
+            Vec4($this->position, 1.0f),
+            Vec4($w, $h, 1.0f / $w, 1.0f / $h),
+            $this->previousProjectionView,
+            Vec4($this->jitter->x, $this->jitter->y, 0.0f, 0.0f)
         );
+        if ($this->jitter->x == 0.0f && $this->jitter->y == 0.0f) {
+            return $u;
+        }
+
+        // a shift in NDC after the projection: x' = x + jx * w, so the matrix is T * P
+        Mat4 $shift = translate(Vec3($this->jitter->x, $this->jitter->y, 0.0f));
+        Mat4 $unshift = translate(Vec3(-$this->jitter->x, -$this->jitter->y, 0.0f));
+        $u->projection = $shift * $this->projection;
+        $u->projectionView = $shift * $this->projectionView;
+        $u->inverseProjection = $this->inverseProjection * $unshift;
+        $u->inverseProjectionView = $this->inverseProjectionView * $unshift;
+        return $u;
     }
 }
 
@@ -218,6 +262,16 @@ public struct CameraUniforms
     public Mat4 $inverseProjectionView;
     public Vec4 $position;
     public Vec4 $resolution;
+
+    /**
+     * Last frame's unjittered projection-view, for reprojection (this frame's without a history).
+     */
+    public Mat4 $previousProjectionView = Mat4();
+
+    /**
+     * The projection's sub-pixel shift in NDC (xy); zero without TAA.
+     */
+    public Vec4 $jitter = Vec4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 internal function cameraUnprojectCorners(const Mat4& $invPV) : Vec3[8]

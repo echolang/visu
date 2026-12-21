@@ -35,6 +35,16 @@ public class Device : DeviceProtocol
     internal array<uint64> $graveBufferFrames;
     internal array<TextureHandle> $graveTextures;
     internal array<uint64> $graveTextureFrames;
+    internal array<AccelHandle> $graveAccels;
+    internal array<uint64> $graveAccelFrames;
+
+    /**
+     * The geometry rows, ranges and primitive counts every acceleration structure build refills:
+     * they keep their room, so a build in the displayed frame allocates nothing.
+     */
+    internal array<vk::AccelerationStructureGeometryKHR> $rayGeometries;
+    internal array<vk::AccelerationStructureBuildRangeInfoKHR> $rayRanges;
+    internal array<uint32> $rayCounts;
     internal uint32 $imageIndex;
     internal bool $ready;
     internal bool $lostFlag;
@@ -114,6 +124,11 @@ public class Device : DeviceProtocol
         $this->frames = 0;
         $this->graveBuffers = array<BufferHandle>();
         $this->graveBufferFrames = array<uint64>();
+        $this->graveAccels = array<AccelHandle>();
+        $this->graveAccelFrames = array<uint64>();
+        $this->rayGeometries = arr::room<vk::AccelerationStructureGeometryKHR>(16);
+        $this->rayRanges = arr::room<vk::AccelerationStructureBuildRangeInfoKHR>(16);
+        $this->rayCounts = arr::room<uint32>(16);
         $this->graveTextures = array<TextureHandle>();
         $this->graveTextureFrames = array<uint64>();
         $this->imageIndex = 0;
@@ -339,6 +354,25 @@ public class Device : DeviceProtocol
 
         $this->graveBuffers->truncate($keep);
         $this->graveBufferFrames->truncate($keep);
+        $keep = 0;
+        $n = $this->graveAccels->count();
+        $i = 0;
+        while ($i < $n) {
+            AccelHandle $a = $this->graveAccels[$i];
+            uint64 $accelAt = $this->graveAccelFrames[$i];
+            if ($all || $accelAt + (FRAMES_IN_FLIGHT as uint64) <= $horizon) {
+                vkFreeAccel($this, $a);
+            } else {
+                $this->graveAccels[$keep] = $a;
+                $this->graveAccelFrames[$keep] = $accelAt;
+                $keep = $keep + 1;
+            }
+
+            $i = $i + 1;
+        }
+
+        $this->graveAccels->truncate($keep);
+        $this->graveAccelFrames->truncate($keep);
         $keep = 0;
         $n = $this->graveTextures->count();
         $i = 0;
@@ -661,6 +695,39 @@ public class Device : DeviceProtocol
         return ComputeEncoder($this);
     }
 
+    public function beginAccel() : AccelEncoder
+    {
+        return vkBeginAccel($this);
+    }
+
+    public function accelSizes(const BlasDesc& $desc) : AccelSizes
+    {
+        vkFillBottom($this, $desc);
+        return vkSizes($this, vk::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, $desc->flags);
+    }
+
+    public function accelSizes(const TlasDesc& $desc) : AccelSizes
+    {
+        vkFillTop($this, $desc);
+        return vkSizes($this, vk::ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, $desc->flags);
+    }
+
+    public function createAccel(AccelKind $kind, uint64 $bytes, const string& $label) : result<AccelHandle, DeviceError>
+    {
+        assert($this->limits->rayQuery, 'createAccel on a device without ray queries');
+        return vkCreateAccel($this, $kind, $bytes);
+    }
+
+    public function destroyAccel(AccelHandle $handle) : void
+    {
+        if ($this->logical->handle == 0 || $handle->accel->handle == 0) {
+            return;
+        }
+
+        $this->graveAccels[] = $handle;
+        $this->graveAccelFrames[] = $this->frames;
+    }
+
     public function transitionTexture(Texture $texture, ResourceState $to) : void
     {
         assert(!$this->encoderOpen, 'transitionTexture inside a render pass');
@@ -725,11 +792,14 @@ public class Device : DeviceProtocol
             $memory = vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT;
         }
 
+        bool $addressed = vkBufferAddressed($desc->usage);
+        assert(!$addressed || $this->limits->rayQuery, 'a ray buffer on a device without ray queries');
         BufferHandle $handle = guard vkCreateBoundBuffer(
             $this,
             $desc->bytes,
             vkBufferUsage($desc->usage),
-            $memory
+            $memory,
+            address: $addressed
         ) else ($e) {
             return .error($e);
         }

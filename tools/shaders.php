@@ -25,6 +25,13 @@ const MTL_STORAGE_BASE = 6;
 // METAL_TEXTURE_TABLE_SLOT in src/graphics/device/limits.eco
 const TABLE_SET = 3;
 const TABLE_TEXTURE_BINDING = 16;
+// the traced acceleration structure: set 2 at RAY_SCENE_BINDING (visu/ray.glsl), pinned to
+// Metal [[buffer(MTL_RAY_SLOT)]]; writable images: set 2 from STORAGE_TEXTURE_BASE, which
+// spirv-cross keeps as Metal [[texture(N)]] above the sampled slots (src/graphics/device/limits.eco)
+const RAY_SCENE_BINDING = 12;
+const MTL_RAY_SLOT = 19;
+const STORAGE_TEXTURE_BASE = 16;
+const STORAGE_TEXTURE_SLOTS = 4;
 const MTL_TABLE_SLOT = 18;
 const UNIFORM_SLOTS = 4;
 const STORAGE_SLOTS = 12;
@@ -425,7 +432,8 @@ function compileStage(
     }
 
     $bindless = false;
-    $reflectErr = validateReflection($tmpSpv, $label, $text, $tools['spirvCross'], $bindless);
+    $rays = false;
+    $reflectErr = validateReflection($tmpSpv, $label, $text, $tools['spirvCross'], $bindless, $rays);
     if ($reflectErr !== null) {
         @unlink($tmpSpv);
         fwrite(STDERR, "shaders: {$reflectErr}\n");
@@ -443,11 +451,16 @@ function compileStage(
     $metalChanged = 'same';
     if ($stage['entry'] !== '') {
         $tmpMetal = $metalPath . '.tmp';
+        // a program that traces needs MSL 2.4: spirv-cross builds its intersection_params
+        $mslVersion = '20100';
+        if ($rays) {
+            $mslVersion = '20400';
+        }
         $mslCmd = [
             $tools['spirvCross'],
             $spvPath,
             '--msl',
-            '--msl-version', '20100',
+            '--msl-version', $mslVersion,
             '--msl-decoration-binding',
             '--rename-entry-point', 'main', $stage['entry'], $stage['spirv'],
             '--output', $tmpMetal,
@@ -481,7 +494,7 @@ function compileStage(
             fwrite(STDERR, "shaders: spirv-cross msl failed ({$label})\n{$r['out']}{$r['err']}");
             return 'error';
         }
-        $metal = stamp(pinTableBuffer(shiftMetalBuffers(file_get_contents($tmpMetal))));
+        $metal = stamp(pinRayBuffer(pinTableBuffer(shiftMetalBuffers(file_get_contents($tmpMetal)))));
         unlink($tmpMetal);
         if ($ext === 'tesse') {
             $metal = str_replace('[[ patch(quad, 0) ]]', '[[patch(quad, 4)]]', $metal);
@@ -543,7 +556,14 @@ function preprocess(string $src, string $stage, array $tools, array $defines) : 
     return $r['out'];
 }
 
-function validateReflection(string $spvPath, string $label, string $src, string $spirvCross, bool &$bindless = false) : ?string
+function validateReflection(
+    string $spvPath,
+    string $label,
+    string $src,
+    string $spirvCross,
+    bool &$bindless = false,
+    bool &$rays = false
+) : ?string
 {
     $tmpJson = $spvPath . '.json';
     $r = run([$spirvCross, $spvPath, '--reflect', '--output', $tmpJson]);
@@ -590,6 +610,28 @@ function validateReflection(string $spvPath, string $label, string $src, string 
         if ($set !== 2 || $binding < 0 || $binding >= STORAGE_SLOTS) {
             return "{$label}: storage buffer {$name} must be set 2, binding < " . STORAGE_SLOTS;
         }
+    }
+
+    // writable images: set 2 from STORAGE_TEXTURE_BASE (bindStorageTexture)
+    foreach ($json['images'] ?? [] as $img) {
+        $name = (string) ($img['name'] ?? '?');
+        $set = (int) ($img['set'] ?? -1);
+        $binding = (int) ($img['binding'] ?? -1);
+        if ($set !== 2 || $binding < STORAGE_TEXTURE_BASE || $binding >= STORAGE_TEXTURE_BASE + STORAGE_TEXTURE_SLOTS) {
+            return "{$label}: storage image {$name} must be set 2, binding " . STORAGE_TEXTURE_BASE . ' to '
+                . (STORAGE_TEXTURE_BASE + STORAGE_TEXTURE_SLOTS - 1);
+        }
+    }
+
+    // the one traced acceleration structure (bindAccel)
+    foreach ($json['acceleration_structures'] ?? [] as $as) {
+        $name = (string) ($as['name'] ?? '?');
+        $set = (int) ($as['set'] ?? -1);
+        $binding = (int) ($as['binding'] ?? -1);
+        if ($set !== 2 || $binding !== RAY_SCENE_BINDING) {
+            return "{$label}: acceleration structure {$name} must be set 2, binding " . RAY_SCENE_BINDING;
+        }
+        $rays = true;
     }
 
     // separate images and samplers exist only as the texture table: set 3, samplers at binding 0,
@@ -1116,6 +1158,17 @@ function pinTableBuffer(string $msl) : string
     return preg_replace(
         '/(spvDescriptorSet' . TABLE_SET . ')\s*\[\[buffer\(\d+\)\]\]/',
         '$1 [[buffer(' . MTL_TABLE_SLOT . ')]]',
+        $msl
+    );
+}
+
+function pinRayBuffer(string $msl) : string
+{
+    // spirv-cross keeps the acceleration structure at its GLSL binding, which collides with the
+    // storage buffers' shifted slots; it has its own
+    return preg_replace(
+        '/(acceleration_structure[^,()\[\]]*)\[\[buffer\(\d+\)\]\]/',
+        '$1[[buffer(' . MTL_RAY_SLOT . ')]]',
         $msl
     );
 }

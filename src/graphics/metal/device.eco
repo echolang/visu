@@ -61,6 +61,15 @@ public class Device : DeviceProtocol
     public GpuProfiler $gpuProfiler;
     internal GpuClock $clock;
     internal TextureGrave $grave;
+
+    /**
+     * Every acceleration structure, resident for every command buffer of the queue (null without
+     * ray queries), and the one primitive descriptor bottom-level builds refill.
+     */
+    internal mtl::ResidencySet? $resident;
+    internal mtl::PrimitiveAccelerationStructureDescriptor $rayPrimitive;
+    internal array<AccelHandle> $graveAccels;
+    internal array<uint64> $graveAccelFrames;
     internal GpuCounts $counts;
     internal DeferredCache $deferred;
     internal GpuShaders $gpuShaders;
@@ -114,6 +123,10 @@ public class Device : DeviceProtocol
         $this->gpuProfiler = GpuProfiler();
         $this->clock = GpuClock();
         $this->grave = TextureGrave();
+        $this->resident = null;
+        $this->rayPrimitive = mtl::PrimitiveAccelerationStructureDescriptor();
+        $this->graveAccels = array<AccelHandle>();
+        $this->graveAccelFrames = array<uint64>();
         $this->counts = GpuCounts();
         $this->deferred = DeferredCache();
         $this->gpuShaders = GpuShaders();
@@ -166,6 +179,7 @@ public class Device : DeviceProtocol
         $this->limits->vertexTextures = true;
         $this->limits->maxAnisotropy = 16;
         $this->limits->bindless = $gpu->supportsMetal3();
+        mtlCreateResidency($this, $gpu, $queue);
         $this->ready = true;
         announceVersion();
         string $line = $info->line();
@@ -174,6 +188,14 @@ public class Device : DeviceProtocol
         if ($this->gpuProfiler->supported) {
             $this->gpuProfiler->mode = .lightweight;
             info('gpu timestamps: on (stage boundary)');
+        }
+
+        if ($this->limits->rayQuery) {
+            string $hw = 'software';
+            if ($this->limits->rayHardware) {
+                $hw = 'hardware';
+            }
+            info("ray queries: on ({$hw})");
         }
 
         return .ok;
@@ -498,6 +520,31 @@ public class Device : DeviceProtocol
 
         $this->encoderOpen = true;
         return ComputeEncoder($this, $enc, $labelled);
+    }
+
+    public function beginAccel() : AccelEncoder
+    {
+        return mtlBeginAccel($this);
+    }
+
+    public function accelSizes(const BlasDesc& $desc) : AccelSizes
+    {
+        return mtlAccelSizes($this, $desc);
+    }
+
+    public function accelSizes(const TlasDesc& $desc) : AccelSizes
+    {
+        return mtlTopSizes($this, $desc);
+    }
+
+    public function createAccel(AccelKind $kind, uint64 $bytes, const string& $label) : result<AccelHandle, DeviceError>
+    {
+        return mtlCreateAccel($this, $bytes, $label);
+    }
+
+    public function destroyAccel(AccelHandle $handle) : void
+    {
+        mtlDestroyAccel($this, $handle);
     }
 
     public function transitionTexture(Texture $texture, ResourceState $to) : void
@@ -1109,6 +1156,11 @@ public class Device : DeviceProtocol
 
         // a program that reads the texture table (set 3) is MSL 3: argument buffers of resource ids
         mtl::LanguageVersion $version = .default;
+        // a program that traces (visu/ray.glsl) needs MSL 2.4 for its intersection_params
+        if ($bytes->contains(METAL_RAY_MARKER)) {
+            $version = .v2_4;
+        }
+
         if ($bytes->contains(METAL_TABLE_MARKER)) {
             $version = .v3_0;
         }
@@ -1156,6 +1208,8 @@ public class Device : DeviceProtocol
         $this->loseSurface();
         $this->waitSlots();
         $this->releaseRetired();
+        mtlSweepAccels($this, true);
+        $this->resident = null;
         mtlDestroySlots($this);
         $this->psos = map<string, PipelineHandle>();
         $this->psoCache->clear();

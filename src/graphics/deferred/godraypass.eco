@@ -7,79 +7,6 @@
 
 namespace visu::graphics;
 
-use visu::math::{Mat4, Vec3};
-
-/**
- * Two rgba16f textures at the shaft size, written in turn, and what the next frame needs to
- * reproject into the one just written.
- */
-internal class GodRayHistory
-{
-    private Device $device;
-    public TexturePair $textures;
-    public GodRaySize $size;
-
-    /**
-     * The texture this frame will read holds a resolve from the frame before.
-     */
-    public bool $filled;
-    public Mat4 $prevProjectionView;
-    public Vec3 $prevEye;
-
-    /**
-     * The moon, not the sun, lit the history last written.
-     */
-    public bool $moonKey;
-    public int64 $frame;
-
-    public constructor(Device $device, GodRaySize $size)
-    {
-        $this->device = $device;
-        $this->textures = TexturePair(
-            godRayHistoryTexture($device, $size, 'deferred.godrays.a'),
-            godRayHistoryTexture($device, $size, 'deferred.godrays.b')
-        );
-        $this->size = $size;
-        $this->filled = false;
-        $this->prevProjectionView = Mat4();
-        $this->prevEye = Vec3(0.0f, 0.0f, 0.0f);
-        $this->moonKey = false;
-        $this->frame = 0;
-    }
-
-    /**
-     * Recreate both textures when the size changed. The device buries the old ones until no
-     * frame in flight samples them.
-     */
-    public function fit(GodRaySize $size) : void
-    {
-        if ($size == $this->size) {
-            return;
-        }
-
-        $this->textures->replace(
-            godRayHistoryTexture($this->device, $size, 'deferred.godrays.a'),
-            godRayHistoryTexture($this->device, $size, 'deferred.godrays.b')
-        );
-        $this->size = $size;
-        $this->filled = false;
-    }
-
-    public function destroy() : void
-    {
-        $this->textures->destroy();
-    }
-}
-
-internal function godRayHistoryTexture(Device $device, GodRaySize $size, string $label) : Texture
-{
-    TextureDesc $desc = TextureDesc($format: .rgba16f, $width: $size->width, $height: $size->height);
-    // transfer so dcapture can read a history back; the play path never copies it
-    $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET | TEXTURE_TRANSFER_SRC;
-    $desc->label = $label;
-    return Texture($device, $label, $desc);
-}
-
 /**
  * Marches every shaft texel: out `(S, visible share, distance, 1)`, where `S` is the
  * shadowed, transmitted optical depth of the marched segment and the visible share is the
@@ -88,7 +15,7 @@ internal function godRayHistoryTexture(Device $device, GodRaySize $size, string 
 public class GodRayPass : Pass
 {
     private DeferredGpu $gpu;
-    private GodRayHistory $history;
+    private TemporalHistory $history;
     private GodRays $rays;
     private HeightFog $fog;
     private DirectionalLight $sun;
@@ -97,7 +24,7 @@ public class GodRayPass : Pass
 
     internal constructor(
         DeferredGpu $gpu,
-        GodRayHistory $history,
+        TemporalHistory $history,
         GodRays $rays,
         HeightFog $fog,
         DirectionalLight $sun,
@@ -127,10 +54,10 @@ public class GodRayPass : Pass
         $io->reads($gbuffer->position);
         $io->reads($shadows->map);
 
-        GodRayHistory $history = $this->history;
-        GodRaySize $size = $history->size;
+        TemporalHistory $history = $this->history;
+        GodRaySize $size = GodRaySize($history->width, $history->height);
         bool $moonKey = moonKeyed($this->sun, $this->moon);
-        bool $kept = godRayHistoryKept($history->filled, $history->moonKey, $moonKey, $history->prevEye, $camera->position);
+        bool $kept = $history->kept($camera->position, $moonKey);
         GodRayUniforms $uniforms = godRayUniforms(
             $this->rays,
             $shadows->cascades,
@@ -143,17 +70,12 @@ public class GodRayPass : Pass
             $history->prevProjectionView,
             $history->prevEye
         );
-        $history->textures->flip();
-        $history->prevProjectionView = $camera->projectionView;
-        $history->prevEye = $camera->position;
-        $history->moonKey = $moonKey;
-        $history->frame = $history->frame + 1;
-        $history->filled = true;
+        $history->advance($camera, $moonKey);
 
         TargetRef $target = $pipeline->createTarget('godrays', $size->width, $size->height);
         TextureRef $raw = $pipeline->createColor($target, 'raw', TextureOptions($format: .rgba16f));
-        TextureRef $resolved = $pipeline->importTexture('godrays.history', $history->textures->written());
-        TextureRef $previous = $pipeline->importTexture('godrays.previous', $history->textures->read());
+        TextureRef $resolved = $pipeline->importTexture('godrays.history', $history->written());
+        TextureRef $previous = $pipeline->importTexture('godrays.previous', $history->read());
         $frame->set(GodRayData(
             $target,
             $raw,

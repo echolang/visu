@@ -39,8 +39,9 @@ use visu::graphics::{
     SceneRow,
     Pipeline, PipelineError, RenderContext,
     RenderEncoder, SHADOW_CASCADES, SKIN_PALETTE_ROWS, SKIN_PALETTE_SLOT, ShaderProgram,
-    ReflectionCaster, SCENE_VIEW_CASCADES, SCENE_VIEW_GBUFFER, SCENE_VIEW_MIRROR, SCENE_VIEW_OUTLINE, SceneDrawer,
-    SceneViews, ShadowCascade, ShadowCaster, ShadowMapData, SkinInstanceData, TransientSlice,
+    ReflectionCaster, SCENE_VIEW_CASCADES, SCENE_VIEW_GBUFFER, SCENE_VIEW_MIRROR, SCENE_VIEW_OUTLINE,
+    SCENE_VIEW_TRANSPARENT, SceneDrawer,
+    SceneViews, ShadowCascade, ShadowCaster, ShadowMapData, SkinInstanceData, TransientSlice, TransparentCaster,
     WaterDraw, WaterFrame, debugLinePass, lodIndex, modelLayout, shadowReach, skinnedLayout,
     waterAbove
 };
@@ -48,7 +49,7 @@ use visu::console::lodColor;
 use visu::math::{Mat4, Quat, Vec3, Vec4, length, scale, translate};
 use visu::runtime::DebugConsole;
 
-public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, OutlineCaster, ReflectionCaster
+public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, OutlineCaster, ReflectionCaster, TransparentCaster
 {
     public ModelBank $bank;
 
@@ -162,6 +163,19 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
     private array<Vec4> $palette;
 
     /**
+     * Last frame's palette rows, copied into reserved room each frame while the GPU scene asks
+     * for motion, and each skin's trail in `skins` order: the last palette rides after this
+     * frame's so the G-buffer can skin each vertex where it was.
+     */
+    private array<Vec4> $previousPalette;
+    private array<SkinTrail> $skinTrails;
+
+    /**
+     * Where last frame's palette starts in this frame's, -1 when it is not packed.
+     */
+    private int32 $previousOffset;
+
+    /**
      * Highlighted model entities, room for `MODEL_HIGHLIGHTS` taken at construction.
      */
     private array<ModelHighlight> $highlights;
@@ -258,6 +272,10 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         $this->expanded = View<int32>();
         $this->palette = array<Vec4>();
         $this->palette->reserve(SKIN_PALETTE_ROWS as usize);
+        $this->previousPalette = array<Vec4>();
+        $this->previousPalette->reserve(SKIN_PALETTE_ROWS as usize);
+        $this->skinTrails = array<SkinTrail>();
+        $this->previousOffset = -1;
         $this->highlights = arr::room<ModelHighlight>(MODEL_HIGHLIGHTS as usize);
         $this->previews = arr::room<ModelPreview>(MODEL_PREVIEWS as usize);
         $this->paletteWarned = false;
@@ -400,6 +418,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         $this->arrivalsRead = 0;
         $this->refreshes->clear();
         $this->skins->clear();
+        $this->skinTrails->clear();
         $this->moved->clear();
         $this->movingRecords->clear();
         $this->movingUpdates->clear();
@@ -407,6 +426,8 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         $this->tables->skins->clear();
         $this->tables->dynamics->clear();
         $this->palette->clear();
+        $this->previousPalette->clear();
+        $this->previousOffset = -1;
         $this->highlights->clear();
         $this->previews->clear();
         $this->lines->clear();
@@ -645,6 +666,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         }
 
         visu::profile::end();
+        $this->passes->motion = $views->motion;
         $this->packSkins($entities, $ctx);
         $this->packMovers($ctx, $eye);
         if ($this->cpu == null) {
@@ -665,6 +687,10 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             if ($this->prepareOutline($entities, $ctx)) {
                 $wants = $wants | SCENE_VIEW_OUTLINE;
             }
+        }
+
+        if ($this->cpu == null && $this->passes->hasGlass) {
+            $wants = $wants | SCENE_VIEW_TRANSPARENT;
         }
 
         $this->previews->clear();
@@ -853,6 +879,14 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
     public function name() : string
     {
         return 'models';
+    }
+
+    /**
+     * The glass the camera's cull kept, over the lit scene.
+     */
+    public function blend(RenderContext $ctx, RenderEncoder $enc) : void
+    {
+        $this->scene->drawMain($enc, SCENE_PASS_CAMERA, $this->passes, .glass);
     }
 
     /**
@@ -1217,6 +1251,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             $this->scene->pin($row, true);
             $this->records->attach($e, ModelRecord($row, $handles, ModelKind::skinned, $this->skins->count() as int32, 0, false, false, 0, $this->outlineOf($e)));
             $this->skins[] = $e;
+            $this->skinTrails[] = SkinTrail(Mat4(), 0, -1);
         }
     }
 
@@ -1522,7 +1557,15 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             ModelHandles $h = $this->tables->models[$skin->handles as usize];
             ModelRecord& $rec = $this->records->get($skin->entity);
             SceneRow $row = $this->rowFor($rec, $skin->bounds, $skin->lodBias, $skin->tint, $skin->base, $h->anyCast, true, true);
-            $this->scene->write($rec->row, $row, $skin->world);
+            if ($this->passes->motion && $skin->previousBase >= 0.0f) {
+                // last frame's palette rides after this frame's when it fitted; else only the root moved
+                if ($this->previousOffset >= 0) {
+                    $row->previousPalette = ($this->previousOffset as float32) + $skin->previousBase;
+                }
+                $this->scene->write($rec->row, $row, $skin->world, previous: $skin->previousWorld);
+            } else {
+                $this->scene->write($rec->row, $row, $skin->world);
+            }
             $rec->shown = true;
             $rec->frame = $this->moverFrame;
             $this->noteMover($skin->entity, $skin->bounds, $h->anyCast, $eye);
@@ -1592,7 +1635,22 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
     private function packSkins(Entities $entities, RenderContext $ctx) : void
     {
         $this->tables->skins->clear();
+        // last frame's own rows (not the previous ones that rode after them) become the previous
+        // palette, into room reserved at construction; only while the G-buffer wants motion
+        $this->previousPalette->clear();
+        if ($this->passes->motion) {
+            int32 $own = $this->paletteRows;
+            if ($own > $this->palette->count() as int32) {
+                $own = $this->palette->count() as int32;
+            }
+            int32 $k = 0;
+            while ($k < $own) {
+                $this->previousPalette[] = $this->palette[$k as usize];
+                $k = $k + 1;
+            }
+        }
         $this->palette->clear();
+        $this->previousOffset = -1;
         $this->skinnedCount = 0;
         $this->paletteDropped = 0;
         $this->paletteRows = 0;
@@ -1643,11 +1701,30 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
                 $this->palette[] = $row;
             }
 
-            $this->tables->skins[] = SkinDraw($id, $handles, $world, $bounds, $skin->tint, $skin->lodBias, $base as float32);
+            SkinDraw $draw = SkinDraw($id, $handles, $world, $bounds, $skin->tint, $skin->lodBias, $base as float32, $world);
+            SkinTrail& $trail = $this->skinTrails[$this->records->get($id)->slot as usize];
+            if ($trail->frame == $this->moverFrame - 1) {
+                $draw->previousWorld = $trail->world;
+                $draw->previousBase = $trail->base as float32;
+            }
+            $trail->world = $world;
+            $trail->base = $base;
+            $trail->frame = $this->moverFrame;
+            $this->tables->skins[] = $draw;
             $this->skinnedCount = $this->skinnedCount + 1;
         }
 
         $this->paletteRows = $this->palette->count() as int32;
+        // while the G-buffer wants motion, last frame's palette follows this frame's in the ring
+        int32 $was = $this->previousPalette->count() as int32;
+        if ($this->passes->motion && $was > 0 && $this->paletteRows + $was <= SKIN_PALETTE_ROWS) {
+            $this->previousOffset = $this->paletteRows;
+            int32 $i = 0;
+            while ($i < $was) {
+                $this->palette[] = $this->previousPalette[$i as usize];
+                $i = $i + 1;
+            }
+        }
         visu::profile::end();
     }
 
@@ -1809,10 +1886,12 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             if (($rec->slot as usize) != $last) {
                 Entity $moved = $this->skins[$last];
                 $this->skins[$rec->slot as usize] = $moved;
+                $this->skinTrails[$rec->slot as usize] = $this->skinTrails[$last];
                 $this->records->get($moved)->slot = $rec->slot;
             }
 
             $this->skins->pop();
+            $this->skinTrails->pop();
         }
 
         $this->dropUser($rec->handles);

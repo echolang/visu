@@ -12,7 +12,7 @@ use visu::math::Vec4;
 internal class PostChain
 {
     private Device $device;
-    private GodRayHistory? $godRayHistory;
+    private TemporalHistory? $godRayHistory;
     private ExposureHistory? $exposureHistory;
 
     /**
@@ -107,7 +107,7 @@ internal class PostChain
 
         GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
         GodRaySize $size = godRaySize($gbuffer->target->width, $gbuffer->target->height, $godRays->scale);
-        GodRayHistory $history = $this->ensureGodRays($size);
+        TemporalHistory $history = $this->ensureGodRays($size);
         $ctx->pipeline->add(GodRayPass($gpu, $history, $godRays, $fog, $sun, $moon, $strength));
         $ctx->pipeline->add(GodRayResolvePass($gpu));
     }
@@ -117,10 +117,10 @@ internal class PostChain
      */
     public function idleGodRays() : void
     {
-        GodRayHistory $held = guard $this->godRayHistory else {
+        TemporalHistory $held = guard $this->godRayHistory else {
             return;
         }
-        $held->filled = false;
+        $held->forget();
     }
 
     /**
@@ -199,7 +199,7 @@ internal class PostChain
      */
     public const function godRaysLive() : bool
     {
-        GodRayHistory $held = guard $this->godRayHistory else {
+        TemporalHistory $held = guard $this->godRayHistory else {
             return false;
         }
         return $held->filled;
@@ -240,20 +240,20 @@ internal class PostChain
         $this->exposureHistory = null;
     }
 
-    private function ensureGodRays(GodRaySize $size) : GodRayHistory
+    private function ensureGodRays(GodRaySize $size) : TemporalHistory
     {
-        GodRayHistory $have = guard $this->godRayHistory else {
-            GodRayHistory $fresh = GodRayHistory($this->device, $size);
+        TemporalHistory $have = guard $this->godRayHistory else {
+            TemporalHistory $fresh = TemporalHistory($this->device, 'deferred.godrays', TEXTURE_RENDER_TARGET, $size->width, $size->height);
             $this->godRayHistory = $fresh;
             return $fresh;
         }
-        $have->fit($size);
+        $have->fit($size->width, $size->height);
         return $have;
     }
 
     private function dropGodRays() : void
     {
-        GodRayHistory $held = guard $this->godRayHistory else {
+        TemporalHistory $held = guard $this->godRayHistory else {
             return;
         }
         $held->destroy();

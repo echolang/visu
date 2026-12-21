@@ -1,0 +1,83 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// visu::graphics::RayShadows, the trace: one ray a pixel from the G-buffer toward a point of the
+// key light's disk, through the terrain's heightfield and then the frame's top level (alpha
+// tested). Writes visibility (0 or 1), the nearest blocker's distance (0 when lit), the share of
+// the traced value the light pass takes (1 inside the range, fading to 0 at its edge) and the
+// pixel's distance from the eye. Sky and pixels past the range trace nothing.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/bindless.glsl"
+#include "visu/material_table.glsl"
+#include "visu/ray.glsl"
+#include "visu/noise.glsl"
+
+layout(std140, set = 0, binding = 0) uniform RayShadowTraceParams {
+    // xyz the eye, w this frame's first noise offset (0..1)
+    vec4 u_eye;
+    // xyz toward the key light, w the tangent of its angular radius
+    vec4 u_light;
+    // x the range in metres, y metres over which it fades out, z the normal offset in metres,
+    // w the normal offset added per metre from the eye
+    vec4 u_range;
+    // xy the image size, z the sun cone's width per metre (the alpha test's footprint), w this
+    // frame's second noise offset
+    vec4 u_size;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_raw;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(u_size.x) || p.y >= int(u_size.y)) {
+        return;
+    }
+
+    vec4 position = texelFetch(gbuffer_position, p, 0);
+    if (position.a < 0.5) {
+        imageStore(u_raw, p, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    float dist = length(position.xyz);
+    float weight = 1.0 - smoothstep(u_range.x - u_range.y, u_range.x, dist);
+    if (weight <= 0.0) {
+        imageStore(u_raw, p, vec4(1.0, 0.0, 0.0, dist));
+        return;
+    }
+
+    vec3 world = position.xyz + u_eye.xyz;
+    vec3 n = normalize(texelFetch(gbuffer_normal, p, 0).xyz);
+    vec3 toLight = u_light.xyz;
+    // a card lit from behind leaves from the side the light reaches
+    if (dot(n, toLight) < 0.0) {
+        n = -n;
+    }
+
+    // a point of the light's disk, uniform over its area
+    float u1 = fract(interleaved_gradient_noise(vec2(p)) + u_eye.w);
+    float u2 = fract(interleaved_gradient_noise(vec2(p.yx) + vec2(17.0, 59.0)) + u_size.w);
+    float r = sqrt(u1) * u_light.w;
+    float phi = 6.2831853 * u2;
+    vec3 side = abs(toLight.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t = normalize(cross(side, toLight));
+    vec3 b = cross(toLight, t);
+    vec3 dir = normalize(toLight + (t * cos(phi) + b * sin(phi)) * r);
+
+    vec3 origin = world + n * (u_range.z + dist * u_range.w);
+    // the terrain cannot shade itself this close, and its drawn surface may sit under the field
+    float hit = rayHeight.dims.z > 0u ? ray_height_hit(origin, dir, 1.5 * ray_height_cell(), 4000.0) : -1.0;
+    float far = hit >= 0.0 ? hit : 4000.0;
+    float blocker = ray_hit_distance(origin, dir, 0.001, far, RAY_MASK_ALL, u_size.z);
+    if (blocker >= 0.0) {
+        hit = blocker;
+    }
+
+    imageStore(u_raw, p, vec4(hit >= 0.0 ? 0.0 : 1.0, max(hit, 0.0), weight, dist));
+}

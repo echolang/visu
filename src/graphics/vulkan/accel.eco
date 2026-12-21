@@ -1,0 +1,313 @@
+/**
+ * Vulkan acceleration structures (VK_KHR_acceleration_structure, traced with VK_KHR_ray_query).
+ * A structure lives in a buffer of its own; builds read their inputs and scratch by device
+ * address. A destroyed structure waits in a grave until no frame in flight can trace it. The
+ * encoder records on the frame's command buffer, or on the setup command buffer at load, where
+ * `endAccel` submits and waits.
+ */
+
+namespace visu::graphics;
+
+/**
+ * Open acceleration structure encoder. endAccel() must run; the destructor asserts it did.
+ * `barrier` orders builds against builds; `endAccel` makes every build visible to the shaders
+ * that trace after it.
+ */
+public class AccelEncoder : AccelEncoderProtocol
+{
+    private Device $device;
+    private vk::CommandBuffer $cmd;
+
+    /**
+     * True when the encoder records on the setup command buffer outside a frame: endAccel
+     * submits and waits.
+     */
+    private bool $once;
+    private bool $ended;
+
+    public constructor(Device $device, vk::CommandBuffer $cmd, bool $once)
+    {
+        $this->device = $device;
+        $this->cmd = $cmd;
+        $this->once = $once;
+        $this->ended = false;
+    }
+
+    destructor()
+    {
+        assert($this->ended, 'AccelEncoder dropped without endAccel');
+    }
+
+    public function build(AccelStructure $accel, const BlasDesc& $desc, Buffer $scratch, uint64 $offset = 0) : void
+    {
+        assert(!$this->ended, 'build after endAccel');
+        assert($accel->kind == AccelKind::bottom, 'build: a BlasDesc builds a bottom level');
+        vkRecordBottom($this->device, $this->cmd, $accel, $desc, $scratch, $offset, false);
+    }
+
+    public function build(AccelStructure $accel, const TlasDesc& $desc, Buffer $scratch, uint64 $offset = 0) : void
+    {
+        assert(!$this->ended, 'build after endAccel');
+        assert($accel->kind == AccelKind::top, 'build: a TlasDesc builds a top level');
+        vkFillTop($this->device, $desc);
+        vk::AccelerationStructureBuildGeometryInfoKHR $info = vkBuildInfo(
+            $this->device,
+            vk::ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+            $desc->flags
+        );
+        $info->dstAccelerationStructure = $accel->handle->accel;
+        $info->scratchData = vk::DeviceOrHostAddressKHR();
+        $info->scratchData->deviceAddress = $scratch->handle->address + $offset;
+        ptr<const vk::AccelerationStructureBuildRangeInfoKHR> $ranges = $this->device->rayRanges->data();
+        vk::CmdBuildAccelerationStructuresKHR($this->cmd, 1, &$info, &$ranges);
+    }
+
+    public function refit(AccelStructure $accel, const BlasDesc& $desc, Buffer $scratch, uint64 $offset = 0) : void
+    {
+        assert(!$this->ended, 'refit after endAccel');
+        assert(($desc->flags & RAY_BUILD_REFIT) != 0, 'refit: the build needs RAY_BUILD_REFIT');
+        vkRecordBottom($this->device, $this->cmd, $accel, $desc, $scratch, $offset, true);
+    }
+
+    public function barrier() : void
+    {
+        assert(!$this->ended, 'barrier after endAccel');
+        vkMemoryBarrier(
+            $this->cmd,
+            vk::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            vk::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            vk::ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+            vk::ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | vk::ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
+        );
+    }
+
+    public function endAccel() : void
+    {
+        assert(!$this->ended, 'AccelEncoder.endAccel twice');
+        $this->ended = true;
+        vkMemoryBarrier(
+            $this->cmd,
+            vk::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            vk::PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                | vk::PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                | vk::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            vk::ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+            vk::ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
+        );
+        if (!$this->once) {
+            $this->device->encoderClosed();
+            return;
+        }
+
+        guard vkCheck(vk::EndCommandBuffer($this->cmd), 'EndCommandBuffer') else ($e) {
+            die($e->message());
+        }
+
+        vkSubmitSetup($this->device);
+        $this->device->encoderOpen = false;
+    }
+}
+
+internal function vkBeginAccel(Device $device) : AccelEncoder
+{
+    assert($device->limits->rayQuery, 'beginAccel on a device without ray queries');
+    assert(!$device->encoderOpen, 'beginAccel while an encoder is open');
+    if (!$device->inFrame) {
+        $device->encoderOpen = true;
+        return AccelEncoder($device, vkBeginSetup($device), true);
+    }
+
+    FrameSlot $slot = $device->slots[$device->slot];
+    vkTimestampsOpen($slot);
+    // a kernel or a copy wrote the instances and vertices a build reads; last frame's traces may
+    // still read a structure this frame rebuilds
+    vkMemoryBarrier(
+        $slot->cmd,
+        vk::PIPELINE_STAGE_COMPUTE_SHADER_BIT
+            | vk::PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+            | vk::PIPELINE_STAGE_TRANSFER_BIT
+            | vk::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        vk::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+        vk::ACCESS_SHADER_WRITE_BIT | vk::ACCESS_TRANSFER_WRITE_BIT | vk::ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR,
+        vk::ACCESS_SHADER_READ_BIT
+            | vk::ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR
+            | vk::ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
+    );
+    $device->encoderOpen = true;
+    return AccelEncoder($device, $slot->cmd, false);
+}
+
+/**
+ * Record one bottom-level build (or, with `$update`, a refit in place) of `$desc`.
+ */
+internal function vkRecordBottom(
+    Device $device,
+    vk::CommandBuffer $cmd,
+    AccelStructure $accel,
+    const BlasDesc& $desc,
+    Buffer $scratch,
+    uint64 $offset,
+    bool $update
+) : void
+{
+    vkFillBottom($device, $desc);
+    vk::AccelerationStructureBuildGeometryInfoKHR $info = vkBuildInfo(
+        $device,
+        vk::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+        $desc->flags
+    );
+    if ($update) {
+        $info->mode = vk::BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+        $info->srcAccelerationStructure = $accel->handle->accel;
+    }
+
+    $info->dstAccelerationStructure = $accel->handle->accel;
+    $info->scratchData = vk::DeviceOrHostAddressKHR();
+    $info->scratchData->deviceAddress = $scratch->handle->address + $offset;
+    ptr<const vk::AccelerationStructureBuildRangeInfoKHR> $ranges = $device->rayRanges->data();
+    vk::CmdBuildAccelerationStructuresKHR($cmd, 1, &$info, &$ranges);
+}
+
+/**
+ * The build info over the device's geometry rows (`vkFillBottom` / `vkFillTop` wrote them).
+ */
+internal function vkBuildInfo(Device $device, uint32 $type, uint32 $flags) : vk::AccelerationStructureBuildGeometryInfoKHR
+{
+    uint32 $vkFlags = vk::BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    if (($flags & RAY_BUILD_FAST_BUILD) != 0) {
+        $vkFlags = vk::BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    }
+
+    if (($flags & RAY_BUILD_REFIT) != 0) {
+        $vkFlags = $vkFlags | vk::BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    }
+
+    vk::AccelerationStructureBuildGeometryInfoKHR $info = vk::AccelerationStructureBuildGeometryInfoKHR();
+    $info->type = $type;
+    $info->flags = $vkFlags;
+    $info->mode = vk::BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    $info->geometryCount = $device->rayGeometries->count() as uint32;
+    $info->pGeometries:$ = $device->rayGeometries->data();
+    return $info;
+}
+
+/**
+ * Write `$desc`'s geometries and ranges into the device's reused rows: the arrays keep their
+ * room, so a refit every frame allocates nothing.
+ */
+internal function vkFillBottom(Device $device, const BlasDesc& $desc) : void
+{
+    $device->rayGeometries->clear();
+    $device->rayRanges->clear();
+    $device->rayCounts->clear();
+    foreach ($desc->geometries as const &$g) {
+        vk::AccelerationStructureGeometryTrianglesDataKHR $tri = vk::AccelerationStructureGeometryTrianglesDataKHR();
+        $tri->vertexFormat = vk::FORMAT_R32G32B32_SFLOAT;
+        $tri->vertexData->deviceAddress = $g->vertices->handle->address + $g->vertexOffset;
+        $tri->vertexStride = $g->vertexStride as uint64;
+        $tri->maxVertex = 0;
+        if ($g->vertexCount > 0) {
+            $tri->maxVertex = $g->vertexCount - 1;
+        }
+
+        $tri->indexType = vk::INDEX_TYPE_UINT32;
+        $tri->indexData->deviceAddress = $g->indices->handle->address + $g->indexOffset;
+        vk::AccelerationStructureGeometryKHR $geo = vk::AccelerationStructureGeometryKHR();
+        $geo->geometryType = vk::GEOMETRY_TYPE_TRIANGLES_KHR;
+        $geo->geometry->triangles = $tri;
+        // a cut-out geometry must not run its alpha test twice for one hit
+        $geo->flags = vk::GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
+        if ($g->opaque) {
+            $geo->flags = vk::GEOMETRY_OPAQUE_BIT_KHR;
+        }
+
+        $device->rayGeometries->push($geo);
+        vk::AccelerationStructureBuildRangeInfoKHR $range = vk::AccelerationStructureBuildRangeInfoKHR();
+        $range->primitiveCount = $g->triangles;
+        $device->rayRanges->push($range);
+        $device->rayCounts->push($g->triangles);
+    }
+}
+
+/**
+ * Write the one instances geometry of a top level over `$desc`'s rows: the whole capacity,
+ * because a Vulkan build reads its count from the CPU. The packer masks the unused rows to zero.
+ */
+internal function vkFillTop(Device $device, const TlasDesc& $desc) : void
+{
+    $device->rayGeometries->clear();
+    $device->rayRanges->clear();
+    $device->rayCounts->clear();
+    vk::AccelerationStructureGeometryInstancesDataKHR $inst = vk::AccelerationStructureGeometryInstancesDataKHR();
+    $inst->arrayOfPointers = vk::FALSE;
+    $inst->data->deviceAddress = $desc->instances->handle->address;
+    vk::AccelerationStructureGeometryKHR $geo = vk::AccelerationStructureGeometryKHR();
+    $geo->geometryType = vk::GEOMETRY_TYPE_INSTANCES_KHR;
+    $geo->geometry = vk::AccelerationStructureGeometryDataKHR(instances: $inst);
+    $device->rayGeometries->push($geo);
+    vk::AccelerationStructureBuildRangeInfoKHR $range = vk::AccelerationStructureBuildRangeInfoKHR();
+    $range->primitiveCount = $desc->capacity;
+    $device->rayRanges->push($range);
+    $device->rayCounts->push($desc->capacity);
+}
+
+internal function vkSizes(Device $device, uint32 $type, uint32 $flags) : AccelSizes
+{
+    vk::AccelerationStructureBuildGeometryInfoKHR $info = vkBuildInfo($device, $type, $flags);
+    vk::AccelerationStructureBuildSizesInfoKHR $sizes = vk::AccelerationStructureBuildSizesInfoKHR();
+    vk::GetAccelerationStructureBuildSizesKHR(
+        $device->logical,
+        vk::ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+        &$info,
+        $device->rayCounts->data(),
+        &$sizes
+    );
+    return AccelSizes($sizes->accelerationStructureSize, $sizes->buildScratchSize, $sizes->updateScratchSize);
+}
+
+internal function vkCreateAccel(Device $device, AccelKind $kind, uint64 $bytes) : result<AccelHandle, DeviceError>
+{
+    BufferHandle $store = guard vkCreateBoundBuffer(
+        $device,
+        $bytes,
+        vk::BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | vk::BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        address: true
+    ) else ($e) {
+        return .error($e);
+    }
+    vk::AccelerationStructureCreateInfoKHR $ci = vk::AccelerationStructureCreateInfoKHR();
+    $ci->buffer = $store->buffer;
+    $ci->size = $bytes;
+    $ci->type = vk::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    if ($kind == AccelKind::top) {
+        $ci->type = vk::ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    }
+
+    vk::AccelerationStructureKHR $accel = vk::AccelerationStructureKHR::none();
+    guard vkCheck(
+        vk::CreateAccelerationStructureKHR($device->logical, &$ci, null, &$accel),
+        'CreateAccelerationStructureKHR'
+    ) else ($e) {
+        $device->freeBuffer($store);
+        return .error($e);
+    }
+    vk::AccelerationStructureDeviceAddressInfoKHR $ai = vk::AccelerationStructureDeviceAddressInfoKHR();
+    $ai->accelerationStructure = $accel;
+    uint64 $address = vk::GetAccelerationStructureDeviceAddressKHR($device->logical, &$ai);
+    vkNoteAlloc($device, $store->bytes);
+    return .ok(AccelHandle($accel, $store, $address));
+}
+
+internal function vkFreeAccel(Device $device, AccelHandle $handle) : void
+{
+    if ($device->logical->handle == 0) {
+        return;
+    }
+
+    if ($handle->accel->handle != 0) {
+        vk::DestroyAccelerationStructureKHR($device->logical, $handle->accel, null);
+    }
+
+    $device->freeBuffer($handle->store);
+}

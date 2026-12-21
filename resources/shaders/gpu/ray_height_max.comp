@@ -1,0 +1,53 @@
+#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+
+// visu::graphics::RayHeightfield: one level of the max pyramid over a rect of its nodes. Level 0
+// takes the highest of a node's 3 x 3 samples (its 2 x 2 cells) from the height texture, a level
+// above the highest of its 2 x 2 children; a node past the grid's edge clamps to the last
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/bindless.glsl"
+#include "visu/ray_height.glsl"
+
+layout(std140, set = 0, binding = 0) uniform RayHeightParams {
+    // x the level, y, z the rect's first node, w unused
+    uvec4 u_level;
+    // x, y the rect's nodes a row and a column
+    uvec4 u_extent;
+};
+
+void main()
+{
+    uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= u_extent.x || g.y >= u_extent.y) {
+        return;
+    }
+
+    uint level = u_level.x;
+    uvec2 n = u_level.yz + g;
+    uvec2 size = ray_height_size(level);
+    if (n.x >= size.x || n.y >= size.y) {
+        return;
+    }
+
+    float m = -3.0e38;
+    if (level == 0u) {
+        ivec2 base = ivec2(n) * 2;
+        for (int z = 0; z < 3; z++) {
+            for (int x = 0; x < 3; x++) {
+                m = max(m, ray_height_sample(base + ivec2(x, z)));
+            }
+        }
+    } else {
+        uvec2 below = ray_height_size(level - 1u);
+        uint first = ray_height_offset(level - 1u);
+        for (uint z = 0u; z < 2u; z++) {
+            for (uint x = 0u; x < 2u; x++) {
+                uvec2 c = min(n * 2u + uvec2(x, z), below - 1u);
+                m = max(m, rayHeightNodes[first + c.y * below.x + c.x]);
+            }
+        }
+    }
+
+    rayHeightNodes[ray_height_offset(level) + n.y * size.x + n.x] = m;
+}

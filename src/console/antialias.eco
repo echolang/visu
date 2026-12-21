@@ -1,0 +1,178 @@
+/**
+ * Console grammar and handler for the renderer's anti-aliasing. `aa` alone prints the state;
+ * every other form edits `DeferredRenderer.antiAliasing` and prints it again.
+ */
+
+namespace visu::console;
+
+use visu::graphics::{AaDebug, AaMethod, AaQuality, AntiAliasing, DeferredRenderer};
+use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
+use visu::signal::ConsoleCommandSignal;
+
+internal const AA_USAGE = 'usage: aa [off|fxaa|smaa|taa|quality low|medium|high|ultra|subpixel <0..1>|history <0..0.98>|sharpen <0..1>|jitter <1..64>|debug off|velocity|rejection]';
+
+/**
+ * One parsed `aa` form. `applyAntiAliasing` writes it onto a settings copy.
+ */
+public enum AaEdit
+{
+    case show;
+    case method(AaMethod $method);
+    case quality(AaQuality $quality);
+    case subpixel(float32 $x);
+    case history(float32 $x);
+    case sharpen(float32 $x);
+    case jitter(int32 $samples);
+    case debug(AaDebug $view);
+    case invalid;
+}
+
+/**
+ * Parse the words after `aa`. Pure, so the grammar is testable without a renderer.
+ */
+public function parseAntiAliasing(const array<string>& $parts) : AaEdit
+{
+    usize $n = $parts->count();
+    if ($n == 1) {
+        return .show;
+    }
+
+    string $verb = $parts[1];
+    if ($n == 2) {
+        AaMethod $method = guard AaMethod::parse($verb) else {
+            return .invalid;
+        }
+        return .method($method);
+    }
+
+    if ($n != 3) {
+        return .invalid;
+    }
+
+    string $arg = $parts[2];
+    if ($verb == 'quality') {
+        AaQuality $quality = guard AaQuality::parse($arg) else {
+            return .invalid;
+        }
+        return .quality($quality);
+    }
+
+    if ($verb == 'debug') {
+        AaDebug $view = guard AaDebug::parse($arg) else {
+            return .invalid;
+        }
+        return .debug($view);
+    }
+
+    if ($verb == 'jitter') {
+        int64 $samples = guard str::int($arg) else {
+            return .invalid;
+        }
+        if ($samples < 1 || $samples > 64) {
+            return .invalid;
+        }
+        return .jitter($samples as int32);
+    }
+
+    float64 $raw = guard str::float($arg) else {
+        return .invalid;
+    }
+    float32 $x = $raw as float32;
+    if ($x < 0.0f) {
+        return .invalid;
+    }
+
+    if ($verb == 'subpixel' && $x <= 1.0f) {
+        return .subpixel($x);
+    }
+
+    if ($verb == 'history' && $x <= 0.98f) {
+        return .history($x);
+    }
+
+    if ($verb == 'sharpen' && $x <= 1.0f) {
+        return .sharpen($x);
+    }
+
+    return .invalid;
+}
+
+/**
+ * Write one edit onto `$aa`. `show` and `invalid` leave it alone.
+ */
+public function applyAntiAliasing(AntiAliasing& $aa, AaEdit $edit) : void
+{
+    match ($edit) {
+        AaEdit::show => {},
+        AaEdit::invalid => {},
+        AaEdit::method($method) => {
+            $aa->method = $method;
+        },
+        AaEdit::quality($quality) => {
+            $aa->quality = $quality;
+        },
+        AaEdit::subpixel($x) => {
+            $aa->fxaaSubpixel = $x;
+        },
+        AaEdit::history($x) => {
+            $aa->taaHistory = $x;
+        },
+        AaEdit::sharpen($x) => {
+            $aa->taaSharpen = $x;
+        },
+        AaEdit::jitter($n) => {
+            $aa->taaJitter = $n;
+        },
+        AaEdit::debug($view) => {
+            $aa->taaDebug = $view;
+        },
+    };
+}
+
+public class AntiAliasConsole : ConsoleCommandHandler
+{
+    public DeferredRenderer $renderer;
+
+    public constructor(DeferredRenderer $renderer)
+    {
+        $this->renderer = $renderer;
+    }
+
+    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    {
+        $registry->add('aa', $this, 'off|fxaa|smaa|taa|quality|subpixel|history|sharpen|jitter|debug');
+        array<string> $names = array<string>();
+        $names[] = 'aa';
+        return $names;
+    }
+
+    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
+    {
+        if (!$cmd->isAction('aa')) {
+            return;
+        }
+
+        AaEdit $edit = parseAntiAliasing($cmd->parts);
+        bool $bad = match ($edit) {
+            AaEdit::invalid => true,
+            else => false,
+        };
+        if ($bad) {
+            $console->writeLine(AA_USAGE);
+            return;
+        }
+
+        AntiAliasing $aa = $this->renderer->antiAliasing;
+        applyAntiAliasing($aa, $edit);
+        $this->renderer->antiAliasing = $aa;
+        $console->writeLine($this->statusLine());
+    }
+
+    private function statusLine() : string
+    {
+        AntiAliasing $aa = $this->renderer->antiAliasing;
+        string $method = $aa->method->label();
+        string $quality = $aa->quality->label();
+        return "aa: {$method}, quality {$quality}, fxaa subpixel {$aa->fxaaSubpixel:.2f}, taa history {$aa->taaHistory:.2f} sharpen {$aa->taaSharpen:.2f} jitter {$aa->taaJitter} debug {$aa->taaDebug->label()}";
+    }
+}

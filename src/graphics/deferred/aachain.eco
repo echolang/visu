@@ -1,0 +1,233 @@
+/**
+ * The post anti-aliasing end of the frame: FXAA or SMAA 1x over the display-encoded frame,
+ * between the tone map and the outline. When one runs, the tone-map resolve writes the pooled
+ * `aa.ldr` target instead of the output and the method's last pass writes the output. Every
+ * pass and its every tier is built once, over SMAA's tables the device holds, so a switch in
+ * play links nothing, uploads nothing and allocates nothing.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * Mirrors AaUniforms in resources/shaders/include/visu/aa_uniforms.glsl, slot 0 of every post
+ * anti-aliasing pass; std140 with vec4 members only.
+ */
+internal struct AaUniforms
+{
+    /**
+     * x 1 / width, y 1 / height, z width, w height.
+     */
+    public Vec4 $metrics;
+
+    /**
+     * FXAA: x subpixel removal, y edge threshold, z edge threshold floor.
+     */
+    public Vec4 $params;
+}
+
+/**
+ * An image on `AaData` a stage reads or leaves for the stages after it.
+ */
+internal enum AaImage
+{
+    case ldr;
+    case edges;
+    case weights;
+}
+
+/**
+ * The chain's mailbox for one frame: the uniforms, the tone-mapped frame the resolve wrote, and
+ * each stage's output as it is added.
+ */
+internal class AaData
+{
+    public AaUniforms $uniforms;
+    public TextureRef $ldr;
+    public TextureRef? $edges;
+    public TextureRef? $weights;
+
+    public constructor(AaUniforms $uniforms, TextureRef $ldr)
+    {
+        $this->uniforms = $uniforms;
+        $this->ldr = $ldr;
+        $this->edges = null;
+        $this->weights = null;
+    }
+
+    public const function image(AaImage $which) : TextureRef?
+    {
+        return match ($which) {
+            AaImage::ldr => $this->ldr,
+            AaImage::edges => $this->edges,
+            AaImage::weights => $this->weights,
+        };
+    }
+
+    public function put(AaImage $which, TextureRef $ref) : void
+    {
+        match ($which) {
+            AaImage::ldr => {
+                $this->ldr = $ref;
+            },
+            AaImage::edges => {
+                $this->edges = $ref;
+            },
+            AaImage::weights => {
+                $this->weights = $ref;
+            },
+        };
+    }
+}
+
+internal class AntiAliasChain
+{
+    private AaStagePass $fxaa;
+    private AaStagePass $smaaEdges;
+    private AaStagePass $smaaWeights;
+    private AaStagePass $smaaBlend;
+
+    public constructor(DeferredGpu $gpu)
+    {
+        SmaaTables $tables = $gpu->device->deferred->smaaTables($gpu->device);
+        array<AaQuality> $tiers = aaQualities();
+        array<string> $fxaa = arr::room<string>(4);
+        array<string> $edges = arr::room<string>(4);
+        array<string> $weights = arr::room<string>(4);
+        foreach ($tiers as $tier) {
+            $fxaa[] = $tier->fxaaProgram();
+            $edges[] = $tier->smaaProgram('smaa_edges');
+            $weights[] = $tier->smaaProgram('smaa_weights');
+        }
+        array<string> $blend = ['smaa_blend'];
+
+        $this->fxaa = AaStagePass($gpu, 'deferred.aa.fxaa', $fxaa, .ldr, $gpu->linear);
+        // the edges read texel centres; the searches after them lean on bilinear taps
+        $this->smaaEdges = AaStagePass($gpu, 'deferred.aa.smaa.edges', $edges, .ldr, $gpu->point);
+        $this->smaaEdges->into('smaa.edges', 'edges', .edges, clear: true);
+        $this->smaaWeights = AaStagePass($gpu, 'deferred.aa.smaa.weights', $weights, .edges, $gpu->linear);
+        $this->smaaWeights->tables($tables->area, $gpu->linear, $tables->search, $gpu->point);
+        $this->smaaWeights->into('smaa.weights', 'weights', .weights, clear: false);
+        $this->smaaBlend = AaStagePass($gpu, 'deferred.aa.smaa.blend', $blend, .ldr, $gpu->linear);
+        $this->smaaBlend->also(.weights, $gpu->linear);
+    }
+
+    /**
+     * The target the tone-map resolve writes this frame instead of `$output`: `aa.ldr`, the
+     * output's size and format. Leaves the chain's mailbox on the frame.
+     */
+    public function input(RenderContext $ctx, const AntiAliasing& $aa, TargetRef $output) : TargetRef
+    {
+        Pipeline $pipeline = $ctx->pipeline;
+        TargetRef $target = $pipeline->createTarget('aa.ldr', $output->width, $output->height);
+        TextureRef $color = $pipeline->createColor($target, 'color', TextureOptions());
+        $ctx->frame->set(AaData(aaUniforms($aa, $output->width, $output->height), $color));
+        return $target;
+    }
+
+    /**
+     * The method's passes from `aa.ldr` into `$output`. Needs `input` to have run this frame.
+     */
+    public function add(Pipeline $pipeline, const AntiAliasing& $aa, TargetRef $output) : void
+    {
+        int32 $tier = $aa->quality->index();
+        if ($aa->method == AaMethod::fxaa) {
+            $this->fxaa->quality = $tier;
+            $this->fxaa->output = $output;
+            $pipeline->add($this->fxaa);
+            return;
+        }
+
+        $this->smaaEdges->quality = $tier;
+        $this->smaaWeights->quality = $tier;
+        $this->smaaBlend->output = $output;
+        $pipeline->add($this->smaaEdges);
+        $pipeline->add($this->smaaWeights);
+        $pipeline->add($this->smaaBlend);
+    }
+}
+
+/**
+ * SMAA's two lookup tables as textures. They never change, so the device keeps one pair
+ * (`DeferredCache.smaaTables`) for every renderer an app builds.
+ */
+internal class SmaaTables
+{
+    public Texture $area;
+    public Texture $search;
+
+    public constructor(Device $device)
+    {
+        $this->area = smaaAreaTexture($device);
+        $this->search = smaaSearchTexture($device);
+    }
+
+    public function destroy() : void
+    {
+        $this->area->destroy();
+        $this->search->destroy();
+    }
+}
+
+internal function aaUniforms(const AntiAliasing& $aa, int32 $width, int32 $height) : AaUniforms
+{
+    float32 $w = $width as float32;
+    float32 $h = $height as float32;
+    AaUniforms $u = AaUniforms(Vec4(1.0f / $w, 1.0f / $h, $w, $h), Vec4(0.0f));
+    Vec4 $edge = fxaaThresholds($aa->quality);
+    $u->params = Vec4($aa->fxaaSubpixel, $edge->x, $edge->y, 0.0f);
+    return $u;
+}
+
+/**
+ * FXAA's edge threshold for `$quality` (x): the contrast, relative to the brightest neighbour,
+ * under which a pixel is left alone; and the floor (y) under which a dark pixel is.
+ */
+internal function fxaaThresholds(AaQuality $quality) : Vec4
+{
+    return match ($quality) {
+        AaQuality::low => Vec4(0.25f, 0.0833f, 0.0f, 0.0f),
+        AaQuality::medium => Vec4(0.166f, 0.0833f, 0.0f, 0.0f),
+        AaQuality::high => Vec4(0.125f, 0.0625f, 0.0f, 0.0f),
+        AaQuality::ultra => Vec4(0.063f, 0.0312f, 0.0f, 0.0f),
+    };
+}
+
+/**
+ * SMAA's area table, its two channels in an rgba8 texture (the shader reads `rg`).
+ */
+internal function smaaAreaTexture(Device $device) : Texture
+{
+    string $rg = hexBytes(smaaAreaHex());
+    int32 $texels = SMAA_AREA_WIDTH * SMAA_AREA_HEIGHT;
+    array<uint8> $rgba = arr::room<uint8>(($texels * 4) as usize);
+    usize $i = 0;
+    while ($i < $texels as usize) {
+        $rgba[] = $rg->byte($i * 2);
+        $rgba[] = $rg->byte($i * 2 + 1);
+        $rgba[] = 0;
+        $rgba[] = 255;
+        $i = $i + 1;
+    }
+    return Texture($device, 'deferred.smaa.area', Pixels(SMAA_AREA_WIDTH, SMAA_AREA_HEIGHT, $rgba));
+}
+
+/**
+ * SMAA's search table in the red channel of an rgba8 texture.
+ */
+internal function smaaSearchTexture(Device $device) : Texture
+{
+    string $r = hexBytes(smaaSearchHex());
+    int32 $texels = SMAA_SEARCH_WIDTH * SMAA_SEARCH_HEIGHT;
+    array<uint8> $rgba = arr::room<uint8>(($texels * 4) as usize);
+    usize $i = 0;
+    while ($i < $texels as usize) {
+        $rgba[] = $r->byte($i);
+        $rgba[] = 0;
+        $rgba[] = 0;
+        $rgba[] = 255;
+        $i = $i + 1;
+    }
+    return Texture($device, 'deferred.smaa.search', Pixels(SMAA_SEARCH_WIDTH, SMAA_SEARCH_HEIGHT, $rgba));
+}

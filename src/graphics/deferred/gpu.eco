@@ -16,12 +16,14 @@ internal class DeferredCache
 {
     private BakedShaderCache $programs;
     private FullscreenTextureRenderer? $blit;
+    private SmaaTables? $smaa;
     private bool $warmed;
 
     public constructor()
     {
         $this->programs = BakedShaderCache();
         $this->blit = null;
+        $this->smaa = null;
         $this->warmed = false;
     }
 
@@ -30,6 +32,21 @@ internal class DeferredCache
         $this->programs->drop();
         $this->warmed = false;
         $this->dropBlit();
+        $this->smaa?->destroy();
+        $this->smaa = null;
+    }
+
+    /**
+     * SMAA's tables, decoded and uploaded by the first renderer that loads.
+     */
+    public function smaaTables(Device $device) : SmaaTables
+    {
+        SmaaTables $have = guard $this->smaa else {
+            SmaaTables $fresh = SmaaTables($device);
+            $this->smaa = $fresh;
+            return $fresh;
+        }
+        return $have;
     }
 
     public function shaders(Device $device) : result<BakedShaders, ShaderError>
@@ -74,7 +91,12 @@ internal class DeferredCache
         // first hovered, a spot variant when a car's headlamps first light at dusk, the shaft and
         // tone-map stages when a setting or a console verb asks for them mid-play
         array<string> $programs = pbrPrograms();
+        bool $rays = $device->limits()->rayQuery;
         foreach ($programs as $name) {
+            if (!$rays && rayTraced($name)) {
+                continue;
+            }
+
             guard $shaders->program($name) else ($e) {
                 $this->programs->drop();
                 return .error($e);
