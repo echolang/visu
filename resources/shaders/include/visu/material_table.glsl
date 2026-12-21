@@ -1,6 +1,6 @@
 /**
  * The bank's material table the GPU-driven programs read by a meshlet's material index. Mirrors
- * visu::graphics::ModelMaterialGpu: the four vectors of ModelMaterialData, then each map's slot in
+ * visu::graphics::ModelMaterialGpu: the four vectors of ModelMaterialData, the surface row, then each map's slot in
  * the bank's TextureTable (the white or flat fallback when the material has none; the flags in
  * factors.z still say which maps are real). Every model map samples with table sampler 0. The
  * includer includes visu/bindless.glsl and enables GL_EXT_nonuniform_qualifier.
@@ -17,6 +17,8 @@ struct ModelMaterial {
     vec4 uv_scale;
     // rgb multiplies the emissive map; zero writes black and skips the sample
     vec4 emissive;
+    // x 1 when each copy is cropped by its seed, y breakup strength, z 1 / its size in metres
+    vec4 surface;
     // albedo, normal, roughness, metallic
     uvec4 maps0;
     // ao, alpha, emissive, height

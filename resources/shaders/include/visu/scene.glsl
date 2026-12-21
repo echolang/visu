@@ -77,7 +77,8 @@ struct SceneRun {
 
 // what a G-buffer set's vertex program reads per draw item, written by scene_triangles: x the
 // meshlet's first vertex-list entry, y the instance's pose row, z the material, w the palette base
-// (float bits); then the tint halves and the instance flags
+// (float bits) of a skin, the surface frame's high word otherwise; then the tint halves, the
+// instance flags and the previous palette of a skin, the surface frame's low word otherwise
 struct SceneDrawItem {
     uvec4 head;
     uvec4 extra;
@@ -90,7 +91,8 @@ struct SceneInstance {
     vec4 hi;
     // x scene model, y flags, z first pose row (the world matrix), w spatial chunk
     uvec4 meta;
-    // x tint rg, y tint ba (two halves each)
+    // x tint rg, y tint ba (two halves each); z a skin's last palette row plus one, else z and w
+    // the surface frame (visu/surface.glsl)
     uvec4 extra;
 };
 

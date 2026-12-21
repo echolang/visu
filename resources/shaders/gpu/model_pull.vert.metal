@@ -73,13 +73,15 @@ struct vs_out
     float2 v_uv [[user(locn3)]];
     float4 v_tint [[user(locn4)]];
     uint v_material [[user(locn5)]];
+    float3 v_surface [[user(locn7)]];
+    uint v_seed [[user(locn8)]];
     float4 gl_Position [[position]];
 };
 
 static inline __attribute__((always_inline))
-float3 word3(thread const uint& at, const device Words& _87)
+float3 word3(thread const uint& at, const device Words& _182)
 {
-    return float3(as_type<float>(_87.words[at]), as_type<float>(_87.words[at + 1u]), as_type<float>(_87.words[at + 2u]));
+    return float3(as_type<float>(_182.words[at]), as_type<float>(_182.words[at + 1u]), as_type<float>(_182.words[at + 2u]));
 }
 
 static inline __attribute__((always_inline))
@@ -88,28 +90,53 @@ float4x4 scene_world(thread const ScenePose& p)
     return float4x4(float4(float4(p.r0.x, p.r1.x, p.r2.x, 0.0)), float4(float4(p.r0.y, p.r1.y, p.r2.y, 0.0)), float4(float4(p.r0.z, p.r1.z, p.r2.z, 0.0)), float4(float4(p.r0.w, p.r1.w, p.r2.w, 1.0)));
 }
 
-vertex vs_out vs(const device Words& _87 [[buffer(6)]], const device Detail& _131 [[buffer(7)]], constant CameraUniforms& _264 [[buffer(3)]], const device Poses& _189 [[buffer(10)]], const device DrawItems& _119 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
+static inline __attribute__((always_inline))
+float2 surface_metres(thread const uint& w)
+{
+    return float2(int2(int(w << 16u) >> 16, int(w) >> 16)) / float2(256.0);
+}
+
+static inline __attribute__((always_inline))
+float3 surface_point(thread const uint& low, thread const uint& high, thread const float3& p)
+{
+    float a = float((high >> 16u) & 255u) * 0.02454369328916072845458984375;
+    float c = cos(a);
+    float s = sin(a);
+    uint param = low;
+    float2 xz = surface_metres(param);
+    uint param_1 = high & 65535u;
+    float y = surface_metres(param_1).x;
+    return float3((xz.x + (c * p.x)) + (s * p.z), y + p.y, (xz.y - (s * p.x)) + (c * p.z));
+}
+
+static inline __attribute__((always_inline))
+uint surface_seed(thread const uint& high)
+{
+    return high >> 24u;
+}
+
+vertex vs_out vs(const device Words& _182 [[buffer(6)]], const device Detail& _226 [[buffer(7)]], constant CameraUniforms& _371 [[buffer(3)]], const device Poses& _281 [[buffer(10)]], const device DrawItems& _214 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint index = uint(int(gl_VertexIndex));
-    uint _122 = index >> 6u;
-    SceneDrawItem _126;
-    _126.head = _119.drawItems[_122].head;
-    _126.extra = _119.drawItems[_122].extra;
-    SceneDrawItem item = _126;
-    uint at = _131.detail[item.head.x + (index & 63u)];
+    uint _217 = index >> 6u;
+    SceneDrawItem _221;
+    _221.head = _214.drawItems[_217].head;
+    _221.extra = _214.drawItems[_217].extra;
+    SceneDrawItem item = _221;
+    uint at = _226.detail[item.head.x + (index & 63u)];
     uint param = at;
-    float3 position = word3(param, _87);
-    float2 uv = float2(as_type<float>(_87.words[at + 3u]), as_type<float>(_87.words[(at + 3u) + 1u]));
+    float3 position = word3(param, _182);
+    float2 uv = float2(as_type<float>(_182.words[at + 3u]), as_type<float>(_182.words[(at + 3u) + 1u]));
     uint param_1 = at + 5u;
-    float3 normal = word3(param_1, _87);
+    float3 normal = word3(param_1, _182);
     uint param_2 = at + 8u;
-    float4 tangent = float4(word3(param_2, _87), as_type<float>(_87.words[(at + 8u) + 3u]));
-    ScenePose _196;
-    _196.r0 = _189.poses[item.head.y].r0;
-    _196.r1 = _189.poses[item.head.y].r1;
-    _196.r2 = _189.poses[item.head.y].r2;
-    ScenePose param_3 = _196;
+    float4 tangent = float4(word3(param_2, _182), as_type<float>(_182.words[(at + 8u) + 3u]));
+    ScenePose _288;
+    _288.r0 = _281.poses[item.head.y].r0;
+    _288.r1 = _281.poses[item.head.y].r1;
+    _288.r2 = _281.poses[item.head.y].r2;
+    ScenePose param_3 = _288;
     float4x4 model = scene_world(param_3);
     float4 world = model * float4(position, 1.0);
     float3x3 rotation = float3x3(model[0].xyz, model[1].xyz, model[2].xyz);
@@ -119,7 +146,13 @@ vertex vs_out vs(const device Words& _87 [[buffer(6)]], const device Detail& _13
     out.v_uv = uv;
     out.v_tint = float4(float2(as_type<half2>(item.extra.x)), float2(as_type<half2>(item.extra.y)));
     out.v_material = item.head.z;
-    out.gl_Position = _264.u_projection_view * world;
+    uint param_4 = item.extra.w;
+    uint param_5 = item.head.w;
+    float3 param_6 = position;
+    out.v_surface = surface_point(param_4, param_5, param_6);
+    uint param_7 = item.head.w;
+    out.v_seed = surface_seed(param_7);
+    out.gl_Position = _371.u_projection_view * world;
     return out;
 }
 

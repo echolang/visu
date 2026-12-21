@@ -61,6 +61,12 @@ void main()
 layout(location = 6) in vec3 v_previous;
 #endif
 
+#if !defined(SKINNED) && !defined(PREPASS)
+#include "visu/surface.glsl"
+layout(location = 7) in vec3 v_surface;
+layout(location = 8) flat in uint v_seed;
+#endif
+
 #ifdef MODEL_PARALLAX
 #include "visu/camera.glsl"
 
@@ -86,6 +92,11 @@ void main()
 {
     ModelMaterial mat = materials[v_material];
     vec2 uv = v_uv * mat.uv_scale.xy;
+#ifndef SKINNED
+    if (mat.surface.x > 0.0) {
+        uv += surface_crop(v_seed);
+    }
+#endif
     int flags = int(mat.factors.z + 0.5);
 
     vec3 n = normalize(v_normal);
@@ -126,6 +137,11 @@ void main()
     }
 
     albedo *= v_tint.rgb;
+#ifndef SKINNED
+    if (mat.surface.y > 0.0) {
+        albedo *= 1.0 + mat.surface.y * surface_breakup(v_surface * mat.surface.z);
+    }
+#endif
 
     if ((flags & MODEL_MAP_NORMAL) != 0) {
         vec3 tn = table_sample(mat.maps0.y, MODEL_TABLE_SAMPLER, uv).rgb * 2.0 - 1.0;
