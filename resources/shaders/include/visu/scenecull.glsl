@@ -14,7 +14,8 @@
  *    after the scan the pairs of one segment (pass x key) are contiguous and in chunk pair
  *    order, and the scan runs over the chunk pairs kept, not the capacity. A depth set's key is the
  *    run's shadow bucket; a G-buffer set's is its class times SCENE_DEPTH_BINS plus the
- *    instance's depth bin, so a class's pairs run near to far;
+ *    instance's depth bin, so a class's pairs run near to far, or far to near
+ *    when the class blends (u_local.w);
  *  - meshlets (scene_meshlets): every kept pair's meshlets flattened (their counts scanned), 64
  *    a workgroup; the ones that pass become draw items in that order, pair after pair, so every
  *    segment's items are contiguous too;
@@ -44,7 +45,7 @@ layout(std140, set = 0, binding = 0) uniform SceneCullParams {
     // cell, w how far a local window reaches past a view's sphere (the chunks' overhang)
     vec4 u_grid;
     // x cells a side of a local set's window (0: every view walks every occupied chunk), y the
-    // grid's columns, z its rows, w unused
+    // grid's columns, z its rows, w a bit per G-buffer class that blends: those draw far to near
     uvec4 u_local;
 };
 

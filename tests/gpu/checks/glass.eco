@@ -1,0 +1,209 @@
+/**
+ * Glass over the lit scene, under a sky whose six faces have a colour each: what a pane reflects
+ * follows the eye, the building round it keeps the sky out of it, two panes blend far to near from
+ * either side, a rough one blurs what stands behind it and nothing beside it, and one taken away
+ * is gone in the next frame.
+ */
+
+use visu::asset::Assets;
+use visu::components::StaticModel;
+use visu::ecs::{Entities, Entity};
+use visu::geo::{AABB, Pose, Transform};
+use visu::graphics::{
+    Camera, DeferredRenderer, DirectionalLight, Enclosure, Material, Model, ModelBank,
+    Pipeline, Projection, RenderContext, TargetRef, buildModel
+};
+use visu::math::{Mat4, Quat, Vec3, Vec4, length, radians};
+use visu::system::ModelSystem;
+
+internal class GlassRoom
+{
+    public GpuContext $gpu;
+    public Entities $world;
+    public Assets $assets;
+    public DeferredRenderer $renderer;
+    public ModelBank $bank;
+    public ModelSystem $models;
+    public Camera $camera;
+    public Pose $eye;
+
+    public constructor(GpuContext $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->world = Entities();
+        $this->assets = Assets($gpu->device);
+        $this->renderer = DeferredRenderer($gpu->device);
+        $this->bank = ModelBank($gpu->device, $this->assets);
+        $this->camera = Camera(Projection::perspective);
+        $this->eye = Pose(Vec3(0.0f, 0.0f, 4.0f), Quat(), Vec3(1.0f));
+        guard $this->renderer->load() else ($e) {
+            die($e->message());
+        }
+        // no sun: only the sky lights the glass
+        $this->renderer->sun = DirectionalLight(Vec3(0.0f, -1.0f, 0.0f), Vec3(1.0f), 0.0f);
+        $this->renderer->renderSkybox = false;
+        $this->renderer->setEnvironment(solidCube($gpu->device, 'glass.sky'));
+        $this->models = ModelSystem($this->bank, $this->renderer, AABB(Vec3(-20.0f), Vec3(20.0f)));
+        $this->renderer->attach($this->models);
+        $pane = AABB(Vec3(-0.5f, -0.5f, -0.02f), Vec3(0.5f, 0.5f, 0.02f));
+        $this->stock('clear', $pane, Vec3(0.0f), 0.05f);
+        $this->stock('dark', $pane, Vec3(0.0f), 0.7f);
+        $this->stock('blue', $pane, Vec3(0.0f, 0.0f, 1.0f), 0.7f);
+        $this->stock('wall', AABB(Vec3(0.0f, -1.0f, -0.1f), Vec3(1.0f, 2.0f, 0.1f)), Vec3(1.0f), 1.0f);
+        $this->models->register($this->world);
+    }
+
+    private function stock(string $id, const AABB& $box, Vec3 $color, float32 $opacity) : void
+    {
+        Model $model = buildModel($this->assets, $id, boxModel('all', $box->min, $box->max));
+        Material $m = Material(id: $id);
+        $m->diffuseColor = $color;
+        $m->opacity = $opacity;
+        $m->roughnessFactor = 0.0f;
+        $model->materials[0] = $m;
+        $this->bank->adopt($model);
+    }
+
+    public function stand(string $id, Vec3 $at) : Entity
+    {
+        Entity $e = $this->world->create();
+        Transform $t = Transform();
+        $t->position = $at;
+        $this->world->attach($e, $t);
+        $this->world->attach($e, StaticModel($id));
+        return $e;
+    }
+
+    /**
+     * The eye at `$from`, turned `$degrees` to its left from looking along -Z.
+     */
+    public function look(Vec3 $from, float32 $degrees) : void
+    {
+        $this->eye = Pose($from, Quat(angleAxis: radians($degrees), Vec3(0.0f, 1.0f, 0.0f)), Vec3(1.0f));
+    }
+
+    public function frame() : array<uint8>
+    {
+        drawGlass($this);
+        $this->world->roll();
+        return $this->gpu->readOffscreen('glass');
+    }
+
+    /**
+     * Frames until the sky and every building's light are up.
+     */
+    public function settle() : void
+    {
+        int32 $frames = 0;
+        while ($frames < 3 || !$this->renderer->iblReady() || $this->renderer->enclosures->queued() > 0) {
+            $this->frame();
+            $frames++;
+            assert($frames < 300, 'glass: the sky and the rooms settle');
+        }
+    }
+
+    /**
+     * The colour where the eye sees `$at`.
+     */
+    public function seen(const array<uint8>& $pixels, Vec3 $at) : Vec3
+    {
+        Mat4 $view = $this->camera->data($this->eye, 64, 64, 1.0f, 1.0f, 0.0f)->projectionView;
+        Vec4 $clip = $view * Vec4($at, 1.0f);
+        int32 $x = (($clip->x / $clip->w * 0.5f + 0.5f) * 64.0f) as int32;
+        int32 $y = (($clip->y / $clip->w * 0.5f + 0.5f) * 64.0f) as int32;
+        usize $i = (($y * 64 + $x) * 4) as usize;
+        return Vec3($pixels[$i] as float32, $pixels[$i + 1] as float32, $pixels[$i + 2] as float32);
+    }
+}
+
+private function drawGlass(GlassRoom $room) : void
+{
+    $room->gpu->runFrame(function(Pipeline $p, RenderContext $ctx) : void {
+        TargetRef $out = offscreen64($p, 'glass');
+        $ctx->frame->set($room->camera->data($room->eye, 64, 64, 1.0f, 1.0f, 0.0f));
+        $room->renderer->render($ctx, $out);
+    });
+}
+
+public function checkGlass(GpuContext $gpu) : void
+{
+    GlassRoom $room = GlassRoom($gpu);
+    $front = Vec3(0.0f, 0.0f, 4.0f);
+    $middle = Vec3(0.0f);
+
+    $room->look($front, 0.0f);
+    $room->settle();
+    Vec3 $empty = $room->seen($room->frame(), $middle);
+
+    // the sky's +Z is cyan and its -X green
+    Entity $pane = $room->stand('clear', $middle);
+    $room->settle();
+    Vec3 $open = $room->seen($room->frame(), $middle);
+    assert($open->z > 20.0f && $open->z > $open->x * 2.0f, 'glass: straight on it reflects the sky behind the eye');
+    $room->look(Vec3(5.0f, 0.0f, 2.0f), 68.2f);
+    Vec3 $side = $room->seen($room->frame(), $middle);
+    assert($side->y > 20.0f && $side->y > $side->z * 1.5f, 'glass: from the side it reflects another part of it');
+
+    // a building that hides nothing leaves the reflection, a closed one takes it
+    $room->look($front, 0.0f);
+    Enclosure $house = guard $room->renderer->enclosures->add(Transform());
+    $house->grid->put(1, [
+        AABB(Vec3(-3.4f, 3.0f, -3.4f), Vec3(-3.0f, 3.4f, -3.0f)),
+        AABB(Vec3(3.0f, 3.0f, 3.0f), Vec3(3.4f, 3.4f, 3.4f))
+    ]);
+    $house->commit();
+    $room->settle();
+    Vec3 $yard = $room->seen($room->frame(), $middle);
+    assert($yard->z > $open->z * 0.7f, 'glass: in the open part of a building it reflects as before');
+    $house->grid->put(2, [
+        AABB(Vec3(-1.6f, -1.6f, -1.6f), Vec3(1.6f, -1.2f, 1.6f)),
+        AABB(Vec3(-1.6f, 1.2f, -1.6f), Vec3(1.6f, 1.6f, 1.6f)),
+        AABB(Vec3(-1.6f, -1.6f, -1.6f), Vec3(-1.2f, 1.6f, 1.6f)),
+        AABB(Vec3(1.2f, -1.6f, -1.6f), Vec3(1.6f, 1.6f, 1.6f)),
+        AABB(Vec3(-1.6f, -1.6f, -1.6f), Vec3(1.6f, 1.6f, -1.2f)),
+        AABB(Vec3(-1.6f, -1.6f, 1.2f), Vec3(1.6f, 1.6f, 1.6f))
+    ]);
+    $house->commit();
+    $room->settle();
+    Vec3 $indoors = $room->seen($room->frame(), $middle);
+    assert($indoors->z < $open->z * 0.3f, 'glass: in a closed room there is no sky to reflect');
+    $room->renderer->enclosures->remove($house);
+
+    // taken away it is gone at once
+    $room->world->destroy($pane);
+    Vec3 $gone = $room->seen($room->frame(), $middle);
+    assert(length($gone - $empty) < 1.0f, 'glass: nothing of it is left');
+
+    // two panes: the near one covers the far one, from either side; both skies light blue
+    Entity $dark = $room->stand('dark', Vec3(0.0f, 0.0f, 0.6f));
+    Entity $blue = $room->stand('blue', Vec3(0.0f, 0.0f, -0.6f));
+    $room->settle();
+    Vec3 $before = $room->seen($room->frame(), $middle);
+    $room->look(Vec3(0.0f, 0.0f, -4.0f), 180.0f);
+    Vec3 $behind = $room->seen($room->frame(), $middle);
+    echo "glass: open {$open->z}, closed {$indoors->z}, behind the dark pane {$before->z}, before it {$behind->z}";
+    assert($behind->z > $before->z * 1.4f, 'glass: the near pane covers the far one from both sides');
+    $room->world->destroy($dark);
+    $room->world->destroy($blue);
+
+    // a wall's edge behind a pane that covers the lower half of it
+    $room->look($front, 0.0f);
+    $room->stand('wall', Vec3(0.0f, 0.0f, -1.5f));
+    $room->stand('clear', $middle);
+    $room->settle();
+    $through = Vec3(-0.15f, -0.2f, -1.5f);
+    $beside = Vec3(-0.15f, 1.2f, -1.5f);
+    array<uint8> $sharp = $room->frame();
+    $room->renderer->glazing->roughness = 0.7f;
+    array<uint8> $blurred = $room->frame();
+    float32 $gain = $room->seen($blurred, $through)->x - $room->seen($sharp, $through)->x;
+    float32 $spill = length($room->seen($blurred, $beside) - $room->seen($sharp, $beside));
+    echo "glass: rough gains {$gain} through the pane, {$spill} beside it";
+    assert($gain > 15.0f, 'glass: a rough pane spreads the wall behind it');
+    assert($spill < 1.0f, 'glass: what no pane covers stays sharp');
+
+    $gpu->device->waitIdle();
+    $room->models->unregister($room->world);
+    $room->bank->destroy();
+    $room->renderer->destroy();
+}

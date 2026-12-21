@@ -40,7 +40,7 @@ use visu::graphics::{
     Pipeline, PipelineError, RenderContext,
     RenderEncoder, SHADOW_CASCADES, SKIN_PALETTE_ROWS, SKIN_PALETTE_SLOT, ShaderProgram,
     ReflectionCaster, SCENE_VIEW_CASCADES, SCENE_VIEW_GBUFFER, SCENE_VIEW_MIRROR, SCENE_VIEW_OUTLINE,
-    SCENE_VIEW_TRANSPARENT, SceneDrawer,
+    SCENE_VIEW_BEHIND, SCENE_VIEW_TRANSPARENT, SceneDrawer, Glazing, SceneDrawList,
     SceneViews, ShadowCascade, ShadowCaster, ShadowMapData, SkinInstanceData, TransientSlice, TransparentCaster,
     WaterDraw, WaterFrame, debugLinePass, lodIndex, modelLayout, shadowReach, skinnedLayout,
     waterAbove
@@ -696,12 +696,29 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             }
         }
 
-        if ($this->cpu == null && $this->passes->hasGlass) {
-            $wants = $wants | SCENE_VIEW_TRANSPARENT;
+        if ($this->cpu == null && $this->passes->glassClasses != 0) {
+            $wants = $wants | $this->prepareGlass();
         }
 
         $this->previews->clear();
         return $wants;
+    }
+
+    /**
+     * The views glass needs, and its order: far to near where it reflects.
+     */
+    private function prepareGlass() : int32
+    {
+        const Glazing& $glazing = $this->renderer->glazing;
+        $this->scene->blending = 0;
+        if ($glazing->reflect) {
+            $this->scene->blending = $this->passes->glassClasses;
+        }
+
+        if ($glazing->blurs($this->bank->roughestGlass)) {
+            return SCENE_VIEW_TRANSPARENT | SCENE_VIEW_BEHIND;
+        }
+        return SCENE_VIEW_TRANSPARENT;
     }
 
     public function outlineBounds() : AABB
@@ -893,7 +910,12 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
      */
     public function blend(RenderContext $ctx, RenderEncoder $enc) : void
     {
-        $this->scene->drawMain($enc, SCENE_PASS_CAMERA, $this->passes, .glass);
+        SceneDrawList $list = .glass;
+        if ($this->renderer->glazing->reflect) {
+            $list = .pane;
+        }
+
+        $this->scene->drawMain($enc, SCENE_PASS_CAMERA, $this->passes, $list);
     }
 
     /**

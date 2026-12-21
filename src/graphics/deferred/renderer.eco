@@ -133,6 +133,11 @@ public class DeferredRenderer
      */
     public Enclosures $enclosures;
 
+    /**
+     * How glass over the lit scene is shaded.
+     */
+    public Glazing $glazing;
+
     public Device $device;
     private DeferredGpu? $gpu;
     private Environment? $environment;
@@ -216,6 +221,7 @@ public class DeferredRenderer
         $this->rayShadows = RayShadows($device, $this->rays, pinned: $settings->rayShadows);
         $this->rays->request($this->rayShadows->enabled);
         $this->enclosures = Enclosures($device, $settings->enclosures);
+        $this->glazing = Glazing($reflect: $settings->glassReflect);
         $this->outline = OutlineData();
         OutlineStyle[4] $styles;
         int32 $i = 0;
@@ -330,7 +336,7 @@ public class DeferredRenderer
         $this->gpu = $gpu;
         $this->atmosphere = Atmosphere($this->device, $gpu);
         $this->aa = AntiAliasStage($gpu);
-        $this->transparent = TransparentPass($gpu);
+        $this->transparent = TransparentPass($gpu, $this->enclosures);
         return .ok;
     }
 
@@ -537,7 +543,7 @@ public class DeferredRenderer
         $views->outline = $scene;
         $views->motion = $gbuffer->velocity != null;
         TransparentPass $transparent = guard $this->transparent;
-        $transparent->reset($this->sun);
+        $transparent->reset($this->glazing);
         WaterFrame? $water = $ctx->frame->find<WaterFrame>();
         if ($scene && $water != null) {
             WaterFrame $held = guard $water;
@@ -601,6 +607,7 @@ public class DeferredRenderer
                 TransparentCaster $b = guard $blender;
                 TransparentPass $transparent = guard $this->transparent;
                 $transparent->join($b);
+                $transparent->behind = $transparent->behind || ($wants & SCENE_VIEW_BEHIND) != 0;
             }
         }
     }
@@ -654,6 +661,11 @@ public class DeferredRenderer
 
         TransparentPass $transparent = guard $this->transparent;
         if (!$transparent->empty()) {
+            if ($transparent->behind) {
+                $pipeline->add(BehindGlassPass($gpu));
+            }
+
+            $transparent->lighting = $lighting;
             $pipeline->add($transparent);
         }
 

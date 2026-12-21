@@ -101,6 +101,11 @@ public class Enclosures
     private int64 $took = 0;
     private int32 $traced = 0;
 
+    /**
+     * The enclosures this frame shades by, none when off.
+     */
+    private EnclosureViews $views;
+
     public constructor(Device $device, bool $enabled)
     {
         $this->device = $device;
@@ -112,6 +117,7 @@ public class Enclosures
 
         $this->blocks = GpuTable<EnclosureRow>($device, 'enclosure.blocks');
         $this->work = arr::room<Buffer>(2);
+        $this->views = EnclosureViews();
     }
 
     /**
@@ -250,33 +256,42 @@ public class Enclosures
      */
     internal function shade(Pipeline $pipeline, DeferredGpu $gpu, CameraData $camera) : void
     {
+        $this->views->count = Vec4(0.0f);
         if (!$this->enabled) {
             return;
         }
 
-        $views = EnclosureViews();
         int32 $n = 0;
         foreach ($this->slots as $slot) {
             Enclosure $e = guard $slot else {
                 continue;
             }
             if ($e->lit->count() > 0 && $camera->frustum->contains($e->box())) {
-                $views->volumes[$n] = $e->view($this->response);
+                $this->views->volumes[$n] = $e->view($this->response);
                 $n++;
             }
         }
 
         if ($n > 0) {
-            $views->count = Vec4($n as float32, ENCLOSURE_VOXEL, ENCLOSURE_VOXEL_HIGH, 0.0f);
-            $pipeline->add(EnclosurePass($gpu, $this, $views));
+            $this->views->count = Vec4($n as float32, ENCLOSURE_VOXEL, ENCLOSURE_VOXEL_HIGH, 0.0f);
+            $pipeline->add(EnclosurePass($gpu, $this));
         }
     }
 
-    internal function bind(RenderEncoder $enc) : void
+    /**
+     * What `visu/enclosure_light.glsl` reads: the views, the occupancy and the probes, the last
+     * two empty stand-ins in a frame that shades by none.
+     */
+    internal function bind(RenderEncoder $enc, DeferredGpu $gpu, views: uint32 $views, blocks: uint32 $blocks, shown: uint32 $shown) : void
     {
-        $enc->bindStorage(0, $this->blocks->buffer());
-        Buffer $shown = guard $this->shownProbes;
-        $enc->bindStorage(1, $shown);
+        $enc->upload($this->views, slot: $views);
+        Buffer $probes = guard $this->shownProbes else {
+            $enc->bindStorage($blocks, $gpu->noLights);
+            $enc->bindStorage($shown, $gpu->noLights);
+            return;
+        }
+        $enc->bindStorage($blocks, $this->blocks->buffer());
+        $enc->bindStorage($shown, $probes);
     }
 
     /**

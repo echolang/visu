@@ -18,6 +18,10 @@
 #pragma visu variant skinned_prepass_motion SKINNED=1 PREPASS=1 VISU_GBUFFER_MOTION=1
 #pragma visu variant glass GLASS=1
 #pragma visu variant skinned_glass SKINNED=1 GLASS=1
+// glass that reflects its surroundings and blurs what is behind it when it is rough
+// (visu::graphics::Glazing); `glass` is the constant sky it replaces, kept for the side-by-side
+#pragma visu variant pane PANE=1
+#pragma visu variant skinned_pane SKINNED=1 PANE=1
 
 // pbr/model.frag for the GPU-driven G-buffer draw: the material is the table row the meshlet
 // names, its maps are TextureTable slots, so one draw covers every material of a class
@@ -30,7 +34,47 @@ layout(location = 5) flat in uint v_material;
 
 #include "visu/bindless.glsl"
 #include "visu/material_table.glsl"
-#ifdef GLASS
+#ifdef PANE
+#include "visu/camera.glsl"
+#ifndef SKINNED
+#include "visu/surface.glsl"
+layout(location = 7) in vec3 v_surface;
+layout(location = 8) flat in uint v_seed;
+#endif
+#include "visu/pane.glsl"
+layout(location = 0) out vec4 color;
+
+void main()
+{
+    ModelMaterial mat = materials[v_material];
+    vec2 uv = v_uv * mat.uv_scale.xy;
+    int flags = int(mat.factors.z + 0.5);
+    vec4 film = vec4(mat.base_color.rgb, 1.0);
+    if ((flags & MODEL_MAP_ALBEDO) != 0) {
+        film = table_sample(mat.maps0.x, MODEL_TABLE_SAMPLER, uv);
+    }
+    if ((flags & MODEL_MAP_ALPHA) != 0) {
+        film.a = table_sample(mat.maps1.y, MODEL_TABLE_SAMPLER, uv).r;
+    }
+    film.rgb *= v_tint.rgb;
+    film.a *= mat.emissive.a;
+    float roughness = mat.factors.x;
+    if ((flags & MODEL_MAP_ROUGHNESS) != 0) {
+        roughness = table_sample(mat.maps0.z, MODEL_TABLE_SAMPLER, uv).r;
+    }
+
+    vec3 N = normalize(v_normal);
+    if (!gl_FrontFacing) {
+        N = -N;
+    }
+#ifndef SKINNED
+    N = pane_wave(N, v_surface, v_seed);
+#endif
+
+    float glow = (flags & MODEL_DUSK_EMISSION) != 0 ? u_sun_color.w : 1.0;
+    color = pane_shade(v_position, N, film, mat.emissive.rgb * glow, roughness);
+}
+#elif defined(GLASS)
 #include "visu/camera.glsl"
 layout(std140, set = 0, binding = 3) uniform GlassLight { vec4 sun; };
 layout(location = 0) out vec4 color;
