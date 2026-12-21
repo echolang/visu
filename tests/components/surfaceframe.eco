@@ -1,0 +1,43 @@
+use visu::components::SurfaceFrame;
+use visu::graphics::{Material, SceneRow, sceneInstance};
+use visu::geo::AABB;
+use visu::math::Vec3;
+
+test a_default_surface_frame_packs_to_nothing
+{
+    $f = SurfaceFrame();
+    assert($f->low() == 0 && $f->high() == 0, 'a model placed without one draws as authored');
+}
+
+test a_surface_frame_packs_place_turn_and_seed
+{
+    $f = SurfaceFrame(Vec3(1.5f, 3.2f, -4.5f), -90.0f, 0x1FE);
+    assert(($f->low() & 0xFFFF) == 384, 'x in 1/256 m');
+    assert(($f->low() >> 16) == 65536 - 1152, 'a negative z in two\'s complement');
+    assert(($f->high() & 0xFFFF) == 819, 'y to the nearest step');
+    assert((($f->high() >> 16) & 0xFF) == 192, 'a quarter turn back is three on');
+    assert(($f->high() >> 24) == 0xFE, 'the low byte of the seed');
+}
+
+test a_skins_row_carries_its_palette_and_not_a_frame
+{
+    $box = AABB(Vec3(-1.0f), Vec3(1.0f));
+    SceneRow $row = SceneRow(0, $box, 1.0f, visu::math::Vec4(1.0f), 0.0f, true, true, true);
+    $row->surface = SurfaceFrame(Vec3(1.0f), 0.0f, 9);
+    $row->previousPalette = 6.0f;
+    $skin = sceneInstance($row, 0, 0, -1);
+    assert($skin->previousOrLow == 7 && $skin->high == 0, 'last palette row plus one');
+    $row->skinned = false;
+    $rigid = sceneInstance($row, 0, 0, -1);
+    assert($rigid->previousOrLow == $row->surface->low() && $rigid->high == $row->surface->high(), 'the frame');
+}
+
+test only_a_material_that_never_cuts_out_crops
+{
+    $m = Material(id: 'timber');
+    assert($m->surfaceRow()->x == 0.0f && $m->surfaceRow()->y == 0.0f, 'off unless asked for');
+    $m->crop = true;
+    assert($m->surfaceRow()->x == 1.0f, 'cropped');
+    $m->alphaCutoff = 0.5f;
+    assert($m->surfaceRow()->x == 0.0f, 'its shadow would test another part of the mask');
+}

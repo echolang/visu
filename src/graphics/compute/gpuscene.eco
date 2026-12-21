@@ -20,6 +20,7 @@
 
 namespace visu::graphics;
 
+use visu::components::SurfaceFrame;
 use visu::geo::{AABB, Frustum, Plane, Pose, poseMatrix};
 use visu::math::{Mat4, Vec3, Vec4};
 
@@ -167,10 +168,15 @@ public struct SceneInstanceGpu
     public uint32 $tintBA;
 
     /**
-     * Last frame's first palette row plus one, for a skin's motion; 0 for none.
+     * A skin's last first palette row plus one, for its motion, 0 for none; a rigid row's
+     * `SurfaceFrame.low`.
      */
-    public uint32 $previousPalette = 0;
-    public uint32 $pad1 = 0;
+    public uint32 $previousOrLow = 0;
+
+    /**
+     * A rigid row's `SurfaceFrame.high`, 0 on a skin.
+     */
+    public uint32 $high = 0;
 }
 
 /**
@@ -206,6 +212,11 @@ public struct SceneRow
      * Last frame's first palette row of a skin, for the G-buffer's motion; -1 for none.
      */
     public float32 $previousPalette = -1.0f;
+
+    /**
+     * A rigid row's place in the whole it is part of; a skin has none.
+     */
+    public SurfaceFrame $surface = SurfaceFrame();
 }
 
 /**
@@ -2114,6 +2125,13 @@ internal function sceneInstance(const SceneRow& $row, int32 $pose, uint32 $extra
         $chunk = $home as uint32;
     }
 
+    uint32 $low = $row->surface->low();
+    uint32 $high = $row->surface->high();
+    if ($row->skinned) {
+        $low = scenePreviousPalette($row);
+        $high = 0;
+    }
+
     return SceneInstanceGpu(
         $lo: Vec4($row->bounds->min, $row->lodBias),
         $hi: Vec4($row->bounds->max, $row->palette),
@@ -2123,7 +2141,8 @@ internal function sceneInstance(const SceneRow& $row, int32 $pose, uint32 $extra
         $chunk: $chunk,
         $tintRG: scenePackHalves($row->tint->x, $row->tint->y),
         $tintBA: scenePackHalves($row->tint->z, $row->tint->w),
-        $previousPalette: scenePreviousPalette($row)
+        $previousOrLow: $low,
+        $high: $high
     );
 }
 

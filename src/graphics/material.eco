@@ -7,7 +7,7 @@ namespace visu::graphics;
 
 use json;
 use visu::asset::{AssetError, AssetRef, Assets, Vmat, parentId, vmatBool, vmatF32, vmatMap, vmatRgb, vmatVec2};
-use visu::math::{Vec2, Vec3};
+use visu::math::{Vec2, Vec3, Vec4};
 
 /**
  * March steps a grazing view takes when the sheet names none.
@@ -18,6 +18,11 @@ public const float32 MATERIAL_PARALLAX_STEPS = 16.0f;
  * Metres from the eye where the relief is gone when the sheet names none.
  */
 public const float32 MATERIAL_PARALLAX_FADE = 30.0f;
+
+/**
+ * Size of the breakup when the sheet names none.
+ */
+public const float32 MATERIAL_BREAKUP_METRES = 4.0f;
 
 public class Material
 {
@@ -97,6 +102,24 @@ public class Material
      * JSON `emissiveFactor`, linear rgb.
      */
     public Vec3 $emissiveFactor;
+
+    /**
+     * Cut each copy of a model from its own spot of the texture (`SurfaceFrame.seed`): stock that
+     * repeats without a seam, like timber along its grain. Never a cut-out or an atlas. JSON
+     * `crop`, default false. GPU scene only, as is `breakup`.
+     */
+    public bool $crop = false;
+
+    /**
+     * Slow light and dark over the whole a model is part of (`SurfaceFrame`), as a share of the
+     * albedo; it runs on from part to part. JSON `breakup`, default 0.
+     */
+    public float32 $breakup = 0.0f;
+
+    /**
+     * Metres from one light patch to the next. JSON `breakupMetres`.
+     */
+    public float32 $breakupMetres = MATERIAL_BREAKUP_METRES;
 
     public AssetRef? $albedo;
     public AssetRef? $normal;
@@ -193,7 +216,23 @@ public class Material
         $this->castShadow = vmatBool($this->root, 'shadow', true)->or(true);
         $this->depthBias = vmatF32($this->root, 'depthBias', 0.0f);
         $this->depthSlope = vmatF32($this->root, 'depthSlope', 0.0f);
+        $this->crop = vmatBool($this->root, 'crop', false)->or(false);
+        $this->breakup = vmatF32($this->root, 'breakup', 0.0f);
+        $this->breakupMetres = std::math::max(0.01f, vmatF32($this->root, 'breakupMetres', MATERIAL_BREAKUP_METRES));
         $this->emissiveFactor = vmatRgb($this->root, 'emissiveFactor', Vec3(0.0f, 0.0f, 0.0f));
+    }
+
+    /**
+     * The material table's surface row (`ModelMaterialGpu.surface`). A cut-out never crops: its
+     * depth and shadow programs test the uncropped mask.
+     */
+    public const function surfaceRow() : Vec4
+    {
+        float32 $cropped = 0.0f;
+        if ($this->crop && !$this->cutout()) {
+            $cropped = 1.0f;
+        }
+        return Vec4($cropped, $this->breakup, 1.0f / $this->breakupMetres, 0.0f);
     }
 
     /**

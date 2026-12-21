@@ -115,6 +115,8 @@ struct CameraUniforms
     float4x4 u_inverse_projection_view;
     float4 u_camera_position;
     float4 u_resolution;
+    float4x4 u_prev_projection_view;
+    float4 u_jitter;
 };
 
 struct vs_out

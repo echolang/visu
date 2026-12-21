@@ -12,6 +12,7 @@ struct ModelMaterial
     float4 factors;
     float4 uv_scale;
     float4 emissive;
+    float4 surface;
     uint4 maps0;
     uint4 maps1;
 };
@@ -25,6 +26,8 @@ struct CameraUniforms
     float4x4 u_inverse_projection_view;
     float4 u_camera_position;
     float4 u_resolution;
+    float4x4 u_prev_projection_view;
+    float4 u_jitter;
 };
 
 struct ModelMaterial_1
@@ -33,6 +36,7 @@ struct ModelMaterial_1
     float4 factors;
     float4 uv_scale;
     float4 emissive;
+    float4 surface;
     uint4 maps0;
     uint4 maps1;
 };
@@ -116,6 +120,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     _158.factors = _148.materials[in.v_material].factors;
     _158.uv_scale = _148.materials[in.v_material].uv_scale;
     _158.emissive = _148.materials[in.v_material].emissive;
+    _158.surface = _148.materials[in.v_material].surface;
     _158.maps0 = _148.materials[in.v_material].maps0;
     _158.maps1 = _148.materials[in.v_material].maps1;
     ModelMaterial param = _158;

@@ -34,7 +34,16 @@ layout(location = 5) flat out uint v_material;
 layout(location = 6) out vec3 v_previous;
 #endif
 
+#ifndef SKINNED
+// the vertex in the frame of the whole it is part of, and that part's seed
+layout(location = 7) out vec3 v_surface;
+layout(location = 8) flat out uint v_seed;
+#endif
+
 #include "visu/camera.glsl"
+#ifndef SKINNED
+#include "visu/surface.glsl"
+#endif
 #ifdef SKINNED
 #include "visu/skin.glsl"
 #endif
@@ -105,6 +114,10 @@ void main()
     v_uv = uv;
     v_tint = vec4(unpackHalf2x16(item.extra.x), unpackHalf2x16(item.extra.y));
     v_material = item.head.z;
+#ifndef SKINNED
+    v_surface = surface_point(item.extra.w, item.head.w, position);
+    v_seed = surface_seed(item.head.w);
+#endif
 #ifdef VISU_GBUFFER_MOTION
     v_previous = (previous * vec4(position, 1.0)).xyz;
 #endif
