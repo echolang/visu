@@ -28,7 +28,7 @@ namespace visu::system;
 
 use visu::app::{FlagValue, Flags, flags, info};
 use visu::asset::{Assembly, AssemblyNode, AssemblyPart, MODEL_MAX_LODS};
-use visu::components::{AssemblyInstance, DynamicModel, SkinPose, SkinnedModel, StaticModel, assemblyRootOf};
+use visu::components::{AssemblyInstance, DynamicModel, SkinPose, SkinnedModel, StaticModel, assemblyParts, assemblyRootOf};
 use visu::ecs::{Entities, Entity, EntityHook, Schedule, System, View};
 use std::time;
 use visu::geo::{AABB, Frustum, Plane, Pose, Transform, decomposePose, poseBounds};
@@ -158,6 +158,11 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
     private View<int32> $expanded;
 
     /**
+     * Scratch for `partsOf`.
+     */
+    private array<Entity> $parts;
+
+    /**
      * This frame's skins and their palette rows, kept across frames so the capacity survives.
      */
     private array<Vec4> $palette;
@@ -269,6 +274,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         $this->moved = array<Entity>();
         $this->movingRecords = array<Entity>();
         $this->movingUpdates = array<uint32>();
+        $this->parts = arr::room<Entity>(64);
         $this->expanded = View<int32>();
         $this->palette = array<Vec4>();
         $this->palette->reserve(SKIN_PALETTE_ROWS as usize);
@@ -485,12 +491,9 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             return;
         }
 
-        if ($entities->has<AssemblyInstance>($root)) {
-            AssemblyInstance& $inst = $entities->get<AssemblyInstance>($root);
-            foreach ($inst->nodes as $name => $node) {
-                if ($this->drawsModel($entities, $node)) {
-                    $this->mark($node, $style);
-                }
+        foreach ($this->partsOf($entities, $root) as $node) {
+            if ($this->drawsModel($entities, $node)) {
+                $this->mark($node, $style);
             }
         }
 
@@ -504,11 +507,8 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
      */
     public function unhighlight(Entities $entities, Entity $root) : void
     {
-        if ($entities->valid($root) && $entities->has<AssemblyInstance>($root)) {
-            AssemblyInstance& $inst = $entities->get<AssemblyInstance>($root);
-            foreach ($inst->nodes as $name => $node) {
-                $this->dropHighlight($node);
-            }
+        foreach ($this->partsOf($entities, $root) as $node) {
+            $this->dropHighlight($node);
         }
 
         $this->dropHighlight($root);
@@ -587,12 +587,19 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         }
 
         $this->editPart($root, $on);
-        if ($entities->has<AssemblyInstance>($root)) {
-            AssemblyInstance& $inst = $entities->get<AssemblyInstance>($root);
-            foreach ($inst->nodes as $name => $node) {
-                $this->editPart($node, $on);
-            }
+        foreach ($this->partsOf($entities, $root) as $node) {
+            $this->editPart($node, $on);
         }
+    }
+
+    /**
+     * Every part under `$root`, mounted assemblies included, in the one scratch array.
+     */
+    private function partsOf(Entities $entities, Entity $root) : array<Entity>&
+    {
+        $this->parts->clear();
+        assemblyParts($entities, $root, $this->parts);
+        return $this->parts;
     }
 
     private function editPart(Entity $e, bool $on) : void
@@ -1223,7 +1230,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             $this->tables->dynamics[] = DynamicDraw($e, $handles, $world, $bounds, $dynamic->tint, $dynamic->lodBias, $dynamic->hidden);
             int32 $row = $this->scene->acquire();
             ModelRecord $rec = ModelRecord($row, $handles, ModelKind::dynamic, $slot, 0, false, !$dynamic->hidden, 0, $this->outlineOf($e));
-            $rec->linked = $entities->get<Transform>($e)->parent != Entity::none() || $entities->has<AssemblyInstance>($e);
+            $rec->linked = moverLinked($entities, $e);
             $this->scene->write($row, $this->rowFor($rec, $bounds, $dynamic->lodBias, $dynamic->tint, 0.0f, $h->anyCast, false, !$dynamic->hidden), $world);
             $this->records->attach($e, $rec);
             if (!$dynamic->hidden && $h->anyCast) {
@@ -1341,6 +1348,8 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         $draw->hidden = $dynamic->hidden;
         SceneRow $row = $this->rowFor($rec, $bounds, $dynamic->lodBias, $dynamic->tint, 0.0f, $h->anyCast, false, !$dynamic->hidden);
         $this->scene->write($rec->row, $row, $world);
+        // a mount or an unmount arrives as a move
+        $this->records->get($e)->linked = moverLinked($entities, $e);
         $this->leaveMovingList($e);
         // an exact move: every shadow it cast where it was and where it is now changes
         $this->forgetMover($e);
@@ -1392,8 +1401,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
 
             $seen = $this->moverFrame;
             $this->movePart($entities, $root, $update, $eye);
-            AssemblyInstance& $inst = $entities->get<AssemblyInstance>($root);
-            foreach ($inst->nodes as $name => $node) {
+            foreach ($this->partsOf($entities, $root) as $node) {
                 $this->movePart($entities, $node, $update, $eye);
             }
         }
@@ -1548,8 +1556,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         if ($this->palette->count() > 0) {
             uint64 $bytes = ($this->palette->count() as uint64) * (mem::size<Vec4>() as uint64);
             TransientSlice $slice = $this->bank->device->allocTransient($bytes, $this->bank->device->limits()->uniformAlign);
-            ptr<const uint8> $src = ptr<const uint8>(&$this->palette[0]);
-            mem::copy<uint8>(ptr<uint8>($slice->data:$), ptr<uint8>($src:$), $bytes);
+            $slice->write<Vec4>(ptr<const Vec4>(&$this->palette[0]), $this->palette->count());
             $this->scene->palette = $slice;
         }
 
@@ -2268,4 +2275,12 @@ internal function cpuViewsFor(bool $gpuViews, ModelBank $bank, const AABB& $worl
     }
 
     return CpuModelViews($bank->device, $world, $tables);
+}
+
+/**
+ * Whether more may move with `$e` than its own model: it hangs on something or is an assembly.
+ */
+private function moverLinked(Entities $entities, Entity $e) : bool
+{
+    return $entities->get<Transform>($e)->parent != Entity::none() || $entities->has<AssemblyInstance>($e);
 }

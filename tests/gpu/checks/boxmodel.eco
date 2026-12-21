@@ -1,0 +1,78 @@
+/**
+ * A box as a cooked model, for checks that draw through the model bank without a catalog.
+ */
+
+use visu::asset::{CookedModel, ModelLodDesc, ModelPrimitive};
+use visu::geo::AABB;
+use visu::graphics::IndexType;
+use visu::math::Vec3;
+
+/**
+ * One box from `$lo` to `$hi` as a cooked model with one slot, faces outward.
+ */
+internal function boxModel(string $slot, Vec3 $lo, Vec3 $hi) : CookedModel
+{
+    string $vertices = '';
+    string $indices = '';
+    int32 $face = 0;
+    while ($face < 6) {
+        int32 $axis = $face / 2;
+        float32 $sign = 1.0f;
+        if ($face % 2 == 1) {
+            $sign = -1.0f;
+        }
+
+        Vec3 $n = Vec3(0.0f);
+        Vec3 $u = Vec3(0.0f);
+        if ($axis == 0) {
+            $n = Vec3($sign, 0.0f, 0.0f);
+            $u = Vec3(0.0f, 1.0f, 0.0f);
+        } else if ($axis == 1) {
+            $n = Vec3(0.0f, $sign, 0.0f);
+            $u = Vec3(0.0f, 0.0f, 1.0f);
+        } else {
+            $n = Vec3(0.0f, 0.0f, $sign);
+            $u = Vec3(1.0f, 0.0f, 0.0f);
+        }
+
+        Vec3 $v = visu::math::cross($n, $u);
+        Vec3 $mid = ($lo + $hi) * 0.5f;
+        Vec3 $half = ($hi - $lo) * 0.5f;
+        int32 $k = 0;
+        while ($k < 4) {
+            float32 $a = -1.0f;
+            float32 $b = -1.0f;
+            if ($k == 1 || $k == 2) {
+                $a = 1.0f;
+            }
+
+            if ($k >= 2) {
+                $b = 1.0f;
+            }
+
+            Vec3 $p = $mid + ($n + $u * $a + $v * $b) * $half;
+            array<float32> $row = [$p->x, $p->y, $p->z, $n->x, $n->y, $n->z, $u->x, $u->y, $u->z, 1.0f, ($a + 1.0f) * 0.5f, ($b + 1.0f) * 0.5f];
+            foreach ($row as $f) {
+                uint32 $bits = mem::bit_cast<uint32, float32>($f);
+                for (uint32 $byte = 0; $byte < 4; $byte++) {
+                    $vertices->push((($bits >> ($byte * 8)) & 0xFF) as uint8);
+                }
+            }
+
+            $k = $k + 1;
+        }
+
+        array<int32> $quad = [0, 1, 2, 0, 2, 3];
+        foreach ($quad as $q) {
+            $indices->push(($face * 4 + $q) as uint8);
+            $indices->push(0 as uint8);
+        }
+
+        $face = $face + 1;
+    }
+
+    ModelLodDesc $lod = ModelLodDesc();
+    $lod->bounds = AABB($lo, $hi);
+    $lod->primitives[] = ModelPrimitive(0, 0, 36);
+    return CookedModel([$slot], [$lod], AABB($lo, $hi), 1.0f, 0.0f, IndexType::uint16, $vertices, $indices);
+}

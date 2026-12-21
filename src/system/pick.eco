@@ -13,7 +13,7 @@ namespace visu::system;
 
 use visu::components::Pickable;
 use visu::ecs::{Entities, Entity, EntityHook, Schedule, System, View};
-use visu::geo::{AABB, AabbTree, Ray};
+use visu::geo::{AABB, AabbTree, Ray, Transform};
 use visu::math::{Vec3, length};
 
 /**
@@ -72,16 +72,30 @@ public class PickSystem : System
         // the world's own index: whatever holds the entities finds it there
         $entities->setSingleton<PickSystem>($this);
         $this->hooks[] = $entities->onAttach<Pickable>(function(Entities $w, Entity $e, const Pickable& $p) : void {
+            if ($p->local != null) {
+                $sys->follow($w, $e);
+                return;
+            }
+
             $sys->add($e, $p);
         });
         $this->hooks[] = $entities->onChange<Pickable>(function(Entities $w, Entity $e, const Pickable& $p) : void {
             $sys->refit($e, $p);
         });
+        $this->hooks[] = $entities->onChange<Transform>(function(Entities $w, Entity $e, const Transform& $t) : void {
+            if ($w->has<Pickable>($e) && $w->get<Pickable>($e)->local != null) {
+                $sys->follow($w, $e);
+            }
+        });
         $this->hooks[] = $entities->onDetach<Pickable>(function(Entities $w, Entity $e, const Pickable& $p) : void {
             $sys->drop($e);
         });
         foreach ($entities->view<Pickable>() as $id => &$p) {
-            $this->add($id, $p);
+            if ($p->local != null) {
+                $this->follow($entities, $id);
+            } else {
+                $this->add($id, $p);
+            }
         }
     }
 
@@ -223,6 +237,19 @@ public class PickSystem : System
         }
 
         return $best;
+    }
+
+    /**
+     * Set the world box of a pickable that keeps its own, from where `$e` stands.
+     */
+    internal function follow(Entities $entities, Entity $e) : void
+    {
+        Pickable& $p = $entities->get<Pickable>($e);
+        AABB $local = guard $p->local else {
+            return;
+        }
+        $p->box = $local->transformed($entities->get<Transform>($e)->world($entities));
+        $this->refit($e, $p);
     }
 
     internal function add(Entity $e, const Pickable& $p) : void

@@ -4,10 +4,10 @@
 
 use json;
 use visu::asset::{Assembly, parseAssembly};
-use visu::components::{AssemblyInstance, DynamicModel, StaticModel, changedAssembly, spawnAssembly};
+use visu::components::{AssemblyInstance, DynamicModel, StaticModel, Attachment, changedAssembly, despawnAssembly, mount, spawnAssembly, unmount};
 use visu::ecs::{Entities, Entity};
 use visu::geo::Transform;
-use visu::math::{Vec3, equal};
+use visu::math::{Quat, Vec3, equal, length, radians};
 
 test spawn_assembly_parents_dynamic_wheel
 {
@@ -100,4 +100,117 @@ test changed_assembly_reports_every_node_then_the_root
         }
         assert($heard, 'every node heard');
     }
+}
+
+/**
+ * A cabinet with a shelf and a bare lamp point a metre up, `$at` in the world, a quarter turned.
+ */
+internal function cabinetAt(Entities $world, Vec3 $at) : Entity
+{
+    json::Value $root = guard json::parse('{"parts":{"shelf":{"model":"cab/shelf"}},"nodes":[{"name":"shelf","part":"shelf"},{"name":"lamp","part":"","position":[0.5,1,0]}]}') else ($e) {
+        die($e->message());
+    }
+    Assembly $doc = guard parseAssembly('cabinet', $root, '') else ($e) {
+        die($e->message());
+    }
+    Transform $t = Transform();
+    $t->position = $at;
+    $t->orientation = Quat(angleAxis: radians(90.0f), Transform::worldUp());
+    return spawnAssembly($world, $doc, $t);
+}
+
+internal function looseAt(Entities $world, Vec3 $at) : Entity
+{
+    Entity $e = $world->create();
+    Transform $t = Transform();
+    $t->position = $at;
+    $world->attach($e, $t);
+    return $e;
+}
+
+internal function standsAt(Entities $world, Entity $e, Vec3 $at) : bool
+{
+    return length($world->get<Transform>($e)->worldPosition($world) - $at) < 0.001f;
+}
+
+test a_mounted_part_hangs_on_its_socket_and_comes_off_where_it_is
+{
+    Entities $world = Entities();
+    Entity $cabinet = cabinetAt($world, Vec3(10.0f, 0.0f, 0.0f));
+    Entity $lamp = looseAt($world, Vec3(0.1f, 0.0f, 0.0f));
+    guard mount($world, $cabinet, $lamp, 'task', 'lamp');
+    // a quarter turn takes the socket's +x to -z
+    assert(standsAt($world, $lamp, Vec3(10.0f, 1.0f, -0.6f)), 'in the socket frame');
+    $world->get<Transform>($cabinet)->position = Vec3(20.0f, 0.0f, 0.0f);
+    assert(standsAt($world, $lamp, Vec3(20.0f, 1.0f, -0.6f)), 'follows');
+    assert(unmount($world, $lamp), 'comes off');
+    assert(standsAt($world, $lamp, Vec3(20.0f, 1.0f, -0.6f)), 'stays where it was');
+    $world->get<Transform>($cabinet)->position = Vec3(0.0f, 0.0f, 0.0f);
+    assert(standsAt($world, $lamp, Vec3(20.0f, 1.0f, -0.6f)), 'no longer follows');
+    assert(!unmount($world, $lamp), 'once');
+    despawnAssembly($world, $cabinet);
+    assert($world->valid($lamp), 'outlives what it hung on');
+}
+
+test mount_says_why_it_refuses
+{
+    Entities $world = Entities();
+    Entity $a = cabinetAt($world, Vec3(0.0f));
+    Entity $b = cabinetAt($world, Vec3(5.0f, 0.0f, 0.0f));
+    Entity $lamp = looseAt($world, Vec3(0.0f));
+    assert(mount($world, $lamp, $a, 'x')->failed(), 'a lone entity carries nothing');
+    assert(mount($world, $a, $lamp, 'x', 'hook')->failed(), 'no such socket');
+    assert(mount($world, $a, $lamp, 'shelf')->failed(), 'the name is the shelf');
+    assert(mount($world, $a, $world->create(), 'x')->failed(), 'nothing to place');
+    assert($world->get<Transform>($lamp)->parent == Entity::none(), 'a refusal changes nothing');
+    guard mount($world, $a, $b, 'side');
+    assert(mount($world, $b, $a, 'side')->failed(), 'no circles');
+    assert(mount($world, $a, $b, 'again')->failed(), 'hangs already');
+}
+
+test what_hangs_on_an_assembly_moves_and_goes_with_it
+{
+    Entities $world = Entities();
+    Entity $outer = cabinetAt($world, Vec3(0.0f));
+    Entity $inner = cabinetAt($world, Vec3(1.0f, 0.0f, 0.0f));
+    Entity $lamp = looseAt($world, Vec3(0.0f));
+    guard mount($world, $inner, $lamp, 'task', 'lamp');
+    guard mount($world, $outer, $inner, 'side');
+    HeardLog $log = HeardLog();
+    $world->onChange<Transform>(function(Entities $w, Entity $e, const Transform& $t) : void {
+        $log->entities->push($e);
+    });
+    changedAssembly($world, $outer);
+    int32 $heard = 0;
+    foreach ($log->entities as $e) {
+        if ($e == $lamp) {
+            $heard = $heard + 1;
+        }
+    }
+    assert($heard == 1, 'a lamp two deep hears the move once');
+    despawnAssembly($world, $outer);
+    assert(!$world->valid($inner) && !$world->valid($lamp), 'all of it goes');
+    int32 $left = 0;
+    foreach ($world->view<StaticModel>() as $id => &$m) {
+        $left = $left + 1;
+    }
+    foreach ($world->view<Attachment>() as $id => &$m) {
+        $left = $left + 1;
+    }
+    assert($left == 0, 'nothing drawn stays');
+}
+
+test a_despawned_or_destroyed_part_frees_its_name
+{
+    Entities $world = Entities();
+    Entity $cabinet = cabinetAt($world, Vec3(0.0f));
+    Entity $lamp = looseAt($world, Vec3(0.0f));
+    guard mount($world, $cabinet, $lamp, 'task', 'lamp');
+    despawnAssembly($world, $lamp);
+    assert($world->get<AssemblyInstance>($cabinet)->node('task') == null, 'name free');
+    Entity $second = looseAt($world, Vec3(0.0f));
+    guard mount($world, $cabinet, $second, 'task', 'lamp');
+    $world->destroy($second);
+    changedAssembly($world, $cabinet);
+    guard mount($world, $cabinet, looseAt($world, Vec3(0.0f)), 'task', 'lamp');
 }

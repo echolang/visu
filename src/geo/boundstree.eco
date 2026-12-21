@@ -1,0 +1,80 @@
+/**
+ * The union of a fixed set of boxes that change one at a time: a binary tree of unions over
+ * `capacity` numbered slots. Writing one slot redoes the unions above it, O(log capacity), and
+ * reading the whole union is O(1), so an assembly of hundreds of parts keeps an exact outer box
+ * through an edit without walking its parts. Shrinks as well as grows, which a running
+ * `AABB.extend` cannot. `AabbTree` is the one to query by ray or box; this one only sums.
+ *
+ * Storage is taken once, in the constructor.
+ */
+
+namespace visu::geo;
+
+use visu::math::Vec3;
+
+public class BoundsTree
+{
+    /**
+     * Slots this tree holds: the capacity asked for, rounded up to a power of two.
+     */
+    public const int32 $slots;
+
+    /**
+     * Node 1 is the root, the children of node `i` are `2i` and `2i + 1`, the leaves start at
+     * `slots`.
+     */
+    private array<AABB> $nodes;
+
+    public constructor(int32 $capacity)
+    {
+        int32 $n = 1;
+        while ($n < $capacity) {
+            $n = $n * 2;
+        }
+
+        $this->slots = $n;
+        $this->nodes = arr::room<AABB>((2 * $n) as usize);
+        for (int32 $i = 0; $i < 2 * $n; $i++) {
+            $this->nodes[] = noBounds();
+        }
+    }
+
+    public function set(int32 $slot, const AABB& $box) : void
+    {
+        assert($slot >= 0 && $slot < $this->slots, 'bounds slot out of range');
+        int32 $i = $this->slots + $slot;
+        $this->nodes[$i] = $box;
+        while ($i > 1) {
+            $i = $i >> 1;
+            $this->nodes[$i] = $this->nodes[$i * 2]->union($this->nodes[$i * 2 + 1]);
+        }
+    }
+
+    /**
+     * Empty `$slot`, so it adds nothing to the union.
+     */
+    public function clear(int32 $slot) : void
+    {
+        $this->set($slot, noBounds());
+    }
+
+    /**
+     * The box around every slot that holds one, or null while none does.
+     */
+    public const function box() : AABB?
+    {
+        if ($this->nodes[1]->min->x > $this->nodes[1]->max->x) {
+            return null;
+        }
+
+        return $this->nodes[1];
+    }
+}
+
+/**
+ * An inside-out box: the identity of a union.
+ */
+private function noBounds() : AABB
+{
+    return AABB(Vec3(1000000000.0f), Vec3(-1000000000.0f));
+}
