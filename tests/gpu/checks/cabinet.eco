@@ -1,0 +1,226 @@
+/**
+ * Two cabinets through the whole engine and no game: a painted body with a timber shelf, a door on
+ * a hinge and a task light on a socket. One is repainted without touching its twin or adding a
+ * vertex, turned, opened, relieved of its light and taken away, and what the frame, the GPU
+ * scene, the lights and the picks hold is checked after each.
+ */
+
+use json;
+use visu::asset::{Assembly, Assets, parseAssembly};
+use visu::components::{
+    AssemblyInstance, DynamicModel, Pickable, PointLight, StaticModel, changedAssembly,
+    despawnAssembly, mount, spawnAssembly, unmount
+};
+use visu::ecs::{Entities, Entity};
+use visu::geo::{AABB, Pose, Ray, Transform};
+use visu::graphics::{
+    Camera, DeferredRenderer, DirectionalLight, Finish, Material, Model, ModelBank,
+    Pipeline, Projection, RenderContext, SlotFinish, TargetRef, buildModel
+};
+use visu::math::{Quat, Vec3, length, radians};
+use visu::system::{ModelSystem, PickSystem, PointLightSystem};
+
+internal function cabinetPaint(string $id, Vec3 $color) : Material
+{
+    Material $m = Material(id: $id);
+    $m->diffuseColor = $color;
+    return $m;
+}
+
+/**
+ * The scene, its systems and the frame loop.
+ */
+internal class CabinetRoom
+{
+    public GpuContext $gpu;
+    public Entities $world;
+    public Assets $assets;
+    public DeferredRenderer $renderer;
+    public ModelBank $bank;
+    public ModelSystem $models;
+    public PointLightSystem $lights;
+    public PickSystem $picks;
+    public Camera $camera;
+    public Assembly $form;
+
+    public constructor(GpuContext $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->world = Entities();
+        $this->assets = Assets($gpu->device);
+        $this->renderer = DeferredRenderer($gpu->device);
+        $this->bank = ModelBank($gpu->device, $this->assets);
+        $this->camera = Camera(Projection::perspective);
+        json::Value $sheet = guard json::parse('{"parts":{"body":{"model":"cab/body","dynamic":true},"shelf":{"model":"cab/shelf","dynamic":true},"door":{"model":"cab/door","dynamic":true}},"nodes":[{"name":"body","part":"body"},{"name":"shelf","part":"shelf","position":[0,1.2,0]},{"name":"door","part":"door","position":[-0.5,0,0.3]},{"name":"lamp","part":"","position":[0,1.6,0.3]}]}');
+        Assembly $form = guard parseAssembly('cabinet', $sheet, '') else ($e) {
+            die($e->message());
+        }
+        $this->form = $form;
+        guard $this->renderer->load() else ($e) {
+            die($e->message());
+        }
+        $this->renderer->sun = DirectionalLight(Vec3(0.0f, 0.0f, -1.0f), Vec3(1.0f), 1.0f);
+        $this->renderer->renderSkybox = false;
+        $this->models = ModelSystem($this->bank, $this->renderer, AABB(Vec3(-20.0f), Vec3(20.0f)));
+        $this->lights = PointLightSystem($gpu->device);
+        $this->picks = PickSystem();
+        $this->renderer->attach($this->models);
+        $this->stock('cab/body', 'paint', Vec3(0.8f, 0.8f, 0.8f), Vec3(-0.5f, 0.0f, -0.3f), Vec3(0.5f, 1.0f, 0.28f));
+        $this->stock('cab/shelf', 'timber', Vec3(0.4f, 0.25f, 0.1f), Vec3(-0.5f, 0.0f, -0.3f), Vec3(0.5f, 0.05f, 0.3f));
+        // hinged on its left edge
+        $this->stock('cab/door', 'glass', Vec3(0.1f, 0.2f, 0.9f), Vec3(0.0f, 0.0f, 0.0f), Vec3(1.0f, 0.4f, 0.04f));
+        $this->models->register($this->world);
+        $this->lights->register($this->world);
+        $this->picks->register($this->world);
+    }
+
+    private function stock(string $id, string $slot, Vec3 $color, Vec3 $lo, Vec3 $hi) : void
+    {
+        Model $model = buildModel($this->assets, $id, boxModel($slot, $lo, $hi));
+        $model->materials[0] = cabinetPaint("{$id}.{$slot}", $color);
+        $this->bank->adopt($model);
+    }
+
+    public function cabinet(float32 $x) : Entity
+    {
+        Transform $at = Transform();
+        $at->position = Vec3($x, 0.0f, 0.0f);
+        Entity $root = spawnAssembly($this->world, $this->form, $at);
+        $this->world->attach($this->node($root, 'body'), Pickable(local: AABB(Vec3(-0.5f, 0.0f, -0.3f), Vec3(0.5f, 1.0f, 0.28f))));
+        return $root;
+    }
+
+    public function node(Entity $root, string $name) : Entity
+    {
+        Entity $node = guard $this->world->get<AssemblyInstance>($root)->node($name);
+        return $node;
+    }
+
+    /**
+     * One frame of what the update before it left, and its pixels, bottom row first. The next
+     * update starts here.
+     */
+    public function frame() : array<uint8>
+    {
+        drawCabinets($this);
+        $this->world->roll();
+        return $this->gpu->readOffscreen('cabinet');
+    }
+
+    /**
+     * What a ray from the front meets at height `$y`.
+     */
+    public function pick(float32 $x, float32 $y) : Entity
+    {
+        visu::system::PickHit $hit = guard $this->picks->ray($this->world, Ray(Vec3($x, $y, 5.0f), Vec3(0.0f, 0.0f, -1.0f)), 50.0f, 0xFFFFFFFF) else {
+            return Entity::none();
+        }
+        return $hit->entity;
+    }
+}
+
+private function drawCabinets(CabinetRoom $room) : void
+{
+    $room->gpu->runFrame(function(Pipeline $p, RenderContext $ctx) : void {
+        TargetRef $out = offscreen64($p, 'cabinet');
+        Pose $eye = Pose(Vec3(0.0f, 1.0f, 5.0f), Quat(), Vec3(1.0f));
+        $ctx->frame->set($room->camera->data($eye, 64, 64, 1.0f, 1.0f, 0.0f));
+        $room->lights->render($room->world, $ctx);
+        $room->renderer->render($ctx, $out);
+    });
+}
+
+/**
+ * The colour where the eye sees the point `$x`, `$y` of the cabinets' front plane.
+ */
+internal function cabinetPixel(CabinetRoom $room, const array<uint8>& $pixels, float32 $x, float32 $y) : Vec3
+{
+    Pose $eye = Pose(Vec3(0.0f, 1.0f, 5.0f), Quat(), Vec3(1.0f));
+    visu::math::Vec4 $clip = $room->camera->data($eye, 64, 64, 1.0f, 1.0f, 0.0f)->projectionView * visu::math::Vec4($x, $y, 0.28f, 1.0f);
+    int32 $px = (($clip->x / $clip->w * 0.5f + 0.5f) * 64.0f) as int32;
+    int32 $py = (($clip->y / $clip->w * 0.5f + 0.5f) * 64.0f) as int32;
+    usize $i = (($py * 64 + $px) * 4) as usize;
+    return Vec3($pixels[$i] as float32, $pixels[$i + 1] as float32, $pixels[$i + 2] as float32);
+}
+
+public function checkCabinet(GpuContext $gpu) : void
+{
+    CabinetRoom $room = CabinetRoom($gpu);
+    Entities $world = $room->world;
+    Entity $left = $room->cabinet(-1.0f);
+    Entity $right = $room->cabinet(1.0f);
+    Entity $lamp = $world->create();
+    $world->attach($lamp, Transform());
+    PointLight $light = PointLight(Vec3(1.0f, 0.8f, 0.5f), 1.0f, 4.0f, 0.03f, Vec3(0.0f), true);
+    $world->attach($lamp, $light);
+    guard mount($world, $left, $lamp, 'task', 'lamp');
+
+    // the first frames only bring the rows in
+    $room->frame();
+    array<uint8> $was = $room->frame();
+    int32 $rows = $room->renderer->scene->rowCount();
+    assert($rows == 6, 'three parts a cabinet');
+    assert($room->lights->table->live == 1, 'one light');
+    Vec3 $grey = cabinetPixel($room, $was, -1.0f, 0.7f);
+    assert($grey->x > 40.0f && $grey->x < $grey->z * 1.3f, 'the body is there, and grey');
+
+    // repaint the left one
+    Finish $red = Finish('red');
+    $red->slots[] = SlotFinish('paint', cabinetPaint('red', Vec3(0.8f, 0.02f, 0.02f)));
+    int64 $bytes = $room->bank->arena->bytes();
+    string $id = guard $room->bank->finish('cab/body', $red);
+    int64 $cost = $room->bank->arena->bytes() - $bytes;
+    echo "cabinet: a finish adds {$cost} bytes to {$bytes}";
+    assert($cost == 64 + 16, 'one meshlet record and one run, no vertex');
+    Entity $body = $room->node($left, 'body');
+    $world->get<DynamicModel>($body)->model = $id;
+    $world->changed<DynamicModel>($body);
+    array<uint8> $painted = $room->frame();
+    Vec3 $l = cabinetPixel($room, $painted, -1.0f, 0.7f);
+    Vec3 $r2 = cabinetPixel($room, $painted, 1.0f, 0.7f);
+    Vec3 $r1 = cabinetPixel($room, $was, 1.0f, 0.7f);
+    assert($l->x > $l->y * 2.0f && $l->x > 40.0f, 'the left one is red');
+    assert(length($r2 - $r1) < 3.0f, 'its twin is as it was');
+    assert($room->renderer->scene->rowCount() == $rows, 'repainting takes no row');
+    assert($room->pick(-1.0f, 0.7f) == $body, 'the same entity, still picked');
+
+    // open the door: it turns on its hinge and the body behind it shows
+    Vec3 $shut = cabinetPixel($room, $painted, -0.8f, 0.2f);
+    assert($shut->z > $shut->x, 'the blue door covers the foot');
+    $world->move($room->node($left, 'door'))->orientation = Quat(angleAxis: radians(-100.0f), Vec3(0.0f, 1.0f, 0.0f));
+    $room->frame();
+    Vec3 $open = cabinetPixel($room, $room->frame(), -0.8f, 0.2f);
+    assert($open->x > $open->z * 2.0f, 'open: the red body behind it');
+
+    // lift the whole cabinet three metres: picks and light come along
+    $world->get<Transform>($left)->position = Vec3(-1.0f, 3.0f, 0.0f);
+    changedAssembly($world, $left);
+    assert($room->pick(-1.0f, 0.7f) == Entity::none() && $room->pick(-1.0f, 3.7f) == $body, 'the pick box went along');
+    Vec3 $at = $world->get<Transform>($lamp)->worldPosition($world);
+    assert(length($at - Vec3(-1.0f, 4.6f, 0.3f)) < 0.001f, 'and the lamp');
+
+    // take the light off: it stays lit where it hangs, and the cabinet goes without it
+    assert(unmount($world, $lamp), 'the lamp comes off');
+    despawnAssembly($world, $left);
+    array<uint8> $gone = $room->frame();
+    assert($room->renderer->scene->rowCount() == 3, 'its rows are free');
+    assert($room->lights->table->live == 1, 'the lamp is still lit');
+    assert($room->pick(-1.0f, 3.7f) == Entity::none(), 'nothing to pick');
+    assert(cabinetPixel($room, $gone, -1.0f, 0.7f)->x < 20.0f, 'nothing drawn');
+
+    // hang it on the other one: this time it goes with it
+    $world->get<Transform>($lamp)->position = Vec3(0.0f);
+    guard mount($world, $right, $lamp, 'task', 'lamp');
+    despawnAssembly($world, $right);
+    $room->frame();
+    assert($room->renderer->scene->rowCount() == 0, 'no row left');
+    assert($room->lights->table->live == 0, 'no light left');
+    assert($room->picks->count() == 0, 'no pick left');
+
+    $gpu->device->waitIdle();
+    $room->picks->unregister($world);
+    $room->lights->unregister($world);
+    $room->models->unregister($world);
+    $room->bank->destroy();
+    $room->renderer->destroy();
+}

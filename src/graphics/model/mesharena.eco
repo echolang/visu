@@ -130,6 +130,16 @@ public struct ArenaModel
     public int32 $stride;
     public bool $skinned;
     public array<int32> $lodRun;
+
+    /**
+     * Where each level's meshlets start, counted from `firstMeshlet`, then the end of the last.
+     */
+    public array<int32> $lodStart;
+
+    /**
+     * The vertices and triangles are another model's (`MeshArena.refinish`).
+     */
+    public bool $borrowed = false;
 }
 
 public class MeshArena
@@ -219,13 +229,10 @@ public class MeshArena
             $flags = SCENE_MESHLET_SKINNED;
         }
 
-        // meshlets in run order; each run its first meshlet, count and keys
-        array<int32> $lodRun = array<int32>();
-        int32 $run = $firstRun;
+        // meshlets in run order
         int32 $level = 0;
         int32 $levels = ($form->lodStart->count() as int32) - 1;
         while ($level < $levels) {
-            $lodRun[] = $run;
             int32 $start = $form->lodStart[$level as usize];
             int32 $end = $form->lodStart[($level + 1) as usize];
             int32 $k = $start;
@@ -249,27 +256,13 @@ public class MeshArena
                     $gclass: $slot->gclass as uint32,
                     $vertices: $m->vertices as uint32
                 );
-                bool $opens = $k == $start;
-                if (!$opens) {
-                    FormMeshlet $prev = $form->meshlets[$order[($k - 1) as usize] as usize];
-                    ArenaSlot $was = arenaSlotOf($slots, $prev->slot);
-                    $opens = $was->gclass != $slot->gclass || $was->bucket != $slot->bucket;
-                }
-
-                if ($opens) {
-                    $this->runs[$run as usize] = SceneRunGpu(($firstMeshlet + $k) as uint32, 0, $slot->gclass as uint32, $slot->bucket);
-                    $run = $run + 1;
-                }
-
-                SceneRunGpu& $open = $this->runs->at(($run - 1) as usize);
-                $open->meshlets = $open->meshlets + 1;
                 $k = $k + 1;
             }
 
             $level = $level + 1;
         }
 
-        $lodRun[] = $run;
+        array<int32> $lodRun = $this->cutRuns($firstMeshlet, $form->lodStart, $firstRun);
         $this->sync();
         arenaUpload<uint32>($this->wordBuffer, $this->words, $firstWord, $wordCount);
         arenaUpload<uint32>($this->detailBuffer, $this->detail, $firstDetail, $detailCount);
@@ -286,8 +279,94 @@ public class MeshArena
             $runs: $runCount,
             $stride: $form->stride,
             $skinned: $skinned,
-            $lodRun: $lodRun
+            $lodRun: $lodRun,
+            $lodStart: $form->lodStart
         );
+    }
+
+    /**
+     * `$base` once more with other materials: its own meshlet records and runs over the same
+     * vertices and triangles, 64 bytes a meshlet. `$swaps` says what each of the base's materials,
+     * by dense index, becomes; one it leaves out stays. Class and bucket may change with the
+     * material (an opaque pane turned to glass), so every level is sorted and cut again. The base
+     * must outlive it.
+     */
+    public function refinish(const ArenaModel& $base, const map<int32, ArenaSlot>& $swaps) : ArenaModel
+    {
+        uint64 $now = $this->device->frameIndex();
+        $this->meshletRanges->reclaim($now);
+        $this->runRanges->reclaim($now);
+        array<SceneMeshletGpu> $fresh = arr::room<SceneMeshletGpu>($base->meshlets as usize);
+        for (int32 $i = 0; $i < $base->meshlets; $i++) {
+            SceneMeshletGpu $m = $this->meshlets[($base->firstMeshlet + $i) as usize];
+            int32 $was = $m->material as int32;
+            if ($swaps->has($was)) {
+                ArenaSlot $slot = $swaps[$was];
+                $m->material = $slot->material as uint32;
+                $m->bucket = $slot->bucket;
+                $m->gclass = $slot->gclass as uint32;
+                if ($slot->doubleSided) {
+                    $m->cone->w = MESHLET_CONE_OPEN;
+                }
+            }
+
+            $fresh[] = $m;
+        }
+
+        int32 $levels = ($base->lodStart->count() as int32) - 1;
+        for (int32 $level = 0; $level < $levels; $level++) {
+            arenaSortLevel($fresh, $base->lodStart[$level as usize], $base->lodStart[($level + 1) as usize]);
+        }
+
+        int32 $firstMeshlet = $this->meshletRanges->take($base->meshlets);
+        arenaFit<SceneMeshletGpu>($this->meshlets, $this->meshletRanges->top, arenaEmptyMeshlet());
+        foreach ($fresh as $i => const &$m) {
+            $this->meshlets[($firstMeshlet as usize) + $i] = $m;
+        }
+
+        int32 $runCount = arenaRunCount($fresh, $base->lodStart);
+        int32 $firstRun = $this->runRanges->take($runCount);
+        arenaFit<SceneRunGpu>($this->runs, $this->runRanges->top, SceneRunGpu(0, 0, 0, SCENE_BUCKET_NONE));
+        array<int32> $lodRun = $this->cutRuns($firstMeshlet, $base->lodStart, $firstRun);
+        $this->sync();
+        arenaUpload<SceneMeshletGpu>($this->meshletBuffer, $this->meshlets, $firstMeshlet, $base->meshlets);
+        arenaUpload<SceneRunGpu>($this->runBuffer, $this->runs, $firstRun, $runCount);
+        ArenaModel $out = $base;
+        $out->firstMeshlet = $firstMeshlet;
+        $out->firstRun = $firstRun;
+        $out->runs = $runCount;
+        $out->lodRun = $lodRun;
+        $out->borrowed = true;
+        return $out;
+    }
+
+    /**
+     * Cut the levels of the meshlets from `$first` on into runs from `$firstRun` on: a new one per
+     * level and wherever class or bucket changes. Returns each level's first run, then the end.
+     */
+    private function cutRuns(int32 $first, const array<int32>& $lodStart, int32 $firstRun) : array<int32>
+    {
+        array<int32> $lodRun = array<int32>();
+        int32 $run = $firstRun;
+        int32 $levels = ($lodStart->count() as int32) - 1;
+        for (int32 $level = 0; $level < $levels; $level++) {
+            $lodRun[] = $run;
+            int32 $start = $lodStart[$level as usize];
+            for (int32 $k = $start; $k < $lodStart[($level + 1) as usize]; $k++) {
+                usize $at = ($first + $k) as usize;
+                SceneMeshletGpu $m = $this->meshlets[$at];
+                if ($k == $start || $this->meshlets[$at - 1]->gclass != $m->gclass || $this->meshlets[$at - 1]->bucket != $m->bucket) {
+                    $this->runs[$run as usize] = SceneRunGpu($at as uint32, 0, $m->gclass, $m->bucket);
+                    $run = $run + 1;
+                }
+
+                SceneRunGpu& $open = $this->runs->at(($run - 1) as usize);
+                $open->meshlets = $open->meshlets + 1;
+            }
+        }
+
+        $lodRun[] = $run;
+        return $lodRun;
     }
 
     /**
@@ -299,8 +378,11 @@ public class MeshArena
     public function remove(const ArenaModel& $model) : void
     {
         uint64 $frame = $this->device->frameIndex();
-        $this->wordRanges->retire($model->firstWord, $model->words, $frame);
-        $this->detailRanges->retire($model->firstDetail, $model->details, $frame);
+        if (!$model->borrowed) {
+            $this->wordRanges->retire($model->firstWord, $model->words, $frame);
+            $this->detailRanges->retire($model->firstDetail, $model->details, $frame);
+        }
+
         $this->meshletRanges->retire($model->firstMeshlet, $model->meshlets, $frame);
         $this->runRanges->retire($model->firstRun, $model->runs, $frame);
     }
@@ -702,6 +784,56 @@ internal function arenaRunCount(const ModelForm& $form, const array<ArenaSlot>& 
     }
 
     return $runs;
+}
+
+/**
+ * Runs the sorted `$meshlets` cut into: one per level per change of class or bucket.
+ */
+internal function arenaRunCount(const array<SceneMeshletGpu>& $meshlets, const array<int32>& $lodStart) : int32
+{
+    int32 $runs = 0;
+    int32 $levels = ($lodStart->count() as int32) - 1;
+    for (int32 $level = 0; $level < $levels; $level++) {
+        usize $start = $lodStart[$level as usize] as usize;
+        for (usize $k = $start; $k < ($lodStart[($level + 1) as usize] as usize); $k++) {
+            if ($k == $start || $meshlets[$k - 1]->gclass != $meshlets[$k]->gclass || $meshlets[$k - 1]->bucket != $meshlets[$k]->bucket) {
+                $runs = $runs + 1;
+            }
+        }
+    }
+
+    return $runs;
+}
+
+/**
+ * Sort meshlets `$start` to `$end` by class, bucket (none last) and material, keeping the order
+ * among equals. Insertion sort: a level holds tens to hundreds.
+ */
+internal function arenaSortLevel(array<SceneMeshletGpu>& $meshlets, int32 $start, int32 $end) : void
+{
+    for (int32 $i = $start + 1; $i < $end; $i++) {
+        SceneMeshletGpu $m = $meshlets[$i as usize];
+        int32 $j = $i;
+        while ($j > $start && arenaSorts($m, $meshlets[($j - 1) as usize])) {
+            $meshlets[$j as usize] = $meshlets[($j - 1) as usize];
+            $j = $j - 1;
+        }
+
+        $meshlets[$j as usize] = $m;
+    }
+}
+
+private function arenaSorts(const SceneMeshletGpu& $a, const SceneMeshletGpu& $b) : bool
+{
+    if ($a->gclass != $b->gclass) {
+        return $a->gclass < $b->gclass;
+    }
+
+    if ($a->bucket != $b->bucket) {
+        return $a->bucket < $b->bucket;
+    }
+
+    return $a->material < $b->material;
 }
 
 /**

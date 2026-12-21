@@ -11,6 +11,18 @@ public struct TransientSlice
     public uint64 $offset;
     public uint64 $bytes;
     public uint32 $frameSlot;
+
+    /**
+     * Copy `$count` values into the slice from its start. The one place a typed row becomes ring
+     * bytes, so nothing that fills a slice has to recast its pointer.
+     */
+    public const function write<T>(ptr<const T> $from, usize $count) : void
+    {
+        assert(($count as uint64) * (mem::size<T>() as uint64) <= $this->bytes, 'transient slice overrun');
+        unsafe {
+            mem::copy<T>(ptr<T>($this->data:$), $from, $count);
+        }
+    }
 }
 
 /**
@@ -22,8 +34,7 @@ public function transientOf<T>(Device $device, const T& $value) : TransientSlice
     uint64 $n = mem::size<T>() as uint64;
     TransientSlice $slice = $device->allocTransient($n, $device->limits->uniformAlign);
     T $local = $value;
-    ptr<const uint8> $src = ptr<const uint8>(&$local);
-    mem::copy<uint8>(ptr<uint8>($slice->data:$), ptr<uint8>($src:$), $n);
+    $slice->write<T>(ptr<const T>(&$local), 1);
     return $slice;
 }
 
@@ -44,8 +55,7 @@ public function transientRows<T>(Device $device, const array<T>& $rows, usize $m
     TransientSlice $slice = $device->allocTransient($bytes, $device->limits->storageAlign);
     uint64 $used = ($n as uint64) * $size;
     if ($n > 0) {
-        ptr<const T> $src = ptr<const T>(&$rows[0]);
-        mem::copy<uint8>(ptr<uint8>($slice->data:$), ptr<uint8>($src:$), $used);
+        $slice->write<T>(ptr<const T>(&$rows[0]), $n as usize);
     }
 
     if ($used < $bytes) {

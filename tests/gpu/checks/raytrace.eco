@@ -51,26 +51,29 @@ public function checkRayTrace(GpuContext $gpu) : void
         $z++;
     }
 
-    $floats = ptr<uint64>(&$row[0]) as ptr<float32>;
-    $words = ptr<uint64>(&$row[0]) as ptr<uint32>;
-    $quads = ptr<uint64>(&$row[0]);
-    if ($device->limits()->rayRowLayout == RayRowLayout::columnMajor) {
-        // Metal: column-major packed 4x3, options, mask, table offset, user id, resource id
-        $floats:$[0] = 1.0f;
-        $floats:$[4] = 1.0f;
-        $floats:$[8] = 1.0f;
-        $floats:$[11] = 1.0f;
-        $words:$[13] = 0xFF;
-        $words:$[15] = 7;
-        $quads:$[8] = $blas->address();
-    } else {
-        // Vulkan: row-major 3x4, custom index 24 | mask 8, table offset 24 | flags 8, address
-        $floats:$[0] = 1.0f;
-        $floats:$[5] = 1.0f;
-        $floats:$[10] = 1.0f;
-        $floats:$[11] = 1.0f;
-        $words:$[12] = (7 as uint32) | ((0xFF as uint32) << 24);
-        $quads:$[7] = $blas->address();
+    unsafe {
+        // one row, written as floats, words and quads at the offsets each backend documents
+        $floats = ptr<uint64>(&$row[0]) as ptr<float32>;
+        $words = ptr<uint64>(&$row[0]) as ptr<uint32>;
+        $quads = ptr<uint64>(&$row[0]);
+        if ($device->limits()->rayRowLayout == RayRowLayout::columnMajor) {
+            // Metal: column-major packed 4x3, options, mask, table offset, user id, resource id
+            $floats:$[0] = 1.0f;
+            $floats:$[4] = 1.0f;
+            $floats:$[8] = 1.0f;
+            $floats:$[11] = 1.0f;
+            $words:$[13] = 0xFF;
+            $words:$[15] = 7;
+            $quads:$[8] = $blas->address();
+        } else {
+            // Vulkan: row-major 3x4, custom index 24 | mask 8, table offset 24 | flags 8, address
+            $floats:$[0] = 1.0f;
+            $floats:$[5] = 1.0f;
+            $floats:$[10] = 1.0f;
+            $floats:$[11] = 1.0f;
+            $words:$[12] = (7 as uint32) | ((0xFF as uint32) << 24);
+            $quads:$[7] = $blas->address();
+        }
     }
 
     Buffer $instances = Buffer($device, BUFFER_RAY_INPUT, ptr<const uint64>(&$row[0]) as ptr<const uint8>, $rowBytes as uint64);
@@ -119,23 +122,26 @@ public function checkRayTrace(GpuContext $gpu) : void
         die($e->message());
     }
     assert($bytes->count() == 256, 'ray: 8 x 8 r32f readback');
-    $t = ptr<uint8>(&$bytes[0]) as ptr<float32>;
-    int32 $hitCount = 0;
-    int32 $i = 0;
-    while ($i < 64) {
-        float32 $d = $t:$[$i];
-        if ($d >= 0.0f) {
-            assert($d > 1.99f && $d < 2.01f, 'ray: a hit is 2 m away');
-            $hitCount++;
+    // the readback is 64 floats, handed out as bytes
+    unsafe {
+        $t = ptr<uint8>(&$bytes[0]) as ptr<float32>;
+        int32 $hitCount = 0;
+        int32 $i = 0;
+        while ($i < 64) {
+            float32 $d = $t:$[$i];
+            if ($d >= 0.0f) {
+                assert($d > 1.99f && $d < 2.01f, 'ray: a hit is 2 m away');
+                $hitCount++;
+            }
+
+            $i++;
         }
 
-        $i++;
+        assert($hitCount == 43, 'ray: 43 of 64 rays hit the triangle');
+        // the lower left texel is inside the triangle, the upper right outside
+        assert($t:$[0] > 1.99f, 'ray: lower left hits');
+        assert($t:$[63] < 0.0f, 'ray: upper right misses');
     }
-
-    assert($hitCount == 43, 'ray: 43 of 64 rays hit the triangle');
-    // the lower left texel is inside the triangle, the upper right outside
-    assert($t:$[0] > 1.99f, 'ray: lower left hits');
-    assert($t:$[63] < 0.0f, 'ray: upper right misses');
 
     $hits->destroy();
     $scratch->destroy();

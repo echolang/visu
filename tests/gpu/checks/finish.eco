@@ -1,0 +1,93 @@
+/**
+ * Finishes in the arena and the bank: a finished model shares its base's vertices and triangles, takes the
+ * new class and bucket through every level, gives back only what it added, and the bank makes
+ * each one once. Pixels are the cabinet's (`cabinet.eco`).
+ */
+
+use visu::asset::{Assets, CookedModel, ModelLodDesc, ModelPrimitive};
+use visu::graphics::{
+    ArenaModel, ArenaSlot, Device, Finish, Material, MeshArena, Model, ModelBank, ModelForm,
+    SCENE_BUCKET_NONE, SlotFinish, buildModel, modelForm
+};
+use visu::math::Vec3;
+
+/**
+ * A box in two levels, three faces of it in slot `frame`, three in slot `paint`.
+ */
+internal function finishBox() : CookedModel
+{
+    CookedModel $cooked = boxModel('frame', Vec3(-1.0f), Vec3(1.0f));
+    $cooked->slots[] = 'paint';
+    ModelLodDesc& $lod = $cooked->lods->at(0);
+    $lod->primitives->clear();
+    $lod->primitives[] = ModelPrimitive(0, 0, 18);
+    $lod->primitives[] = ModelPrimitive(1, 18, 18);
+    ModelLodDesc $far = $lod;
+    $far->distance = 20.0f;
+    $cooked->lods[] = $far;
+    return $cooked;
+}
+
+public function checkFinishRecords(GpuContext $gpu) : void
+{
+    Device $device = $gpu->device;
+    MeshArena $arena = MeshArena($device);
+    ModelForm $form = modelForm(finishBox());
+    array<ArenaSlot> $slots = [ArenaSlot(0, 3, 0, false), ArenaSlot(0, 4, 0, false)];
+    ArenaModel $base = $arena->add($form, $slots, false);
+    int64 $before = $arena->bytes();
+    assert($base->runs == 2, 'one class, one run a level');
+
+    // the paint becomes a double-sided material of another class that casts nothing
+    map<int32, ArenaSlot> $swaps = map<int32, ArenaSlot>();
+    $swaps[4] = ArenaSlot(SCENE_BUCKET_NONE, 9, 2, true);
+    ArenaModel $blue = $arena->refinish($base, $swaps);
+    assert($blue->firstWord == $base->firstWord && $blue->firstDetail == $base->firstDetail, 'the same geometry');
+    assert($blue->meshlets == $base->meshlets && $blue->firstMeshlet != $base->firstMeshlet, 'its own records');
+    assert($blue->runs == 4, 'each level splits by class');
+    assert($blue->lodRun[2] - $blue->lodRun[1] == 2, 'the far level too');
+    int64 $added = $arena->bytes() - $before;
+    assert($added == ($base->meshlets as int64) * 64 + 4 * 16, 'a record a meshlet, a row a run');
+
+    // the same slots again cut the same runs
+    ArenaModel $same = $arena->refinish($base, map<int32, ArenaSlot>());
+    assert($same->runs == $base->runs, 'nothing swapped, nothing split');
+
+    // the copy gives back its own records only
+    $arena->remove($blue);
+    ArenaModel $again = $arena->refinish($base, $swaps);
+    assert($again->firstWord == $base->firstWord, 'the vertices stayed');
+    $arena->clear();
+}
+
+public function checkFinishBank(GpuContext $gpu) : void
+{
+    Device $device = $gpu->device;
+    Assets $assets = Assets($device);
+    ModelBank $bank = ModelBank($device, $assets);
+    Model $base = buildModel($assets, 'cab/body', finishBox());
+    $bank->adopt($base);
+    Finish $red = Finish('red');
+    $red->slots[] = SlotFinish('paint', Material(id: 'red'));
+
+    string $id = guard $bank->finish('cab/body', $red);
+    assert($id == 'cab/body@red', 'named after both');
+    int64 $bytes = $bank->arena->bytes();
+    assert($bank->finish('cab/body', $red)->or('') == $id, 'the same id again');
+    assert($bank->arena->bytes() == $bytes, 'made once');
+
+    Model $painted = guard $bank->acquire($id);
+    assert($painted->materials[1]->id == 'red' && $painted->materials[0]->id == $base->materials[0]->id, 'only the slot it names');
+    assert($base->materials[1]->id != 'red', 'the base keeps its own');
+    assert($painted->bounds->min == $base->bounds->min && $painted->lods->count() == 2, 'the same shape');
+
+    Finish $lost = Finish('lost');
+    $lost->slots[] = SlotFinish('handle', Material(id: 'red'));
+    assert($bank->finish('cab/body', $lost)->failed(), 'no slot of that name');
+    assert($bank->finish('cab/none', $red)->failed(), 'no such model');
+
+    $bank->drop($id);
+    assert(!$bank->has($id) && $bank->has('cab/body'), 'the finish goes alone');
+    $bank->drop('cab/body');
+    $bank->destroy();
+}
