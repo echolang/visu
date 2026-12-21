@@ -37,7 +37,8 @@ layout(std140, set = 0, binding = 2) uniform LightUniforms {
     // xyz direction the sun travels, w intensity
     vec4 u_sun_direction;
     vec4 u_sun_color;
-    // x prefiltered mip count, y environment mip count, z blend towards the second IBL state
+    // x prefiltered mip count, y environment mip count, z blend towards the second IBL state,
+    // w 1 when the occlusion carries the enclosure's light (visu::graphics::EnclosurePass)
     vec4 u_ibl;
     mat4 u_light_space[5];
     vec4 u_splits;
@@ -261,7 +262,10 @@ void main()
         vec3 night = u_night_ambient.rgb * mix(u_night_ambient.w, 1.0, s.N.y * 0.5 + 0.5);
         diffuseIBL += night * s.albedo;
 
-        vec3 diffuse = kD * diffuseIBL;
+        // inside a building only what comes through its openings is left of the outdoor light
+        vec2 openness = mix(vec2(1.0), gbuffer.openness, u_ibl.w);
+        vec3 diffuse = kD * diffuseIBL * openness.x;
+        specIBL *= openness.y;
         specIBL = pbr_dielectric_spec_limit(specIBL, diffuse, s.metallic, s.roughness);
         ambient = diffuse + specIBL;
     }

@@ -128,6 +128,11 @@ public class DeferredRenderer
      */
     public RayShadows $rayShadows;
 
+    /**
+     * The share of the ambient light that reaches the inside of buildings.
+     */
+    public Enclosures $enclosures;
+
     public Device $device;
     private DeferredGpu? $gpu;
     private Environment? $environment;
@@ -210,6 +215,7 @@ public class DeferredRenderer
         $this->rays->debugHits = $settings->rayDebug;
         $this->rayShadows = RayShadows($device, $this->rays, pinned: $settings->rayShadows);
         $this->rays->request($this->rayShadows->enabled);
+        $this->enclosures = Enclosures($device, $settings->enclosures);
         $this->outline = OutlineData();
         OutlineStyle[4] $styles;
         int32 $i = 0;
@@ -491,6 +497,12 @@ public class DeferredRenderer
             $pipeline->add(SsaoBlurVerticalPass($gpu));
         }
 
+        // after the occlusion, which it hands on with the enclosures' light beside it
+        if ($scene) {
+            $this->enclosures->solve($pipeline);
+            $this->enclosures->shade($pipeline, $gpu, $ctx->frame->get<CameraData>());
+        }
+
         if ($env != null) {
             Environment $environment = guard $env;
             $pipeline->add(EnvironmentPass($gpu, $environment));
@@ -766,6 +778,7 @@ public class DeferredRenderer
     public function destroy() : void
     {
         $this->rayShadows->destroy();
+        $this->enclosures->destroy();
         $this->rays->destroy();
         $this->scene->destroy();
         $this->dropEnvironment();

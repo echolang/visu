@@ -1,0 +1,474 @@
+/**
+ * How much of the outdoor light reaches the inside of buildings. The renderer's ambient light is
+ * the probe of an open field; each `Enclosure` holds, for a grid of probes, the share of it that
+ * comes in through the openings, bounces included. The share is geometry only, so the hour, the
+ * weather and the moon never dirty it: the light pass scales whatever sky there is.
+ *
+ * An edit bumps the enclosure's `wanted` state. One building at a time is solved, a bounded
+ * number of probes a frame, always from the dark, so the same walls give the same light whatever
+ * stood there before. A state asked for meanwhile starts the solve over and the stale one is
+ * never shown. Until the new state is through the old one stays up, then it fades over.
+ *
+ * With nothing pending and no enclosure in view it adds no pass and the light pass runs as if it
+ * were not there.
+ */
+
+namespace visu::graphics;
+
+use visu::app::warn;
+use visu::geo::Transform;
+use visu::math::{Vec3, Vec4};
+
+/**
+ * Buildings held at once. Past these a building keeps the open field's light.
+ */
+public const int32 ENCLOSURE_SLOTS = 8;
+
+/**
+ * Probes in one volume.
+ */
+internal const int32 ENCLOSURE_PROBES = 46080;
+
+/**
+ * Sweeps of a solve, which is also the bounces it holds, and rays a probe sends in each.
+ */
+private const int32 ENCLOSURE_SWEEPS = 8;
+private const int32 ENCLOSURE_RAYS = 64;
+
+/**
+ * Probes traced a frame, how many times that for a building nobody has seen lit yet, and the
+ * frames a new state takes to fade in.
+ */
+private const int32 ENCLOSURE_BUDGET = 4096;
+private const int32 ENCLOSURE_FIRST = 4;
+private const int32 ENCLOSURE_FADE = 12;
+
+/**
+ * `enclosure_trace.comp`'s and `enclosure_publish.comp`'s uniform (std140).
+ */
+internal struct EnclosureTraceParams
+{
+    public int32[4] $first;
+    public int32[4] $region;
+    public int32[4] $batch;
+    public Vec4 $surface;
+
+    internal constructor()
+    {
+        $this->surface = Vec4(0.0f);
+    }
+}
+
+public class Enclosures
+{
+    /**
+     * Shade by the enclosures. Off, the light pass is the one without them; they are still
+     * solved, so it can come back at once.
+     */
+    public bool $enabled;
+
+    /**
+     * What walls and floors give back of the light on them.
+     */
+    public float32 $albedo = 0.6f;
+
+    /**
+     * The exponent on the share before it is shaded with. 1 is what a light meter reads, and a
+     * room that lets in a twentieth looks black beside the garden. Under 1 stands in for the eye
+     * getting used to it: a sealed room stays black, the open air stays as it is.
+     */
+    public float32 $response = 1.0f;
+
+    private Device $device;
+    private array<Enclosure?> $slots;
+    private GpuTable<EnclosureRow> $blocks;
+    private Buffer? $shownProbes = null;
+    private array<Buffer> $work;
+
+    /**
+     * The solve under way: whose, of which state, how far.
+     */
+    private Enclosure? $job = null;
+    private int64 $jobState = 0;
+    private int32 $sweep = 0;
+    private int32 $at = 0;
+    private int32 $faded = 0;
+    private int64 $frame = 0;
+
+    /**
+     * Frames the last finished state took from its commit to standing there whole.
+     */
+    private int64 $took = 0;
+    private int32 $traced = 0;
+
+    public constructor(Device $device, bool $enabled)
+    {
+        $this->device = $device;
+        $this->enabled = $enabled;
+        $this->slots = arr::room<Enclosure?>(ENCLOSURE_SLOTS as usize);
+        for (int32 $i = 0; $i < ENCLOSURE_SLOTS; $i++) {
+            $this->slots[] = null;
+        }
+
+        $this->blocks = GpuTable<EnclosureRow>($device, 'enclosure.blocks');
+        $this->work = arr::room<Buffer>(2);
+    }
+
+    /**
+     * An enclosure for a building at `$pose`, null when every slot is taken.
+     */
+    public function add(const Transform& $pose) : Enclosure?
+    {
+        for (int32 $i = 0; $i < ENCLOSURE_SLOTS; $i++) {
+            if ($this->slots[$i as usize] != null) {
+                continue;
+            }
+
+            $fresh = Enclosure($i);
+            $fresh->place($pose);
+            $this->slots[$i as usize] = $fresh;
+            return $fresh;
+        }
+
+        warn('enclosures: every slot is taken, a building keeps the light of the open field');
+        return null;
+    }
+
+    public function remove(Enclosure $gone) : void
+    {
+        if ($this->job == $gone) {
+            $this->job = null;
+        }
+
+        // the next building in this slot starts from empty rows
+        for (int32 $row = 0; $row < ENCLOSURE_ROWS; $row++) {
+            $this->blocks->set($gone->slot * ENCLOSURE_ROWS + $row, EnclosureRow());
+        }
+
+        $this->slots[$gone->slot as usize] = null;
+    }
+
+    /**
+     * Solve everything again, after a change of `albedo`.
+     */
+    public function refresh() : void
+    {
+        foreach ($this->slots as $slot) {
+            $slot?->ask();
+        }
+    }
+
+    /**
+     * Buildings waiting for light, the one being solved included.
+     */
+    public const function queued() : int32
+    {
+        int32 $n = 0;
+        foreach ($this->slots as $slot) {
+            if ($slot?->pending() ?? false) {
+                $n++;
+            }
+        }
+
+        return $n;
+    }
+
+    public const function stats() : string
+    {
+        int32 $held = 0;
+        int32 $probes = 0;
+        int64 $oldest = 0;
+        foreach ($this->slots as $slot) {
+            Enclosure $e = guard $slot else {
+                continue;
+            }
+            $held++;
+            $probes = $probes + $e->region->count();
+            if ($e->pending() && $e->since > 0) {
+                $oldest = std::math::max($oldest, $this->frame - $e->since);
+            }
+        }
+
+        string $state = 'off';
+        if ($this->enabled) {
+            $state = 'on';
+        }
+
+        string $out = "enclosure: {$state}, {$held} buildings, {$probes} probes, queue {$this->queued()} (oldest {$oldest} frames)";
+        $out->append(", {$this->traced} probes traced last frame, last state took {$this->took} frames");
+        $out->append(", albedo {$this->albedo:.2f}, response {$this->response:.2f}");
+        return $out;
+    }
+
+    /**
+     * The share of the outdoor light at `$at`, in `$e`'s own frame, averaged over every
+     * direction: the nearest probe shown. A readback stall, for a check or a console.
+     */
+    public function share(Enclosure $e, Vec3 $at) : float32
+    {
+        Buffer $shown = guard $this->shownProbes else {
+            return 1.0f;
+        }
+        $corner = $e->litCorner;
+        $wide = ENCLOSURE_VOXEL * (ENCLOSURE_STEP as float32);
+        int32 $x = std::math::floor(($at->x - $corner->x) / $wide) as int32;
+        int32 $y = std::math::floor(($at->y - $corner->y) / (ENCLOSURE_VOXEL_HIGH * (ENCLOSURE_STEP as float32))) as int32;
+        int32 $z = std::math::floor(($at->z - $corner->z) / $wide) as int32;
+        $r = $e->lit;
+        if ($x < $r->x || $y < $r->y || $z < $r->z || $x >= $r->endX || $y >= $r->endY || $z >= $r->endZ) {
+            return 1.0f;
+        }
+
+        int32 $high = ENCLOSURE_HIGH / ENCLOSURE_STEP;
+        int32 $across = ENCLOSURE_WIDE / ENCLOSURE_STEP;
+        int32 $row = (($e->slot * $across + $z) * $high + $y) * $across + $x;
+        array<uint8> $bytes = guard $this->device->readbackBuffer($shown, ($row as uint64) * 16, 16) else {
+            return 1.0f;
+        }
+        float32 $sum = 0.0f;
+        for (usize $i = 0; $i < 6; $i++) {
+            $sum = $sum + pixelsHalfToFloat(($bytes[$i * 2] as uint16) | (($bytes[$i * 2 + 1] as uint16) << 8));
+        }
+
+        return $sum / 6.0f;
+    }
+
+    /**
+     * Add this frame's solve, when a building waits for one.
+     */
+    public function solve(Pipeline $pipeline) : void
+    {
+        $this->frame++;
+        $this->traced = 0;
+        if ($this->queued() > 0 || $this->blocks->queued() > 0) {
+            $pipeline->add(EnclosureSolvePass($this));
+        }
+    }
+
+    /**
+     * Add the pass that shades by the enclosures in `$camera`'s view, when there are any.
+     */
+    internal function shade(Pipeline $pipeline, DeferredGpu $gpu, CameraData $camera) : void
+    {
+        if (!$this->enabled) {
+            return;
+        }
+
+        $views = EnclosureViews();
+        int32 $n = 0;
+        foreach ($this->slots as $slot) {
+            Enclosure $e = guard $slot else {
+                continue;
+            }
+            if ($e->lit->count() > 0 && $camera->frustum->contains($e->box())) {
+                $views->volumes[$n] = $e->view($this->response);
+                $n++;
+            }
+        }
+
+        if ($n > 0) {
+            $views->count = Vec4($n as float32, ENCLOSURE_VOXEL, ENCLOSURE_VOXEL_HIGH, 0.0f);
+            $pipeline->add(EnclosurePass($gpu, $this, $views));
+        }
+    }
+
+    internal function bind(RenderEncoder $enc) : void
+    {
+        $enc->bindStorage(0, $this->blocks->buffer());
+        Buffer $shown = guard $this->shownProbes;
+        $enc->bindStorage(1, $shown);
+    }
+
+    /**
+     * One frame of the solve: the changed voxels, then as many probes as the budget holds or one
+     * step of the fade.
+     */
+    internal function step(RenderContext $ctx) : void
+    {
+        $this->ready($ctx);
+        foreach ($this->slots as $slot) {
+            Enclosure $e = guard $slot else {
+                continue;
+            }
+            foreach ($e->grid->dirty as $row) {
+                $this->blocks->set($e->slot * ENCLOSURE_ROWS + $row, $e->grid->row($row));
+            }
+
+            $e->grid->flushed();
+            if ($e->pending() && $e->since == 0) {
+                $e->since = $this->frame;
+            }
+        }
+
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $this->blocks->scatter($enc, sceneKernel($this->device, $this->device->gpuShaders, 'scene_scatter'));
+        $enc->barrier();
+        $this->advance($enc);
+        $enc->endCompute();
+    }
+
+    private function advance(ComputeEncoder $enc) : void
+    {
+        Enclosure $e = guard $this->next() else {
+            return;
+        }
+        if ($e->region->count() == 0) {
+            // everything is gone: open field again
+            $e->lit = $e->region;
+            $this->finish($e);
+            return;
+        }
+
+        int32 $budget = ENCLOSURE_BUDGET;
+        if ($e->shown == 0) {
+            $budget = $budget * ENCLOSURE_FIRST;
+        }
+
+        int32 $all = $e->region->count();
+        while ($budget > 0 && $this->sweep < ENCLOSURE_SWEEPS) {
+            int32 $n = std::math::min($budget, $all - $this->at);
+            $this->trace($enc, $e, $n);
+            $this->traced = $this->traced + $n;
+            $budget = $budget - $n;
+            $this->at = $this->at + $n;
+            if ($this->at == $all) {
+                $this->at = 0;
+                $this->sweep++;
+            }
+        }
+
+        if ($this->sweep == ENCLOSURE_SWEEPS && $budget > 0) {
+            $this->publish($enc, $e);
+        }
+    }
+
+    /**
+     * The building to work on: the one under way, from the start when it was edited since, else
+     * the one that has waited longest.
+     */
+    private function next() : Enclosure?
+    {
+        Enclosure? $pick = $this->job;
+        if ($pick == null) {
+            foreach ($this->slots as $slot) {
+                Enclosure $e = guard $slot else {
+                    continue;
+                }
+                if ($e->pending() && ($pick == null || $e->since < ($pick?->since ?? 0))) {
+                    $pick = $e;
+                }
+            }
+        }
+
+        Enclosure $e = guard $pick else {
+            return null;
+        }
+        if ($this->job == null || $this->jobState != $e->wanted) {
+            $this->job = $e;
+            $this->jobState = $e->wanted;
+            $this->sweep = 0;
+            $this->at = 0;
+            $this->faded = 0;
+        }
+
+        return $e;
+    }
+
+    private function trace(ComputeEncoder $enc, Enclosure $e, int32 $n) : void
+    {
+        $p = $this->params($e, $n);
+        $p->region[3] = $this->at;
+        $p->batch[1] = $this->sweep;
+        $p->batch[2] = ENCLOSURE_SWEEPS;
+        $p->batch[3] = ENCLOSURE_RAYS;
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'enclosure_trace'));
+        $enc->upload($p, slot: 0);
+        $enc->bindStorage(0, $this->blocks->buffer());
+        $enc->bindStorage(1, $this->work[(($this->sweep + 1) % 2) as usize]);
+        $enc->bindStorage(2, $this->work[($this->sweep % 2) as usize]);
+        $enc->dispatch($n as uint32);
+        $enc->barrier();
+    }
+
+    private function publish(ComputeEncoder $enc, Enclosure $e) : void
+    {
+        // counted from another corner the old probes are other places: nothing to fade from
+        if ($e->shown == 0 || $e->lit->count() == 0 || ($this->faded == 0 && $e->litCorner != $e->grid->corner)) {
+            $this->faded = ENCLOSURE_FADE - 1;
+        }
+
+        $e->lit = $e->region;
+        $e->litCorner = $e->grid->corner;
+        $p = $this->params($e, $e->region->count());
+        $p->surface->y = 1.0f / ((ENCLOSURE_FADE - $this->faded) as float32);
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'enclosure_publish'));
+        $enc->upload($p, slot: 0);
+        $enc->bindStorage(0, $this->work[((ENCLOSURE_SWEEPS + 1) % 2) as usize]);
+        Buffer $shown = guard $this->shownProbes;
+        $enc->bindStorage(1, $shown);
+        $enc->dispatch($e->region->count() as uint32);
+        $this->faded++;
+        if ($this->faded >= ENCLOSURE_FADE) {
+            $this->finish($e);
+        }
+    }
+
+    private function finish(Enclosure $e) : void
+    {
+        $e->shown = $this->jobState;
+        $this->took = $this->frame - $e->since + 1;
+        $e->since = 0;
+        $this->job = null;
+    }
+
+    private const function params(Enclosure $e, int32 $n) : EnclosureTraceParams
+    {
+        $p = EnclosureTraceParams();
+        $r = $e->region;
+        $p->first[0] = $r->x;
+        $p->first[1] = $r->y;
+        $p->first[2] = $r->z;
+        $p->first[3] = $e->slot;
+        $p->region[0] = $r->endX - $r->x;
+        $p->region[1] = $r->endY - $r->y;
+        $p->region[2] = $r->endZ - $r->z;
+        $p->batch[0] = $n;
+        $p->surface = Vec4($this->albedo, 1.0f, 0.0f, 0.0f);
+        return $p;
+    }
+
+    /**
+     * The buffers, all of them with the first building: about 10 MB. Outside any encoder.
+     */
+    private function ready(RenderContext $ctx) : void
+    {
+        if ($this->shownProbes != null) {
+            return;
+        }
+
+        $this->blocks->reserve(ENCLOSURE_SLOTS * ENCLOSURE_ROWS);
+        $this->blocks->grow($ctx);
+        $rows = (ENCLOSURE_SLOTS * ENCLOSURE_ROWS) as uint64;
+        $ctx->device->fillBuffer($this->blocks->buffer(), 0, $rows * (mem::size<EnclosureRow>() as uint64), 0);
+
+        $bytes = (ENCLOSURE_PROBES as uint64) * 16;
+        $shown = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $bytes * (ENCLOSURE_SLOTS as uint64), 'enclosure.shown'));
+        $ctx->device->fillBuffer($shown, 0, $bytes * (ENCLOSURE_SLOTS as uint64), 0);
+        $this->shownProbes = $shown;
+        for (int32 $i = 0; $i < 2; $i++) {
+            $this->work[] = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $bytes * 2, 'enclosure.work'));
+        }
+    }
+
+    public function destroy() : void
+    {
+        $this->blocks->clear();
+        $this->shownProbes?->destroy();
+        $this->shownProbes = null;
+        foreach ($this->work as $buffer) {
+            $buffer->destroy();
+        }
+
+        $this->work->clear();
+    }
+}

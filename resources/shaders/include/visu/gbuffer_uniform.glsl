@@ -3,7 +3,7 @@
  * 0 position (camera-relative xyz in the attachment; gbuffer.P is world),
  * 1 normal, 2 albedo, 3 material (roughness, metallic, AO),
  * 4 emissive, 5 id (GBufferId / 255), 6+ environment / IBL, 11 shadow,
- * 12 screen-space AO.
+ * 12 screen-space AO, with the enclosure's light beside it (enclosure.frag) when a frame has one.
  */
 #ifndef VISU_GBUFFER_UNIFORM_GLSL
 #define VISU_GBUFFER_UNIFORM_GLSL
@@ -28,6 +28,8 @@ struct GBuffer
     float metallic;
     float roughness;
     float ao;
+    // the enclosure's share of diffuse and specular ambient; meaningless unless u_ibl.w is 1
+    vec2 openness;
     vec3 emissive;
     uint id;
     float coverage;
@@ -54,7 +56,9 @@ GBuffer gbuffer_make(vec2 uv, vec4 position)
     gbuffer.albedo = albedo.rgb;
     gbuffer.roughness = material.r;
     gbuffer.metallic = material.g;
-    gbuffer.ao = material.b * texture(gbuffer_ao, uv).r;
+    vec3 occlusion = texture(gbuffer_ao, uv).rgb;
+    gbuffer.ao = material.b * occlusion.r;
+    gbuffer.openness = occlusion.gb;
     gbuffer.emissive = texture(gbuffer_emissive, uv).rgb;
     gbuffer.id = gbuffer_id_decode(texture(gbuffer_id, uv).r);
     gbuffer.coverage = position.a;
