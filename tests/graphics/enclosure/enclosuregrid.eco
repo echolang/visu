@@ -1,0 +1,83 @@
+/**
+ * The voxels of an enclosure without a GPU: what a box fills, that overlaps are counted, and that
+ * only a real difference asks for a new solve.
+ */
+
+use visu::geo::AABB;
+use visu::graphics::{Enclosure, EnclosureGrid};
+use visu::math::Vec3;
+
+private function wall(float32 $x) : array<AABB>
+{
+    return [AABB(Vec3($x - 0.2f, 0.0f, -1.5f), Vec3($x + 0.2f, 3.2f, 1.5f))];
+}
+
+test a_wall_fills_its_voxels_and_no_more
+{
+    $grid = EnclosureGrid();
+    $grid->put(1, wall(3.0f));
+    assert($grid->solid(Vec3(2.9f, 1.0f, 0.0f)));
+    assert($grid->solid(Vec3(3.1f, 3.1f, -1.4f)));
+    assert(!$grid->solid(Vec3(2.7f, 1.0f, 0.0f)));
+    assert(!$grid->solid(Vec3(3.3f, 1.0f, 0.0f)));
+    assert(!$grid->solid(Vec3(3.0f, 3.3f, 0.0f)));
+    assert(!$grid->solid(Vec3(3.0f, 1.0f, 1.6f)));
+}
+
+test a_thin_board_still_fills_one_layer
+{
+    $grid = EnclosureGrid();
+    $grid->put(1, [AABB(Vec3(-1.5f, 2.91f, -1.5f), Vec3(1.5f, 2.95f, 1.5f))]);
+    assert($grid->solid(Vec3(0.0f, 2.93f, 0.0f)));
+    assert(!$grid->solid(Vec3(0.0f, 3.1f, 0.0f)));
+    assert(!$grid->solid(Vec3(0.0f, 2.7f, 0.0f)));
+}
+
+test taking_a_piece_leaves_what_overlapped_it
+{
+    $grid = EnclosureGrid();
+    $grid->put(1, wall(0.0f));
+    $grid->put(2, wall(0.1f));
+    $grid->drop(1);
+    assert($grid->solid(Vec3(0.1f, 1.0f, 0.0f)));
+    $grid->drop(2);
+    assert(!$grid->solid(Vec3(0.1f, 1.0f, 0.0f)));
+    assert($grid->box() == null);
+}
+
+test only_a_changed_voxel_asks_for_a_solve
+{
+    $e = Enclosure(0);
+    $e->commit();
+    assert(!$e->pending());
+    $e->grid->put(1, wall(0.0f));
+    $e->commit();
+    assert($e->wanted == 1);
+
+    // the same piece again, as a repaint or another joint of it does
+    $e->grid->put(1, wall(0.0f));
+    $e->commit();
+    assert($e->wanted == 1);
+
+    // out and back before the commit
+    $e->grid->drop(1);
+    $e->grid->put(2, wall(0.0f));
+    $e->commit();
+    assert($e->wanted == 1);
+
+    $e->grid->drop(2);
+    $e->commit();
+    assert($e->wanted == 2);
+}
+
+test the_volume_follows_a_building_that_outgrows_it
+{
+    $grid = EnclosureGrid();
+    $grid->put(1, wall(0.0f));
+    $grid->put(2, wall(24.0f));
+    assert(!$grid->solid(Vec3(24.0f, 1.0f, 0.0f)));
+    assert($grid->settle());
+    assert($grid->solid(Vec3(24.0f, 1.0f, 0.0f)));
+    assert($grid->solid(Vec3(0.0f, 1.0f, 0.0f)));
+    assert(!$grid->settle());
+}

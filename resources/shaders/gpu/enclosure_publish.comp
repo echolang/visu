@@ -1,0 +1,52 @@
+#version 450
+
+// visu::graphics::Enclosures: a finished solve taken into the probes the light pass reads, a
+// share of the way each frame, so an edit fades in. The last frame's share is 1.
+layout(local_size_x = 64) in;
+
+layout(std140, set = 0, binding = 0) uniform EnclosureTraceParams {
+    ivec4 u_first;
+    ivec4 u_region;
+    // x probes in the region
+    ivec4 u_batch;
+    // y the share of the solve to take
+    vec4 u_surface;
+};
+
+layout(std430, set = 2, binding = 0) readonly buffer EnclosureSolved {
+    uvec4 u_solved[];
+};
+
+layout(std430, set = 2, binding = 1) buffer EnclosureShown {
+    uvec4 u_shown[];
+};
+
+uint enclosure_word(uint i)
+{
+    return 0u;
+}
+
+#include "visu/enclosure.glsl"
+
+uint blend(uint from, uint to)
+{
+    return packHalf2x16(mix(unpackHalf2x16(from), unpackHalf2x16(to), u_surface.y));
+}
+
+void main()
+{
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= u_batch.x) {
+        return;
+    }
+    ivec3 size = u_region.xyz;
+    ivec3 p = u_first.xyz + ivec3(i % size.x, (i / size.x) % size.y, i / (size.x * size.y));
+    uvec4 to = u_solved[enclosure_probe(p, 0u) * 2u];
+    uint at = enclosure_probe(p, uint(u_first.w));
+    uvec4 from = u_shown[at];
+    // a probe that was inside a wall, or never solved, has nothing to fade from
+    if (u_surface.y < 1.0 && (from.w & ENCLOSURE_VALID) != 0u) {
+        to.xyz = uvec3(blend(from.x, to.x), blend(from.y, to.y), blend(from.z, to.z));
+    }
+    u_shown[at] = to;
+}

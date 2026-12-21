@@ -38,13 +38,30 @@ internal function readGBuffer(IoSink $io, GBufferData $gbuffer) : void
     $io->reads($gbuffer->id);
 }
 
+/**
+ * The occlusion the light pass reads this frame: the enclosures' with the screen-space one in it,
+ * else that one alone, null with neither.
+ */
+private function frameOcclusion(Frame $frame) : TextureRef?
+{
+    EnclosureData? $enclosed = $frame->find<EnclosureData>();
+    if ($enclosed != null) {
+        EnclosureData $found = guard $enclosed;
+        return $found->occlusion;
+    }
+
+    SsaoData $ssao = guard $frame->find<SsaoData>() else {
+        return null;
+    }
+    return $ssao->blurred;
+}
+
 internal function readSsao(IoSink $io, Frame $frame) : void
 {
-    SsaoData? $ssao = $frame->find<SsaoData>();
-    if ($ssao != null) {
-        SsaoData $found = guard $ssao;
-        $io->reads($found->blurred);
+    TextureRef $occlusion = guard frameOcclusion($frame) else {
+        return;
     }
+    $io->reads($occlusion);
 }
 
 internal function bindGBuffer(
@@ -97,13 +114,9 @@ internal function bindSsaoOrWhite(
     Sampler $sampler
 ) : status<PipelineError>
 {
-    SsaoData? $ssao = $ctx->frame->find<SsaoData>();
-
-    if ($ssao != null) {
-        SsaoData $found = guard $ssao;
-        return bindPooled($ctx, $enc, LIGHT_SSAO_SLOT, $found->blurred, $sampler);
+    TextureRef $occlusion = guard frameOcclusion($ctx->frame) else {
+        $enc->bindTexture(LIGHT_SSAO_SLOT, $gpu->white, $sampler);
+        return .ok;
     }
-
-    $enc->bindTexture(LIGHT_SSAO_SLOT, $gpu->white, $sampler);
-    return .ok;
+    return bindPooled($ctx, $enc, LIGHT_SSAO_SLOT, $occlusion, $sampler);
 }

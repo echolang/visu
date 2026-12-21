@@ -1,0 +1,135 @@
+/**
+ * Reads the enclosures in view for every pixel of the G-buffer, over the normal and the
+ * reflection, and hands the light pass its occlusion texture with the two shares beside the
+ * screen-space occlusion: the light pass has no texture slot left for one more. The mirror's
+ * light pass takes none. dcapture: `pool:enclosure.attachment.color_output`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * One enclosure as `enclosure.frag` reads it.
+ */
+internal struct EnclosureView
+{
+    public Vec4 $root;
+    public Vec4 $turn;
+    public Vec4 $corner;
+    public Vec4 $first;
+    public Vec4 $end;
+}
+
+/**
+ * `enclosure.frag`'s uniform (std140), `ENCLOSURE_SLOTS` views.
+ */
+internal struct EnclosureViews
+{
+    public EnclosureView[8] $volumes;
+    public Vec4 $count;
+
+    internal constructor()
+    {
+        $this->count = Vec4(0.0f);
+    }
+}
+
+/**
+ * On a frame with an enclosure in view: the occlusion with the enclosures' light beside it, which
+ * the light pass reads in place of `SsaoData`'s.
+ */
+public class EnclosureData
+{
+    public const TargetRef $target;
+    public const TextureRef $occlusion;
+
+    public constructor(TargetRef $target, TextureRef $occlusion)
+    {
+        $this->target = $target;
+        $this->occlusion = $occlusion;
+    }
+}
+
+public class EnclosurePass : Pass
+{
+    private DeferredGpu $gpu;
+    private Enclosures $enclosures;
+    private EnclosureViews $views;
+
+    /**
+     * The screen-space occlusion it carries along, null when that is off.
+     */
+    private TextureRef? $ssao = null;
+
+    public constructor(DeferredGpu $gpu, Enclosures $enclosures, EnclosureViews $views)
+    {
+        $this->gpu = $gpu;
+        $this->enclosures = $enclosures;
+        $this->views = $views;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.enclosure';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        SsaoData? $ssao = $frame->find<SsaoData>();
+        if ($ssao != null) {
+            SsaoData $found = guard $ssao;
+            $io->reads($found->blurred);
+            $this->ssao = $found->blurred;
+        }
+
+        TargetRef $target = $pipeline->createTarget('enclosure', $gbuffer->target->width, $gbuffer->target->height);
+        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .rgba16f));
+        $frame->set(EnclosureData($target, $output));
+        $io->writes($target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        EnclosureData $data = $ctx->frame->get<EnclosureData>();
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        ShaderProgram $program = guard $this->gpu->shaders->program('enclosure') else ($e) {
+            return .error(.shader($e));
+        }
+
+        RenderEncoder $enc = guard $ctx->beginRender($data->target, overwrite: true) else ($e) {
+            return .error($e);
+        }
+        GpuPass $pass = $this->gpu->quadPass($program, Raster::none());
+        $pass->bind($enc);
+        $this->gpu->camera->bind($enc);
+        $enc->upload($this->views, slot: 0);
+        $this->enclosures->bind($enc);
+        guard $this->textures($ctx, $enc, $gbuffer) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+
+    private function textures(RenderContext $ctx, RenderEncoder $enc, GBufferData $gbuffer) : status<PipelineError>
+    {
+        Sampler $point = $this->gpu->point;
+        guard bindPooled($ctx, $enc, 0, $gbuffer->position, $point) else ($e) {
+            return .error($e);
+        }
+        guard bindPooled($ctx, $enc, 1, $gbuffer->normal, $point) else ($e) {
+            return .error($e);
+        }
+        TextureRef $ssao = guard $this->ssao else {
+            $enc->bindTexture(2, $this->gpu->white, $point);
+            return .ok;
+        }
+        return bindPooled($ctx, $enc, 2, $ssao, $point);
+    }
+}

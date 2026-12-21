@@ -1,0 +1,72 @@
+/**
+ * The light inside buildings, solved on the GPU: two closed cells side by side with one wall
+ * between them. A sealed cell takes nothing, opening one leaves the other dark, taking the door
+ * away and closing it again gives the first answer to the bit, and a wall gone lets in more than
+ * a door does.
+ */
+
+use visu::geo::{AABB, Transform};
+use visu::graphics::{Enclosure, Enclosures, Pipeline};
+use visu::math::Vec3;
+
+private const int32 FRONT = 1;
+
+public function checkEnclosure(GpuContext $gpu) : void
+{
+    $all = Enclosures($gpu->device, true);
+    $pose = Transform();
+    Enclosure $e = guard $all->add($pose);
+    $slab = (float32 $y) : AABB => AABB(Vec3(-3.2f, $y - 0.2f, -1.7f), Vec3(3.2f, $y, 1.7f));
+    $e->grid->put(10, [$slab(0.0f), $slab(3.4f)]);
+    $e->grid->put(11, [
+        AABB(Vec3(-3.2f, 0.0f, -0.0f), Vec3(-2.8f, 3.2f, 1.7f)),
+        AABB(Vec3(-3.2f, 0.0f, -1.7f), Vec3(-2.8f, 3.2f, 0.0f)),
+        AABB(Vec3(2.8f, 0.0f, -1.7f), Vec3(3.2f, 3.2f, 1.7f)),
+        AABB(Vec3(-0.2f, 0.0f, -1.7f), Vec3(0.2f, 3.2f, 1.7f)),
+        AABB(Vec3(-3.2f, 0.0f, -1.7f), Vec3(3.2f, 3.2f, -1.3f)),
+        // the front of the right cell stays shut
+        AABB(Vec3(0.0f, 0.0f, 1.3f), Vec3(3.2f, 3.2f, 1.7f))
+    ]);
+    array<AABB> $shut = [AABB(Vec3(-3.2f, 0.0f, 1.3f), Vec3(0.0f, 3.2f, 1.7f))];
+    array<AABB> $door = [
+        AABB(Vec3(-3.2f, 0.0f, 1.3f), Vec3(-2.0f, 3.2f, 1.7f)),
+        AABB(Vec3(-1.0f, 0.0f, 1.3f), Vec3(0.0f, 3.2f, 1.7f)),
+        AABB(Vec3(-2.0f, 2.1f, 1.3f), Vec3(-1.0f, 3.2f, 1.7f))
+    ];
+
+    $left = Vec3(-1.5f, 1.2f, 0.0f);
+    $right = Vec3(1.5f, 1.2f, 0.0f);
+    float32 $sealed = settledShare($gpu, $all, $e, $shut, $left);
+    assert($sealed < 0.001f, 'enclosure: a sealed cell is dark');
+    assert($all->share($e, Vec3(-1.5f, 1.2f, 3.0f)) > 0.6f, 'enclosure: the open air is not');
+
+    float32 $opened = settledShare($gpu, $all, $e, $door, $left);
+    assert($opened > 0.02f && $opened < 0.6f, 'enclosure: a door lets some light in');
+    assert($all->share($e, $right) < 0.001f, 'enclosure: and none to the cell beside it');
+
+    float32 $gone = settledShare($gpu, $all, $e, array<AABB>(), $left);
+    assert($gone > $opened * 1.5f, 'enclosure: a missing wall lets in more than a door');
+    assert($all->share($e, $right) < 0.001f, 'enclosure: the other cell is still dark');
+
+    // an undo: the walls of before give the light of before, exactly
+    assert(settledShare($gpu, $all, $e, $door, $left) == $opened, 'enclosure: an undo restores the light');
+    echo "enclosure: sealed {$sealed}, door {$opened}, wall gone {$gone}";
+    $all->destroy();
+}
+
+/**
+ * Stand `$front`, run frames until its light is up, and read the share at `$at`.
+ */
+private function settledShare(GpuContext $gpu, Enclosures $all, Enclosure $e, array<AABB> $front, Vec3 $at) : float32
+{
+    $e->grid->put(FRONT, $front);
+    $e->commit();
+    int32 $frames = 0;
+    while ($e->pending()) {
+        $gpu->runFrame(function(Pipeline $p) : void { $all->solve($p); });
+        $frames++;
+        assert($frames < 200, 'enclosure: the queue drains');
+    }
+
+    return $all->share($e, $at);
+}

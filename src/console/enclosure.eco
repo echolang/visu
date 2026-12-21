@@ -1,0 +1,81 @@
+/**
+ * Console grammar and handler for the light inside buildings: the switch, the walls' albedo, the
+ * eye's response, and what the solver is doing.
+ */
+
+namespace visu::console;
+
+use visu::graphics::{DeferredRenderer, Enclosures};
+use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
+use visu::signal::ConsoleCommandSignal;
+
+internal const ENCLOSURE_USAGE = 'usage: enclosure [on|off|albedo <0..1>|response <0..1>]';
+
+public class EnclosureConsole : ConsoleCommandHandler
+{
+    public DeferredRenderer $renderer;
+
+    public constructor(DeferredRenderer $renderer)
+    {
+        $this->renderer = $renderer;
+    }
+
+    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    {
+        $registry->add('enclosure', $this, 'on|off|albedo <x>|response <x>');
+        array<string> $names = array<string>();
+        $names[] = 'enclosure';
+        return $names;
+    }
+
+    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
+    {
+        if (!$cmd->isAction('enclosure')) {
+            return;
+        }
+
+        if (!$this->apply($cmd, $this->renderer->enclosures)) {
+            $console->writeLine(ENCLOSURE_USAGE);
+            return;
+        }
+
+        $console->writeLine($this->renderer->enclosures->stats());
+    }
+
+    /**
+     * Whether `$cmd` was a verb this handler knows.
+     */
+    private function apply(const ConsoleCommandSignal& $cmd, Enclosures $to) : bool
+    {
+        usize $n = $cmd->parts->count();
+        if ($n == 1) {
+            return true;
+        }
+
+        string $verb = $cmd->parts[1];
+        if ($n == 2 && ($verb == 'on' || $verb == 'off')) {
+            $to->enabled = $verb == 'on';
+            return true;
+        }
+
+        if ($n != 3 || ($verb != 'albedo' && $verb != 'response')) {
+            return false;
+        }
+
+        float32 $x = guard consoleFloat($cmd, 2) else {
+            return false;
+        }
+        if ($x < 0.0f || $x > 1.0f) {
+            return false;
+        }
+
+        if ($verb == 'response') {
+            $to->response = $x;
+            return true;
+        }
+
+        $to->albedo = $x;
+        $to->refresh();
+        return true;
+    }
+}

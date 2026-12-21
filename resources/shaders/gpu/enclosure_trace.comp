@@ -1,0 +1,196 @@
+#version 450
+
+// visu::graphics::Enclosures, the solve: one probe a thread. Each sweep sends a stratified share
+// of the same directions through the voxels. A ray that leaves brings the outdoor light (1); one
+// that hits brings what the last sweep found in front of that surface, times the albedo. The sky
+// share averages over every sweep, so the last one has seen all directions, and light gains one
+// bounce a sweep. Nothing here depends on the hour: the light pass scales the live sky by it.
+layout(local_size_x = 64) in;
+
+layout(std140, set = 0, binding = 0) uniform EnclosureTraceParams {
+    // xyz the first probe of the region, w the volume's slot
+    ivec4 u_first;
+    // xyz the region in probes, w the first probe of this batch
+    ivec4 u_region;
+    // x probes in this batch, y the sweep, z sweeps in all, w rays a sweep
+    ivec4 u_batch;
+    // x the walls' albedo
+    vec4 u_surface;
+};
+
+layout(std430, set = 2, binding = 0) readonly buffer EnclosureBlocks {
+    uint u_blocks[];
+};
+
+// per probe: the total for +x -x, +y -y, +z -z, the flags, the sky's share the same way, spare
+layout(std430, set = 2, binding = 1) readonly buffer EnclosureBefore {
+    uvec4 u_before[];
+};
+
+layout(std430, set = 2, binding = 2) writeonly buffer EnclosureAfter {
+    uvec4 u_after[];
+};
+
+uint enclosure_word(uint i)
+{
+    return u_blocks[i];
+}
+
+#include "visu/enclosure.glsl"
+
+// the light the last sweep found on a face looking along one axis
+float facing(uvec4 probe, vec3 n)
+{
+    if (abs(n.x) > 0.5) {
+        vec2 v = unpackHalf2x16(probe.x);
+        return n.x > 0.0 ? v.x : v.y;
+    }
+    if (abs(n.y) > 0.5) {
+        vec2 v = unpackHalf2x16(probe.y);
+        return n.y > 0.0 ? v.x : v.y;
+    }
+    vec2 v = unpackHalf2x16(probe.z);
+    return n.z > 0.0 ? v.x : v.y;
+}
+
+// the light on the surface at `at` with normal `n`, from the nearest probe that sees it
+float lit(vec3 at, vec3 n)
+{
+    if (u_batch.y == 0) {
+        return 0.0;
+    }
+    vec3 from = at + n * 0.5;
+    for (int k = 1; k <= 2; k++) {
+        ivec3 p = ivec3(floor((at + n * float(2 * k)) / float(ENCLOSURE_STEP)));
+        // past the region nothing stands: open air
+        if (any(lessThan(p, u_first.xyz)) || any(greaterThanEqual(p, u_first.xyz + u_region.xyz))) {
+            return 1.0;
+        }
+        uvec4 probe = u_before[enclosure_probe(p, 0u) * 2u];
+        if ((probe.w & ENCLOSURE_VALID) != 0u && enclosure_clear(from, enclosure_probe_at(p), uint(u_first.w))) {
+            return facing(probe, n);
+        }
+    }
+    return 0.0;
+}
+
+float trace(vec3 from, vec3 d)
+{
+    uint slot = uint(u_first.w);
+    vec3 lo = vec3(u_first.xyz * ENCLOSURE_STEP);
+    vec3 hi = vec3((u_first.xyz + u_region.xyz) * ENCLOSURE_STEP);
+    ivec3 cell = ivec3(floor(from));
+    ivec3 dir = ivec3(sign(d));
+    vec3 inv = 1.0 / max(abs(d), vec3(1e-5));
+    vec3 next = mix(vec3(cell + 1) - from, from - vec3(cell), lessThan(d, vec3(0.0))) * inv;
+    for (int i = 0; i < 400; i++) {
+        float t;
+        vec3 n;
+        if (next.x <= next.y && next.x <= next.z) {
+            t = next.x;
+            n = vec3(-dir.x, 0, 0);
+            cell.x += dir.x;
+            next.x += inv.x;
+        } else if (next.y <= next.z) {
+            t = next.y;
+            n = vec3(0, -dir.y, 0);
+            cell.y += dir.y;
+            next.y += inv.y;
+        } else {
+            t = next.z;
+            n = vec3(0, 0, -dir.z);
+            cell.z += dir.z;
+            next.z += inv.z;
+        }
+        if (enclosure_solid(cell, slot)) {
+            return u_surface.x * lit(from + d * t, n);
+        }
+        // bare ground: the outdoor light from below already holds its albedo
+        if (cell.y < ENCLOSURE_GROUND) {
+            return -1.0 - lit(from + d * t, vec3(0, 1, 0));
+        }
+        if (any(lessThan(vec3(cell), lo)) || any(greaterThanEqual(vec3(cell), hi))) {
+            return 2.0;
+        }
+    }
+    return 2.0;
+}
+
+void main()
+{
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= u_batch.x) {
+        return;
+    }
+    i += u_region.w;
+    ivec3 size = u_region.xyz;
+    ivec3 p = u_first.xyz + ivec3(i % size.x, (i / size.x) % size.y, i / (size.x * size.y));
+    uint slot = uint(u_first.w);
+    // the work buffers hold the one volume being solved
+    uint row = enclosure_probe(p, 0u) * 2u;
+    vec3 at = enclosure_probe_at(p);
+    ivec3 cell = ivec3(at);
+    if (cell.y < ENCLOSURE_GROUND || enclosure_solid(cell, slot)) {
+        u_after[row] = uvec4(0u);
+        u_after[row + 1u] = uvec4(0u);
+        return;
+    }
+
+    vec3 skyUp = vec3(0.0);
+    vec3 skyDown = vec3(0.0);
+    vec3 litUp = vec3(0.0);
+    vec3 litDown = vec3(0.0);
+    vec3 weightUp = vec3(0.0);
+    vec3 weightDown = vec3(0.0);
+    int rays = u_batch.w;
+    float all = float(rays * u_batch.z);
+    for (int r = 0; r < rays; r++) {
+        float k = float(r * u_batch.z + u_batch.y);
+        float y = 1.0 - (2.0 * k + 1.0) / all;
+        float s = sqrt(max(1.0 - y * y, 0.0));
+        float a = 6.2831853 * fract(k * 0.61803399 + 0.13);
+        vec3 d = vec3(cos(a) * s, y, sin(a) * s);
+        vec3 up = max(d, vec3(0.0));
+        vec3 down = max(-d, vec3(0.0));
+        weightUp += up;
+        weightDown += down;
+        float v = trace(at, d);
+        if (v > 1.5) {
+            skyUp += up;
+            skyDown += down;
+        } else {
+            v = v < 0.0 ? -1.0 - v : v;
+            litUp += up * v;
+            litDown += down * v;
+        }
+    }
+    skyUp /= weightUp;
+    skyDown /= weightDown;
+    litUp /= weightUp;
+    litDown /= weightDown;
+
+    uint flags = ENCLOSURE_VALID;
+    if (u_batch.y > 0) {
+        uvec4 before = u_before[row];
+        uvec4 sky = u_before[row + 1u];
+        flags = before.w;
+        vec2 x = unpackHalf2x16(sky.x);
+        vec2 yy = unpackHalf2x16(sky.y);
+        vec2 z = unpackHalf2x16(sky.z);
+        float share = 1.0 / float(u_batch.y + 1);
+        skyUp = mix(vec3(x.x, yy.x, z.x), skyUp, share);
+        skyDown = mix(vec3(x.y, yy.y, z.y), skyDown, share);
+    } else {
+        for (int axis = 0; axis < 3; axis++) {
+            vec3 to = at;
+            to[axis] += float(ENCLOSURE_STEP);
+            if (enclosure_clear(at, to, slot)) {
+                flags |= 2u << uint(axis);
+            }
+        }
+    }
+    vec3 up = skyUp + litUp;
+    vec3 down = skyDown + litDown;
+    u_after[row] = uvec4(packHalf2x16(vec2(up.x, down.x)), packHalf2x16(vec2(up.y, down.y)), packHalf2x16(vec2(up.z, down.z)), flags);
+    u_after[row + 1u] = uvec4(packHalf2x16(vec2(skyUp.x, skyDown.x)), packHalf2x16(vec2(skyUp.y, skyDown.y)), packHalf2x16(vec2(skyUp.z, skyDown.z)), 0u);
+}
