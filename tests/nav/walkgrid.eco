@@ -1,0 +1,142 @@
+/**
+ * Standing places and ways in a small house: a room with a door, a loft over it and a stair
+ * outside. A body under the loft never stands on it, the way up is the stair, and taking the stair
+ * away takes the way with it.
+ */
+
+use visu::geo::{AABB, Ray};
+use visu::math::{Vec3, normalize};
+use visu::nav::{WalkGrid, WalkHit, WalkSearch, WalkSpot};
+
+const int32 STAIR = 9;
+
+function box(float32 $x, float32 $y, float32 $z, float32 $right, float32 $top, float32 $back) : AABB
+{
+    return AABB(Vec3($x, $y, $z), Vec3($right, $top, $back));
+}
+
+/**
+ * Walls 6 x 6 m and 3 m high round the origin, a door in the +Z one, a loft at 3 m with a gallery
+ * out to a stair along +X.
+ */
+function cottage() : WalkGrid
+{
+    $g = WalkGrid();
+    $g->put(1, [box(-3.0f, 0.0f, -3.0f, -2.8f, 3.0f, 3.0f), box(2.8f, 0.0f, -3.0f, 3.0f, 3.0f, 3.0f), box(-3.0f, 0.0f, -3.0f, 3.0f, 3.0f, -2.8f)]);
+    $g->put(2, [box(-3.0f, 0.0f, 2.8f, -0.5f, 3.0f, 3.0f), box(0.5f, 0.0f, 2.8f, 3.0f, 3.0f, 3.0f), box(-0.5f, 2.2f, 2.8f, 0.5f, 3.0f, 3.0f)]);
+    $g->put(3, [box(-3.0f, 2.8f, -3.0f, 5.0f, 3.0f, 3.0f)], floor: true);
+    $g->put(STAIR, stair(), floor: true);
+    $g->put(4, [box(-3.0f, 5.5f, -3.0f, 3.0f, 5.7f, 3.0f)]);
+    $g->commit();
+    return $g;
+}
+
+/**
+ * Fifteen treads of 0.2 m up to the gallery's front.
+ */
+function stair() : array<AABB>
+{
+    $out = array<AABB>();
+    for (int32 $i = 0; $i < 15; $i++) {
+        $z = 8.0f - ($i as float32) * 0.33f;
+        $out[] = box(3.2f, 0.0f, $z - 0.36f, 4.8f, (($i + 1) as float32) * 0.2f, $z);
+    }
+
+    return $out;
+}
+
+test walk_grid_tells_the_storeys_apart
+{
+    $g = cottage();
+    WalkSpot $below = guard $g->support(Vec3(0.0f, 0.0f, 0.0f));
+    WalkSpot $above = guard $g->support(Vec3(0.0f, 3.0f, 0.0f));
+    assert($below->height == 0.0f && $below->bare, 'under the loft it stands on the ground');
+    assert($above->height == 3.0f && !$above->bare);
+    assert($g->support(Vec3(0.0f, 1.5f, 0.0f)) == null, 'halfway between them is nothing');
+    assert($g->support(Vec3(-3.6f, 3.0f, 0.0f)) == null, 'nor over the edge');
+    assert($g->near(Vec3(-2.9f, 0.0f, 0.0f), 1.0f) != null, 'a place beside a wall');
+}
+
+test walk_goes_through_the_door_and_up_the_stair
+{
+    $g = cottage();
+    $s = WalkSearch();
+    array<Vec3> $way = array<Vec3>();
+    array<AABB> $none = array<AABB>();
+    $out = Vec3(0.0f, 0.0f, -12.0f);
+    $room = Vec3(0.0f, 0.0f, 0.0f);
+    $loft = Vec3(0.0f, 3.0f, 0.0f);
+    assert($s->route($g, $out, $room, $none, $way), 'from the field behind the house into it');
+    $door = false;
+    foreach ($way as const &$p) {
+        $door = $door || std::math::abs($p->x) < 0.5f && std::math::abs($p->z - 2.9f) < 1.0f;
+    }
+
+    assert($door, 'by the door');
+    assert(std::math::abs($way[$way->count() - 1]->x) < 0.2f && $way[$way->count() - 1]->y == 0.0f);
+
+    assert($s->route($g, $room, $loft, $none, $way), 'to the loft over it');
+    float32 $reach = 0.0f;
+    foreach ($way as const &$p) {
+        $reach = std::math::max($reach, $p->z);
+    }
+
+    assert($reach > 7.0f && $way[$way->count() - 1]->y == 3.0f, 'round by the foot of the stair');
+
+    $was = $g->version;
+    $g->drop(STAIR);
+    assert($g->commit() && $g->version > $was);
+    assert(!$s->route($g, $room, $loft, $none, $way) && $way->count() == 0, 'no stair, no way');
+    $g->put(STAIR, stair(), floor: true);
+    $g->commit();
+    assert($s->route($g, $room, $loft, $none, $way), 'an undo brings it back');
+    assert($s->route($g, $loft, $out, $none, $way) && $way[$way->count() - 1] == $out, 'and out into the field');
+}
+
+test walk_goes_round_loose_things
+{
+    $g = cottage();
+    $s = WalkSearch();
+    array<Vec3> $way = array<Vec3>();
+    array<AABB> $crate = [box(-0.5f, 0.0f, 2.6f, 0.5f, 1.0f, 3.2f)];
+    assert(!$s->route($g, Vec3(0.0f, 0.0f, 9.0f), Vec3(0.0f), $crate, $way), 'the door is blocked');
+    $crate[0] = box(-0.5f, 0.0f, 6.0f, 0.5f, 1.0f, 7.0f);
+    assert($s->route($g, Vec3(0.0f, 0.0f, 9.0f), Vec3(0.0f), $crate, $way));
+    assert($way->count() > 2, 'round it');
+}
+
+test a_ray_finds_what_is_seen
+{
+    $g = cottage();
+    $ray = Ray(Vec3(0.0f, 20.0f, 0.1f), Vec3(0.0f, -1.0f, 0.0f));
+    WalkHit $roof = guard $g->hit($ray);
+    $g->show(4, false);
+    WalkHit $loft = guard $g->hit($ray);
+    $g->show(3, false);
+    WalkHit? $floor = $g->hit($ray);
+    assert(std::math::abs($roof->at->y - 5.7f) < 0.001f && std::math::abs($loft->at->y - 3.0f) < 0.001f);
+    assert($floor == null, 'with the loft cut away it goes down to the ground');
+    WalkHit $wall = guard $g->hit(Ray(Vec3(-9.0f, 1.0f, 0.0f), Vec3(1.0f, 0.0f, 0.0f)));
+    assert($wall->normal == Vec3(-1.0f, 0.0f, 0.0f) && !$wall->floor && $loft->floor);
+    Vec3 $foot = guard $g->under(Vec3(-3.4f, 2.5f, 0.0f));
+    assert($foot->y == 0.0f && $foot->x < -3.2f, 'the foot of that wall');
+    Vec3 $up = guard $g->under(Vec3(0.0f, 4.0f, 0.0f));
+    assert($up->y == 3.0f, 'and what a lamp in the loft hangs over');
+    assert($g->support(Vec3(0.0f, 5.7f, 0.0f)) == null, 'nobody stands on a roof');
+    assert(std::math::abs(($g->ceiling(Vec3(0.0f)) ?? 0.0f) - 2.8f) < 0.001f, 'the loft is the ceiling');
+    assert(std::math::abs(($g->ceiling(Vec3(0.0f, 3.0f, 0.0f)) ?? 0.0f) - 5.5f) < 0.001f, 'the roof is the next one');
+    assert($g->ceiling(Vec3(0.0f, 0.0f, 9.0f)) == null);
+}
+
+test a_wall_a_hair_over_the_floor_is_no_step
+{
+    $g = WalkGrid();
+    $g->put(1, [box(-2.0f, -0.2f, -2.0f, 2.0f, 0.03f, 2.0f)], floor: true);
+    $g->put(2, [box(-2.0f, -3.0f, -0.2f, 2.0f, 0.033f, 0.2f)]);
+    $g->commit();
+    WalkSpot $on = guard $g->support(Vec3(0.0f));
+    assert($on->height == 0.03f && !$on->bare, 'the ground just under a floor is that floor');
+    $s = WalkSearch();
+    array<Vec3> $way = array<Vec3>();
+    assert($s->route($g, Vec3(0.0f, 0.0f, -1.0f), Vec3(0.0f, 0.0f, 1.0f), array<AABB>(), $way));
+}
