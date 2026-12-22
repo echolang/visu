@@ -8,14 +8,14 @@ File > Export > glTF will give you a glb. That is not enough. The cooker never r
 
 ## Install
 
-Blender 4.2+ (I use 5.2). This is an extension (`blender_manifest.toml`). Symlink the folder into the **User Default** extensions repository.
+Blender 4.2+ (I use 5.3). This is an extension (`blender_manifest.toml`). Symlink the folder into the **User Default** extensions repository.
 
 `extensions/user_default` may not exist until Blender has created it. `mkdir -p` first. Pick the version folder you actually have under `~/Library/Application Support/Blender`. From the visu repo root:
 
 ```bash
-mkdir -p "$HOME/Library/Application Support/Blender/5.2/extensions/user_default"
+mkdir -p "$HOME/Library/Application Support/Blender/5.3/extensions/user_default"
 ln -s "$(pwd)/tools/blender/visu_io" \
-  "$HOME/Library/Application Support/Blender/5.2/extensions/user_default/visu_io"
+  "$HOME/Library/Application Support/Blender/5.3/extensions/user_default/visu_io"
 ```
 
 Then enable **VISU model I/O** in Preferences > Extensions. Restart Blender if it was already open. The package folder stays `visu_io`. The label in the UI is VISU.
@@ -104,6 +104,14 @@ Its far LOD is a colour, no maps:
 
 If the material is Clip / Hashed in Eevee and you left the cut-out at 0, export uses 0.5. That matches how leaves and fences usually want to look.
 
+Three more keys make leather, cloth and close-ups work. Type them into the `.vmat`, an export leaves keys it does not own alone:
+
+| key | what it does |
+|---|---|
+| `specular` | 0 to 1. Dark surfaces cap their highlight at the diffuse brightness; this lifts the cap. Leather, satin, lacquer. |
+| `sheen` | 0 to 1. The soft rim of linen, wool and velvet. Wins over `specular`, a surface has one of them. |
+| `detail` | a small tiling map for grain and weave up close, with `detailScale` and `detailStrength`. `publish` makes it from a normal map and a cavity map. |
+
 ## LOD
 
 The game swaps to a cheaper mesh as you walk away. Name the stand-ins so the cooker (and this extension) can group them:
@@ -145,6 +153,37 @@ robot                 # Export this collection
 ```
 
 Each part keeps its own LOD table, cull distance, and dynamic flag. That is the whole point. A walking character is dynamic. A bush is not, and is cheaper to draw.
+
+## Publish without the UI
+
+The panel exports what is on screen. A hero prop wants more: millions of triangles baked down to a few thousand, LODs, and a check. That is one call, and it runs headless:
+
+```python
+from visu_io import publish
+found = publish.publish(objects, Path("resources/source/props/bed/bed.glb"), spec, root)
+```
+
+Each object carries two custom properties: `visu_atlas` (which texture set it shares) and `visu_tris` (how many triangles the game may keep of it, 0 for all). It needs a UV layer called `uv` in metres. The atlas is packed for you.
+
+```json
+{
+    "triangles": 65000,
+    "lods": [20000, 6000, 1500],
+    "distances": [7, 16, 36],
+    "size": 2048,
+    "materials": {
+        "leather": {
+            "specular": 1.0,
+            "detail": {"normal": "leather_nor.jpg", "metres": 0.4, "size": 1024},
+            "detailStrength": 0.8
+        }
+    }
+}
+```
+
+`found` is the list of what is wrong with the result: wrong scale or origin, no tangents, faces inside out, overlapping UVs, uneven texel density, too many triangles. Empty means ship it.
+
+Do not run two of these at once on one GPU. Cycles on Metal hangs, and it does not tell you.
 
 ## Import
 

@@ -166,6 +166,15 @@ void main()
         n = normalize(mat3(t, b, n) * tn);
     }
 
+    // the close-up layer: rg a tangent-space normal, b cavity around 0.5. Its mips fade it to
+    // nothing with distance
+    if (mat.detail.y > 0.0) {
+        vec3 fine = table_sample(uint(mat.surface.w + 0.5), MODEL_TABLE_SAMPLER, uv * mat.detail.x).rgb;
+        vec2 tilt = (fine.xy * 2.0 - 1.0) * mat.detail.y;
+        n = normalize(n + t * tilt.x + b * tilt.y);
+        albedo *= mix(1.0, fine.z * 2.0, min(mat.detail.y, 1.0));
+    }
+
     float roughness = mat.factors.x;
     if ((flags & MODEL_MAP_ROUGHNESS) != 0) {
         roughness = table_sample(mat.maps0.z, MODEL_TABLE_SAMPLER, uv).r;
@@ -187,6 +196,7 @@ void main()
     }
 
     gbuffer_write(v_position, n, albedo, metallic, roughness, emissive, ao);
+    gbuffer_finish(mat.detail.w);
 #ifdef VISU_GBUFFER_MOTION
     gbuffer_motion(v_position, v_previous);
 #endif

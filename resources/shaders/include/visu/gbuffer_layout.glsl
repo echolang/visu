@@ -4,7 +4,7 @@
  *   0 rgba16f  xyz camera-relative position, a coverage
  *   1 rgba16f  xyz world normal
  *   2 rgba8    rgb albedo
- *   3 rgba8    r roughness, g metallic, b AO
+ *   3 rgba8    r roughness, g metallic, b AO, a finish (visu/finish.glsl, 1 = plain)
  *   4 rgba16f  rgb emissive
  *   5 r8       GBufferId code / 255
  *   6 rg16f    object motion in last frame's uv (only while TAA runs; zero by default)
@@ -62,6 +62,12 @@ void gbuffer_motion(vec3 position, vec3 previous)
     vec2 delta = now.xy / max(now.w, 1e-6) - was.xy / max(was.w, 1e-6);
     // NDC to uv: half the span, v runs down
     gbuffer_out_velocity = vec4(delta * vec2(0.5, -0.5), 0.0, 0.0);
+}
+
+// after `gbuffer_write`: the surface's finish, plain unless a writer says so
+void gbuffer_finish(float finish)
+{
+    gbuffer_out_material.a = finish;
 }
 
 void gbuffer_write(

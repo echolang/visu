@@ -29,6 +29,7 @@ MAP_KEYS = (
     "opacity",
     "emissive",
     "height",
+    "detail",
 )
 
 # Bind name used when wiring Blender → first vmat key that has a file.
@@ -41,6 +42,7 @@ _MAP_ROLES = (
     ("emissive", ("emissive",)),
     ("ao", ("ao",)),
     ("height", ("height",)),
+    ("detail", ("detail",)),
 )
 
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg")
@@ -55,6 +57,19 @@ def load(path: Path) -> dict[str, Any]:
 
 def dump(path: Path, data: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=4) + "\n")
+
+
+def merge(path: Path, fresh: dict[str, Any]) -> dict[str, Any]:
+    """`fresh` over what someone tuned by hand in the file at `path`.
+
+    Blender owns the maps and the factors it has sockets for. Every other key (`specular`,
+    `sheen`, `detailScale`, `crop`, `parallaxDepth`, ..) has no home there, so an export
+    leaves it standing."""
+    if not path.is_file():
+        return fresh
+    owned = set(DEFAULTS) | set(MAP_KEYS) - {"detail"}
+    kept = {k: v for k, v in load(path).items() if k not in owned and k not in fresh}
+    return {**fresh, **kept}
 
 
 def catalog_id(folder_id: str, stem: str) -> str:

@@ -41,6 +41,7 @@ struct ModelMaterial
     float4 uv_scale;
     float4 emissive;
     float4 surface;
+    float4 detail;
     uint4 maps0;
     uint4 maps1;
 };
@@ -102,6 +103,7 @@ struct ModelMaterial_1
     float4 uv_scale;
     float4 emissive;
     float4 surface;
+    float4 detail;
     uint4 maps0;
     uint4 maps1;
 };
@@ -223,6 +225,7 @@ bool ray_candidate_blocks(thread const raytracing::intersection_query<raytracing
     _1011.uv_scale = _1004.materials[g.meta.x].uv_scale;
     _1011.emissive = _1004.materials[g.meta.x].emissive;
     _1011.surface = _1004.materials[g.meta.x].surface;
+    _1011.detail = _1004.materials[g.meta.x].detail;
     _1011.maps0 = _1004.materials[g.meta.x].maps0;
     _1011.maps1 = _1004.materials[g.meta.x].maps1;
     ModelMaterial param_4 = _1011;

@@ -121,6 +121,34 @@ public class Material
      */
     public float32 $breakupMetres = MATERIAL_BREAKUP_METRES;
 
+    /**
+     * How far a rough surface keeps its highlight past the diffuse brightness: 0 caps it (dry
+     * wood, stone, plaster), 1 lets it shine (leather, satin, lacquer). JSON `specular`.
+     */
+    public float32 $specular = 0.0f;
+
+    /**
+     * Soft light the fibres of cloth catch at a grazing angle. JSON `sheen`, 0 to 1. A surface
+     * has a sheen or a released highlight, not both: sheen wins.
+     */
+    public float32 $sheen = 0.0f;
+
+    /**
+     * Tiles of the detail map in one tile of the other maps. JSON `detailScale`.
+     */
+    public float32 $detailScale = 8.0f;
+
+    /**
+     * How much of the detail map shows. JSON `detailStrength`, default 1.
+     */
+    public float32 $detailStrength = 1.0f;
+
+    /**
+     * A small tiling close-up layer over the other maps, for the weave or the grain a map spread
+     * over a whole prop cannot hold: rg a tangent-space normal, b cavity around 0.5. JSON
+     * `detail`. GPU scene only.
+     */
+    public AssetRef? $detail = null;
     public AssetRef? $albedo;
     public AssetRef? $normal;
     public AssetRef? $roughness;
@@ -218,6 +246,10 @@ public class Material
         $this->depthSlope = vmatF32($this->root, 'depthSlope', 0.0f);
         $this->crop = vmatBool($this->root, 'crop', false)->or(false);
         $this->breakup = vmatF32($this->root, 'breakup', 0.0f);
+        $this->specular = unitShare(vmatF32($this->root, 'specular', 0.0f));
+        $this->sheen = unitShare(vmatF32($this->root, 'sheen', 0.0f));
+        $this->detailScale = vmatF32($this->root, 'detailScale', 8.0f);
+        $this->detailStrength = std::math::max(0.0f, vmatF32($this->root, 'detailStrength', 1.0f));
         $this->breakupMetres = std::math::max(0.01f, vmatF32($this->root, 'breakupMetres', MATERIAL_BREAKUP_METRES));
         $this->emissiveFactor = vmatRgb($this->root, 'emissiveFactor', Vec3(0.0f, 0.0f, 0.0f));
     }
@@ -233,6 +265,19 @@ public class Material
             $cropped = 1.0f;
         }
         return Vec4($cropped, $this->breakup, 1.0f / $this->breakupMetres, 0.0f);
+    }
+
+    /**
+     * `specular` or `sheen` as the GBuffer's 8 bit finish channel holds it (visu/finish.glsl):
+     * 1 is plain, down to 128 / 255 the highlight cap released, below that the sheen.
+     */
+    public const function finish() : float32
+    {
+        float32 $code = 255.0f - std::math::round($this->specular * 127.0f);
+        if ($this->sheen > 0.0f) {
+            $code = 127.0f - std::math::round($this->sheen * 127.0f);
+        }
+        return $code / 255.0f;
     }
 
     /**
@@ -269,6 +314,7 @@ public class Material
         $this->metal = materialSlot($assets, $folder, vmatMap($root, 'metal', 'metallic'));
         $this->height = materialSlot($assets, $folder, vmatMap($root, 'height'));
         $this->ao = materialSlot($assets, $folder, vmatMap($root, 'ao'));
+        $this->detail = materialSlot($assets, $folder, vmatMap($root, 'detail'));
         $this->emissive = materialSlot($assets, $folder, vmatMap($root, 'emissive'));
         $this->alpha = materialSlot($assets, $folder, vmatMap($root, 'alpha', 'opacity'));
     }
@@ -298,6 +344,11 @@ public class Material
     {
         return $this->parallaxDepth > 0.0f && $this->height != null;
     }
+}
+
+internal function unitShare(float32 $x) : float32
+{
+    return std::math::max(0.0f, std::math::min(1.0f, $x));
 }
 
 internal function materialSlot(Assets $assets, const string& $folder, string? $id) : AssetRef?

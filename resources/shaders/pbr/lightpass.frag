@@ -57,6 +57,8 @@ layout(std140, set = 0, binding = 2) uniform LightUniforms {
     // x 1 when the shadow atlas is bound, y its mip bias, z 1 paints the debug view, w the
     // shadow distance
     vec4 u_vsm;
+    // x 1 when occlusion dims the ambient light only
+    vec4 u_shade;
 };
 
 #include "visu/lights.glsl"
@@ -141,6 +143,9 @@ void main()
         float vis = moonKey ? 1.0 : keyVis;
         float wrap = gbuffer_id_wrap(gbuffer.id);
         Lo += pbr_shade_wrapped(s, L, radiance, wrap) * vis;
+        if (s.sheen > 0.0) {
+            Lo += pbr_sheen(s, L, radiance) * vis;
+        }
         float thickness = gbuffer_id_thickness(gbuffer.id);
         if (thickness > 0.0) {
             float t = pow(clamp(dot(s.V, -L), 0.0, 1.0), 2.0);
@@ -266,11 +271,19 @@ void main()
         vec2 openness = mix(vec2(1.0), gbuffer.openness, u_ibl.w);
         vec3 diffuse = kD * diffuseIBL * openness.x;
         specIBL *= openness.y;
-        specIBL = pbr_dielectric_spec_limit(specIBL, diffuse, s.metallic, s.roughness);
+        specIBL = pbr_dielectric_spec_limit(specIBL, diffuse, s.metallic, s.roughness * (1.0 - s.specular));
         ambient = diffuse + specIBL;
+#ifdef USE_IBL
+        if (s.sheen > 0.0) {
+            float rim = 1.0 - NdotV;
+            ambient += pbr_sheen_tint(s) * (irradiance + night) / PI * rim * rim * rim * openness.x;
+        }
+#endif
     }
 
-    vec3 color = (Lo + ambient) * s.ao + transmitted + s.emissive;
+    // a crease is dark because the sky cannot reach it, not because a lamp cannot
+    vec3 lit = u_shade.x > 0.5 ? Lo + ambient * s.ao : (Lo + ambient) * s.ao;
+    vec3 color = lit + transmitted + s.emissive;
     color = fog_apply_rays(color, gbuffer.relative, v_uv);
     // the debug tints are display colours: lift them into the scene so the curve hands them back
     if (u_shadow.z > 0.5 && u_shadow.y > 0.5) {
