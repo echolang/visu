@@ -112,6 +112,7 @@ struct ModelMaterial
     float4 uv_scale;
     float4 emissive;
     float4 surface;
+    float4 detail;
     uint4 maps0;
     uint4 maps1;
 };
@@ -123,6 +124,7 @@ struct ModelMaterial_1
     float4 uv_scale;
     float4 emissive;
     float4 surface;
+    float4 detail;
     uint4 maps0;
     uint4 maps1;
 };
@@ -842,6 +844,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     _1983.uv_scale = _1976.materials[in.v_material].uv_scale;
     _1983.emissive = _1976.materials[in.v_material].emissive;
     _1983.surface = _1976.materials[in.v_material].surface;
+    _1983.detail = _1976.materials[in.v_material].detail;
     _1983.maps0 = _1976.materials[in.v_material].maps0;
     _1983.maps1 = _1976.materials[in.v_material].maps1;
     ModelMaterial mat = _1983;

@@ -311,23 +311,8 @@ class EXPORT_SCENE_OT_visu_model(*( (bpy.types.Operator, ExportHelper) if bpy el
         if not objects:
             self.report({"ERROR"}, "select a mesh, or tick VISU asset on the object")
             return {"CANCELLED"}
-        export.select_only(context, objects)
         try:
-            kwargs = {
-                "filepath": str(path),
-                "export_format": "GLB",
-                "use_selection": True,
-                "export_animations": True,
-            }
-            try:
-                bpy.ops.export_scene.gltf(
-                    **kwargs,
-                    export_skins=True,
-                    export_nla_strips=True,
-                    export_force_sampling=True,
-                )
-            except TypeError:
-                bpy.ops.export_scene.gltf(**kwargs)
+            export.write_glb(context, objects, path)
         except Exception as e:
             self.report({"ERROR"}, f"glTF export failed: {e}")
             return {"CANCELLED"}

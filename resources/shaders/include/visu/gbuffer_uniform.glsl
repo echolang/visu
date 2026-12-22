@@ -1,7 +1,7 @@
 /**
  * GBuffer reads for the deferred light pass.
  * 0 position (camera-relative xyz in the attachment; gbuffer.P is world),
- * 1 normal, 2 albedo, 3 material (roughness, metallic, AO),
+ * 1 normal, 2 albedo, 3 material (roughness, metallic, AO, finish),
  * 4 emissive, 5 id (GBufferId / 255), 6+ environment / IBL, 11 shadow,
  * 12 screen-space AO, with the enclosure's light beside it (enclosure.frag) when a frame has one.
  */
@@ -28,6 +28,8 @@ struct GBuffer
     float metallic;
     float roughness;
     float ao;
+    // visu/finish.glsl
+    float finish;
     // the enclosure's share of diffuse and specular ambient; meaningless unless u_ibl.w is 1
     vec2 openness;
     vec3 emissive;
@@ -56,6 +58,7 @@ GBuffer gbuffer_make(vec2 uv, vec4 position)
     gbuffer.albedo = albedo.rgb;
     gbuffer.roughness = material.r;
     gbuffer.metallic = material.g;
+    gbuffer.finish = material.a;
     vec3 occlusion = texture(gbuffer_ao, uv).rgb;
     gbuffer.ao = material.b * occlusion.r;
     gbuffer.openness = occlusion.gb;

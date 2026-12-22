@@ -17,8 +17,12 @@ struct ModelMaterial {
     vec4 uv_scale;
     // rgb multiplies the emissive map; zero writes black and skips the sample
     vec4 emissive;
-    // x 1 when each copy is cropped by its seed, y breakup strength, z 1 / its size in metres
+    // x 1 when each copy is cropped by its seed, y breakup strength, z 1 / its size in metres,
+    // w the detail map's table slot
     vec4 surface;
+    // x detail tiles per tile of the other maps, y its strength (0 = none), z unused, w the
+    // finish the light pass reads (visu/finish.glsl; 1 = plain)
+    vec4 detail;
     // albedo, normal, roughness, metallic
     uvec4 maps0;
     // ao, alpha, emissive, height

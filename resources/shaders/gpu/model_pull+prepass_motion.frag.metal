@@ -13,6 +13,7 @@ struct ModelMaterial
     float4 uv_scale;
     float4 emissive;
     float4 surface;
+    float4 detail;
     uint4 maps0;
     uint4 maps1;
 };
@@ -24,6 +25,7 @@ struct ModelMaterial_1
     float4 uv_scale;
     float4 emissive;
     float4 surface;
+    float4 detail;
     uint4 maps0;
     uint4 maps1;
 };
@@ -107,6 +109,7 @@ fragment void fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDes
     _134.uv_scale = _124.materials[in.v_material].uv_scale;
     _134.emissive = _124.materials[in.v_material].emissive;
     _134.surface = _124.materials[in.v_material].surface;
+    _134.detail = _124.materials[in.v_material].detail;
     _134.maps0 = _124.materials[in.v_material].maps0;
     _134.maps1 = _124.materials[in.v_material].maps1;
     ModelMaterial param = _134;
