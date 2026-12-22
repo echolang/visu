@@ -55,6 +55,11 @@ public class DeferredRenderer
     public ToneMap $toneMap;
 
     /**
+     * The glow round bright things. Off by default.
+     */
+    public Bloom $bloom;
+
+    /**
      * The camera exposure. Off by default (0 EV); auto meters the ground illuminance and adapts.
      * `auto` starts from the `RendererSettings` it was built with.
      */
@@ -134,6 +139,11 @@ public class DeferredRenderer
     public Enclosures $enclosures;
 
     /**
+     * What glossy surfaces inside them reflect of the frame.
+     */
+    public ScreenReflections $screenReflections;
+
+    /**
      * How glass over the lit scene is shaded.
      */
     public Glazing $glazing;
@@ -141,7 +151,12 @@ public class DeferredRenderer
     /**
      * Occlusion dims direct light as well as ambient (`RendererSettings.occludeDirect`).
      */
-    public bool $occludeDirect = true;
+    public bool $occludeDirect = false;
+
+    /**
+     * How the ambient occlusion is found (`RendererSettings.ssaoMethod`).
+     */
+    public SsaoMethod $ssaoMethod = .horizon;
 
     public Device $device;
     private DeferredGpu? $gpu;
@@ -188,9 +203,11 @@ public class DeferredRenderer
         $this->fog = HeightFog();
         $this->aerial = AerialPerspective();
         $this->godRays = GodRays();
+        $this->bloom = Bloom();
         $this->toneMap = ToneMap();
         $this->toneMap->local = $settings->toneLocal;
         $this->toneMap->curve = $settings->toneCurve;
+        $this->bloom->enabled = $settings->bloom;
         $this->exposure = Exposure();
         $this->exposure->auto = $settings->exposureAuto;
         $this->antiAliasing = AntiAliasing();
@@ -225,9 +242,11 @@ public class DeferredRenderer
         $this->rays->debugHits = $settings->rayDebug;
         $this->rayShadows = RayShadows($device, $this->rays, pinned: $settings->rayShadows);
         $this->rays->request($this->rayShadows->enabled);
-        $this->enclosures = Enclosures($device, $settings->enclosures);
+        $this->enclosures = Enclosures($device, $settings->enclosures, $settings->bounce, rooms: $settings->roomReflections);
+        $this->screenReflections = ScreenReflections($device, $settings->screenReflections);
         $this->glazing = Glazing();
         $this->occludeDirect = $settings->occludeDirect;
+        $this->ssaoMethod = $settings->ssaoMethod;
         $this->outline = OutlineData();
         OutlineStyle[4] $styles;
         int32 $i = 0;
@@ -248,6 +267,9 @@ public class DeferredRenderer
     {
         $this->toneMap->local = $settings->toneLocal;
         $this->toneMap->curve = $settings->toneCurve;
+        $this->bloom->enabled = $settings->bloom;
+        $this->enclosures->rooms->enabled = $settings->roomReflections;
+        $this->screenReflections->enabled = $settings->screenReflections;
         $this->exposure->auto = $settings->exposureAuto;
         $this->antiAliasing->method = $settings->antiAliasing;
         $this->splitGeometry = $settings->splitGeometry;
@@ -275,6 +297,9 @@ public class DeferredRenderer
         ToneMap $map = $this->toneMap;
         $map->local = $q->toneMapping;
         $this->toneMap = $map;
+        $this->bloom->enabled = $q->bloom;
+        $this->enclosures->rooms->enabled = $q->roomReflections;
+        $this->screenReflections->enabled = $q->screenReflections;
         AntiAliasing $aa = $this->antiAliasing;
         $aa->method = $q->antiAliasing;
         $aa->quality = $q->antiAliasingQuality;
@@ -468,6 +493,8 @@ public class DeferredRenderer
         // with neither sun nor moon up the cascades and the traced shadow would shade nothing
         bool $keyed = $scene && $this->shadows != null && $key->intensity > 0.0f && $ctx->frame->find<CameraData>() != null;
         if ($scene) {
+            // a room that is due is one more view of the cull
+            $this->enclosures->look($this->scene);
             $this->addDepthViews($ctx, $key, $keyed);
             $this->outline->reset();
             $ctx->frame->set($this->outline);
@@ -482,6 +509,9 @@ public class DeferredRenderer
 
         $this->prepareDrawers($ctx, $gbuffer, $scene);
         $pipeline->add(GeometryPass($gbuffer, $this->geometry, $gpu->camera, $this->splitGeometry));
+        if ($scene && $this->enclosures->rooms->camera != null) {
+            $pipeline->add(RoomCapturePass($gpu, $this->scene, $this->enclosures->rooms));
+        }
 
         // clustered point lights shadow through the atlas: requests read this frame's G-buffer
         if ($scene && $ctx->frame->find<LightClusterData>() != null) {
@@ -504,15 +534,16 @@ public class DeferredRenderer
 
         if ($this->ssao != null && ($scene || $this->view->needsSsao())) {
             SsaoQuality $quality = guard $this->ssao;
-            $pipeline->add(SsaoPass($gpu, $quality));
-            $pipeline->add(SsaoBlurPass($gpu));
-            $pipeline->add(SsaoBlurVerticalPass($gpu));
+            $pipeline->add(SsaoPass($gpu, $quality, $this->ssaoMethod));
+            $pipeline->add(SsaoBlurPass($gpu, $this->ssaoMethod));
+            $pipeline->add(SsaoBlurVerticalPass($gpu, $this->ssaoMethod));
         }
 
         // after the occlusion, which it hands on with the enclosures' light beside it
         if ($scene) {
+            $this->enclosures->light($key, $ctx->frame->find<LightClusterData>()?->table);
             $this->enclosures->solve($pipeline);
-            $this->enclosures->shade($pipeline, $gpu, $ctx->frame->get<CameraData>());
+            $this->enclosures->shade($pipeline, $gpu, $ctx->frame->get<CameraData>(), metered: $this->exposure->auto && $this->exposure->room > 0.0f, $this->screenReflections, temporal: $aa->temporal);
         }
 
         if ($env != null) {
@@ -655,6 +686,7 @@ public class DeferredRenderer
         TextureRef $aerial = $air->aerial($pipeline, $this->sky, $this->moon, $eye, $fogLit->aerialScale > 0.0f);
         LightPass $lighting = LightPass($gpu, $env, $this->sun, $this->sky, $this->moon, $this->fog, $clear, $fogLit, $aerial);
         $lighting->occludeDirect = $this->occludeDirect;
+        $lighting->occludeSpecular = $this->ssao != null && $this->ssaoMethod == SsaoMethod::horizon;
         $pipeline->add($lighting);
         if ($this->renderSkybox && $env != null) {
             Environment $environment = guard $env;
@@ -695,8 +727,9 @@ public class DeferredRenderer
 
         AntiAliasStage $aa = guard $this->aa;
         $present = $aa->resolve($ctx, $this->antiAliasing, $present);
+        $this->screenReflections->keep($pipeline, $gpu, $present, $ctx->frame->get<CameraData>(), $output->width, $output->height, seen: $this->enclosures->seen && $this->enclosures->glows);
         TargetRef $resolved = $aa->target($ctx, $this->antiAliasing, $output);
-        $this->post->addToneMap($ctx, $gpu, $this->toneMap, $this->exposure, $this->sun, $this->moon, $this->sky, $resolved, $present);
+        $this->post->addToneMap($ctx, $gpu, $this->toneMap, $this->exposure, $this->bloom, $this->sun, $this->moon, $this->sky, $resolved, $present, $this->enclosures);
         $aa->finish($ctx, $this->antiAliasing, $output);
     }
 
@@ -798,6 +831,7 @@ public class DeferredRenderer
     {
         $this->rayShadows->destroy();
         $this->enclosures->destroy();
+        $this->screenReflections->destroy();
         $this->rays->destroy();
         $this->scene->destroy();
         $this->dropEnvironment();

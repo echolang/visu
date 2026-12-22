@@ -5,7 +5,9 @@
  * A light has six virtual faces of VSM_FACE texels (90 degree perspective, near VSM_NEAR, far
  * the light radius), each a pyramid of VSM_MIPS levels cut into VSM_PAGE texel pages: 16 x 16
  * pages at mip 0 down to one at mip 4, 341 a face, 2046 a light. The page table holds one word
- * per virtual page: (generation << 16) | physical page, or VSM_NONE. A physical page is a cell of
+ * per virtual page: (generation << 16) | physical page, or VSM_NONE. VSM_CHANGED beside the
+ * physical page says a caster moved through it since it was drawn: it waits for its redraw and is
+ * read as it is meanwhile, because most of it still holds. A physical page is a cell of
  * VSM_CELL x VSM_CELL depths in the atlas buffer: VSM_PAGE texels plus a VSM_GUARD texel border
  * rendered with the same projection, so a 3 x 3 filter never leaves its cell. Dirty pages are
  * drawn into cells of a small scratch depth target (dirty page k in scratch cell k) and copied
@@ -32,6 +34,8 @@
 #define VSM_REQUEST_WORDS 64u
 #define VSM_NEAR 0.05
 #define VSM_NONE 0xFFFFFFFFu
+#define VSM_ENTRY_PAGE 0x7FFFu
+#define VSM_CHANGED 0x8000u
 #define VSM_GEN_MASK 0x7FFFu
 #define VSM_MOVED_SHIFT 16u
 // a page's frustum, guard included, lies inside the ball of this many light radii round the

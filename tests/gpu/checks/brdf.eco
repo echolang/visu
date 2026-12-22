@@ -1,0 +1,77 @@
+/**
+ * The specular table every ambient highlight is read from: a row a roughness, smooth at the top,
+ * a column an angle, grazing at the left. Upside down it still looks like a table, and matte
+ * walls shine at their edges.
+ */
+
+use visu::graphics::{
+    CallbackPass, ColorTarget, Frame, GpuPass, IoSink, Mesh, Pipeline, PipelineError, Raster, RenderContext,
+    RenderEncoder, RenderPassDesc, ShaderCollection, TEXTURE_RENDER_TARGET, TEXTURE_SAMPLED,
+    TEXTURE_TRANSFER_SRC, Texture, TextureDesc, VertexLayout
+};
+
+public function checkBrdfTable(GpuContext $gpu) : void
+{
+    $device = $gpu->device;
+    ShaderCollection $shaders = ShaderCollection($device, 'resources/shaders/pbr');
+    guard $shaders->scan() else ($e) {
+        die($e->message());
+    }
+    $ref = guard $shaders->shader('bake_brdf_lut') else ($e) {
+        die($e->message());
+    }
+    guard $ref->load() else ($e) {
+        die($e->message());
+    }
+    Mesh $quad = .quad($device);
+    TextureDesc $desc = TextureDesc($format: .rgba16f, $width: 16, $height: 16);
+    $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET | TEXTURE_TRANSFER_SRC;
+    Texture $table = Texture($device, 'check.brdf', $desc);
+
+    $gpu->runFrame(function(Pipeline $p) : void {
+        $p->add(CallbackPass(
+            'brdf-table',
+            setup: function(Pipeline $pipe, Frame $frame, IoSink $io) : void {
+            },
+            execute: function(RenderContext $ctx) : status<PipelineError> {
+                ColorTarget $color = ColorTarget($table);
+                $color->load = .clear;
+                RenderPassDesc $pass = RenderPassDesc();
+                $pass->colors[] = $color;
+                RenderEncoder $enc = $ctx->device->beginRender($pass);
+                GpuPass($ref->program(), VertexLayout::pos3uv2(), Raster::none())->bind($enc);
+                $quad->draw($enc);
+                $enc->endRender();
+                return .ok;
+            }
+        ));
+    });
+
+    array<uint8> $bytes = guard $device->readbackTexture($table, 0, 0) else ($e) {
+        die($e->message());
+    }
+    assert($bytes->count() == 16 * 16 * 8, 'brdf: 16 x 16 rgba16f readback');
+    unsafe {
+        // the bits of positive half floats sort like the numbers; 0x3400 is 0.25, 0x2C00 is 0.0625
+        $half = ptr<uint8>(&$bytes[0]) as ptr<uint16>;
+        int32 $smooth = $half:$[(2 * 16 + 1) * 4 + 1] as int32;
+        int32 $matte = $half:$[(13 * 16 + 1) * 4 + 1] as int32;
+        int32 $facing = $half:$[(2 * 16 + 14) * 4 + 1] as int32;
+        assert($smooth > 0x3400, 'brdf: a smooth surface shines at a grazing angle');
+        assert($matte < 0x2C00, 'brdf: a matte one does not');
+        assert($facing < 0x2C00, 'brdf: nor does a smooth one seen straight on');
+    }
+
+    $table->destroy();
+    $quad->destroy();
+}
+
+#[if: os != darwin]
+#[group: "glfw"]
+test gpu_brdf_table
+{
+    GpuContext $gpu = gpuHidden('brdf');
+    checkBrdfTable($gpu);
+    $gpu->end();
+}
+#[end]

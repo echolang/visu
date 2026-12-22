@@ -1,0 +1,96 @@
+/**
+ * Where a posed skin is. The box of a model's rest pose has its arms out and holds none of its
+ * strides; each joint's box of the vertices it moves, taken by that joint's matrix, holds the skin
+ * in any pose, because a blended vertex lies between the places its joints take it to.
+ */
+
+namespace visu::graphics;
+
+use visu::asset::CookedModel;
+use visu::geo::AABB;
+use visu::math::{Vec3, Vec4, abs, dot, max, min};
+
+/**
+ * One box a joint, in the rest pose, round the vertices it moves. A joint that moves none has its
+ * low corner over its high one. Empty for a model without a skeleton. O(vertices), at load.
+ */
+internal function skinReach(const CookedModel& $cooked) : array<AABB>
+{
+    array<AABB> $reach = array<AABB>();
+    $skeleton = guard $cooked->skeleton else {
+        return $reach;
+    }
+    int32 $joints = $skeleton->count();
+    $reach->reserve($joints as usize);
+    for (int32 $j = 0; $j < $joints; $j++) {
+        $reach[] = AABB(Vec3(1000000000.0f), Vec3(-1000000000.0f));
+    }
+
+    int32 $stride = $cooked->vertexBytes();
+    int32 $vertices = ($cooked->vertices->size() as int32) / $stride;
+    for (int32 $v = 0; $v < $vertices; $v++) {
+        usize $at = ($v * $stride) as usize;
+        $p = Vec3(
+            mem::bit_cast<float32, uint32>(u32le($cooked->vertices, $at)),
+            mem::bit_cast<float32, uint32>(u32le($cooked->vertices, $at + 4)),
+            mem::bit_cast<float32, uint32>(u32le($cooked->vertices, $at + 8))
+        );
+        // four joints and their weights, a byte each
+        uint32 $moved = u32le($cooked->vertices, $at + 48);
+        uint32 $weights = u32le($cooked->vertices, $at + 52);
+        for (int32 $i = 0; $i < 4; $i++) {
+            int32 $shift = $i * 8;
+            int32 $joint = (($moved >> $shift) & 255) as int32;
+            if ((($weights >> $shift) & 255) == 0 || $joint >= $joints) {
+                continue;
+            }
+            $reach->at($joint as usize)->extend(AABB($p, $p));
+        }
+    }
+
+    return $reach;
+}
+
+/**
+ * The box of the skin `$palette` poses, in the space of its part. `$rest` where no joint moves
+ * anything. O(joints), no allocation.
+ */
+internal function posedBounds(const array<AABB>& $reach, const array<Vec4>& $palette, const AABB& $rest) : AABB
+{
+    $lo = Vec3(1000000000.0f);
+    $hi = Vec3(-1000000000.0f);
+    usize $joints = $reach->count();
+    if ($palette->count() < $joints * 3) {
+        return $rest;
+    }
+
+    for (usize $j = 0; $j < $joints; $j++) {
+        const AABB& $box = $reach->at($j);
+        if ($box->min->x > $box->max->x) {
+            continue;
+        }
+
+        $center = ($box->min + $box->max) * 0.5f;
+        $half = ($box->max - $box->min) * 0.5f;
+        $x = $palette[$j * 3];
+        $y = $palette[$j * 3 + 1];
+        $z = $palette[$j * 3 + 2];
+        $at = Vec3(
+            $x->x * $center->x + $x->y * $center->y + $x->z * $center->z + $x->w,
+            $y->x * $center->x + $y->y * $center->y + $y->z * $center->z + $y->w,
+            $z->x * $center->x + $z->y * $center->y + $z->z * $center->z + $z->w
+        );
+        $size = Vec3(
+            dot(abs(Vec3($x->x, $x->y, $x->z)), $half),
+            dot(abs(Vec3($y->x, $y->y, $y->z)), $half),
+            dot(abs(Vec3($z->x, $z->y, $z->z)), $half)
+        );
+        $lo = min($lo, $at - $size);
+        $hi = max($hi, $at + $size);
+    }
+
+    if ($lo->x > $hi->x) {
+        return $rest;
+    }
+    return AABB($lo, $hi);
+}

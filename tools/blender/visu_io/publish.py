@@ -9,6 +9,8 @@
     lods        triangles of `_L1_`, `_L2_`, ..
     distances   metres at which each of them takes over
     size        texels across albedo, normal and roughness (occlusion and metal take half)
+    sizes       atlas -> its own size, for one that needs less: {"flame": 64}
+    halves      more roles that may take half: ["rough"]
     compress    write block-compressed textures (default true)
     materials   exported material -> its `.vmat` keys; `detail` may be a table:
                 {"normal": file, "cavity": file, "metres": tile width, "size": texels}
@@ -29,6 +31,20 @@ from . import bake, check, export, lods, names, vmat
 _STEMS = {"albedo": "albedo", "normal": "normal", "rough": "roughness", "metal": "metallic", "ao": "ao"}
 
 
+def texels(spec: dict[str, Any], atlas: str) -> tuple[int, dict[str, int]]:
+    """How large an atlas is, and each of its maps."""
+    size = int(spec.get("sizes", {}).get(atlas, spec.get("size", 2048)))
+    sizes = {"albedo": size, "normal": size, "rough": size, "ao": size // 2, "metal": size // 2}
+    sizes.update({role: size // 2 for role in spec.get("halves", [])})
+    return size, sizes
+
+
+def distinct(model: str, materials: list[str]) -> None:
+    """A material and a model of one name in one folder are one id to the cooker."""
+    if model in materials:
+        raise ValueError(f"material {model} has the model's own name: rename it")
+
+
 def publish(sources: list, glb_path: Path, spec: dict[str, Any], root: Path) -> list[str]:
     """Bake, thin, export and check. Answers what `check` found; paths in `spec` are from `root`."""
     clock = time.time()
@@ -39,6 +55,7 @@ def publish(sources: list, glb_path: Path, spec: dict[str, Any], root: Path) -> 
         clock = time.time()
 
     scene = bpy.context.scene
+    distinct(glb_path.stem, [_exported(s.material) for o in sources for s in o.material_slots])
     glb_path.parent.mkdir(parents=True, exist_ok=True)
     work = bpy.data.collections.new("publish")
     scene.collection.children.link(work)
@@ -51,11 +68,10 @@ def publish(sources: list, glb_path: Path, spec: dict[str, Any], root: Path) -> 
         atlases.setdefault(obj["visu_atlas"], []).append((high, low))
     said(f"{len(sources)} parts thinned")
 
-    size = int(spec.get("size", 2048))
-    sizes = {"albedo": size, "normal": size, "rough": size, "ao": size // 2, "metal": size // 2}
     keys, stems = {}, {}
     floor = _floor()
     for name, pairs in atlases.items():
+        size, sizes = texels(spec, name)
         metres = bake.pack([low for _, low in pairs], size)
         used = sorted({_exported(s.material) for high, _ in pairs for s in high.material_slots})
         lows = [low for _, low in pairs]

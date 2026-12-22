@@ -56,7 +56,7 @@ float vsm_lookup(uint slot, vec3 L, float radius, vec3 P, float footprint, float
 
         vec4 rect = vsm_page_rect(m, xy);
         ivec2 t = ivec2(floor(vsm_cell_texel(f, rect)));
-        uint cell = (entry & 0xFFFFu) * VSM_CELL_TEXELS;
+        uint cell = (entry & VSM_ENTRY_PAGE) * VSM_CELL_TEXELS;
         // a texel of this level, in metres at this depth; the bias is one and a half of them
         float texel = 2.0 * v.z / (VSM_FACE / float(1u << m));
         float receiver = v.z - texel * 1.5;

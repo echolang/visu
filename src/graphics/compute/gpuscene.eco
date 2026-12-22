@@ -56,6 +56,12 @@ public const int32 SCENE_ITEM_VERTICES = 192;
 public const int32 SCENE_PASS_CAMERA = 0;
 public const int32 SCENE_PASS_MIRROR = 1;
 public const int32 SCENE_PASS_OUTLINE = 2;
+public const int32 SCENE_PASS_ROOM = 3;
+
+/**
+ * Passes of the main set: the four above.
+ */
+private const int32 SCENE_MAIN_PASSES = 4;
 
 public const uint32 SCENE_INSTANCE_LIVE = 1;
 public const uint32 SCENE_INSTANCE_CASTS = 2;
@@ -81,6 +87,11 @@ internal const uint32 SCENE_OUTLINE_SHIFT = 8;
 public const uint32 SCENE_VIEW_CLIP = 1;
 public const uint32 SCENE_VIEW_SPHERE = 2;
 public const uint32 SCENE_VIEW_CONE = 4;
+
+/**
+ * Levels are picked from the view's own eye; nothing of the active set and no skin draws.
+ */
+public const uint32 SCENE_VIEW_ROOM = 8;
 
 /**
  * Where a row is a candidate when it is in no chunk: nowhere yet, or the active set.
@@ -548,6 +559,21 @@ public class GpuScene
 
     private bool $raysWanted;
 
+    /**
+     * The view of a room this frame draws once more (`look`), null in every other frame.
+     */
+    private SceneViewGpu? $roomView = null;
+
+    /**
+     * The main views' pipelines, for the passes that draw without a drawer of their own.
+     */
+    public ScenePassTable? $table = null;
+
+    /**
+     * Models that joined the world wait for their rows still. `ModelSystem` says so each frame.
+     */
+    public bool $arriving = false;
+
     public constructor(Device $device, GpuSceneSettings $settings = GpuSceneSettings())
     {
         $this->device = $device;
@@ -559,7 +585,7 @@ public class GpuScene
         $this->pages = SceneCullSet('scene.pages', false, 8192, 65536, 262144, 0, 1, SCENE_SHADOW_BUCKETS, 0);
         $this->pageWindow = 0;
         $this->moverRoom = 0;
-        $this->main = SceneCullSet('scene.main', true, 4096, 65536, 262144, 4194304, 3, SCENE_CLASSES_MAX, SCENE_DEPTH_BINS);
+        $this->main = SceneCullSet('scene.main', true, 4096, 65536, 262144, 4194304, SCENE_MAIN_PASSES, SCENE_CLASSES_MAX, SCENE_DEPTH_BINS);
         $this->mainViews = false;
         $this->outlining = false;
         $this->showChunks = false;
@@ -1115,6 +1141,11 @@ public class GpuScene
             $this->mainCameraView($camera);
             $this->mirrorView($ctx);
             $this->outlineView($camera);
+            if ($this->roomView != null) {
+                SceneViewGpu $room = guard $this->roomView;
+                $this->views[] = $room;
+            }
+
             TransientSlice $slice = transientRows<SceneViewGpu>($this->device, $this->views, 1);
             ModelBank $bank = guard $this->bank;
             int32 $classes = $bank->classCount();
@@ -1122,7 +1153,7 @@ public class GpuScene
                 $classes = 1;
             }
 
-            $this->jobs[] = $this->job($camera, $this->main, $slice, null, $this->views->count() as int32, 3, $classes * SCENE_DEPTH_BINS, 0, SCENE_MAIN_CHUNK_SHARE);
+            $this->jobs[] = $this->job($camera, $this->main, $slice, null, $this->views->count() as int32, SCENE_MAIN_PASSES, $classes * SCENE_DEPTH_BINS, 0, SCENE_MAIN_CHUNK_SHARE);
         }
 
         if ($this->jobs->count() == 0) {
@@ -1238,6 +1269,36 @@ public class GpuScene
 
             $k = $k + 1;
         }
+    }
+
+    /**
+     * Draw what stays in place as `$eye` sees it through `$frustum`, in this frame's cull only.
+     */
+    internal function look(const Frustum& $frustum, Vec3 $eye) : void
+    {
+        SceneViewGpu $v = SceneViewGpu($frustum, SCENE_PASS_ROOM);
+        $v->tests = SCENE_VIEW_CONE | SCENE_VIEW_ROOM;
+        $v->eye = Vec4($eye, 0.0f);
+        $this->roomView = $v;
+    }
+
+    /**
+     * Record that view into an open encoder with its camera bound and forget it. Its camera
+     * mirrors, as a cube face does, so the mirror's pipelines fit. False when nothing was culled.
+     */
+    internal function drawRoom(RenderEncoder $enc) : bool
+    {
+        bool $asked = $this->roomView != null;
+        $this->roomView = null;
+        ScenePassTable $table = guard $this->table else {
+            return false;
+        }
+        if (!$asked || !$this->main->culled) {
+            return false;
+        }
+
+        $this->drawMain($enc, SCENE_PASS_ROOM, $table, .mirror);
+        return true;
     }
 
     /**

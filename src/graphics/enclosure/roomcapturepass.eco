@@ -1,0 +1,60 @@
+/**
+ * Draws this frame's face of a room's picture from the GPU scene into a small G-buffer of its own
+ * and hands it to `RoomProbes`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+public class RoomCapturePass : Pass
+{
+    private DeferredGpu $gpu;
+    private GpuScene $scene;
+    private RoomProbes $rooms;
+    private TargetRef? $target = null;
+
+    public constructor(DeferredGpu $gpu, GpuScene $scene, RoomProbes $rooms)
+    {
+        $this->gpu = $gpu;
+        $this->scene = $scene;
+        $this->rooms = $rooms;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.rooms.draw';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        TargetRef $target = $pipeline->createTarget('rooms.gbuffer', ROOM_PIXELS, ROOM_PIXELS);
+        $pipeline->createColor($target, 'position', gbufferOptions(.rgba16f));
+        $pipeline->createColor($target, 'normal', gbufferOptions(.rgba16f));
+        $pipeline->createColor($target, 'albedo', gbufferOptions(.rgba8));
+        $pipeline->createColor($target, 'material', gbufferOptions(.rgba8));
+        $pipeline->createColor($target, 'emissive', gbufferOptions(.rgba16f));
+        $pipeline->createColor($target, 'id', gbufferOptions(.r8));
+        $pipeline->createDepth($target, TextureOptions::depth());
+        $io->writes($target);
+        $this->target = $target;
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        TargetRef $target = guard $this->target;
+        CameraData $camera = guard $this->rooms->camera;
+        $ctx->pipeline->requestClear($target, ClearPassOptions(color: Vec4(0.0f, 0.0f, 0.0f, 0.0f)));
+        RenderEncoder $enc = guard $ctx->beginRender($target) else ($e) {
+            return .error($e);
+        }
+        $enc->upload($camera->uniforms(), slot: 1);
+        bool $drawn = $this->scene->drawRoom($enc);
+        $enc->endRender();
+        RenderTarget $held = guard $ctx->pool->getTarget($target) else ($e) {
+            return .error(.pool($e));
+        }
+        $this->rooms->take($ctx, $held, $this->gpu->point, $drawn);
+        return .ok;
+    }
+}

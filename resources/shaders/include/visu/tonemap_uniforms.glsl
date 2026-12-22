@@ -31,9 +31,10 @@ layout(std140, set = 0, binding = 0) uniform ToneMapUniforms {
     // ground (sun, moon, night ambient), w probe blend
     vec4 u_tm_meter;
     // exposure: x blend towards a brighter target this frame, y towards a darker one, z 1 when
-    // last frame's EV is usable
+    // last frame's EV is usable, w the share of a room's darkness the EV opens for
     vec4 u_tm_history;
-    // per pass: x axis (0 x, 1 y, 2 z), y sigma, z radius in taps, w slices of 64 x 32 cells
+    // per pass: x axis (0 x, 1 y, 2 z), y sigma, z radius in taps, w slices of 64 x 32 cells;
+    // the resolve: x the share of bloom mixed in
     vec4 u_tm_pass;
 };
 

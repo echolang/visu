@@ -20,7 +20,7 @@ vertex vs_out vs(vs_in in [[stage_in]])
 {
     vs_out out = {};
     out.gl_Position = float4(in.a_position, 1.0);
-    out.v_uv = in.a_uv;
+    out.v_uv = float2(in.a_uv.x, 1.0 - in.a_uv.y);
     return out;
 }
 

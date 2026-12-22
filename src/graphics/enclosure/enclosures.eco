@@ -9,6 +9,9 @@
  * stood there before. A state asked for meanwhile starts the solve over and the stale one is
  * never shown. Until the new state is through the old one stays up, then it fades over.
  *
+ * `EnclosureGlow` adds the light that bounces inside, from the key light and the lamps, and
+ * `RoomProbes` what glossy surfaces reflect of the rooms.
+ *
  * With nothing pending and no enclosure in view it adds no pass and the light pass runs as if it
  * were not there.
  */
@@ -79,6 +82,45 @@ public class Enclosures
      */
     public float32 $response = 1.0f;
 
+    /**
+     * The same exponent in a frame whose exposure meters the room the eye is in (`Exposure.room`):
+     * the camera then does part of what `response` stands in for.
+     */
+    public float32 $metered = 1.0f;
+
+    /**
+     * Light the insides by what bounces off their floors and walls too. Off, nothing is solved for
+     * it and the pass is the one without it.
+     */
+    public bool $bounce;
+
+    /**
+     * What the bounced light is multiplied by. 1 is what the solve found.
+     */
+    public float32 $bounceGain = 1.0f;
+
+    /**
+     * The pictures of the rooms. They show the bounced light, so they need `bounce`.
+     */
+    public RoomProbes $rooms;
+    private EnclosureGlow $glow;
+    private DirectionalLight $key;
+    private LightTable? $lamps = null;
+
+    /**
+     * An enclosure in this frame's view has bounced light to shade by.
+     */
+    internal bool $glows = false;
+
+    /**
+     * One in view has pictures of its rooms to reflect.
+     */
+    internal bool $mirrors = false;
+
+    /**
+     * One is in view at all.
+     */
+    internal bool $seen = false;
     private Device $device;
     private array<Enclosure?> $slots;
     private GpuTable<EnclosureRow> $blocks;
@@ -106,8 +148,13 @@ public class Enclosures
      */
     private EnclosureViews $views;
 
-    public constructor(Device $device, bool $enabled)
+    public constructor(Device $device, bool $enabled, bool $bounce = false, rooms: bool $rooms = false)
     {
+        $this->rooms = RoomProbes($device, $rooms);
+        $this->bounce = $bounce;
+        $this->glow = EnclosureGlow($device);
+        $this->key = DirectionalLight();
+        $this->key->intensity = 0.0f;
         $this->device = $device;
         $this->enabled = $enabled;
         $this->slots = arr::room<Enclosure?>(ENCLOSURE_SLOTS as usize);
@@ -142,6 +189,8 @@ public class Enclosures
 
     public function remove(Enclosure $gone) : void
     {
+        $this->glow->forget($gone);
+        $this->rooms->forget($gone);
         if ($this->job == $gone) {
             $this->job = null;
         }
@@ -152,6 +201,22 @@ public class Enclosures
         }
 
         $this->slots[$gone->slot as usize] = null;
+    }
+
+    /**
+     * Something at `$at` came, went or moved that is no piece of a building: the building it is in
+     * draws the pictures of its rooms again.
+     */
+    public function redraw(Vec3 $at) : void
+    {
+        foreach ($this->slots as $slot) {
+            Enclosure $e = guard $slot else {
+                continue;
+            }
+            if ($e->holds($at)) {
+                $e->redraw();
+            }
+        }
     }
 
     /**
@@ -202,7 +267,13 @@ public class Enclosures
 
         string $out = "enclosure: {$state}, {$held} buildings, {$probes} probes, queue {$this->queued()} (oldest {$oldest} frames)";
         $out->append(", {$this->traced} probes traced last frame, last state took {$this->took} frames");
-        $out->append(", albedo {$this->albedo:.2f}, response {$this->response:.2f}");
+        $out->append(", albedo {$this->albedo:.2f}, response {$this->response:.2f} (metered {$this->metered:.2f})");
+        string $bounce = 'off';
+        if ($this->bounce) {
+            $bounce = "on x{$this->bounceGain:.2f}, {$this->glow->traced} probes traced last frame";
+        }
+
+        $out->append(", bounce {$bounce}, {$this->rooms->stats()}");
         return $out;
     }
 
@@ -215,19 +286,11 @@ public class Enclosures
         Buffer $shown = guard $this->shownProbes else {
             return 1.0f;
         }
-        $corner = $e->litCorner;
-        $wide = ENCLOSURE_VOXEL * (ENCLOSURE_STEP as float32);
-        int32 $x = std::math::floor(($at->x - $corner->x) / $wide) as int32;
-        int32 $y = std::math::floor(($at->y - $corner->y) / (ENCLOSURE_VOXEL_HIGH * (ENCLOSURE_STEP as float32))) as int32;
-        int32 $z = std::math::floor(($at->z - $corner->z) / $wide) as int32;
-        $r = $e->lit;
-        if ($x < $r->x || $y < $r->y || $z < $r->z || $x >= $r->endX || $y >= $r->endY || $z >= $r->endZ) {
+        int32 $row = $this->probe($e, $at);
+        if ($row < 0) {
             return 1.0f;
         }
 
-        int32 $high = ENCLOSURE_HIGH / ENCLOSURE_STEP;
-        int32 $across = ENCLOSURE_WIDE / ENCLOSURE_STEP;
-        int32 $row = (($e->slot * $across + $z) * $high + $y) * $across + $x;
         array<uint8> $bytes = guard $this->device->readbackBuffer($shown, ($row as uint64) * 16, 16) else {
             return 1.0f;
         }
@@ -240,6 +303,88 @@ public class Enclosures
     }
 
     /**
+     * The bounced light at `$at`, in `$e`'s own frame, on a face toward each of +x +y +z -x -y -z:
+     * the nearest probe shown, black before the first solve. A readback stall like `share`.
+     */
+    public function bounced(Enclosure $e, Vec3 $at) : array<Vec3>
+    {
+        array<Vec3> $faces = arr::room<Vec3>(6);
+        int32 $row = $this->probe($e, $at);
+        array<uint8> $bytes = array<uint8>();
+        if ($row >= 0 && $e->glowing() && $this->glow->shown != null) {
+            Buffer $shown = guard $this->glow->shown;
+            $bytes = $this->device->readbackBuffer($shown, ($row as uint64) * 24, 24)->or(array<uint8>());
+        }
+
+        for (usize $i = 0; $i < 6; $i++) {
+            if ($bytes->count() < 24) {
+                $faces[] = Vec3(0.0f);
+                continue;
+            }
+
+            uint32 $word = 0;
+            for (usize $k = 0; $k < 4; $k++) {
+                $word = $word | (($bytes[$i * 4 + $k] as uint32) << (($k * 8) as uint32));
+            }
+
+            float32 $scale = std::math::pow(2.0f, (($word >> 27) as float32) - 24.0f);
+            $faces[] = Vec3(($word & 511) as float32, (($word >> 9) & 511) as float32, (($word >> 18) & 511) as float32) * $scale;
+        }
+
+        return $faces;
+    }
+
+    /**
+     * The row of the probe nearest `$at` among all shown, -1 outside the ones `$e` shows.
+     */
+    private const function probe(Enclosure $e, Vec3 $at) : int32
+    {
+        $corner = $e->litCorner;
+        $wide = ENCLOSURE_VOXEL * (ENCLOSURE_STEP as float32);
+        int32 $x = std::math::floor(($at->x - $corner->x) / $wide) as int32;
+        int32 $y = std::math::floor(($at->y - $corner->y) / (ENCLOSURE_VOXEL_HIGH * (ENCLOSURE_STEP as float32))) as int32;
+        int32 $z = std::math::floor(($at->z - $corner->z) / $wide) as int32;
+        $r = $e->lit;
+        if ($x < $r->x || $y < $r->y || $z < $r->z || $x >= $r->endX || $y >= $r->endY || $z >= $r->endZ) {
+            return -1;
+        }
+
+        int32 $high = ENCLOSURE_HIGH / ENCLOSURE_STEP;
+        int32 $across = ENCLOSURE_WIDE / ENCLOSURE_STEP;
+        return (($e->slot * $across + $z) * $high + $y) * $across + $x;
+    }
+
+    /**
+     * The lights the insides bounce from now on: the key light and the lamps, null for none.
+     */
+    public function light(const DirectionalLight& $key, LightTable? $lamps) : void
+    {
+        $this->key = $key;
+        $this->lamps = $lamps;
+    }
+
+    /**
+     * Ask the GPU scene for the view of a room that is due, before it is culled.
+     */
+    internal function look(GpuScene $scene) : void
+    {
+        if (!$this->enabled || !$this->bounce) {
+            $this->rooms->camera = null;
+            return;
+        }
+
+        $this->rooms->plan($this->slots, $scene);
+    }
+
+    /**
+     * Whether a building still waits for its bounced light. A sun that moves keeps it true.
+     */
+    public function bouncing() : bool
+    {
+        return $this->bounce && $this->glow->plan($this->slots, $this->key, $this->lamps);
+    }
+
+    /**
      * Add this frame's solve, when a building waits for one.
      */
     public function solve(Pipeline $pipeline) : void
@@ -249,14 +394,39 @@ public class Enclosures
         if ($this->queued() > 0 || $this->blocks->queued() > 0) {
             $pipeline->add(EnclosureSolvePass($this));
         }
+
+        if ($this->bouncing()) {
+            $pipeline->add(EnclosureGlowPass($this));
+        }
+
+        if ($this->bounce && $this->rooms->working()) {
+            $pipeline->add(RoomLightPass($this));
+        }
     }
 
     /**
      * Add the pass that shades by the enclosures in `$camera`'s view, when there are any.
+     * `metered`: this frame's exposure meters the room. `$screen` traces first, and `temporal` says
+     * a history blends its rays.
      */
-    internal function shade(Pipeline $pipeline, DeferredGpu $gpu, CameraData $camera) : void
+    internal function shade(
+        Pipeline $pipeline,
+        DeferredGpu $gpu,
+        CameraData $camera,
+        metered: bool $metered,
+        ScreenReflections $screen,
+        temporal: bool $temporal
+    ) : void
     {
+        float32 $response = $this->response;
+        if ($metered) {
+            $response = $this->metered;
+        }
+
+        $this->seen = false;
         $this->views->count = Vec4(0.0f);
+        $this->glows = false;
+        $this->mirrors = false;
         if (!$this->enabled) {
             return;
         }
@@ -267,13 +437,21 @@ public class Enclosures
                 continue;
             }
             if ($e->lit->count() > 0 && $camera->frustum->contains($e->box())) {
-                $this->views->volumes[$n] = $e->view($this->response);
+                bool $mirrors = $this->bounce && $e->glowing() && $this->rooms->shows($e);
+                $this->mirrors = $this->mirrors || $mirrors;
+                $this->views->volumes[$n] = $e->view($response, $this->bounce, rooms: $mirrors);
+                $this->glows = $this->glows || ($this->bounce && $e->glowing());
                 $n++;
             }
         }
 
+        $this->seen = $n > 0;
         if ($n > 0) {
-            $this->views->count = Vec4($n as float32, ENCLOSURE_VOXEL, ENCLOSURE_VOXEL_HIGH, 0.0f);
+            $this->views->count = Vec4($n as float32, ENCLOSURE_VOXEL, ENCLOSURE_VOXEL_HIGH, $this->bounceGain);
+            if ($this->glows) {
+                $screen->trace($pipeline, $gpu, $this, $camera, temporal: $temporal);
+            }
+
             $pipeline->add(EnclosurePass($gpu, $this));
         }
     }
@@ -292,6 +470,35 @@ public class Enclosures
         }
         $enc->bindStorage($blocks, $this->blocks->buffer());
         $enc->bindStorage($shown, $probes);
+    }
+
+    /**
+     * The bounced light for `enclosure_light.glsl`, an empty stand-in before there is any.
+     */
+    internal function bindGlow(RenderEncoder $enc, DeferredGpu $gpu, uint32 $slot) : void
+    {
+        Buffer $shown = guard $this->glow->shown else {
+            $enc->bindStorage($slot, $gpu->noLights);
+            return;
+        }
+        $enc->bindStorage($slot, $shown);
+    }
+
+    internal function uploadViews(ComputeEncoder $enc, uint32 $slot) : void
+    {
+        $enc->upload($this->views, slot: $slot);
+    }
+
+    internal function roomStep(RenderContext $ctx) : void
+    {
+        Buffer $probes = guard $this->shownProbes;
+        $this->rooms->work($ctx, $this->blocks->buffer(), $probes, $this->glow->shown);
+    }
+
+    internal function bounceStep(RenderContext $ctx) : void
+    {
+        Buffer $probes = guard $this->shownProbes;
+        $this->glow->step($ctx, $this->blocks->buffer(), $probes);
     }
 
     /**
@@ -477,6 +684,8 @@ public class Enclosures
 
     public function destroy() : void
     {
+        $this->rooms->destroy();
+        $this->glow->destroy();
         $this->blocks->clear();
         $this->shownProbes?->destroy();
         $this->shownProbes = null;

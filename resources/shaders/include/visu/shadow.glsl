@@ -15,6 +15,9 @@
 #define VISU_SHADOW_CASCADES 5
 #endif
 
+// metres every receiver keeps off its caster, whatever the texel
+const float SHADOW_LEAST = 0.03;
+
 int csm_index_world(vec3 world, mat4 light_space[VISU_SHADOW_CASCADES])
 {
     for (int i = 0; i < VISU_SHADOW_CASCADES; ++i) {
@@ -59,11 +62,20 @@ float shadow_gather(
     vec3 normal,
     vec3 light_dir,
     mat4 light_space,
-    int shadow_index,
-    float min_bias
+    int shadow_index
 )
 {
-    vec4 clip = light_space * vec4(world_position, 1.0);
+    // off its surface by the size of a texel of this cascade: a surface tilted to the light climbs
+    // that much between the taps. Along the normal, not toward the light: a point on a wall moves
+    // into the room and stays under its roof, however thin the roof is and wide the texel
+    float metre = length(vec3(light_space[0][2], light_space[1][2], light_space[2][2]));
+    float wide = length(vec3(light_space[0][0], light_space[1][0], light_space[2][0]));
+    float metres = 2.0 / (wide * float(textureSize(shadowmap, 0).x));
+    float facing = clamp(dot(normal, light_dir), 0.0, 1.0);
+    vec3 off = normal * (metres * (0.5 + 2.0 * sqrt(1.0 - facing * facing)));
+    float bias = metre * SHADOW_LEAST;
+
+    vec4 clip = light_space * vec4(world_position + off, 1.0);
     if (clip.w <= 0.0) {
         return 0.0;
     }
@@ -74,8 +86,6 @@ float shadow_gather(
     if (current_depth > 1.0) {
         return 0.0;
     }
-
-    float bias = max(min_bias * (1.0 - dot(normal, light_dir)), min_bias);
 
     // a tap past this face is not a sample of it; dividing by nine would count it as lit
     float shadow = 0.0;
@@ -107,17 +117,13 @@ float shadow_sample(
     int shadow_index
 )
 {
-    float biases[VISU_SHADOW_CASCADES] = float[](
-        0.0012, 0.0017, 0.0018, 0.0005, 0.0012
-    );
     return shadow_gather(
         shadowmap,
         world_position,
         normal,
         light_dir,
         light_space,
-        shadow_index,
-        biases[shadow_index]
+        shadow_index
     );
 }
 

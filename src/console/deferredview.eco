@@ -5,12 +5,12 @@
 
 namespace visu::console;
 
-use visu::graphics::{DeferredRenderer, DeferredView, SsaoLevel, SsaoQuality};
+use visu::graphics::{DeferredRenderer, DeferredView, SsaoLevel, SsaoMethod, SsaoQuality};
 use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
 use visu::signal::ConsoleCommandSignal;
 
 internal const VIEW_USAGE = 'usage: view [scene|albedo|normal|roughness|metallic|ao|emissive|position|ssao|id]';
-internal const SSAO_USAGE = 'usage: ssao [on|off|toggle|quality <low|medium|high|ultra>|strength <x>]';
+internal const SSAO_USAGE = 'usage: ssao [on|off|toggle|quality <low|medium|high|ultra>|strength <x>|method hemisphere|horizon]';
 
 public class DeferredViewConsole : ConsoleCommandHandler
 {
@@ -30,7 +30,7 @@ public class DeferredViewConsole : ConsoleCommandHandler
     public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
     {
         $registry->add('view', $this, 'scene|albedo|normal|roughness|metallic|ao|emissive|position|ssao|id');
-        $registry->add('ssao', $this, 'on|off|toggle|quality <low|medium|high|ultra>|strength <x>');
+        $registry->add('ssao', $this, 'on|off|toggle|quality <low|medium|high|ultra>|strength <x>|method hemisphere|horizon');
         array<string> $names = array<string>();
         $names[] = 'view';
         $names[] = 'ssao';
@@ -95,6 +95,10 @@ public class DeferredViewConsole : ConsoleCommandHandler
             },
             SsaoConsoleAction::quality($level) => {
                 $this->setQuality($level, $console);
+            },
+            SsaoConsoleAction::method($method) => {
+                $this->renderer->ssaoMethod = $method;
+                $console->writeLine($this->ssaoStatus());
             },
         };
     }
@@ -187,7 +191,8 @@ public class DeferredViewConsole : ConsoleCommandHandler
 
         SsaoQuality $quality = guard $ssao;
         string $level = $quality->level->label();
-        return "ssao: {$state}, quality {$level}, strength {$quality->strength}, radius {$quality->radius}";
+        string $method = $this->renderer->ssaoMethod->label();
+        return "ssao: {$state}, quality {$level}, strength {$quality->strength}, radius {$quality->radius}, method {$method}";
     }
 }
 
@@ -198,6 +203,7 @@ internal enum SsaoConsoleAction
     case toggle;
     case strength(float32 $value);
     case quality(SsaoLevel $level);
+    case method(SsaoMethod $method);
     case usage;
 }
 
@@ -250,6 +256,17 @@ internal function parseSsaoConsole(const ConsoleCommandSignal& $cmd) : SsaoConso
             return .usage;
         }
         return .strength($value as float32);
+    }
+
+    if ($verb == 'method') {
+        if ($n != 3) {
+            return .usage;
+        }
+
+        SsaoMethod $method = guard SsaoMethod::parse($cmd->parts[2]) else {
+            return .usage;
+        }
+        return .method($method);
     }
 
     if ($verb == 'quality') {

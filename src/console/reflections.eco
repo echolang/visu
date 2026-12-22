@@ -1,0 +1,82 @@
+/**
+ * Console grammar and handler for what glossy surfaces inside buildings reflect: the pictures of
+ * the rooms and the frame itself.
+ */
+
+namespace visu::console;
+
+use visu::graphics::DeferredRenderer;
+use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
+use visu::signal::ConsoleCommandSignal;
+
+internal const REFLECTIONS_USAGE = 'usage: reflections [on|off|rooms on|off|screen on|off]';
+
+/**
+ * Write the words after `reflections` onto the two switches; false when they are none it knows.
+ */
+internal function applyReflections(const array<string>& $parts, bool& $rooms, bool& $screen) : bool
+{
+    usize $n = $parts->count();
+    if ($n == 1) {
+        return true;
+    }
+
+    string $word = $parts[$n - 1];
+    if ($n > 3 || ($word != 'on' && $word != 'off')) {
+        return false;
+    }
+
+    if ($n == 2) {
+        $rooms = $word == 'on';
+        $screen = $word == 'on';
+        return true;
+    }
+
+    if ($parts[1] == 'rooms') {
+        $rooms = $word == 'on';
+        return true;
+    }
+
+    if ($parts[1] == 'screen') {
+        $screen = $word == 'on';
+        return true;
+    }
+
+    return false;
+}
+
+public class ReflectionsConsole : ConsoleCommandHandler
+{
+    public DeferredRenderer $renderer;
+
+    public constructor(DeferredRenderer $renderer)
+    {
+        $this->renderer = $renderer;
+    }
+
+    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    {
+        $registry->add('reflections', $this, 'on|off|rooms on|off|screen on|off');
+        array<string> $names = array<string>();
+        $names[] = 'reflections';
+        return $names;
+    }
+
+    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
+    {
+        if (!$cmd->isAction('reflections')) {
+            return;
+        }
+
+        bool $rooms = $this->renderer->enclosures->rooms->enabled;
+        bool $screen = $this->renderer->screenReflections->enabled;
+        if (!applyReflections($cmd->parts, $rooms, $screen)) {
+            $console->writeLine(REFLECTIONS_USAGE);
+            return;
+        }
+
+        $this->renderer->enclosures->rooms->enabled = $rooms;
+        $this->renderer->screenReflections->enabled = $screen;
+        $console->writeLine("{$this->renderer->enclosures->rooms->stats()}, screen: {$screen}");
+    }
+}

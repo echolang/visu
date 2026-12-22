@@ -19,6 +19,7 @@ internal class PostChain
      * The display end's passes, built on the first tone-mapped frame and re-added every frame.
      */
     private ToneMapChain? $toneChain;
+    private BloomPass? $bloom;
 
     /**
      * The curve settings `look` was built from; `ToneMap.lookChanged` against them decides a
@@ -45,6 +46,7 @@ internal class PostChain
         $this->godRayHistory = null;
         $this->exposureHistory = null;
         $this->toneChain = null;
+        $this->bloom = null;
         $this->lookFor = ToneMap();
         $this->look = ToneLook($this->lookFor);
         $this->clearFor = $background;
@@ -124,7 +126,7 @@ internal class PostChain
     }
 
     /**
-     * The display end: the meter and auto exposure when `exposure.auto`, the grid and the base
+     * The display end: the light a lens spreads when `bloom.enabled`, the meter and auto exposure when `exposure.auto`, the grid and the base
      * when `toneMap.local`, then the resolve into `$output`. Neither on is the resolve alone,
      * which with the default settings is the old blit plus the curve.
      */
@@ -133,11 +135,13 @@ internal class PostChain
         DeferredGpu $gpu,
         const ToneMap& $toneMap,
         const Exposure& $exposure,
+        const Bloom& $bloom,
         const DirectionalLight& $sun,
         const Moon& $moon,
         const Sky& $sky,
         TargetRef $output,
-        TextureRef $scene
+        TextureRef $scene,
+        Enclosures $enclosures
     ) : void
     {
         float64 $now = visu::runtime::seconds();
@@ -179,8 +183,24 @@ internal class PostChain
             $dt,
             $filled
         );
+        bool $glows = $bloom->enabled && $bloom->intensity > 0.0f;
+        if ($glows) {
+            $uniforms->pass = Vec4($bloom->intensity, 0.0f, 0.0f, 0.0f);
+        }
+
         $ctx->frame->set(ToneMapData($uniforms, $scene));
-        $this->ensureToneChain($gpu)->add($ctx->pipeline, $toneMap, $this->exposureHistory, $output);
+        if ($glows) {
+            BloomPass $pass = $this->ensureBloom($gpu);
+            $pass->spread = $bloom->spread;
+            $ctx->pipeline->add($pass);
+        }
+
+        Enclosures? $rooms = null;
+        if ($enclosures->seen && $exposure->room > 0.0f) {
+            $rooms = $enclosures;
+        }
+
+        $this->ensureToneChain($gpu)->add($ctx->pipeline, $toneMap, $this->exposureHistory, $rooms, $output);
     }
 
     /**
@@ -216,6 +236,16 @@ internal class PostChain
         ToneMapChain $have = guard $this->toneChain else {
             ToneMapChain $fresh = ToneMapChain($gpu);
             $this->toneChain = $fresh;
+            return $fresh;
+        }
+        return $have;
+    }
+
+    private function ensureBloom(DeferredGpu $gpu) : BloomPass
+    {
+        BloomPass $have = guard $this->bloom else {
+            BloomPass $fresh = BloomPass($gpu);
+            $this->bloom = $fresh;
             return $fresh;
         }
         return $have;

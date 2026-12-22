@@ -3,9 +3,10 @@
 // visu::graphics::ShadowAtlas, invalidation, one thread per light. A light that was added,
 // moved or removed gets a new generation, which retires all of its pages, and notes the frame,
 // so the request asks it for coarser pages while it keeps moving. A box where casters
-// changed (a mover's last and new box, a placed or removed static) clears only the entries of
+// changed (a mover's last and new box, a placed or removed static) marks only the entries of
 // the pages it projects onto, face by face and level by level, so a car driving past a torch
-// redraws the few pages it crosses and the rest stay cached
+// redraws the few pages it crosses and the rest stay cached. A marked page is read until its
+// redraw: dropping it would take the shadows of everything that stood still with it
 layout(local_size_x = 64) in;
 
 #include "visu/vsmcull.glsl"
@@ -31,15 +32,19 @@ layout(std430, set = 2, binding = 4) readonly buffer ChangedLights {
     uint changedSlots[];
 };
 
-// clear this light's entries of `face` under the face-ndc rect `r` (xy min, zw max), every level
-void clear_rect(uint slot, uint face, vec4 r)
+// mark this light's entries of `face` under the face-ndc rect `r` (xy min, zw max), every level
+void mark_rect(uint slot, uint face, vec4 r)
 {
     for (uint m = 0u; m < VSM_MIPS; m++) {
         uvec2 lo = vsm_page_xy(r.xy, m);
         uvec2 hi = vsm_page_xy(r.zw, m);
         for (uint y = lo.y; y <= hi.y; y++) {
             for (uint x = lo.x; x <= hi.x; x++) {
-                table[slot * VSM_LIGHT_PAGES + vsm_page_index(face, m, uvec2(x, y))] = VSM_NONE;
+                uint key = slot * VSM_LIGHT_PAGES + vsm_page_index(face, m, uvec2(x, y));
+                uint entry = table[key];
+                if (entry != VSM_NONE) {
+                    table[key] = entry | VSM_CHANGED;
+                }
             }
         }
     }
@@ -78,7 +83,7 @@ void main()
         // the light inside the box: every page of every face may see it
         if (all(greaterThanEqual(pr.xyz, lo)) && all(lessThanEqual(pr.xyz, hi))) {
             for (uint face = 0u; face < 6u; face++) {
-                clear_rect(slot, face, vec4(-1.0, -1.0, 1.0, 1.0));
+                mark_rect(slot, face, vec4(-1.0, -1.0, 1.0, 1.0));
             }
             continue;
         }
@@ -109,7 +114,7 @@ void main()
             if (r.x > 1.0 || r.y > 1.0 || r.z < -1.0 || r.w < -1.0) {
                 continue;
             }
-            clear_rect(slot, face, clamp(r, vec4(-1.0), vec4(1.0)));
+            mark_rect(slot, face, clamp(r, vec4(-1.0), vec4(1.0)));
         }
     }
 }

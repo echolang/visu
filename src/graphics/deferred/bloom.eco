@@ -1,0 +1,189 @@
+/**
+ * The glow round what is far brighter than the rest: a window seen from inside, a flame, a lamp,
+ * the sun on brass. A lens spreads a small share of all light, so there is no threshold: the lit
+ * HDR frame is halved six times (`bloom_down.comp`), added back up from the widest (`bloom_up.comp`)
+ * and the tone map mixes that image in by `intensity`, before exposure. Nothing is added to the
+ * frame's light, it only moves.
+ *
+ * `BloomPass` runs every step in one compute encoder over pooled textures and leaves the image on
+ * `ToneMapData`. Off, no pass is added and the tone map never reads it. dcapture:
+ * `pool:bloom.up0.attachment.color`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * Halvings, the widest about 40 pixels across at 1440 lines.
+ */
+internal const int32 BLOOM_LEVELS = 6;
+
+public struct Bloom
+{
+    public bool $enabled = false;
+
+    /**
+     * Share of the light that is spread.
+     */
+    public float32 $intensity = 0.04f;
+
+    /**
+     * How far it spreads, 0 to 1: the share each level takes from the wider ones.
+     */
+    public float32 $spread = 0.7f;
+}
+
+/**
+ * The uniform of both kernels (std140).
+ */
+internal struct BloomParams
+{
+    /**
+     * xy the size written, zw one texel of the image read (the wider one, going up).
+     */
+    public Vec4 $size;
+
+    /**
+     * x 1 for the first halving, y the spread.
+     */
+    public Vec4 $step;
+}
+
+/**
+ * `$pixels` halved `$times`, rounded up.
+ */
+internal function bloomSize(int32 $pixels, int32 $times) : int32
+{
+    int32 $size = $pixels;
+    for (int32 $i = 0; $i < $times; $i++) {
+        $size = ($size + 1) / 2;
+    }
+
+    return $size;
+}
+
+internal class BloomPass : Pass
+{
+    private DeferredGpu $gpu;
+
+    /**
+     * The pool's names, built once, and this frame's targets: halved, then summed up again.
+     */
+    private array<string> $names;
+    private array<TargetRef> $targets;
+
+    /**
+     * Set by the chain before each add.
+     */
+    public float32 $spread = 0.7f;
+
+    public constructor(DeferredGpu $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->names = arr::room<string>((BLOOM_LEVELS * 2) as usize);
+        $this->targets = arr::room<TargetRef>((BLOOM_LEVELS * 2) as usize);
+        for (int32 $i = 0; $i < BLOOM_LEVELS; $i++) {
+            $this->names[] = "bloom.down{$i}";
+        }
+
+        for (int32 $i = 0; $i < BLOOM_LEVELS - 1; $i++) {
+            $this->names[] = "bloom.up{$i}";
+        }
+    }
+
+    public function name() : string
+    {
+        return 'deferred.bloom';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        ToneMapData $data = $frame->get<ToneMapData>();
+        $io->reads($data->scene);
+        $options = TextureOptions($format: .rgba16f);
+        $options->storage = true;
+        $wide = $data->uniforms->size->z as int32;
+        $high = $data->uniforms->size->w as int32;
+        $this->targets->clear();
+        for (int32 $i = 0; $i < $this->names->count() as int32; $i++) {
+            $level = $i % BLOOM_LEVELS + 1;
+            TargetRef $target = $pipeline->createTarget($this->names[$i as usize], bloomSize($wide, $level), bloomSize($high, $level));
+            TextureRef $color = $pipeline->createColor($target, 'color', $options);
+            $io->writes($target);
+            $this->targets[] = $target;
+            if ($i == BLOOM_LEVELS) {
+                $data->bloom = $color;
+            }
+        }
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        ToneMapData $data = $ctx->frame->get<ToneMapData>();
+        Texture $from = guard $ctx->pool->getTexture($data->scene) else ($e) {
+            return .error(.pool($e));
+        }
+
+        for (int32 $i = 0; $i < BLOOM_LEVELS; $i++) {
+            Texture $to = guard $this->texture($ctx, $i) else ($e) {
+                return .error($e);
+            }
+            float32 $first = 0.0f;
+            if ($i == 0) {
+                $first = 1.0f;
+            }
+
+            $this->step($ctx, 'bloom_down', $from, null, $to, $first);
+            $from = $to;
+        }
+
+        for (int32 $i = BLOOM_LEVELS - 2; $i >= 0; $i--) {
+            Texture $own = guard $this->texture($ctx, $i) else ($e) {
+                return .error($e);
+            }
+            Texture $to = guard $this->texture($ctx, BLOOM_LEVELS + $i) else ($e) {
+                return .error($e);
+            }
+            $this->step($ctx, 'bloom_up', $from, $own, $to, 0.0f);
+            $from = $to;
+        }
+
+        return .ok;
+    }
+
+    /**
+     * One level, in an encoder of its own: the next one samples what this one wrote, and a texture
+     * changes its state only between encoders.
+     */
+    private function step(RenderContext $ctx, const string& $kernel, Texture $from, Texture? $own, Texture $to, float32 $first) : void
+    {
+        $wide = $to->desc->width;
+        $high = $to->desc->height;
+        $ctx->device->transitionTexture($to, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(sceneKernel($ctx->device, $ctx->device->gpuShaders, $kernel));
+        $enc->upload(BloomParams(
+            Vec4($wide as float32, $high as float32, 1.0f / ($from->desc->width as float32), 1.0f / ($from->desc->height as float32)),
+            Vec4($first, $this->spread, 0.0f, 0.0f)
+        ), slot: 0);
+        $enc->bindTexture(0, $from, $this->gpu->linear);
+        if ($own != null) {
+            Texture $sharp = guard $own;
+            $enc->bindTexture(1, $sharp, $this->gpu->linear);
+        }
+
+        $enc->bindStorageTexture(0, $to);
+        $enc->dispatch($wide as uint32, $high as uint32);
+        $enc->endCompute();
+        $ctx->device->transitionTexture($to, .shaderRead);
+    }
+
+    private function texture(RenderContext $ctx, int32 $i) : result<Texture, PipelineError>
+    {
+        RenderTarget $target = guard $ctx->pool->getTarget($this->targets[$i as usize]) else ($e) {
+            return .error(.pool($e));
+        }
+        return .ok($target->colors[0]);
+    }
+}

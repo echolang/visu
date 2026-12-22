@@ -1,0 +1,60 @@
+#version 450
+
+// visu::graphics::RoomCapturePass: the surfaces one face of a cube round a room's eye shows, taken
+// from the G-buffer it was drawn into onto the picture's own layout (visu/room.glsl). A texel the
+// face does not see is left to the others; one with nothing in it is open sky.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std140, set = 0, binding = 0) uniform RoomCaptureParams {
+    // a direction in the building's frame to the face's clip space
+    mat4 u_face;
+    // the inverse of the building's turn
+    vec4 u_turn;
+    // x the picture
+    ivec4 u_room;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_albedo;
+layout(set = 1, binding = 3) uniform sampler2D gbuffer_emissive;
+
+// per texel: the square root of the albedo, the octahedral normal, metres to it (0 open sky), and
+// what it gives off itself
+layout(std430, set = 2, binding = 0) writeonly buffer RoomSurfaces {
+    uvec4 surfaces[];
+};
+
+#include "visu/room.glsl"
+#include "visu/screen.glsl"
+#include "visu/enclosure_glow.glsl"
+
+vec3 turned(vec4 q, vec3 v)
+{
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    vec3 d = room_dir((vec2(p) + 0.5) / float(ROOM_SIZE));
+    vec4 c = u_face * vec4(d, 0.0);
+    if (c.w <= 0.0 || any(greaterThan(abs(c.xy), vec2(c.w)))) {
+        return;
+    }
+    vec2 uv = uv_from_ndc(c.xy / c.w);
+    uint at = uint(u_room.x * ROOM_SIZE * ROOM_SIZE + p.y * ROOM_SIZE + p.x);
+    vec4 position = textureLod(gbuffer_position, uv, 0.0);
+    if (position.a < 0.5) {
+        surfaces[at] = uvec4(0u);
+        return;
+    }
+    vec3 n = normalize(turned(u_turn, textureLod(gbuffer_normal, uv, 0.0).xyz));
+    vec3 albedo = textureLod(gbuffer_albedo, uv, 0.0).rgb;
+    surfaces[at] = uvec4(
+        packUnorm4x8(vec4(sqrt(albedo), 1.0)),
+        packUnorm2x16(room_uv(n)),
+        floatBitsToUint(max(length(position.xyz), 0.01)),
+        glow_pack(textureLod(gbuffer_emissive, uv, 0.0).rgb)
+    );
+}

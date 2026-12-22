@@ -44,12 +44,14 @@ def problems(
     overlap: float = 0.02,
     density: float = 1.6,
     baked: bool = True,
+    centred: bool = True,
 ) -> list[str]:
     """What is wrong with the full-detail meshes of `path`; empty when nothing is.
 
     `triangles` is the budget (0 = any), `overlap` the share of used texels two surfaces may
     share, `density` how far the texel density of the middle 80% of the surface may spread.
     A mesh with tiling maps passes `baked=False`: its UVs may overlap.
+    Something that grows from its origin (a tree) passes `centred=False`.
     """
     doc, blob = read(path)
     out: list[str] = []
@@ -104,7 +106,7 @@ def problems(
     if abs(low[1]) > 0.02:
         out.append(f"stands at y {low[1]:.3f}, not on the ground")
     middle = [(low[k] + high[k]) / 2 for k in (0, 2)]
-    if max(map(abs, middle)) > 0.05:
+    if centred and max(map(abs, middle)) > 0.05:
         out.append(f"origin is {middle[0]:.3f}, {middle[1]:.3f} m off the middle of its footprint")
     biggest = max(h - l for l, h in zip(low, high))
     if not 0.05 < biggest < 60:

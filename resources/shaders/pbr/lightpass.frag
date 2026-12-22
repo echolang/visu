@@ -57,7 +57,8 @@ layout(std140, set = 0, binding = 2) uniform LightUniforms {
     // x 1 when the shadow atlas is bound, y its mip bias, z 1 paints the debug view, w the
     // shadow distance
     vec4 u_vsm;
-    // x 1 when occlusion dims the ambient light only
+    // x 1 when occlusion dims the ambient light only, y 1 when ambient reflections take theirs from
+    // the view and the gloss
     vec4 u_shade;
 };
 
@@ -272,6 +273,12 @@ void main()
         vec3 diffuse = kD * diffuseIBL * openness.x;
         specIBL *= openness.y;
         specIBL = pbr_dielectric_spec_limit(specIBL, diffuse, s.metallic, s.roughness * (1.0 - s.specular));
+        if (u_shade.y > 0.5) {
+            // a smooth surface sees one way only, so a crease hides less of it (Lagarde and de
+            // Rousiers); divided by the occlusion everything ambient takes below
+            float hidden = pow(NdotV + s.ao, exp2(-16.0 * s.roughness - 1.0)) - 1.0 + s.ao;
+            specIBL *= clamp(hidden, 0.0, 1.0) / max(s.ao, 1e-3);
+        }
         ambient = diffuse + specIBL;
 #ifdef USE_IBL
         if (s.sheen > 0.0) {

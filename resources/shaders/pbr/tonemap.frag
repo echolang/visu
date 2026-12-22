@@ -30,6 +30,7 @@ layout(location = 0) out vec4 fragment_color;
 
 layout(set = 1, binding = 0) uniform sampler2D u_scene;
 layout(set = 1, binding = 1) uniform sampler2D u_exposure;
+layout(set = 1, binding = 4) uniform sampler2D u_bloom;
 #ifdef TONEMAP_LOCAL
 layout(set = 1, binding = 2) uniform sampler2D u_grid;
 layout(set = 1, binding = 3) uniform sampler2D u_base;
@@ -71,7 +72,12 @@ void main()
 {
     vec4 hdr = texelFetch(u_scene, ivec2(gl_FragCoord.xy), 0);
     float ev = tonemap_ev(u_exposure);
-    vec3 color = hdr.rgb * exp2(ev);
+    vec3 color = hdr.rgb;
+    // the share of the light a lens spreads (`Bloom`), 0 without it
+    if (u_tm_pass.x > 0.0) {
+        color = mix(color, textureLod(u_bloom, gl_FragCoord.xy / u_tm_size.zw, 0.0).rgb, u_tm_pass.x);
+    }
+    color *= exp2(ev);
 
 #ifdef TONEMAP_LOCAL
     float level = log2(max(dot(max(color, vec3(0.0)), TONEMAP_LUMA), 1e-6));

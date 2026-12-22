@@ -5,7 +5,9 @@
  * physical page, at most `VSM_MAX_DIRTY` a frame, coarse levels first; the GPU scene culls and
  * draws only those pages' casters. Nothing about which light or page is shown ever reaches the
  * CPU. A light that was added, moved or removed is retired (its generation moves); a box where
- * casters changed clears only the pages it reaches. A moving light's shadow cannot be cached,
+ * casters changed marks only the pages it reaches, and a marked page is read as it is until its
+ * redraw, light by light in turns when more wait than fit: what stood still keeps its shadow while something
+ * walks by. A moving light's shadow cannot be cached,
  * so while it moves it asks for pages `movingBias` levels coarser: fewer pages to cull and
  * draw, the same lookup. `PointLightSystem` owns one on the clustered path; the page math lives
  * in `visu/vsm.glsl`, which these constants mirror.
@@ -52,15 +54,19 @@ public const int32 VSM_BOXES_MAX = 64;
 /**
  * The state words after the views in `viewsState`, as `visu/vsmcull.glsl` lays them out: the
  * clear draw, misses per level, free candidates per list, dirty pages, misses dropped, the
- * pool's level bias (1/256, carried from frame to frame) and the copy dispatch.
+ * pool's level bias (1/256) and how many turns the lights with changed pages take, both
+ * carried from frame to frame, the copy dispatch, and the requested pages waiting for a redraw in
+ * place, all of them and those whose light has its turn.
  */
 internal const int32 VSM_STATE_MISSES = 4;
 internal const int32 VSM_STATE_CANDIDATES = 9;
 internal const int32 VSM_STATE_DIRTY = 12;
 internal const int32 VSM_STATE_DROPPED = 13;
 internal const int32 VSM_STATE_BIAS = 14;
+internal const int32 VSM_STATE_TURNS = 15;
 internal const int32 VSM_STATE_COPY = 16;
-internal const int32 VSM_STATE_WORDS = 20;
+internal const int32 VSM_STATE_CHANGED = 19;
+internal const int32 VSM_STATE_WORDS = 24;
 
 /**
  * Page levels, one miss list each.
@@ -275,8 +281,9 @@ public class ShadowAtlas
         uint64 $stateOffset = $this->stateOffset();
         uint32 $rows = $lights->rows() as uint32;
         $this->device->fillBuffer($requests, 0 as uint64, ($rows as uint64) * (VSM_REQUEST_WORDS as uint64) * 4, 0 as uint32);
-        // every counter clears; the bias word carries over
+        // every counter clears; the bias and the turns carry over
         $this->device->fillBuffer($viewsState, $stateOffset, (VSM_STATE_BIAS * 4) as uint64, 0 as uint32);
+        $this->device->fillBuffer($viewsState, $stateOffset + (VSM_STATE_CHANGED * 4) as uint64, 8, 0 as uint32);
         TransientSlice $boxes = $this->uploadBoxes();
         LightCull $main = $clusters->main;
         VsmParams $params = VsmParams(
@@ -386,11 +393,11 @@ public class ShadowAtlas
         uint32 $slot = $this->device->frameSlot();
         if ((($slot as usize) < $this->readbacks->count()) && $this->frame > (FRAMES_IN_FLIGHT + 1)) {
             // VSM_STATE_WORDS: an inline array's length cannot name a constant yet
-            uint32[20] $state;
+            uint32[24] $state;
             unsafe {
                 $this->device->readMapped($this->readbacks[$slot as usize], ptr<uint8>(&$state[0]), (VSM_STATE_WORDS * 4) as uint64);
             }
-            uint32 $work = $state[VSM_STATE_DIRTY];
+            uint32 $work = $state[VSM_STATE_DIRTY] + $state[VSM_STATE_CHANGED];
             int32 $m = 0;
             while ($m < VSM_MIPS) {
                 $work = $work + $state[VSM_STATE_MISSES + $m];
@@ -559,7 +566,9 @@ public class ShadowAtlas
         uint32 $dirty = vsmWord($bytes, VSM_STATE_DIRTY);
         uint32 $dropped = vsmWord($bytes, VSM_STATE_DROPPED);
         uint32 $bias = vsmWord($bytes, VSM_STATE_BIAS);
-        $out->append(" candidates {$free} {$stale} {$recent} dirty {$dirty} dropped {$dropped} bias {$bias}/256");
+        uint32 $changed = vsmWord($bytes, VSM_STATE_CHANGED);
+        uint32 $turns = vsmWord($bytes, VSM_STATE_TURNS);
+        $out->append(" changed {$changed} turns {$turns} candidates {$free} {$stale} {$recent} dirty {$dirty} dropped {$dropped} bias {$bias}/256");
         $out->append(" window {$scene->pageWindow} cells (overhang {$scene->chunks->overhang} m)");
         $out->append("\n");
         $out->append($scene->stats($scene->pages));
@@ -609,7 +618,7 @@ public class ShadowAtlas
             // a cell is only read once its entry is mapped, which is after it was written
             $this->atlas = Buffer($device, BufferDesc(BUFFER_STORAGE, ((VSM_PAGES as uint64) * (VSM_CELL_TEXELS as uint64)) * 4, 'vsm.atlas'));
             $this->phys = Buffer($device, BufferDesc(BUFFER_STORAGE, (VSM_PAGES * 8) as uint64, 'vsm.phys'));
-            $this->misses = Buffer($device, BufferDesc(BUFFER_STORAGE, (5 * VSM_MISS_MAX * 4) as uint64, 'vsm.misses'));
+            $this->misses = Buffer($device, BufferDesc(BUFFER_STORAGE, ((VSM_MIPS + 1) * VSM_MISS_MAX * 4) as uint64, 'vsm.misses'));
             $this->candidates = Buffer($device, BufferDesc(BUFFER_STORAGE, (3 * VSM_PAGES * 4) as uint64, 'vsm.candidates'));
             $this->dirty = Buffer($device, BufferDesc(BUFFER_STORAGE, (VSM_MAX_DIRTY * 16) as uint64, 'vsm.dirty'));
             uint64 $bytes = $this->stateOffset() + (VSM_STATE_WORDS * 4) as uint64;

@@ -76,3 +76,9 @@ def test_an_export_keeps_what_was_tuned_by_hand(tmp_path: Path):
     got = vmat.merge(path, {"albedo": "new", "roughnessFactor": 1.0})
     assert got == {"albedo": "new", "roughnessFactor": 1.0, "specular": 0.7, "crop": True}
     assert vmat.merge(tmp_path / "none.vmat", {"albedo": "new"}) == {"albedo": "new"}
+
+
+def test_a_tree_may_lean_off_its_origin(tmp_path):
+    path = _glb(tmp_path / "slab.glb", [{"uv": (0, 0, 1, 1)}])
+    doc, blob = check.read(path)
+    assert not any("middle" in line for line in check.problems(path, centred=False))

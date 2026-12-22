@@ -1,0 +1,173 @@
+#version 450
+
+// visu::graphics::ScreenTracePass: for a glossy surface inside a building, where its reflection
+// meets the frame, and the light that was there a frame ago, blurred as wide as the roughness
+// spreads by then. a is how far to trust it: 0 where the ray leaves the frame, passes behind
+// something or comes back at the eye, and the room's picture takes over.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/camera.glsl"
+
+layout(std140, set = 0, binding = 0) uniform ScreenTraceParams {
+    // last frame's projection-view
+    mat4 u_before;
+    // xy the size written, zw the kept light's texture
+    vec4 u_size;
+    // x metres a ray goes, y the frame's offset along it, z 1 when a history blends the offsets
+    vec4 u_ray;
+};
+
+struct ScreenVolume
+{
+    vec4 root;
+    vec4 turn;
+    vec4 corner;
+    vec4 first;
+    vec4 end;
+};
+
+// visu/enclosure_light.glsl's EnclosureViews
+layout(std140, set = 0, binding = 2) uniform ScreenVolumes {
+    ScreenVolume u_volumes[8];
+    vec4 u_count;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_material;
+layout(set = 1, binding = 3) uniform sampler2D u_light;
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_to;
+
+#include "visu/screen.glsl"
+#include "visu/noise.glsl"
+#include "visu/screen_levels.glsl"
+
+const float ROUGHEST = 0.55;
+const int STEPS = 40;
+
+bool indoors(vec3 world)
+{
+    for (int i = 0; i < int(u_count.x); i++) {
+        ScreenVolume v = u_volumes[i];
+        vec3 d = world - v.root.xyz;
+        d += 2.0 * cross(v.turn.xyz, cross(v.turn.xyz, d) + v.turn.w * d);
+        vec3 x = (d - v.corner.xyz) / u_count.yzy / 4.0;
+        if (all(greaterThan(x, v.first.xyz)) && all(lessThan(x, v.end.xyz))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// metres in front of the eye, far away where nothing drew
+float depth_at(vec2 uv)
+{
+    vec4 p = textureLod(gbuffer_position, uv, 0.0);
+    return p.a < 0.5 ? 1.0e5 : -(mat3(u_view) * p.xyz).z;
+}
+
+vec3 kept(vec2 uv, float level)
+{
+    ivec2 full = ivec2(u_size.xy);
+    level = clamp(level, 0.0, float(SCREEN_LEVELS - 1));
+    int k = min(int(level), SCREEN_LEVELS - 2);
+    vec3 c[2];
+    for (int i = 0; i < 2; i++) {
+        vec2 size = vec2(screen_level_size(full, k + i));
+        vec2 at = vec2(screen_level_at(full, k + i)) + clamp(uv * size, vec2(0.5), size - 0.5);
+        c[i] = textureLod(u_light, at / u_size.zw, 0.0).rgb;
+    }
+    return mix(c[0], c[1], level - float(k));
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(u_size.xy)))) {
+        return;
+    }
+    vec4 none = vec4(0.0);
+    vec2 uv = (vec2(p) + 0.5) / u_size.xy;
+    float roughness = textureLod(gbuffer_material, uv, 0.0).r;
+    vec4 position = textureLod(gbuffer_position, uv, 0.0);
+    if (roughness > ROUGHEST || position.a < 0.5 || !indoors(position.xyz + u_camera_position.xyz)) {
+        imageStore(u_to, p, none);
+        return;
+    }
+
+    vec3 N = normalize(textureLod(gbuffer_normal, uv, 0.0).xyz);
+    vec3 V = -normalize(position.xyz);
+    vec3 R = reflect(-V, N);
+    mat3 view = mat3(u_view);
+    float away = -(view * position.xyz).z;
+    vec3 from = position.xyz + N * (0.01 + 0.004 * away);
+    // stop short of the eye's plane
+    float start = -(view * from).z;
+    float speed = -(view * R).z;
+    float reach = u_ray.x;
+    if (speed < 0.0) {
+        reach = min(reach, (start - 0.1) / -speed);
+    }
+    // at the eye: what it would see is the far side of things
+    float sure = (1.0 - smoothstep(0.25, 0.6, dot(R, V))) * (1.0 - smoothstep(0.35, ROUGHEST, roughness));
+    if (sure <= 0.0 || reach <= 0.0) {
+        imageStore(u_to, p, none);
+        return;
+    }
+
+    mat4 clip = u_projection;
+    vec4 a = clip * vec4(view * from, 1.0);
+    vec4 b = clip * vec4(view * (from + R * reach), 1.0);
+    vec2 uvA = uv_from_ndc(a.xy / a.w);
+    vec2 uvB = uv_from_ndc(b.xy / b.w);
+    // no step is spent past the frame's edge
+    vec2 d = uvB - uvA;
+    vec2 edge = mix((1.0 - uvA) / max(d, vec2(1e-6)), uvA / max(-d, vec2(1e-6)), lessThan(d, vec2(0.0)));
+    float end = clamp(min(edge.x, edge.y), 0.0, 1.0);
+    float pixels = length(d * end * u_size.xy);
+    int steps = clamp(int(pixels / 3.0), 6, STEPS);
+    float stride = end / float(steps);
+    // a dither nothing blends is a pattern on the floor
+    float s = stride * (u_ray.z > 0.5 ? 0.25 + 0.75 * fract(interleaved_gradient_noise(vec2(p)) + u_ray.y) : 1.0);
+    float last = 0.0;
+    float before = a.w;
+    bool hit = false;
+    for (int i = 0; i < steps; i++) {
+        float ray = 1.0 / mix(1.0 / a.w, 1.0 / b.w, s);
+        float seen = depth_at(uvA + d * s);
+        // through the surface, not far behind it: as deep as the ray went in this step, and a bit
+        float thick = 0.08 + abs(ray - before) * 1.5;
+        if (ray > seen && ray - seen < thick) {
+            hit = true;
+            break;
+        }
+        before = ray;
+        last = s;
+        s = min(s + stride, end);
+    }
+    if (!hit) {
+        imageStore(u_to, p, none);
+        return;
+    }
+    for (int i = 0; i < 5; i++) {
+        float mid = (last + s) * 0.5;
+        if (1.0 / mix(1.0 / a.w, 1.0 / b.w, mid) > depth_at(uvA + d * mid)) {
+            s = mid;
+        } else {
+            last = mid;
+        }
+    }
+
+    vec2 at = uvA + d * s;
+    vec3 found = textureLod(gbuffer_position, at, 0.0).xyz;
+    // the back of something is not what the ray meets
+    sure *= smoothstep(0.05, -0.15, dot(normalize(textureLod(gbuffer_normal, at, 0.0).xyz), R));
+    vec4 was = u_before * vec4(found + u_camera_position.xyz, 1.0);
+    vec2 old = uv_from_ndc(was.xy / max(was.w, 1e-4));
+    vec2 rim = min(old, 1.0 - old);
+    sure *= smoothstep(0.0, 0.08, min(rim.x, rim.y));
+    // pixels the highlight is wide where it lands
+    float spread = roughness * roughness * 1.2 * length(found - position.xyz);
+    float wide = spread * u_projection[1][1] * 0.5 * u_size.y / max(was.w, 0.1);
+    imageStore(u_to, p, vec4(kept(old, log2(max(wide, 1.0))), sure));
+}

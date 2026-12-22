@@ -1,0 +1,70 @@
+#version 450
+
+// visu::graphics::RoomProbes: one level of a room's tile, the lit picture as a surface of that
+// roughness reflects it (the view along the normal, as every prefiltered map has it).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std140, set = 0, binding = 0) uniform RoomStepParams {
+    // x the tile, y the level
+    ivec4 u_step;
+};
+
+layout(std430, set = 2, binding = 0) readonly buffer RoomLit {
+    uvec2 lit[];
+};
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_atlas;
+
+uvec2 room_word(int i)
+{
+    return lit[i];
+}
+
+#include "visu/constants.glsl"
+#include "visu/room.glsl"
+#include "visu/room_lit.glsl"
+
+const int SAMPLES = 32;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int size = room_level_size(u_step.y);
+    if (any(greaterThanEqual(p, ivec2(size)))) {
+        return;
+    }
+    ivec2 to = room_tile_at(u_step.x) + room_level_at(u_step.y) + p;
+    // the outer texel lies past the edge and repeats what is across the seam
+    vec3 n = room_dir((vec2(p) - 0.5) / float(size - 2));
+    if (u_step.y == 0) {
+        imageStore(u_atlas, to, room_lit_smooth(0, room_uv(n)));
+        return;
+    }
+
+    float roughness = float(u_step.y) * ROOM_ROUGH;
+    float a2 = pow(roughness, 4.0);
+    vec3 x = normalize(cross(abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n));
+    vec3 z = cross(n, x);
+    float texel = 4.0 * PI / float(ROOM_SIZE * ROOM_SIZE);
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    for (int i = 0; i < SAMPLES; i++) {
+        float u = (float(i) + 0.5) / float(SAMPLES);
+        float angle = 6.2831853 * fract(float(i) * 0.61803399);
+        float cosH = sqrt((1.0 - u) / (1.0 + (a2 - 1.0) * u));
+        float sinH = sqrt(max(1.0 - cosH * cosH, 0.0));
+        vec3 h = x * (cos(angle) * sinH) + z * (sin(angle) * sinH) + n * cosH;
+        vec3 l = 2.0 * cosH * h - n;
+        float facing = dot(n, l);
+        if (facing <= 0.0) {
+            continue;
+        }
+        // each ray reads the halving whose texels are as wide as the gap to the next ray
+        float k = cosH * cosH * (a2 - 1.0) + 1.0;
+        float pdf = a2 / (PI * k * k) * 0.25;
+        float level = 0.5 * log2(1.0 / (float(SAMPLES) * pdf * texel)) + 1.0;
+        sum += room_lit_smooth(clamp(int(level + 0.5), 0, ROOM_HALVINGS), room_uv(l)) * facing;
+        total += facing;
+    }
+    imageStore(u_atlas, to, sum / max(total, 1e-4));
+}

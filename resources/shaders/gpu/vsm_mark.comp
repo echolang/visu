@@ -1,8 +1,9 @@
 #version 450
 
 // visu::graphics::ShadowAtlas, the cache: every requested page whose table entry is current
-// (same generation as its light) keeps its physical page for this frame; every other one is a
-// miss, listed by mip so the coarse levels are served first
+// (same generation as its light) keeps its physical page for this frame, and is listed for a
+// redraw when a caster moved through it and it is its light's turn; every other one is a miss, listed by mip so the coarse
+// levels are served first
 layout(local_size_x = 64) in;
 
 #include "visu/vsmcull.glsl"
@@ -52,7 +53,14 @@ void main()
         uint key = slot * VSM_LIGHT_PAGES + page;
         uint entry = table[key];
         if (entry != VSM_NONE && (entry >> 16u) == gen) {
-            phys[entry & 0xFFFFu].y = u_vsm_counts.y;
+            phys[entry & VSM_ENTRY_PAGE].y = u_vsm_counts.y;
+            if ((entry & VSM_CHANGED) != 0u) {
+                atomicAdd(state[VSM_STATE_CHANGED], 1u);
+                if ((slot + u_vsm_counts.y) % max(state[VSM_STATE_TURNS], 1u) == 0u) {
+                    // one per physical page at most, so the list never fills
+                    misses[VSM_CHANGED_LIST + atomicAdd(state[VSM_STATE_LISTED], 1u)] = key;
+                }
+            }
             continue;
         }
 
