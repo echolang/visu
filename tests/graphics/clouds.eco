@@ -1,0 +1,134 @@
+/**
+ * The pure parts of the clouds: how their shadow leans, fades and drifts, where they are seen from,
+ * which texels a frame marches, and what counts as the same layer. The picture is judged by eye.
+ */
+
+use visu::graphics::{CLOUD_TABLE_DRAWS, CloudShadeUniforms, CloudTableDraw, Clouds, cloudTableDraw, cloudCut, cloudDrift, cloudEye, cloudMarched, cloudReach, cloudShade, cloudShadeStrength, cloudSlope};
+use visu::math::{Vec2, Vec3, normalize};
+
+function cloudsNear(float32 $a, float32 $b, float32 $slack) : bool
+{
+    float32 $d = $a - $b;
+    return $d < $slack && $d > -$slack;
+}
+
+test clouds_are_off_until_asked_for
+{
+    assert(!Clouds()->enabled);
+}
+
+test clouds_shadow_leans_with_the_light
+{
+    Vec2 $noon = cloudSlope(Vec3(0.0f, -1.0f, 0.0f));
+    assert(cloudsNear($noon->x, 0.0f, 0.0001f) && cloudsNear($noon->y, 0.0f, 0.0001f), 'straight down');
+    Vec2 $west = cloudSlope(normalize(Vec3(-1.0f, -1.0f, 0.0f)));
+    assert(cloudsNear($west->x, 1.0f, 0.001f), 'a metre sideways per metre up, towards the light');
+    Vec2 $flat = cloudSlope(normalize(Vec3(-1.0f, -0.001f, 0.0f)));
+    assert($flat->x < 7.0f, 'a light on the horizon leans no further than the least height lets it');
+}
+
+test clouds_shade_fades_before_the_light_sets
+{
+    assert(cloudShadeStrength(Vec3(0.0f, -1.0f, 0.0f)) == 1.0f, 'whole at noon');
+    assert(cloudShadeStrength(normalize(Vec3(1.0f, -0.01f, 0.0f))) == 0.0f, 'gone at the horizon');
+    float32 $low = cloudShadeStrength(normalize(Vec3(1.0f, -0.09f, 0.0f)));
+    assert($low > 0.0f && $low < 1.0f, 'between them in between');
+}
+
+test clouds_drift_wraps_into_one_tile
+{
+    Clouds $c = Clouds();
+    $c->scale = 1000.0f;
+    $c->wind = Vec2(10.0f, -5.0f);
+    Vec2 $still = cloudDrift($c, 0.0);
+    assert($still->x == 0.0f && $still->y == 0.0f, 'starts where it was made');
+    Vec2 $soon = cloudDrift($c, 30.0);
+    assert(cloudsNear($soon->x, 300.0f, 0.01f) && cloudsNear($soon->y, 850.0f, 0.01f), 'against the wind wraps up');
+    $c->start = Vec2(900.0f, 0.0f);
+    assert(cloudsNear(cloudDrift($c, 30.0)->x, 200.0f, 0.01f), 'on from where it starts');
+    $c->start = Vec2(0.0f, 0.0f);
+    Vec2 $later = cloudDrift($c, 1000030.0);
+    assert(cloudsNear($later->x, 300.0f, 0.01f) && cloudsNear($later->y, 850.0f, 0.01f), 'days later just as exact');
+}
+
+/**
+ * The land at `at` reads the map where the light on it left the layer's base, less the wind.
+ */
+test clouds_shade_reads_along_the_light
+{
+    Clouds $c = Clouds();
+    $c->shade = 0.5f;
+    CloudShadeUniforms $u = cloudShade($c, normalize(Vec3(-1.0f, -1.0f, 0.0f)), Vec2(160.0f, 0.0f));
+    assert(cloudsNear($u->place->x, -160.0f / $c->scale, 0.000001f) && $u->place->w == $c->base, 'shifted by the wind');
+    assert(cloudsNear($u->light->x, 1.0f, 0.001f) && cloudsNear($u->light->z, 0.5f, 0.001f), 'lean and share');
+}
+
+test clouds_are_never_seen_from_inside
+{
+    Clouds $c = Clouds();
+    assert(cloudEye($c, Vec3(5.0f, 300.0f, 6.0f))->y == 300.0f, 'low eyes see from where they are');
+    Vec3 $high = cloudEye($c, Vec3(5.0f, 6000.0f, 6.0f));
+    assert($high->y < $c->base && $high->x == 5.0f && $high->z == 6.0f, 'high ones from under the base');
+}
+
+test clouds_four_frames_march_a_whole_block
+{
+    int32 $seen = 0;
+    for (int64 $f = 40; $f < 44; $f++) {
+        Vec2 $t = cloudMarched($f);
+        $seen = $seen | (1 << ($t->x as int32 + 2 * ($t->y as int32)));
+    }
+    assert($seen == 15);
+}
+
+/**
+ * Every eight slices of every level of both volumes come up once.
+ */
+test clouds_tables_fill_draw_by_draw
+{
+    int64 $seen = 0;
+    for (int32 $i = 0; $i < CLOUD_TABLE_DRAWS; $i++) {
+        CloudTableDraw $d = cloudTableDraw($i);
+        assert($d->first % 8 == 0 && $d->mip < 4);
+        int32 $bit = $d->first / 8 + $d->mip * 12;
+        if ($d->detail) {
+            $bit = $bit + 8;
+        }
+
+        $seen = $seen | ((1 as int64) << $bit);
+    }
+    assert($seen == ((1 as int64) << 48) - 1, 'none left out');
+}
+
+test clouds_reach_grows_with_the_coverage
+{
+    assert(cloudReach(0.0f) == 0.0f, 'a clear sky');
+    assert(cloudReach(1.0f) == 1.0f, 'an overcast one');
+    float32 $before = 0.0f;
+    for (int32 $i = 1; $i <= 20; $i++) {
+        float32 $now = cloudReach(($i as float32) / 20.0f);
+        assert($now >= $before && $now <= 1.0f, 'more never gives less');
+        $before = $now;
+    }
+}
+
+test clouds_lumps_cut_less_as_the_sky_closes
+{
+    Clouds $c = Clouds();
+    $c->coverage = 0.4f;
+    float32 $broken = cloudCut($c);
+    assert($broken > 0.95f * $c->lumps && $broken < $c->lumps, 'nearly as set');
+    $c->coverage = 1.0f;
+    assert(cloudCut($c) < 0.4f * $c->lumps, 'an overcast sky closes');
+}
+
+test clouds_same_layer_ignores_what_casts_no_shadow
+{
+    Clouds $a = Clouds();
+    Clouds $b = Clouds();
+    $b->brightness = 9.0f;
+    $b->steps = 7;
+    assert($a->sameLayer($b) && $a != $b, 'another picture, the same shadow');
+    $b->coverage = 0.9f;
+    assert(!$a->sameLayer($b));
+}

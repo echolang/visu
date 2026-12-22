@@ -51,14 +51,20 @@ layout(std140, set = 0, binding = 2) uniform LightUniforms {
     // x 1 when the shadow atlas is bound, y its mip bias, z 1 paints the debug view (the light
     // pass only), w the shadow distance
     vec4 u_vsm;
+    vec4 u_shade;
+    // the clouds' shadow map (visu/cloud_shade.glsl); all zero without clouds
+    vec4 u_cloud_place;
+    vec4 u_cloud_light;
 };
 
 #include "visu/lights.glsl"
 #include "visu/vsm_sample.glsl"
+#include "visu/cloud_shade.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D u_scene;
 layout(set = 1, binding = 1) uniform sampler2D u_bed;
 layout(set = 1, binding = 2) uniform sampler2D u_mirror;
+layout(set = 1, binding = 3) uniform sampler2D u_cloud_shadow;
 layout(set = 1, binding = 7) uniform samplerCube u_prefilter;
 layout(set = 1, binding = 11) uniform sampler2DArray shadowmap;
 // the fog over the water at `relative`, with this frame's light shafts at `uv`: the shared
@@ -167,6 +173,7 @@ void main()
         vec3 keyDir = moonKey ? u_moon_direction.xyz : u_sun_direction.xyz;
         keyVis = 1.0 - shadow_sample(shadowmap, v_world, N, normalize(keyDir), u_light_space[cascade], cascade);
     }
+    keyVis *= cloud_shade(u_cloud_shadow, u_cloud_place, u_cloud_light, v_world);
     float sunVis = moonKey ? 1.0 : keyVis;
     float moonVis = moonKey ? keyVis : 1.0;
     float ndotl = max(dot(N, L), 0.0);

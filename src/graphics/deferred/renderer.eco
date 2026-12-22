@@ -48,6 +48,12 @@ public class DeferredRenderer
     public GodRays $godRays;
 
     /**
+     * Clouds over the procedural sky and their shadow on the land. Off by default; they need a probe
+     * environment and `renderSkybox`, the sky they are drawn on.
+     */
+    public Clouds $clouds;
+
+    /**
      * The display end of the frame: the local operator, the curve and the white balance. The
      * default is ACES with nothing local; `curve = .neutral` is the frame visu drew before. The
      * curve and the local operator start from the `RendererSettings` it was built with.
@@ -58,6 +64,11 @@ public class DeferredRenderer
      * The glow round bright things. Off by default.
      */
     public Bloom $bloom;
+
+    /**
+     * The look laid over the tone-mapped frame: lookup tables and knobs. Off until an app sets it.
+     */
+    public ColorGrade $grade;
 
     /**
      * The camera exposure. Off by default (0 EV); auto meters the ground illuminance and adapts.
@@ -139,6 +150,11 @@ public class DeferredRenderer
     public Enclosures $enclosures;
 
     /**
+     * The sky hidden by what stands on the land; nothing until an app gives it one.
+     */
+    public SkyShade $skyShade;
+
+    /**
      * What glossy surfaces inside them reflect of the frame.
      */
     public ScreenReflections $screenReflections;
@@ -167,6 +183,7 @@ public class DeferredRenderer
      * frame (god rays, exposure, the tone map and the look); the key light's cascades.
      */
     private Atmosphere? $atmosphere;
+    private CloudLayer? $cloudLayer = null;
     private PostChain $post;
 
     /**
@@ -203,7 +220,11 @@ public class DeferredRenderer
         $this->fog = HeightFog();
         $this->aerial = AerialPerspective();
         $this->godRays = GodRays();
+        $this->clouds = Clouds();
+        $this->clouds->enabled = $settings->clouds;
         $this->bloom = Bloom();
+        $this->grade = ColorGrade();
+        $this->grade->enabled = $settings->grade;
         $this->toneMap = ToneMap();
         $this->toneMap->local = $settings->toneLocal;
         $this->toneMap->curve = $settings->toneCurve;
@@ -244,6 +265,7 @@ public class DeferredRenderer
         $this->rays->request($this->rayShadows->enabled);
         $this->enclosures = Enclosures($device, $settings->enclosures, $settings->bounce, rooms: $settings->roomReflections);
         $this->screenReflections = ScreenReflections($device, $settings->screenReflections);
+        $this->skyShade = SkyShade($device);
         $this->glazing = Glazing();
         $this->occludeDirect = $settings->occludeDirect;
         $this->ssaoMethod = $settings->ssaoMethod;
@@ -268,6 +290,8 @@ public class DeferredRenderer
         $this->toneMap->local = $settings->toneLocal;
         $this->toneMap->curve = $settings->toneCurve;
         $this->bloom->enabled = $settings->bloom;
+        $this->clouds->enabled = $settings->clouds;
+        $this->grade->enabled = $settings->grade;
         $this->enclosures->rooms->enabled = $settings->roomReflections;
         $this->screenReflections->enabled = $settings->screenReflections;
         $this->exposure->auto = $settings->exposureAuto;
@@ -291,6 +315,10 @@ public class DeferredRenderer
         $rays->scale = $q->godRayScale;
         $rays->steps = $q->godRaySteps;
         $this->godRays = $rays;
+        $this->clouds->enabled = $q->clouds;
+        $this->clouds->resolution = $q->cloudResolution;
+        $this->clouds->steps = $q->cloudSteps;
+        $this->clouds->lightSteps = $q->cloudLightSteps;
         Exposure $exposure = $this->exposure;
         $exposure->auto = $q->toneMapping;
         $this->exposure = $exposure;
@@ -298,6 +326,7 @@ public class DeferredRenderer
         $map->local = $q->toneMapping;
         $this->toneMap = $map;
         $this->bloom->enabled = $q->bloom;
+        $this->grade->enabled = $q->colorGrading;
         $this->enclosures->rooms->enabled = $q->roomReflections;
         $this->screenReflections->enabled = $q->screenReflections;
         AntiAliasing $aa = $this->antiAliasing;
@@ -366,6 +395,7 @@ public class DeferredRenderer
         }
         $this->gpu = $gpu;
         $this->atmosphere = Atmosphere($this->device, $gpu);
+        $this->cloudLayer = CloudLayer($this->device, $gpu);
         $this->aa = AntiAliasStage($gpu);
         $this->transparent = TransparentPass($gpu, $this->enclosures);
         return .ok;
@@ -539,6 +569,10 @@ public class DeferredRenderer
             $pipeline->add(SsaoBlurVerticalPass($gpu, $this->ssaoMethod));
         }
 
+        if ($scene && $this->skyShade->active()) {
+            $pipeline->add(SkyShadePass($gpu, $this->skyShade));
+        }
+
         // after the occlusion, which it hands on with the enclosures' light beside it
         if ($scene) {
             $this->enclosures->light($key, $ctx->frame->find<LightClusterData>()?->table);
@@ -555,8 +589,14 @@ public class DeferredRenderer
         if (!$scene) {
             // a debug view runs no shaft pass, so the history stops following the scene
             $this->post->idleGodRays();
+            $this->cloudLayer?->idle();
             $pipeline->add(DeferredViewPass($gpu, $output, $this->view->params()));
             return;
+        }
+
+        if ($this->renderSkybox && ($env?->isProbe() ?? false)) {
+            CloudLayer $clouds = guard $this->cloudLayer;
+            $clouds->begin($ctx, $this->clouds, $key);
         }
 
         $this->post->addGodRays($ctx, $gpu, $this->godRays, $this->fog, $this->sun, $this->moon);
@@ -692,6 +732,8 @@ public class DeferredRenderer
             Environment $environment = guard $env;
             if ($environment->isProbe()) {
                 TextureRef $table = $air->mainSkyView($pipeline, $this->sky, $this->moon, $eye);
+                CloudLayer $clouds = guard $this->cloudLayer;
+                $clouds->march($ctx, $this->clouds, $this->sky, $this->moon, $this->fog, $fogLit, $aerial);
                 $pipeline->add(SkyPass($gpu, $this->sky, $this->fog, $this->sun, $this->moon, $table, $fogLit));
             } else {
                 $pipeline->add(SkyboxPass($gpu, $this->sky, $this->fog, $this->sun, $this->moon, $fogLit));
@@ -729,7 +771,7 @@ public class DeferredRenderer
         $present = $aa->resolve($ctx, $this->antiAliasing, $present);
         $this->screenReflections->keep($pipeline, $gpu, $present, $ctx->frame->get<CameraData>(), $output->width, $output->height, seen: $this->enclosures->seen && $this->enclosures->glows);
         TargetRef $resolved = $aa->target($ctx, $this->antiAliasing, $output);
-        $this->post->addToneMap($ctx, $gpu, $this->toneMap, $this->exposure, $this->bloom, $this->sun, $this->moon, $this->sky, $resolved, $present, $this->enclosures);
+        $this->post->addToneMap($ctx, $gpu, $this->toneMap, $this->exposure, $this->bloom, $this->grade, $this->sun, $this->moon, $this->sky, $resolved, $present, $this->enclosures);
         $aa->finish($ctx, $this->antiAliasing, $output);
     }
 
@@ -818,6 +860,14 @@ public class DeferredRenderer
         return $this->post->godRaysLive();
     }
 
+    /**
+     * Whether last frame gathered clouds. For the console and tests.
+     */
+    public const function cloudsLive() : bool
+    {
+        return $this->cloudLayer?->live() ?? false;
+    }
+
     private function dropEnvironment() : void
     {
         Environment $env = guard $this->environment else {
@@ -840,6 +890,8 @@ public class DeferredRenderer
         $this->aa?->destroy();
         $this->aa = null;
         $this->transparent = null;
+        $this->cloudLayer?->destroy();
+        $this->cloudLayer = null;
         Atmosphere? $air = $this->atmosphere;
         if ($air != null) {
             Atmosphere $held = guard $air;

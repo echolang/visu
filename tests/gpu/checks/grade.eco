@@ -1,0 +1,159 @@
+/**
+ * The colour grade in a whole frame. One lit sphere is drawn plain, then through looks whose
+ * answer is known: the identity comes back within a display step, a swap of red and blue swaps
+ * them, two looks at half weight meet in the middle, the knobs agree with their CPU mirror, and
+ * changing a weight refills the table.
+ */
+
+use visu::asset::{Assets, CubeLut, decodeTexture, encodeLut};
+use visu::geo::{AABB, Pose, PrimitiveBuilder, PrimitiveLayout, sphere};
+use visu::graphics::{
+    AssemblerFiller, Camera, ColorGrade, DeferredRenderer, DirectionalLight, DrawCallAssembler,
+    Mesh, MeshHandle, Pipeline, Projection, RenderContext, TargetRef, Texture, VertexBuilder,
+    VertexLayout, gradeKnobs, instanceLayout
+};
+use visu::math::{Quat, Vec3, Vec4, translate};
+
+/**
+ * A two step look: the identity, or red and blue swapped.
+ */
+private function gradeTable(GpuContext $gpu, bool $swap) : Texture
+{
+    CubeLut $cube = CubeLut(2, Vec3(0.0f), Vec3(1.0f), array<Vec3>());
+    for (int32 $i = 0; $i < 8; $i++) {
+        float32 $r = ($i & 1) as float32;
+        float32 $g = (($i >> 1) & 1) as float32;
+        float32 $b = (($i >> 2) & 1) as float32;
+        if ($swap) {
+            $cube->rows[] = Vec3($b, $g, $r);
+        } else {
+            $cube->rows[] = Vec3($r, $g, $b);
+        }
+    }
+
+    $image = guard decodeTexture(Assets($gpu->device), encodeLut($cube)) else ($e) {
+        die($e->message());
+    }
+    return $image->upload($gpu->device, 'look');
+}
+
+/**
+ * How far two frames are apart at most, in display steps, with `$b`'s red and blue read crosswise
+ * when `$swap`.
+ */
+private function gradeApart(const array<uint8>& $a, const array<uint8>& $b, bool $swap) : int32
+{
+    int32 $worst = 0;
+    for (usize $i = 0; $i < $a->count(); $i++) {
+        usize $c = $i % 4;
+        if ($c == 3) {
+            continue;
+        }
+
+        usize $from = $i;
+        if ($swap) {
+            $from = $i - $c + (2 - $c);
+        }
+
+        $worst = std::math::max($worst, std::math::abs(($a[$i] as int32) - ($b[$from] as int32)));
+    }
+
+    return $worst;
+}
+
+public function checkGrade(GpuContext $gpu) : void
+{
+    DeferredRenderer $renderer = DeferredRenderer($gpu->device);
+    guard $renderer->load() else ($e) {
+        die($e->message());
+    }
+
+    $renderer->sun = DirectionalLight(Vec3(0.0f, 0.0f, -1.0f), Vec3(1.0f, 1.0f, 1.0f), 1.0f);
+    $renderer->renderSkybox = false;
+    PrimitiveBuilder $builder = PrimitiveBuilder(PrimitiveLayout::pos3n3());
+    sphere($builder, 0.8f, 24, 12);
+    Mesh $mesh = Mesh($gpu->device, $builder->data, stride: $builder->layout->bytes());
+    DrawCallAssembler<PbrCheckMaterial> $dca = DrawCallAssembler<PbrCheckMaterial>($gpu->device);
+    MeshHandle $handle = $dca->register($mesh, AABB(Vec3(-0.8f), Vec3(0.8f)));
+    VertexLayout $layout = VertexLayout::pos3n3()->join(
+        instanceLayout<PbrCheckMaterial>(2, function(VertexBuilder $b, ptr<const PbrCheckMaterial> $p) : void {
+            $b->attr(6, &$p->albedoMetallic);
+            $b->attr(7, &$p->emissiveRoughness);
+        })
+    );
+    Camera $camera = Camera(Projection::perspective);
+    Pose $pose = Pose(Vec3(0.0f, 0.0f, 3.0f), Quat(), Vec3(1.0f));
+    $renderer->attach(AssemblerFiller<PbrCheckMaterial>($dca, $renderer->geometryPass($layout)));
+    $shoot = function(ColorGrade $grade) : array<uint8> {
+        $renderer->grade = $grade;
+        $gpu->runFrame(function(Pipeline $p, RenderContext $build) : void {
+            TargetRef $out = offscreen64($p, 'grade');
+            $build->frame->set($camera->data($pose, 64, 64, 1.0f, 1.0f, 0.0f));
+            $dca->clearInstances();
+            $dca->submit($handle, translate(Vec3(0.0f)), PbrCheckMaterial(
+                Vec4(0.8f, 0.4f, 0.1f, 0.0f),
+                Vec4(0.0f, 0.0f, 0.0f, 0.6f)
+            ));
+            $renderer->render($build, $out);
+        });
+        return $gpu->readOffscreen('grade');
+    };
+
+    ColorGrade $grade = ColorGrade();
+    array<uint8> $plain = $shoot($grade);
+    $grade->enabled = true;
+    assert(gradeApart($shoot($grade), $plain, false) == 0, 'a neutral grade is no grade');
+
+    Texture $same = gradeTable($gpu, false);
+    Texture $swap = gradeTable($gpu, true);
+    $grade->looks[0]->table = $same;
+    $grade->looks[0]->weight = 1.0f;
+    assert(gradeApart($shoot($grade), $plain, false) <= 1, 'the identity look');
+
+    $grade->looks[1]->table = $swap;
+    $grade->looks[0]->weight = 0.0f;
+    $grade->looks[1]->weight = 1.0f;
+    assert(gradeApart($shoot($grade), $plain, true) <= 1, 'red and blue swapped');
+
+    $grade->looks[0]->weight = 0.5f;
+    $grade->looks[1]->weight = 0.5f;
+    array<uint8> $both = $shoot($grade);
+    usize $centre = ((64 * 32 + 32) * 4) as usize;
+    int32 $middle = (($plain[$centre] as int32) + ($plain[$centre + 2] as int32)) / 2;
+    assert(std::math::abs(($both[$centre] as int32) - $middle) <= 2, 'half of each');
+    assert(std::math::abs(($both[$centre + 2] as int32) - $middle) <= 2, 'on both ends');
+
+    ColorGrade $knobs = ColorGrade();
+    $knobs->enabled = true;
+    $knobs->temperature = 0.4f;
+    $knobs->contrast = 1.2f;
+    $knobs->saturation = 0.7f;
+    $knobs->shadows = Vec3(0.0f, 0.02f, 0.04f);
+    array<uint8> $tuned = $shoot($knobs);
+    Vec3 $want = gradeKnobs($knobs, Vec3(
+        $plain[$centre] as float32,
+        $plain[$centre + 1] as float32,
+        $plain[$centre + 2] as float32
+    ) / 255.0f) * 255.0f;
+    // the table bends between its steps where the knobs curve or clip
+    assert(std::math::abs(($tuned[$centre] as float32) - $want->x) <= 3.0f, 'red as the mirror');
+    assert(std::math::abs(($tuned[$centre + 1] as float32) - $want->y) <= 3.0f, 'green');
+    assert(std::math::abs(($tuned[$centre + 2] as float32) - $want->z) <= 3.0f, 'blue');
+
+    $grade->enabled = false;
+    assert(gradeApart($shoot($grade), $plain, false) == 0, 'off is the frame before');
+    $renderer->destroy();
+    $mesh->destroy();
+    $same->destroy();
+    $swap->destroy();
+}
+
+#[if: os != darwin]
+#[group: "glfw"]
+test gpu_grade
+{
+    GpuContext $gpu = gpuHidden('grade');
+    checkGrade($gpu);
+    $gpu->end();
+}
+#[end]

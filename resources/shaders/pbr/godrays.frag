@@ -1,5 +1,8 @@
 #version 450
 
+// a frame with clouds: their shadow over the first kilometres of the ray darkens its haze too
+#pragma visu variant clouds VISU_CLOUDS=1
+
 // Light-shaft march at shaft resolution. Each texel walks its view ray through the height
 // fog against the key light's cascades and writes (S, visible share, distance, 1): S is the
 // shadowed, transmitted optical depth of the marched part, the visible share is the lit
@@ -15,6 +18,31 @@ layout(location = 0) out vec4 frag_rays;
 
 layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
 layout(set = 1, binding = 11) uniform sampler2DArray shadowmap;
+
+#ifdef VISU_CLOUDS
+#include "visu/cloud_shade.glsl"
+layout(std140, set = 0, binding = 2) uniform CloudShadeUniforms {
+    vec4 u_cloud_place;
+    vec4 u_cloud_light;
+};
+layout(set = 1, binding = 1) uniform sampler2D cloud_shadow;
+
+// metres of the ray the clouds' shadow is looked up along, and in how many places
+const float CLOUD_RAY_REACH = 6000.0;
+const int CLOUD_RAY_TAPS = 4;
+
+// the share of the haze along the ray that the clouds leave lit
+float clouds_along(vec3 dir, float dist, float jitter)
+{
+    float reach = min(dist, CLOUD_RAY_REACH);
+    float sum = 0.0;
+    for (int i = 0; i < CLOUD_RAY_TAPS; i++) {
+        vec3 at = u_camera_position.xyz + dir * (reach * (float(i) + jitter) / float(CLOUD_RAY_TAPS));
+        sum += at.y < u_cloud_place.w ? cloud_shade(cloud_shadow, u_cloud_place, u_cloud_light, at) : 1.0;
+    }
+    return sum / float(CLOUD_RAY_TAPS);
+}
+#endif
 
 // light-space depth slack so a lit surface does not shadow the air right above it
 #define GODRAY_BIAS 0.0015
@@ -91,6 +119,12 @@ void main()
     // the step sum only estimates the share; the unshadowed integral is exact: 1 - e^{-tau}
     float share = total > 1e-12 ? lit / total : 1.0;
     float nearT = godrays_transmittance(dy, tMax);
+#ifdef VISU_CLOUDS
+    float near = share * cloud_shade(cloud_shadow, u_cloud_place, u_cloud_light, u_camera_position.xyz + dir * (tMax * 0.5));
+    float lasting = near * (godrays_transmittance(dy, tStart) - nearT);
+    frag_rays = vec4(lasting, share * clouds_along(dir, dist, jitter), dist, 1.0);
+    return;
+#endif
     float s = share * (godrays_transmittance(dy, tStart) - nearT);
     // the visible share of the marched segment, not the whole ray: a tree's shadow is a few
     // metres of a kilometre of haze, and averaged over all of it no shaft would ever read

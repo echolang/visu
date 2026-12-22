@@ -33,7 +33,7 @@ float gbuffer_id_wrap(uint id)
         return 0.55;
     }
     if (id == GBUFFER_ID_FOLIAGE) {
-        return 0.20;
+        return 0.35;
     }
     return 0.0;
 }
@@ -44,7 +44,7 @@ float gbuffer_id_thickness(uint id)
         return 0.55;
     }
     if (id == GBUFFER_ID_FOLIAGE) {
-        return 0.25;
+        return 0.50;
     }
     return 0.0;
 }

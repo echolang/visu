@@ -1,0 +1,414 @@
+/**
+ * A layer of fair weather clouds: marched behind the scene (`CloudPass`), and their shadow drifting
+ * over the land (`CloudShadePass`). `Clouds` is the knob set, `CloudUniforms` what a frame makes of
+ * it. Both the march and the shadow map read one density (`visu/clouds.glsl`), which repeats every
+ * `scale` metres, so the shadow of a cloud lies under it and one tile of shadow covers any land.
+ * `CloudLayer` owns the tables and adds the passes. Off by default: no pass, no texture.
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::math::{Mat4, Vec2, Vec3, Vec4, normalize};
+
+/**
+ * Most march steps along the view and towards the light, whatever a setting says.
+ */
+public const int32 CLOUD_MAX_STEPS = 128;
+public const int32 CLOUD_MAX_LIGHT_STEPS = 8;
+
+/**
+ * Texels of the shadow map across one tile.
+ */
+internal const int32 CLOUD_SHADOW_SIZE = 1024;
+
+/**
+ * Height of the light, as the sine of its elevation, at and below which its cloud shadows are gone,
+ * and above which they are whole (25 degrees). Under a low light they stretch over the whole land,
+ * so the evening keeps part of its light.
+ */
+internal const float32 CLOUD_SHADE_LOW = 0.03f;
+internal const float32 CLOUD_SHADE_HIGH = 0.42f;
+
+/**
+ * The least height of the light the shadow map leans by.
+ */
+internal const float32 CLOUD_LEAN_LEAST = 0.16f;
+
+/**
+ * Metres the top of the layer may slide over its base before the shadow map is drawn again: half
+ * a texel of a 16 km tile.
+ */
+internal const float32 CLOUD_LEAN_STEP = 8.0f;
+
+/**
+ * Metres under the base the clouds are never seen from closer: an eye that climbs past it keeps
+ * looking up at them, so nothing on a high camera flies through the layer.
+ */
+internal const float32 CLOUD_HEADROOM = 700.0f;
+
+/**
+ * Extinction of a cloud's thick middle at `density` 1, per metre.
+ */
+internal const float32 CLOUD_EXTINCTION = 0.04f;
+
+/**
+ * Cloud settings. Copied on assignment, like `HeightFog`. Metres and world heights.
+ */
+public struct Clouds
+{
+    /**
+     * Master switch. Off adds no pass, holds no texture and leaves the frame as it was.
+     */
+    public bool $enabled = false;
+
+    /**
+     * Share of the sky the clouds stand in, 0 to 1.
+     */
+    public float32 $coverage = 0.4f;
+
+    /**
+     * How thick the air in a cloud is, against a real one's (1). Thin ones let the sky through.
+     */
+    public float32 $density = 1.0f;
+
+    /**
+     * World height of the flat undersides.
+     */
+    public float32 $base = 1500.0f;
+
+    /**
+     * How much higher the tallest reach.
+     */
+    public float32 $thickness = 700.0f;
+
+    /**
+     * Side of the tile the layer repeats after. A cloud is about a twentieth of it.
+     */
+    public float32 $scale = 16000.0f;
+
+    /**
+     * Metres a second the layer drifts, along x and z.
+     */
+    public Vec2 $wind = Vec2(8.0f, 3.5f);
+
+    /**
+     * Metres it has drifted already at second 0: which clouds a place starts under.
+     */
+    public Vec2 $start = Vec2(0.0f, 0.0f);
+
+    /**
+     * How deep the big lumps cut a cloud, and the fine ones its edge.
+     */
+    public float32 $lumps = 0.75f;
+    public float32 $wisps = 0.30f;
+
+    /**
+     * How bright the light makes them; stands in for light scattered many times.
+     */
+    public float32 $brightness = 4.0f;
+
+    /**
+     * How bright the sky and the land make their shaded sides.
+     */
+    public float32 $ambient = 1.0f;
+
+    /**
+     * How much of the sun or the moon a thick cloud keeps off the land, 0 to 1.
+     */
+    public float32 $shade = 0.95f;
+
+    /**
+     * Metres after which a cloud is gone in the distance.
+     */
+    public float32 $distance = 45000.0f;
+
+    /**
+     * Cost: the size the clouds are gathered at against the screen (a quarter of its texels is
+     * marched a frame), steps along the view and towards the light.
+     */
+    public float32 $resolution = 0.5f;
+    public int32 $steps = 64;
+    public int32 $lightSteps = 5;
+
+    /**
+     * True when `$other` casts the same shadow under the same light.
+     */
+    public const function sameLayer(const Clouds& $other) : bool
+    {
+        return $this->coverage == $other->coverage
+            && $this->density == $other->density
+            && $this->base == $other->base
+            && $this->thickness == $other->thickness
+            && $this->scale == $other->scale
+            && $this->lumps == $other->lumps;
+    }
+}
+
+operator (Clouds $a) == (Clouds $b) : bool
+{
+    return $a->sameLayer($b)
+        && $a->enabled == $b->enabled
+        && $a->wind->x == $b->wind->x
+        && $a->wind->y == $b->wind->y
+        && $a->start->x == $b->start->x
+        && $a->start->y == $b->start->y
+        && $a->wisps == $b->wisps
+        && $a->brightness == $b->brightness
+        && $a->ambient == $b->ambient
+        && $a->shade == $b->shade
+        && $a->distance == $b->distance
+        && $a->resolution == $b->resolution
+        && $a->steps == $b->steps
+        && $a->lightSteps == $b->lightSteps;
+}
+
+operator (Clouds $a) != (Clouds $b) : bool
+{
+    return !($a == $b);
+}
+
+/**
+ * Mirrors CloudUniforms in resources/shaders/include/visu/clouds.glsl; std140 with mat4 and vec4
+ * members only.
+ */
+internal struct CloudUniforms
+{
+    /**
+     * Last frame's projection times view.
+     */
+    public Mat4 $previous = Mat4();
+
+    /**
+     * Base height, thickness, one over the tile's side, coverage.
+     */
+    public Vec4 $layer = Vec4(0.0f);
+
+    /**
+     * Extinction, how deep the lumps cut, how deep the wisps do, sharpness.
+     */
+    public Vec4 $shape = Vec4(0.0f);
+
+    /**
+     * Metres the wind has carried the tile in xy, metres the wisps have risen in z.
+     */
+    public Vec4 $wind = Vec4(0.0f);
+
+    /**
+     * Unit vector towards the light, forward anisotropy in w.
+     */
+    public Vec4 $toLight = Vec4(0.0f, 1.0f, 0.0f, 0.0f);
+
+    /**
+     * That light's irradiance at the clouds, the gain in w.
+     */
+    public Vec4 $light = Vec4(0.0f);
+
+    /**
+     * Light from the sky above, planet radius in w; light from the land below, the farthest
+     * cloud's distance in w.
+     */
+    public Vec4 $above = Vec4(0.0f);
+    public Vec4 $below = Vec4(0.0f);
+
+    /**
+     * Where the clouds are seen from, the frame's jitter in w; where they were last frame, 1 in w
+     * when the history can be read; last frame's eye itself.
+     */
+    public Vec4 $eye = Vec4(0.0f);
+    public Vec4 $eyeBefore = Vec4(0.0f);
+    public Vec4 $cameraBefore = Vec4(0.0f);
+
+    /**
+     * Metres of wind since last frame in xy (the light's slope for the shadow map), the share of
+     * a fresh texel in z.
+     */
+    public Vec4 $drift = Vec4(0.0f);
+
+    /**
+     * The history's size, the march's size.
+     */
+    public Vec4 $size = Vec4(1.0f);
+
+    /**
+     * Steps along the view, steps towards the light, the texel of each block marched now.
+     */
+    public Vec4 $march = Vec4(1.0f);
+}
+
+/**
+ * Where a pass finds the clouds' shadow: `cloud_shade` in resources/shaders/include/visu/cloud_shade.glsl.
+ */
+public struct CloudShadeUniforms
+{
+    /**
+     * The map's shift in xy, one over its side in z, the layer's base height in w.
+     */
+    public Vec4 $place = Vec4(0.0f);
+
+    /**
+     * Metres the light moves sideways per metre it falls in xy, how much of a shadow is taken in z.
+     */
+    public Vec4 $light = Vec4(0.0f);
+}
+
+/**
+ * The layer as a stack of flat sheets for the water mirror's sky (`sky+cloudsheet`).
+ */
+internal struct CloudSheetUniforms
+{
+    /**
+     * As `CloudShadeUniforms.place`.
+     */
+    public Vec4 $place = Vec4(0.0f);
+
+    /**
+     * A cloud's lit colour, the farthest cloud's distance in w; its shaded colour, the
+     * layer's thickness in w.
+     */
+    public Vec4 $bright = Vec4(0.0f);
+    public Vec4 $dark = Vec4(0.0f);
+}
+
+/**
+ * Metres the light slides sideways, along x and z, per metre towards it. `$travel` is the way it
+ * travels. A light near the horizon leans no further than `CLOUD_LEAN_LEAST` lets it.
+ */
+public function cloudSlope(Vec3 $travel) : Vec2
+{
+    Vec3 $to = normalize(-$travel);
+    float32 $up = math::max($to->y, CLOUD_LEAN_LEAST);
+    return Vec2($to->x / $up, $to->z / $up);
+}
+
+/**
+ * How much of the clouds' shadow a light travelling along `$travel` casts, 0 to 1: whole from
+ * 25 degrees up, gone at two.
+ */
+public function cloudShadeStrength(Vec3 $travel) : float32
+{
+    float32 $up = normalize(-$travel)->y;
+    float32 $x = math::clamp(($up - CLOUD_SHADE_LOW) / (CLOUD_SHADE_HIGH - CLOUD_SHADE_LOW), 0.0f, 1.0f);
+    return $x * $x * (3.0f - 2.0f * $x);
+}
+
+/**
+ * Metres the wind has carried the layer after `$seconds`, wrapped into one tile so a long session
+ * keeps its precision.
+ */
+public function cloudDrift(const Clouds& $clouds, float64 $seconds) : Vec2
+{
+    return Vec2(
+        cloudWrap($clouds->wind->x, $clouds->scale, $seconds, $clouds->start->x),
+        cloudWrap($clouds->wind->y, $clouds->scale, $seconds, $clouds->start->y)
+    );
+}
+
+internal function cloudWrap(float32 $speed, float32 $tile, float64 $seconds, float32 $start = 0.0f) : float32
+{
+    float64 $side = math::max($tile, 1.0f) as float64;
+    float64 $turns = (($speed as float64) * $seconds + ($start as float64)) / $side;
+    return (($turns - math::floor($turns)) * $side) as float32;
+}
+
+/**
+ * Where a pass reads the shadow map for a key light travelling along `$travel` with the layer
+ * carried `$drift` metres.
+ */
+public function cloudShade(const Clouds& $clouds, Vec3 $travel, Vec2 $drift) : CloudShadeUniforms
+{
+    float32 $per = 1.0f / math::max($clouds->scale, 1.0f);
+    Vec2 $slope = cloudSlope($travel);
+    CloudShadeUniforms $u = CloudShadeUniforms();
+    $u->place = Vec4(-$drift->x * $per, -$drift->y * $per, $per, $clouds->base);
+    $u->light = Vec4($slope->x, $slope->y, math::clamp($clouds->shade, 0.0f, 1.0f) * cloudShadeStrength($travel), 0.0f);
+    return $u;
+}
+
+/**
+ * Where the clouds are looked at from by an eye at `$eye`: itself, or `CLOUD_HEADROOM` under the
+ * base when it stands higher.
+ */
+public function cloudEye(const Clouds& $clouds, Vec3 $eye) : Vec3
+{
+    return Vec3($eye->x, math::min($eye->y, $clouds->base - CLOUD_HEADROOM), $eye->z);
+}
+
+/**
+ * Which texel of each two by two block frame `$frame` marches: corner to corner first, so two
+ * frames already cover the block.
+ */
+public function cloudMarched(int64 $frame) : Vec2
+{
+    int32 $i = ($frame % 4) as int32;
+    if ($i == 0) {
+        return Vec2(0.0f, 0.0f);
+    }
+
+    if ($i == 1) {
+        return Vec2(1.0f, 1.0f);
+    }
+
+    if ($i == 2) {
+        return Vec2(1.0f, 0.0f);
+    }
+
+    return Vec2(0.0f, 1.0f);
+}
+
+/**
+ * The share of the map a cloud may stand in so that, after the lumps have cut it, about `$coverage`
+ * of the sky is covered.
+ */
+internal function cloudReach(float32 $coverage) : float32
+{
+    float32 $c = math::clamp($coverage, 0.0f, 1.0f);
+    return math::min($c * (1.0f + 1.1f * (1.0f - $c)), 1.0f);
+}
+
+/**
+ * How deep the lumps cut: as set under a broken sky, less and less as it closes, or an overcast one
+ * would keep its holes.
+ */
+internal function cloudCut(const Clouds& $clouds) : float32
+{
+    float32 $c = math::clamp($clouds->coverage, 0.0f, 1.0f);
+    return $clouds->lumps * (1.0f - 0.7f * $c * $c * $c * $c);
+}
+
+/**
+ * The part of the uniform the density reads.
+ */
+internal function cloudDensityUniforms(const Clouds& $clouds, Vec2 $drift) : CloudUniforms
+{
+    CloudUniforms $u = CloudUniforms();
+    $u->layer = Vec4(
+        $clouds->base,
+        math::max($clouds->thickness, 1.0f),
+        1.0f / math::max($clouds->scale, 1.0f),
+        cloudReach($clouds->coverage)
+    );
+    $u->shape = Vec4(CLOUD_EXTINCTION * math::max($clouds->density, 0.0f), cloudCut($clouds), $clouds->wisps, 7.0f);
+    $u->wind = Vec4($drift->x, $drift->y, 0.0f, 0.0f);
+    return $u;
+}
+
+/**
+ * The light on the clouds: the sun's at their height, which outlasts sunset on the land, or the
+ * moon's once that is the stronger.
+ */
+internal function cloudLight(const Clouds& $clouds, const Sky& $sky, const Moon& $moon) : DirectionalLight
+{
+    float32 $height = $clouds->base + $clouds->thickness * 0.5f;
+    DirectionalLight $sun = $sky->sunLight($height);
+    if (!$moon->enabled) {
+        return $sun;
+    }
+
+    DirectionalLight $night = $sky->moonLight($moon, $height);
+    if ($night->intensity > $sun->intensity) {
+        return $night;
+    }
+
+    return $sun;
+}

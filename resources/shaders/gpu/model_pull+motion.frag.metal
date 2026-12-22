@@ -87,9 +87,9 @@ float2 surface_crop(thread const uint& seed)
 static inline __attribute__((always_inline))
 float4 table_sample(thread const uint& tex, thread const uint& samp, thread const float2& uv, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _79 = tex;
-    uint _89 = samp;
-    return u_tableTextures[_79].sample(u_tableSamplers[_89], uv);
+    uint _69 = tex;
+    uint _79 = samp;
+    return u_tableTextures[_69].sample(u_tableSamplers[_79], uv);
 }
 
 static inline __attribute__((always_inline))
@@ -139,9 +139,9 @@ float gbuffer_id_encode(thread const uint& id)
 }
 
 static inline __attribute__((always_inline))
-void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread const uint& id, thread float4& gbuffer_out_position, constant CameraUniforms& _111, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id, thread float4& gbuffer_out_velocity)
+void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread const uint& id, thread float4& gbuffer_out_position, constant CameraUniforms& _101, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id, thread float4& gbuffer_out_velocity)
 {
-    gbuffer_out_position = float4(position - _111.u_camera_position.xyz, 1.0);
+    gbuffer_out_position = float4(position - _101.u_camera_position.xyz, 1.0);
     gbuffer_out_normal = float4(normal, 0.0);
     gbuffer_out_albedo = float4(albedo, 1.0);
     gbuffer_out_material = float4(roughness, metallic, fast::clamp(ao, 0.0, 1.0), 1.0);
@@ -152,47 +152,33 @@ void gbuffer_write(thread const float3& position, thread const float3& normal, t
 }
 
 static inline __attribute__((always_inline))
-void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread float4& gbuffer_out_position, constant CameraUniforms& _111, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id, thread float4& gbuffer_out_velocity)
-{
-    float3 param = position;
-    float3 param_1 = normal;
-    float3 param_2 = albedo;
-    float param_3 = metallic;
-    float param_4 = roughness;
-    float3 param_5 = emissive;
-    float param_6 = ao;
-    uint param_7 = 1u;
-    gbuffer_write(param, param_1, param_2, param_3, param_4, param_5, param_6, param_7, gbuffer_out_position, _111, gbuffer_out_normal, gbuffer_out_albedo, gbuffer_out_material, gbuffer_out_emissive, gbuffer_out_id, gbuffer_out_velocity);
-}
-
-static inline __attribute__((always_inline))
 void gbuffer_finish(thread const float& finish, thread float4& gbuffer_out_material)
 {
     gbuffer_out_material.w = finish;
 }
 
 static inline __attribute__((always_inline))
-void gbuffer_motion(thread const float3& position, thread const float3& previous, constant CameraUniforms& _111, thread float4& gbuffer_out_velocity)
+void gbuffer_motion(thread const float3& position, thread const float3& previous, constant CameraUniforms& _101, thread float4& gbuffer_out_velocity)
 {
-    float4 now = _111.u_prev_projection_view * float4(position, 1.0);
-    float4 was = _111.u_prev_projection_view * float4(previous, 1.0);
+    float4 now = _101.u_prev_projection_view * float4(position, 1.0);
+    float4 was = _101.u_prev_projection_view * float4(previous, 1.0);
     float2 delta = (now.xy / float2(fast::max(now.w, 9.9999999747524270787835121154785e-07))) - (was.xy / float2(fast::max(was.w, 9.9999999747524270787835121154785e-07)));
     gbuffer_out_velocity = float4(delta * float2(0.5, -0.5), 0.0, 0.0);
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _111 [[buffer(3)]], const device MaterialTable& _388 [[buffer(14)]], bool gl_FrontFacing [[front_facing]])
+fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _101 [[buffer(3)]], const device MaterialTable& _362 [[buffer(14)]], bool gl_FrontFacing [[front_facing]])
 {
     fs_out out = {};
-    ModelMaterial _395;
-    _395.base_color = _388.materials[in.v_material].base_color;
-    _395.factors = _388.materials[in.v_material].factors;
-    _395.uv_scale = _388.materials[in.v_material].uv_scale;
-    _395.emissive = _388.materials[in.v_material].emissive;
-    _395.surface = _388.materials[in.v_material].surface;
-    _395.detail = _388.materials[in.v_material].detail;
-    _395.maps0 = _388.materials[in.v_material].maps0;
-    _395.maps1 = _388.materials[in.v_material].maps1;
-    ModelMaterial mat = _395;
+    ModelMaterial _369;
+    _369.base_color = _362.materials[in.v_material].base_color;
+    _369.factors = _362.materials[in.v_material].factors;
+    _369.uv_scale = _362.materials[in.v_material].uv_scale;
+    _369.emissive = _362.materials[in.v_material].emissive;
+    _369.surface = _362.materials[in.v_material].surface;
+    _369.detail = _362.materials[in.v_material].detail;
+    _369.maps0 = _362.materials[in.v_material].maps0;
+    _369.maps1 = _362.materials[in.v_material].maps1;
+    ModelMaterial mat = _369;
     float2 uv = in.v_uv * mat.uv_scale.xy;
     if (mat.surface.x > 0.0)
     {
@@ -201,7 +187,17 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     }
     int flags = int(mat.factors.z + 0.5);
     float3 n = fast::normalize(in.v_normal);
-    if (!gl_FrontFacing)
+    bool _405 = !gl_FrontFacing;
+    bool _412;
+    if (_405)
+    {
+        _412 = (flags & 256) == 0;
+    }
+    else
+    {
+        _412 = _405;
+    }
+    if (_412)
     {
         n = -n;
     }
@@ -226,17 +222,17 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float2 param_6 = uv;
         alpha = table_sample(param_4, param_5, param_6, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
     }
-    bool _497 = mat.base_color.w > 0.0;
-    bool _504;
-    if (_497)
+    bool _478 = mat.base_color.w > 0.0;
+    bool _485;
+    if (_478)
     {
-        _504 = alpha < mat.base_color.w;
+        _485 = alpha < mat.base_color.w;
     }
     else
     {
-        _504 = _497;
+        _485 = _478;
     }
-    if (_504)
+    if (_485)
     {
         discard_fragment();
     }
@@ -296,6 +292,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float2 param_25 = uv;
         emissive = mat.emissive.xyz * table_sample(param_23, param_24, param_25, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).xyz;
     }
+    uint kind = ((flags & 256) != 0) ? 4u : 1u;
     float3 param_26 = in.v_position;
     float3 param_27 = n;
     float3 param_28 = albedo;
@@ -303,12 +300,13 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     float param_30 = roughness;
     float3 param_31 = emissive;
     float param_32 = ao;
-    gbuffer_write(param_26, param_27, param_28, param_29, param_30, param_31, param_32, out.gbuffer_out_position, _111, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
-    float param_33 = mat.detail.w;
-    gbuffer_finish(param_33, out.gbuffer_out_material);
-    float3 param_34 = in.v_position;
-    float3 param_35 = in.v_previous;
-    gbuffer_motion(param_34, param_35, _111, out.gbuffer_out_velocity);
+    uint param_33 = kind;
+    gbuffer_write(param_26, param_27, param_28, param_29, param_30, param_31, param_32, param_33, out.gbuffer_out_position, _101, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
+    float param_34 = mat.detail.w;
+    gbuffer_finish(param_34, out.gbuffer_out_material);
+    float3 param_35 = in.v_position;
+    float3 param_36 = in.v_previous;
+    gbuffer_motion(param_35, param_36, _101, out.gbuffer_out_velocity);
     return out;
 }
 

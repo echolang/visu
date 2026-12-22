@@ -1,7 +1,7 @@
 /**
  * GBuffer reads for the deferred light pass.
  * 0 position (camera-relative xyz in the attachment; gbuffer.P is world),
- * 1 normal, 2 albedo, 3 material (roughness, metallic, AO, finish),
+ * 1 normal (a: the key light the clouds hold back, cloud_shade.frag), 2 albedo, 3 material (roughness, metallic, AO, finish),
  * 4 emissive, 5 id (GBufferId / 255), 6+ environment / IBL, 11 shadow,
  * 12 screen-space AO, with the enclosure's light beside it (enclosure.frag) when a frame has one.
  */
@@ -30,6 +30,8 @@ struct GBuffer
     float ao;
     // visu/finish.glsl
     float finish;
+    // the share of the key light the clouds let through, 1 without any
+    float sunlit;
     // the enclosure's share of diffuse and specular ambient; meaningless unless u_ibl.w is 1
     vec2 openness;
     vec3 emissive;
@@ -55,6 +57,7 @@ GBuffer gbuffer_make(vec2 uv, vec4 position)
     gbuffer.relative = position.rgb;
     gbuffer.P = position.rgb + u_camera_position.xyz;
     gbuffer.N = normal.rgb;
+    gbuffer.sunlit = 1.0 - normal.a;
     gbuffer.albedo = albedo.rgb;
     gbuffer.roughness = material.r;
     gbuffer.metallic = material.g;

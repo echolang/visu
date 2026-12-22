@@ -12,6 +12,7 @@
 #include "visu/constants.glsl"
 #include "visu/functions/brdf.glsl"
 #include "visu/shadow.glsl"
+#include "visu/cloud_shade.glsl"
 
 layout(std140, set = 0, binding = 3) uniform GlazingUniforms {
     // xyz the way the light travels, w its strength
@@ -29,9 +30,13 @@ layout(std140, set = 0, binding = 3) uniform GlazingUniforms {
     vec4 u_splits;
     // x fifth split, y enabled
     vec4 u_shadow;
+    // the clouds' shadow map (visu/cloud_shade.glsl); all zero without clouds
+    vec4 u_cloud_place;
+    vec4 u_cloud_light;
 };
 
 layout(set = 1, binding = 0) uniform sampler2D u_behind;
+layout(set = 1, binding = 1) uniform sampler2D u_cloud_shadow;
 layout(set = 1, binding = 7) uniform samplerCube u_prefilter;
 layout(set = 1, binding = 10) uniform samplerCube u_prefilter_b;
 layout(set = 1, binding = 11) uniform sampler2DArray shadowmap;
@@ -81,6 +86,9 @@ vec3 pane_sun(vec3 P, vec3 N, vec3 V, vec4 direction, vec3 tint, bool keyed, flo
     if (keyed && u_shadow.y > 0.5) {
         int cascade = csm_index((u_view * vec4(P, 1.0)).z, u_splits);
         seen = 1.0 - shadow_sample(shadowmap, P, N, normalize(direction.xyz), u_light_space[cascade], cascade);
+    }
+    if (keyed) {
+        seen *= cloud_shade(u_cloud_shadow, u_cloud_place, u_cloud_light, P);
     }
     vec3 F;
     vec3 spec = pbr_specular(N, V, normalize(V + L), L, vec3(PANE_F0), max(roughness, 0.08), F);

@@ -1,0 +1,51 @@
+/**
+ * A cooked model's own triangles as something to stand and walk against.
+ */
+
+namespace visu::physics;
+
+use visu::asset::{AssetError, CookedModel, getF32};
+use visu::graphics::cookedIndices;
+use visu::math::Vec3;
+
+/**
+ * One level of detail of `$model` as a collision mesh that holds only the vertices it uses. A coarse
+ * level is plenty for a body: a `$lod` past the last one is the last.
+ */
+public function modelCollision(const CookedModel& $model, int32 $lod) : result<CollisionMesh, AssetError>
+{
+    array<Vec3> $vertices = array<Vec3>();
+    array<int32> $indices = array<int32>();
+    int32 $levels = $model->lods->count() as int32;
+    if ($levels == 0) {
+        return .ok(CollisionMesh($vertices, $indices));
+    }
+
+    int32 $level = std::math::min(std::math::max($lod, 0), $levels - 1);
+    int32 $stride = $model->vertexBytes();
+    array<uint32> $all = cookedIndices($model);
+    // where a vertex went, one past its place, 0 for one not seen yet
+    int32 $count = $model->vertexCount();
+    array<int32> $moved = arr::room<int32>($count as usize);
+    for (int32 $i = 0; $i < $count; $i++) {
+        $moved[] = 0;
+    }
+
+    foreach ($model->lods[$level]->primitives as const &$part) {
+        for (int32 $i = $part->firstIndex; $i < $part->firstIndex + $part->indexCount; $i++) {
+            int32 $vertex = $all[$i] as int32;
+            if ($moved[$vertex] == 0) {
+                usize $at = ($vertex * $stride) as usize;
+                float32 $x = try getF32($model->vertices, $at, 'collision');
+                float32 $y = try getF32($model->vertices, $at, 'collision');
+                float32 $z = try getF32($model->vertices, $at, 'collision');
+                $vertices[] = Vec3($x, $y, $z);
+                $moved[$vertex] = $vertices->count() as int32;
+            }
+
+            $indices[] = $moved[$vertex] - 1;
+        }
+    }
+
+    return .ok(CollisionMesh($vertices, $indices));
+}

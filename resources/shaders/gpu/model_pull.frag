@@ -99,9 +99,40 @@ float parallax_height(vec2 uv, vec2 dx, vec2 dy)
 #endif
 
 #ifdef PREPASS
+#ifndef SKINNED
+#include "visu/camera.glsl"
+
+// metres a leaf card is looked at closely enough to tell it is flat, and how squarely it has to
+// face the eye to stand whole (the sine of the angle to its plane)
+const vec2 CARD_NEAR = vec2(16.0, 24.0);
+const vec2 CARD_EDGE = vec2(0.22, 0.40);
+// patches of a picture that go at once, along each side: about a leaf
+const float CARD_PATCHES = 72.0;
+
+// a card seen along its edge is a string of squashed leaves: it sheds them as it turns away. Only
+// here: what this pass leaves out has no depth for the shading pass to meet
+bool card_edge_on()
+{
+    vec3 to_eye = u_camera_position.xyz - v_position;
+    float away = length(to_eye);
+    vec3 plane = cross(dFdx(v_position), dFdy(v_position));
+    float facing = abs(dot(plane, to_eye)) / max(length(plane) * away, 1e-12);
+    float whole = max(smoothstep(CARD_EDGE.x, CARD_EDGE.y, facing), smoothstep(CARD_NEAR.x, CARD_NEAR.y, away));
+    vec2 leaf = floor(v_uv * vec2(CARD_PATCHES, CARD_PATCHES * 0.5));
+    return fract(52.9829189 * fract(dot(leaf, vec2(0.06711056, 0.00583715)))) >= whole;
+}
+#endif
+
 void main()
 {
-    if (table_alpha_cutout(materials[v_material], v_uv)) {
+    ModelMaterial mat = materials[v_material];
+#ifndef SKINNED
+    // before any discard: it takes derivatives
+    bool edge = card_edge_on() && (int(mat.factors.z + 0.5) & MODEL_LEAF) != 0;
+#else
+    bool edge = false;
+#endif
+    if (table_alpha_cutout(mat, v_uv) || edge) {
         discard;
     }
 }
@@ -117,8 +148,9 @@ void main()
 #endif
     int flags = int(mat.factors.z + 0.5);
 
+    // a leaf card's normal is its crown's, the same whichever side of the card shows
     vec3 n = normalize(v_normal);
-    if (!gl_FrontFacing) {
+    if (!gl_FrontFacing && (flags & MODEL_LEAF) == 0) {
         n = -n;
     }
 
@@ -195,7 +227,8 @@ void main()
         emissive = mat.emissive.rgb * table_sample(mat.maps1.z, MODEL_TABLE_SAMPLER, uv).rgb;
     }
 
-    gbuffer_write(v_position, n, albedo, metallic, roughness, emissive, ao);
+    uint kind = (flags & MODEL_LEAF) != 0 ? GBUFFER_ID_FOLIAGE : GBUFFER_ID_OPAQUE;
+    gbuffer_write(v_position, n, albedo, metallic, roughness, emissive, ao, kind);
     gbuffer_finish(mat.detail.w);
 #ifdef VISU_GBUFFER_MOTION
     gbuffer_motion(v_position, v_previous);

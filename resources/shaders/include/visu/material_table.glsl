@@ -11,7 +11,8 @@
 struct ModelMaterial {
     // rgb albedo fallback, a alpha cutoff (0 = opaque)
     vec4 base_color;
-    // roughness, metallic, map presence flags, parallax relief in tiles
+    // roughness, metallic, map presence flags, parallax relief in tiles (an impostor: the
+    // pictures along each side of its atlas)
     vec4 factors;
     // uv scale, parallax most steps, parallax fade in metres
     vec4 uv_scale;
@@ -41,6 +42,8 @@ layout(std430, set = 2, binding = 8) readonly buffer MaterialTable {
 #define MODEL_MAP_ALPHA 32
 // the material's glow burns only while the lamps are lit (Material.duskEmission)
 #define MODEL_DUSK_EMISSION 128
+// thin leaves, lit from behind as well (Material.leaf)
+#define MODEL_LEAF 256
 #define MODEL_TABLE_SAMPLER 0u
 
 // true where the material's cutoff drops the fragment at mesh uv `meshUv`

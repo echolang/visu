@@ -1,0 +1,61 @@
+/**
+ * Dims the G-buffer's own occlusion by `SkyShade`, before anything reads it. Added only while an app
+ * gave a land and the switch is on, so other apps' frames are untouched.
+ */
+
+namespace visu::graphics;
+
+public class SkyShadePass : Pass
+{
+    private DeferredGpu $gpu;
+    private SkyShade $shade;
+
+    public constructor(DeferredGpu $gpu, SkyShade $shade)
+    {
+        $this->gpu = $gpu;
+        $this->shade = $shade;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.skyshade';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->material);
+        $io->writes($gbuffer->material);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        Texture $map = guard $this->shade->texture() else {
+            return .ok;
+        }
+        ShaderProgram $program = guard $this->gpu->shaders->program('skyshade') else ($e) {
+            return .error(.shader($e));
+        }
+        Texture $material = guard $ctx->pool->getTexture($gbuffer->material) else ($e) {
+            return .error(.pool($e));
+        }
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->colors[] = ColorTarget($material);
+        RenderEncoder $enc = $ctx->device->beginRender($desc);
+        Raster $raster = Raster::none();
+        $raster->blend = .multiply;
+        $this->gpu->quadPass($program, $raster)->bind($enc);
+        $this->gpu->camera->bind($enc);
+        $enc->upload($this->shade->uniforms(), slot: 0);
+        $enc->bindTexture(1, $map, $this->gpu->linear);
+        guard bindPooled($ctx, $enc, 0, $gbuffer->position, $this->gpu->point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+}

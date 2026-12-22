@@ -1,0 +1,444 @@
+/**
+ * The clouds' passes, in the order a frame runs them: the tables (once), the shadow of one tile (when
+ * the light moved), that shadow laid on the G-buffer, the march and its gathering. `CloudLayer` holds
+ * them, sets them up and adds them; the sky pass draws the result.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * `cloud_shape.frag`'s uniform (std140).
+ */
+internal struct CloudShapeUniforms
+{
+    /**
+     * The first slice of the draw, slices of the volume, points taken in a texel along a side, one
+     * over the level's side.
+     */
+    public Vec4 $slices;
+}
+
+/**
+ * Fills the volumes and the map from above, two draws a frame (`cloudTableDraw`): all at
+ * once they would hold a frame far too long.
+ */
+internal class CloudTablesPass : Pass
+{
+    private DeferredGpu $gpu;
+    private CloudTables $tables;
+    private int32 $frame = 0;
+
+    public constructor(DeferredGpu $gpu, CloudTables $tables)
+    {
+        $this->gpu = $gpu;
+        $this->tables = $tables;
+    }
+
+    public function prepare(int32 $frame) : void
+    {
+        $this->frame = $frame;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.clouds.tables';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        $io->writes($pipeline->importTexture('clouds.map', $this->tables->map));
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        int32 $first = $this->frame * CLOUD_DRAWS_A_FRAME;
+        if ($first >= CLOUD_TABLE_DRAWS) {
+            return $this->map($ctx);
+        }
+
+        for (int32 $i = $first; $i < $first + CLOUD_DRAWS_A_FRAME; $i++) {
+            guard $this->draw($ctx, cloudTableDraw($i)) else ($e) {
+                return .error($e);
+            }
+        }
+        // the volumes are not the graph's, so nobody else moves them on
+        $ctx->device->transitionTexture($this->tables->shape, .shaderRead);
+        $ctx->device->transitionTexture($this->tables->detail, .shaderRead);
+        return .ok;
+    }
+
+    private function map(RenderContext $ctx) : status<PipelineError>
+    {
+        ShaderProgram $program = guard $this->gpu->shaders->program('cloud_map') else ($e) {
+            return .error(.shader($e));
+        }
+        RenderEncoder $enc = cloudTarget($ctx, $this->tables->map);
+        $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+
+    private function draw(RenderContext $ctx, CloudTableDraw $now) : status<PipelineError>
+    {
+        Texture $volume = $this->tables->shape;
+        string $name = 'cloud_shape';
+        if ($now->detail) {
+            $volume = $this->tables->detail;
+            $name = 'cloud_shape+detail';
+        }
+
+        ShaderProgram $program = guard $this->gpu->shaders->program($name) else ($e) {
+            return .error(.shader($e));
+        }
+        RenderPassDesc $desc = RenderPassDesc();
+        for (int32 $i = 0; $i < CLOUD_SLICES_A_DRAW; $i++) {
+            ColorTarget $color = ColorTarget($volume, face: $now->first + $i, $now->mip);
+            $color->load = .dontCare;
+            $desc->colors[] = $color;
+        }
+
+        float32 $points = 1.0f;
+        if ($now->mip > 0) {
+            $points = 2.0f;
+        }
+
+        float32 $texel = ((1 << $now->mip) as float32) / ($volume->desc->width as float32);
+        RenderEncoder $enc = $ctx->device->beginRender($desc);
+        $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        $enc->upload(CloudShapeUniforms(Vec4($now->first as float32, $volume->desc->arrayLength as float32, $points, $texel)), slot: 0);
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+}
+
+/**
+ * Draws one tile of the layer as the key light sees it.
+ */
+internal class CloudShadowPass : Pass
+{
+    private DeferredGpu $gpu;
+    private Sampler $wrap;
+    private CloudTables? $tables = null;
+    private TextureRef? $target = null;
+    private CloudUniforms $uniforms = CloudUniforms();
+
+    public constructor(DeferredGpu $gpu, Sampler $wrap)
+    {
+        $this->gpu = $gpu;
+        $this->wrap = $wrap;
+    }
+
+    public function prepare(CloudTables $tables, TextureRef $target, const CloudUniforms& $uniforms) : void
+    {
+        $this->tables = $tables;
+        $this->target = $target;
+        $this->uniforms = $uniforms;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.clouds.shadow';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        CloudTables $tables = guard $this->tables;
+        TextureRef $target = guard $this->target;
+        $io->reads($pipeline->importTexture('clouds.map', $tables->map));
+        $io->writes($target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        CloudTables $tables = guard $this->tables;
+        ShaderProgram $program = guard $this->gpu->shaders->program('cloud_shadow') else ($e) {
+            return .error(.shader($e));
+        }
+        RenderEncoder $enc = cloudTarget($ctx, $tables->shadow);
+        $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        $enc->upload($this->uniforms, slot: 0);
+        $enc->bindTexture(0, $tables->map, $this->wrap);
+        $enc->bindTexture(1, $tables->shape, $this->wrap);
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+}
+
+/**
+ * Lays the shadow map on the frame: how much of the key light the clouds hold back goes into the
+ * alpha of the G-buffer's normal, which the light pass reads anyway.
+ */
+internal class CloudShadePass : Pass
+{
+    private DeferredGpu $gpu;
+
+    public constructor(DeferredGpu $gpu)
+    {
+        $this->gpu = $gpu;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.clouds.shade';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $io->reads($frame->get<CloudData>()->shadow);
+        $io->writes($gbuffer->normal);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        CloudData $clouds = $ctx->frame->get<CloudData>();
+        ShaderProgram $program = guard $this->gpu->shaders->program('cloud_shade') else ($e) {
+            return .error(.shader($e));
+        }
+        Texture $normal = guard $ctx->pool->getTexture($gbuffer->normal) else ($e) {
+            return .error(.pool($e));
+        }
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->colors[] = ColorTarget($normal);
+        RenderEncoder $enc = $ctx->device->beginRender($desc);
+        Raster $raster = Raster::none();
+        // rgb 0 adds nothing to the normal, alpha adds onto the 0 every writer leaves
+        $raster->blend = .additive;
+        $this->gpu->quadPass($program, $raster)->bind($enc);
+        $this->gpu->camera->bind($enc);
+        $enc->upload($clouds->shade, slot: 0);
+        guard bindPooled($ctx, $enc, 0, $gbuffer->position, $this->gpu->point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        guard bindPooled($ctx, $enc, 1, $clouds->shadow, $clouds->wrap) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+}
+
+/**
+ * Marches the layer for a quarter of the history's texels.
+ */
+internal class CloudPass : Pass
+{
+    private DeferredGpu $gpu;
+    private Sampler $wrap;
+    private CloudTables? $tables = null;
+    private CloudUniforms $uniforms = CloudUniforms();
+    private FogUniforms $fog = fogUniforms(HeightFog(), visu::math::Vec3(0.0f, 0.0f, 0.0f), FogLighting());
+    private TextureRef? $aerial = null;
+    private int32 $width = 1;
+    private int32 $height = 1;
+    private TargetRef? $target = null;
+
+    /**
+     * This frame's march, set by `setup`.
+     */
+    public TextureRef? $now = null;
+
+    public constructor(DeferredGpu $gpu, Sampler $wrap)
+    {
+        $this->gpu = $gpu;
+        $this->wrap = $wrap;
+    }
+
+    public function prepare(
+        CloudTables $tables,
+        const CloudUniforms& $uniforms,
+        const FogUniforms& $fog,
+        TextureRef $aerial,
+        int32 $width,
+        int32 $height
+    ) : void
+    {
+        $this->tables = $tables;
+        $this->uniforms = $uniforms;
+        $this->fog = $fog;
+        $this->aerial = $aerial;
+        $this->width = $width;
+        $this->height = $height;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.clouds';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        CloudTables $tables = guard $this->tables;
+        TextureRef $aerial = guard $this->aerial;
+        $io->reads($pipeline->importTexture('clouds.map', $tables->map));
+        $io->reads($frame->get<GBufferData>()->position);
+        readAerial($io, $aerial);
+        TargetRef $target = $pipeline->createTarget('clouds', $this->width, $this->height);
+        $this->now = $pipeline->createColor($target, 'now', TextureOptions($format: .rgba16f));
+        $this->target = $target;
+        $io->writes($target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        CloudTables $tables = guard $this->tables;
+        TargetRef $target = guard $this->target;
+        TextureRef $aerial = guard $this->aerial;
+        ShaderProgram $program = guard $this->gpu->shaders->program('clouds') else ($e) {
+            return .error(.shader($e));
+        }
+        RenderEncoder $enc = guard $ctx->beginRender($target, overwrite: true) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        $this->gpu->camera->bind($enc);
+        $enc->upload($this->uniforms, slot: 0);
+        $enc->upload($this->fog, slot: 3);
+        $enc->bindTexture(0, $tables->map, $this->wrap);
+        $enc->bindTexture(1, $tables->shape, $this->wrap);
+        $enc->bindTexture(2, $tables->detail, $this->wrap);
+        guard bindPooled($ctx, $enc, 3, $ctx->frame->get<GBufferData>()->position, $this->gpu->point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        guard bindAerial($ctx, $enc, $this->gpu, AERIAL_LIGHT_SLOT, $aerial) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+}
+
+/**
+ * Blends the march into the history, found again through the eye's motion and the wind.
+ */
+internal class CloudResolvePass : Pass
+{
+    private DeferredGpu $gpu;
+    private CloudUniforms $uniforms = CloudUniforms();
+    private TextureRef? $now = null;
+    private TextureRef? $written = null;
+    private TextureRef? $before = null;
+
+    public constructor(DeferredGpu $gpu)
+    {
+        $this->gpu = $gpu;
+    }
+
+    public function prepare(const CloudUniforms& $uniforms, TextureRef? $now, TextureRef $written, TextureRef $before) : void
+    {
+        $this->uniforms = $uniforms;
+        $this->now = $now;
+        $this->written = $written;
+        $this->before = $before;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.clouds.resolve';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        TextureRef $written = guard $this->written;
+        TextureRef $before = guard $this->before;
+        TextureRef $now = guard $this->now;
+        $io->reads($now);
+        $io->reads($before);
+        $io->writes($written);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        TextureRef $written = guard $this->written;
+        TextureRef $before = guard $this->before;
+        TextureRef $now = guard $this->now;
+        ShaderProgram $program = guard $this->gpu->shaders->program('clouds_resolve') else ($e) {
+            return .error(.shader($e));
+        }
+        Texture $out = guard $ctx->pool->getTexture($written) else ($e) {
+            return .error(.pool($e));
+        }
+        RenderEncoder $enc = cloudTarget($ctx, $out);
+        $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        $this->gpu->camera->bind($enc);
+        $enc->upload($this->uniforms, slot: 0);
+        guard bindPooled($ctx, $enc, 0, $now, $this->gpu->point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        guard bindPooled($ctx, $enc, 1, $before, $this->gpu->linear) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+}
+
+/**
+ * An encoder that writes every texel of `$texture`.
+ */
+private function cloudTarget(RenderContext $ctx, Texture $texture) : RenderEncoder
+{
+    ColorTarget $color = ColorTarget($texture);
+    $color->load = .dontCare;
+    $color->store = .store;
+    RenderPassDesc $desc = RenderPassDesc();
+    $desc->colors[] = $color;
+    return $ctx->device->beginRender($desc);
+}
+
+/**
+ * Declares the gathered clouds as a read when the frame has them.
+ */
+internal function readClouds(IoSink $io, Frame $frame) : void
+{
+    TextureRef $seen = guard $frame->find<CloudData>()?->seen else {
+        return;
+    }
+    $io->reads($seen);
+}
+
+/**
+ * Declares the clouds' shadow map as a read when the frame has one.
+ */
+internal function readCloudShade(IoSink $io, Frame $frame) : void
+{
+    CloudData $clouds = guard $frame->find<CloudData>() else {
+        return;
+    }
+    $io->reads($clouds->shadow);
+}
+
+/**
+ * Binds the clouds' shadow map at `$slot` and returns where to read it; white and nothing to read
+ * in a frame without clouds.
+ */
+internal function bindCloudShade(RenderContext $ctx, RenderEncoder $enc, DeferredGpu $gpu, uint32 $slot) : CloudShadeUniforms
+{
+    CloudData $clouds = guard $ctx->frame->find<CloudData>() else {
+        $enc->bindTexture($slot, $gpu->white, $gpu->linear);
+        return CloudShadeUniforms();
+    }
+    Texture $map = guard $ctx->pool->getTexture($clouds->shadow) else {
+        $enc->bindTexture($slot, $gpu->white, $gpu->linear);
+        return CloudShadeUniforms();
+    }
+    $enc->bindTexture($slot, $map, $clouds->wrap);
+    return $clouds->shade;
+}
