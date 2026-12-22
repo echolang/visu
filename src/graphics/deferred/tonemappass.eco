@@ -152,6 +152,11 @@ public class ToneMapData
      */
     public TextureRef? $bloom;
 
+    /**
+     * The colour grade's table, null without one.
+     */
+    public TextureRef? $grade;
+
     public constructor(ToneMapUniforms $uniforms, TextureRef $scene)
     {
         $this->uniforms = $uniforms;
@@ -163,6 +168,7 @@ public class ToneMapData
         $this->grid = null;
         $this->base = null;
         $this->bloom = null;
+        $this->grade = null;
     }
 
     internal const function image(ToneImage $which) : TextureRef?
@@ -522,8 +528,8 @@ public class ToneMapPass : Pass
     private Mesh $quad;
 
     /**
-     * One resolve per curve, each without and with the local operator (which reads the grid
-     * and the base): `ToneCurve.index * 2 + local`. Built once, so switching curves in play
+     * Every curve's resolves, without and with the local operator (which reads the grid and the
+     * base) and the colour grade, where `slot` puts them. Built once, so switching curves in play
      * links nothing and allocates nothing.
      */
     private array<GpuPass> $passes;
@@ -543,10 +549,12 @@ public class ToneMapPass : Pass
         $this->gpu = $gpu;
         $this->quad = $quad;
         array<ToneCurve> $curves = toneCurves();
-        array<GpuPass> $passes = arr::room<GpuPass>($curves->count() * 2);
+        array<GpuPass> $passes = arr::room<GpuPass>($curves->count() * 4);
         foreach ($curves as $curve) {
-            $passes[] = tonePass($gpu, $curve->program(false));
-            $passes[] = tonePass($gpu, $curve->program(true));
+            // the order of `slot`: the local operator is the low bit
+            for (int32 $i = 0; $i < 4; $i++) {
+                $passes[] = tonePass($gpu, $curve->program(($i & 1) != 0, graded: ($i & 2) != 0));
+            }
         }
         $this->passes = mv $passes;
         $this->target = null;
@@ -575,6 +583,10 @@ public class ToneMapPass : Pass
             TextureRef $bloom = guard $data->bloom;
             $io->reads($bloom);
         }
+        if ($data->grade != null) {
+            TextureRef $grade = guard $data->grade;
+            $io->reads($grade);
+        }
         $io->writes($target);
     }
 
@@ -583,7 +595,7 @@ public class ToneMapPass : Pass
         ToneMapData $data = $ctx->frame->get<ToneMapData>();
         TargetRef $target = guard $this->target;
         bool $local = $data->grid != null;
-        RenderEncoder $enc = guard $this->open($ctx, $local, $target, $data->uniforms) else ($e) {
+        RenderEncoder $enc = guard $this->open($ctx, $local, $data->grade != null, $target, $data->uniforms) else ($e) {
             return .error($e);
         }
         guard bindStage($ctx, $enc, 0, $data->scene, $this->gpu->point) else ($e) {
@@ -607,21 +619,37 @@ public class ToneMapPass : Pass
                 return .error($e);
             }
         }
+        if ($data->grade != null) {
+            guard bindStage($ctx, $enc, 5, $data->grade, $this->gpu->linear) else ($e) {
+                return .error($e);
+            }
+        }
         return drawStage($ctx, $enc, $this->quad);
     }
 
     private function open(
         RenderContext $ctx,
         bool $local,
+        bool $graded,
         TargetRef $target,
         ToneMapUniforms $uniforms
     ) : result<RenderEncoder, PipelineError>
     {
-        int32 $slot = $this->curve->index() * 2;
+        return openStage($ctx, $this->passes[$this->slot($local, $graded)], $target, $uniforms);
+    }
+
+    private const function slot(bool $local, bool $graded) : usize
+    {
+        int32 $slot = $this->curve->index() * 4;
         if ($local) {
             $slot = $slot + 1;
         }
-        return openStage($ctx, $this->passes[$slot as usize], $target, $uniforms);
+
+        if ($graded) {
+            $slot = $slot + 2;
+        }
+
+        return $slot as usize;
     }
 }
 

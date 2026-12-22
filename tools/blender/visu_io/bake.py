@@ -18,9 +18,11 @@ import zlib
 from pathlib import Path
 
 try:
+    import bmesh
     import bpy
     import numpy as np
 except ImportError:  # pragma: no cover - tests import the package without Blender
+    bmesh = None
     bpy = None
     np = None
 
@@ -50,6 +52,21 @@ def triangle_count(mesh) -> int:
 
 
 def thin(obj, triangles: int) -> None:
+    """Collapse `obj` to about `triangles`. Where its faces are knotted no edge collapses, so what
+    stays far over is welded, coarser each time, and collapsed again."""
+    _collapse(obj, triangles)
+    for coarse in (0.01, 0.02, 0.04):
+        if triangle_count(obj.data) <= triangles * 1.5 + 10:
+            return
+        bm = bmesh.new()
+        bm.from_mesh(obj.data)
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=max(obj.dimensions) * coarse)
+        bm.to_mesh(obj.data)
+        bm.free()
+        _collapse(obj, triangles)
+
+
+def _collapse(obj, triangles: int) -> None:
     have = triangle_count(obj.data)
     if have <= triangles:
         return
@@ -106,19 +123,20 @@ def _uv_area(mesh, layer: str) -> float:
     return float(np.abs(a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]).sum() / 2)
 
 
-def bake_atlas(sources: list, lights: list, sizes: dict[str, int], extrusion: float = 0.006, others: list = ()) -> dict:
+def bake_atlas(sources: list, lights: list, sizes: dict[str, int], extrusion: float = 0.006, others: list = (), apart: float = 0.0) -> dict:
     """Bake `sources` onto `lights` (paired). Answers role -> float array, rows bottom up.
 
     Colour, roughness, metal and normal are baked with the pairs pulled apart, so a ray never
-    lands on a neighbour. Occlusion is baked in place, among `others` and over a floor.
+    lands on a neighbour. Occlusion is baked in place, among `others` and over a floor; with `apart`,
+    every map is baked with the pairs that many metres from each other, for parts that stand alone.
     """
     out = {}
     pairs = list(zip(sources, lights))
     for role, size in sizes.items():
-        apart = role != "ao"
-        _spread(pairs, 6.0 if apart else 0.0)
+        lone = role != "ao"
+        _spread(pairs, apart or (6.0 if lone else 0.0))
         for o in others:
-            o.hide_render = apart
+            o.hide_render = lone
         out[role] = _bake(role, size, sources, lights, extrusion)
         _spread(pairs, 0.0)
     _drop_misses(out)
@@ -235,8 +253,8 @@ def fill(px):
     return below
 
 
-def save(path: Path, rgb, srgb: bool = False, normal: bool = False) -> None:
-    """Write linear floats, rows bottom up, as an 8 bit PNG."""
+def save(path: Path, rgb, srgb: bool = False, normal: bool = False, alpha=None) -> None:
+    """Write linear floats, rows bottom up, as an 8 bit PNG; `alpha` is stored as it is."""
     x = np.asarray(rgb, np.float32)
     if normal:
         n = x * 2 - 1
@@ -245,12 +263,14 @@ def save(path: Path, rgb, srgb: bool = False, normal: bool = False) -> None:
     x = np.clip(x, 0, 1)
     if srgb:
         x = np.where(x <= 0.0031308, x * 12.92, 1.055 * np.maximum(x, 1e-8) ** (1 / 2.4) - 0.055)
+    if alpha is not None:
+        x = np.dstack([x, np.clip(alpha, 0, 1)])
     b = (x[::-1] * 255 + 0.5).astype(np.uint8)
-    h, w = b.shape[:2]
+    h, w, channels = b.shape
     raw = np.concatenate([np.zeros((h, 1), np.uint8), b.reshape(h, -1)], 1).tobytes()
     chunk = lambda k, d: struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d))
     path.write_bytes(
-        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6 if channels == 4 else 2, 0, 0, 0))
         + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
     )
 

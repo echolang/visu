@@ -4,8 +4,8 @@
  * bodies, so the cache hands the same one out again. Dimensions are quantised to a millimetre,
  * which is also what makes two scales that differ only by float noise share a shape.
  *
- * A heightfield is not cached: it borrows its map, and a scene has one or two. Neither is a mesh:
- * each one is its own triangles.
+ * A heightfield is not cached: it borrows its map, and a scene has one or two. A mesh keeps
+ * its own shape (`CollisionMesh`), and another size of it is a wrapper over that one.
  */
 
 namespace visu::physics;
@@ -70,14 +70,22 @@ internal class ShapeCache
 
     private function triangles(CollisionMesh $mesh, Vec3 $scale) : BuiltShape?
     {
-        bt::Shape $shape = guard bt::Shape::mesh(meshVertices($mesh), $mesh->indices) else {
-            return null;
-        }
-        if (!sameScale($scale, Vec3(1.0f, 1.0f, 1.0f))) {
-            $shape->setScaling(toBt($scale));
+        if ($mesh->shape == null) {
+            bt::Shape $made = guard bt::Shape::mesh(meshVertices($mesh), $mesh->indices) else {
+                return null;
+            }
+            $mesh->shape = $made;
         }
 
-        return BuiltShape($shape, Vec3(0.0f, 0.0f, 0.0f), true);
+        bt::Shape $shape = guard $mesh->shape;
+        if (sameScale($scale, Vec3(1.0f, 1.0f, 1.0f))) {
+            return BuiltShape($shape, Vec3(0.0f, 0.0f, 0.0f), true);
+        }
+
+        bt::Shape $sized = guard bt::Shape::scaled($shape, toBt($scale)) else {
+            return null;
+        }
+        return BuiltShape($sized, Vec3(0.0f, 0.0f, 0.0f), true);
     }
 
     private function primitive(const ColliderShape& $shape, Vec3 $scale) : BuiltShape?

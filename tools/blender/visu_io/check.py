@@ -45,13 +45,17 @@ def problems(
     density: float = 1.6,
     baked: bool = True,
     centred: bool = True,
+    grounded: bool = True,
+    slivers: float = 0.005,
 ) -> list[str]:
     """What is wrong with the full-detail meshes of `path`; empty when nothing is.
 
     `triangles` is the budget (0 = any), `overlap` the share of used texels two surfaces may
     share, `density` how far the texel density of the middle 80% of the surface may spread.
     A mesh with tiling maps passes `baked=False`: its UVs may overlap.
-    Something that grows from its origin (a tree) passes `centred=False`.
+    Something that grows from its origin (a tree) passes `centred=False`, and
+    one that is partly buried `grounded=False`. `slivers` is the share of faces that may look the
+    other way than their normals: thinned folds of a scan have some.
     """
     doc, blob = read(path)
     out: list[str] = []
@@ -97,13 +101,13 @@ def problems(
                 atlas["density"].append((math.sqrt(span / area), area))
                 if baked:
                     _raster(atlas["cells"], (uv[a], uv[b], uv[c]))
-            if flipped > len(idx) / 3 * 0.005:
+            if flipped > len(idx) / 3 * slivers:
                 out.append(f"{name}/{slot}: {flipped} of {len(idx) // 3} faces look the other way than their normals")
     if total == 0:
         return out + ["no full-detail mesh"]
     if triangles and total > triangles:
         out.append(f"{total} triangles, budget {triangles}")
-    if abs(low[1]) > 0.02:
+    if grounded and abs(low[1]) > 0.02:
         out.append(f"stands at y {low[1]:.3f}, not on the ground")
     middle = [(low[k] + high[k]) / 2 for k in (0, 2)]
     if centred and max(map(abs, middle)) > 0.05:

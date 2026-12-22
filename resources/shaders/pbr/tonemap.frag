@@ -7,6 +7,14 @@
 #pragma visu variant reinhard_local TONEMAP_METHOD=3 TONEMAP_LOCAL=1
 #pragma visu variant filmic TONEMAP_METHOD=4
 #pragma visu variant filmic_local TONEMAP_METHOD=4 TONEMAP_LOCAL=1
+#pragma visu variant grade TONEMAP_GRADE=1
+#pragma visu variant local_grade TONEMAP_LOCAL=1 TONEMAP_GRADE=1
+#pragma visu variant neutral_grade TONEMAP_METHOD=1 TONEMAP_GRADE=1
+#pragma visu variant neutral_local_grade TONEMAP_METHOD=1 TONEMAP_LOCAL=1 TONEMAP_GRADE=1
+#pragma visu variant reinhard_grade TONEMAP_METHOD=3 TONEMAP_GRADE=1
+#pragma visu variant reinhard_local_grade TONEMAP_METHOD=3 TONEMAP_LOCAL=1 TONEMAP_GRADE=1
+#pragma visu variant filmic_grade TONEMAP_METHOD=4 TONEMAP_GRADE=1
+#pragma visu variant filmic_local_grade TONEMAP_METHOD=4 TONEMAP_LOCAL=1 TONEMAP_GRADE=1
 
 // The display end of the deferred frame: reads the lit HDR scene (light, sky and water, all
 // linear radiance) and writes the display-encoded colour the outline, the UI and the present
@@ -20,6 +28,9 @@
 // the variant): ACES (the default, after its pre-exposure in u_tm_exposure.w), Khronos PBR
 // Neutral, Reinhard, or the filmic curve, which runs per channel in a wide gamut with white
 // balance folded into the matrix that enters it.
+//
+// With `grade` the display colour then goes through the colour grade's table (`GradeTable`) and is
+// dithered, since a grade stretches an 8-bit target.
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 fragment_color;
@@ -27,10 +38,16 @@ layout(location = 0) out vec4 fragment_color;
 #include "visu/functions/tone_mapping.glsl"
 #include "visu/functions/gamma_corr.glsl"
 #include "visu/tonemap_uniforms.glsl"
+#ifdef TONEMAP_GRADE
+#include "visu/grade.glsl"
+#endif
 
 layout(set = 1, binding = 0) uniform sampler2D u_scene;
 layout(set = 1, binding = 1) uniform sampler2D u_exposure;
 layout(set = 1, binding = 4) uniform sampler2D u_bloom;
+#ifdef TONEMAP_GRADE
+layout(set = 1, binding = 5) uniform sampler2D u_grade;
+#endif
 #ifdef TONEMAP_LOCAL
 layout(set = 1, binding = 2) uniform sampler2D u_grid;
 layout(set = 1, binding = 3) uniform sampler2D u_base;
@@ -98,5 +115,10 @@ void main()
 #else
     color = apply_tonemap(color);
 #endif
+#ifdef TONEMAP_GRADE
+    color = grade_lookup(u_grade, gamma_correct(color)) + grade_dither(gl_FragCoord.xy);
+    fragment_color = vec4(color, hdr.a);
+#else
     fragment_color = vec4(gamma_correct(color), hdr.a);
+#endif
 }

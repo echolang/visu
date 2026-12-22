@@ -53,6 +53,7 @@ public class GodRayPass : Pass
         CameraData $camera = $frame->get<CameraData>();
         $io->reads($gbuffer->position);
         $io->reads($shadows->map);
+        readCloudShade($io, $frame);
 
         TemporalHistory $history = $this->history;
         GodRaySize $size = GodRaySize($history->width, $history->height);
@@ -93,7 +94,13 @@ public class GodRayPass : Pass
     {
         GodRayData $data = $ctx->frame->get<GodRayData>();
         GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
-        ShaderProgram $program = guard $this->gpu->shaders->program('godrays') else ($e) {
+        bool $clouded = $ctx->frame->find<CloudData>() != null;
+        string $name = 'godrays';
+        if ($clouded) {
+            $name = 'godrays+clouds';
+        }
+
+        ShaderProgram $program = guard $this->gpu->shaders->program($name) else ($e) {
             return .error(.shader($e));
         }
 
@@ -109,6 +116,10 @@ public class GodRayPass : Pass
             $enc->endRender();
             return .error($e);
         }
+        if ($clouded) {
+            $enc->upload(bindCloudShade($ctx, $enc, $this->gpu, 1), slot: 2);
+        }
+
         guard bindShadowOrDummy($ctx, $enc, $this->gpu) else ($e) {
             $enc->endRender();
             return .error($e);

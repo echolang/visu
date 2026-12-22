@@ -455,6 +455,10 @@ public class ModelBank
      */
     public function gbufferClass(MaterialGpu $m, bool $skinned) : int32
     {
+        if ($m->material->shadowOnly) {
+            return SCENE_CLASS_NONE;
+        }
+
         if ($m->material->opacity < 1.0f) {
             $this->roughestGlass = std::math::max($this->roughestGlass, $m->material->roughnessFactor);
         }
@@ -463,8 +467,9 @@ public class ModelBank
             $skinned: $skinned,
             $doubleSided: $m->doubleSided,
             $parallax: $m->parallax,
-            $cutout: $m->material->alphaCutoff > 0.0f,
+            $cutout: $m->material->alphaCutoff > 0.0f && $m->material->impostor == 0,
             $glass: $m->material->opacity < 1.0f,
+            $impostor: $m->material->impostor > 0,
             $depthBias: $m->material->depthBias,
             $depthSlope: $m->material->depthSlope
         );
@@ -615,6 +620,9 @@ public class ModelBank
         if ($material->duskEmission) {
             $flags = $flags | MODEL_DUSK_EMISSION;
         }
+        if ($material->leaf) {
+            $flags = $flags | MODEL_LEAF;
+        }
         // the height map is only loaded for a surface that marches it
         Texture $height = $white;
         float32 $depth = 0.0f;
@@ -623,6 +631,11 @@ public class ModelBank
             if (($flags & MODEL_MAP_HEIGHT) != 0) {
                 $depth = $material->parallaxDepth;
             }
+        }
+
+        // an impostor marches no relief, so its row says there how many pictures the atlas has
+        if ($material->impostor > 0) {
+            $depth = $material->impostor as float32;
         }
 
         Vec2 $scale = $material->textureScale;
@@ -644,7 +657,7 @@ public class ModelBank
             $alpha,
             $emissive,
             $height,
-            $depth > 0.0f,
+            $depth > 0.0f && $material->impostor == 0,
             $this->modelSampler(),
             $params
         );
@@ -841,7 +854,9 @@ public class ModelBank
             $bucket = $m->shadowBucket as uint32;
         }
 
-        return ArenaSlot($bucket, $m->index, $this->gbufferClass($m, $skinned), $m->doubleSided);
+        // an impostor's square turns to the eye, so the way it was cut must not cull it
+        bool $bothSides = $m->doubleSided || $m->material->impostor > 0;
+        return ArenaSlot($bucket, $m->index, $this->gbufferClass($m, $skinned), $bothSides);
     }
 
     /**

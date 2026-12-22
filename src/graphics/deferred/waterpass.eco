@@ -17,6 +17,11 @@ internal const float32 MIRROR_SKY_VIEW_SAMPLES = 8.0f;
 internal const float32 MIRROR_SKY_LIGHT_SAMPLES = 4.0f;
 
 /**
+ * The water's slot for the clouds' shadow map (`u_cloud_shadow` in water.frag).
+ */
+internal const uint32 WATER_CLOUD_SLOT = 3;
+
+/**
  * Half-resolution G-buffer for the reflected camera. Does not publish `GBufferData` on the frame.
  */
 public class MirrorGBufferPass : Pass
@@ -221,6 +226,10 @@ public class MirrorSkyPass : Pass
         $io->reads($gbuffer->depth);
         $io->writes($target);
         readSkyView($io, $this->view);
+        if ($this->probe) {
+            readCloudShade($io, $frame);
+        }
+
         if (!$this->probe) {
             EnvironmentData? $environment = $frame->find<EnvironmentData>();
             if ($environment != null) {
@@ -241,6 +250,9 @@ public class MirrorSkyPass : Pass
         string $programName = 'skybox';
         if ($this->probe) {
             $programName = 'sky';
+            if ($ctx->frame->find<CloudData>()?->seen != null) {
+                $programName = 'sky+cloudsheet';
+            }
         }
 
         ShaderProgram $program = guard $this->gpu->shaders->program($programName) else ($e) {
@@ -302,6 +314,13 @@ public class MirrorSkyPass : Pass
             }
         }
 
+        CloudData? $clouds = $ctx->frame->find<CloudData>();
+        if ($this->probe && $clouds != null) {
+            CloudData $held = guard $clouds;
+            bindCloudShade($ctx, $enc, $this->gpu, SKY_CLOUD_SLOT);
+            $enc->upload($held->sheet, slot: 0);
+        }
+
         $mesh->draw($enc);
         $enc->endRender();
         return .ok;
@@ -338,6 +357,7 @@ public class WaterPass : Pass
         $io->reads($gbuffer->position);
         $io->reads($gbuffer->depth);
         readGodRays($io, $frame);
+        readCloudShade($io, $frame);
         readAerial($io, $this->lighting->aerial);
         TextureRef $mirror = guard $this->water->color else {
             TargetRef $target = $pipeline->createTarget('water', $light->target->width, $light->target->height);
@@ -400,6 +420,7 @@ public class WaterPass : Pass
             $ctx->frame->find<ShadowMapData>()
         );
         bindClusters($enc, $this->gpu, $ctx->frame->find<LightClusterData>(), null, $lights);
+        $lights->clouds = bindCloudShade($ctx, $enc, $this->gpu, WATER_CLOUD_SLOT);
 
         $enc->upload($lights, slot: 2);
         FogUniforms $fog = fogUniforms($this->lighting->fog, $camera->position, $this->lighting->fogLighting);

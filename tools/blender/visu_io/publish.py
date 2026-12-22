@@ -154,6 +154,16 @@ def _vtex(path: Path, linear: bool, spec: dict[str, Any]) -> None:
     path.write_text(json.dumps(data, indent=4) + "\n")
 
 
+def tiled(folder: Path, stem: str, value: dict[str, Any], metres: float, spec: dict[str, Any], root: Path) -> dict[str, Any]:
+    """Write the tiling `detail` of material `stem`, whose atlas is `metres` wide; answers its `.vmat` keys."""
+    tile = f"{stem}_detail"
+    cavity = root / value["cavity"] if value.get("cavity") else None
+    px = bake.detail(root / value["normal"], cavity, int(value.get("size", 512)), float(value.get("relief", 1)))
+    bake.save(folder / f"{tile}.png", px)
+    _vtex(folder / f"{tile}.vtex", True, spec)
+    return {"detail": tile, "detailScale": round(metres / float(value["metres"]), 3)}
+
+
 def _sidecars(glb_path: Path, base, keys: dict, spec: dict[str, Any], root: Path) -> None:
     folder = glb_path.parent
     materials = {}
@@ -164,13 +174,7 @@ def _sidecars(glb_path: Path, base, keys: dict, spec: dict[str, Any], root: Path
             if key != "detail" or not isinstance(value, dict):
                 data[key] = value
                 continue
-            tile = f"{stem}_detail"
-            cavity = root / value["cavity"] if value.get("cavity") else None
-            px = bake.detail(root / value["normal"], cavity, int(value.get("size", 512)), float(value.get("relief", 1)))
-            bake.save(folder / f"{tile}.png", px)
-            _vtex(folder / f"{tile}.vtex", True, spec)
-            data["detail"] = tile
-            data["detailScale"] = round(metres / float(value["metres"]), 3)
+            data.update(tiled(folder, stem, value, metres, spec, root))
         materials[stem] = data
     part = {
         "name": base.name,

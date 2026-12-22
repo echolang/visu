@@ -1,13 +1,20 @@
 /**
  * Draws the procedural atmosphere behind the shaded scene. Same depth-borrow as `SkyboxPass`:
  * geometry still occludes the sky. The atmosphere is read from the sky-view table
- * (`SkyViewLut`); only the disc, the moon and the stars are evaluated per pixel.
+ * (`SkyViewLut`); only the disc, the moon and the stars are evaluated per pixel. The clouds the frame
+ * gathered (`CloudLayer`) go over all of it.
  */
 
 namespace visu::graphics;
 
 internal const float32 SKY_VIEW_SAMPLES = 16.0f;
 internal const float32 SKY_LIGHT_SAMPLES = 8.0f;
+
+/**
+ * Texture binding of the clouds in the `sky` program's variants: the gathered ones for the main
+ * view, the shadow map for the mirror's sheet.
+ */
+internal const uint32 SKY_CLOUD_SLOT = 2;
 
 public class SkyPass : Pass
 {
@@ -51,12 +58,19 @@ public class SkyPass : Pass
         $io->reads($gbuffer->depth);
         readGodRays($io, $frame);
         readSkyView($io, $this->view);
+        readClouds($io, $frame);
         $io->writes($light->target);
     }
 
     public function execute(RenderContext $ctx) : status<PipelineError>
     {
-        ShaderProgram $program = guard $this->gpu->shaders->program('sky') else ($e) {
+        TextureRef? $clouds = $ctx->frame->find<CloudData>()?->seen;
+        string $name = 'sky';
+        if ($clouds != null) {
+            $name = 'sky+clouds';
+        }
+
+        ShaderProgram $program = guard $this->gpu->shaders->program($name) else ($e) {
             return .error(.shader($e));
         }
         RenderEncoder $enc = guard beginSkyPass($ctx) else ($e) {
@@ -86,6 +100,14 @@ public class SkyPass : Pass
             $enc->endRender();
             return .error($e);
         }
+        if ($clouds != null) {
+            TextureRef $seen = guard $clouds;
+            guard bindPooled($ctx, $enc, SKY_CLOUD_SLOT, $seen, $this->gpu->linear) else ($e) {
+                $enc->endRender();
+                return .error($e);
+            }
+        }
+
         $mesh->draw($enc);
         $enc->endRender();
         return .ok;

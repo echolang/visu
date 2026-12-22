@@ -94,6 +94,11 @@ int csm_pick(vec3 world)
     return csm_index(view_z, u_splits);
 }
 
+// the share of the sun a crown spreads among its own leaves, by channel, and how much of the sky a
+// leaf inside it still mirrors
+const vec3 LEAF_GLOW = vec3(0.115, 0.125, 0.050);
+const float LEAF_MIRROR = 0.35;
+
 void main()
 {
     // nothing was drawn here; leave the target for the skybox. The position texel carries the
@@ -137,6 +142,7 @@ void main()
 #ifdef VISU_RTSHADOW
     keyVis = mix(keyVis, traced.x, traced.y);
 #endif
+    keyVis *= gbuffer.sunlit;
 
     if (u_sun_direction.w > 0.0) {
         vec3 L = normalize(-u_sun_direction.xyz);
@@ -267,6 +273,14 @@ void main()
         // the moonlit and starlit sky the night probes were baked without
         vec3 night = u_night_ambient.rgb * mix(u_night_ambient.w, 1.0, s.N.y * 0.5 + 0.5);
         diffuseIBL += night * s.albedo;
+
+        // the sky is not all a shaded leaf sees: the lit leaves round it pass their light on, which
+        // is green and warm where the sky is blue, and they hide most of what it would mirror
+        if (gbuffer_id_soft_ao(gbuffer.id)) {
+            float day = max(-u_sun_direction.y, 0.0) * u_sun_direction.w;
+            diffuseIBL += s.albedo * u_sun_color.rgb * LEAF_GLOW * (day * gbuffer.sunlit);
+            specIBL *= LEAF_MIRROR;
+        }
 
         // inside a building only what comes through its openings is left of the outdoor light
         vec2 openness = mix(vec2(1.0), gbuffer.openness, u_ibl.w);

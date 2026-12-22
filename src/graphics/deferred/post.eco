@@ -20,6 +20,7 @@ internal class PostChain
      */
     private ToneMapChain? $toneChain;
     private BloomPass? $bloom;
+    private GradeTable? $grade;
 
     /**
      * The curve settings `look` was built from; `ToneMap.lookChanged` against them decides a
@@ -47,6 +48,7 @@ internal class PostChain
         $this->exposureHistory = null;
         $this->toneChain = null;
         $this->bloom = null;
+        $this->grade = null;
         $this->lookFor = ToneMap();
         $this->look = ToneLook($this->lookFor);
         $this->clearFor = $background;
@@ -127,7 +129,7 @@ internal class PostChain
 
     /**
      * The display end: the light a lens spreads when `bloom.enabled`, the meter and auto exposure when `exposure.auto`, the grid and the base
-     * when `toneMap.local`, then the resolve into `$output`. Neither on is the resolve alone,
+     * when `toneMap.local`, the grade's table when it moved, then the resolve into `$output`. None on is the resolve alone,
      * which with the default settings is the old blit plus the curve.
      */
     public function addToneMap(
@@ -136,6 +138,7 @@ internal class PostChain
         const ToneMap& $toneMap,
         const Exposure& $exposure,
         const Bloom& $bloom,
+        const ColorGrade& $grade,
         const DirectionalLight& $sun,
         const Moon& $moon,
         const Sky& $sky,
@@ -195,6 +198,7 @@ internal class PostChain
             $ctx->pipeline->add($pass);
         }
 
+        $this->addGrade($ctx, $gpu, $grade);
         Enclosures? $rooms = null;
         if ($enclosures->seen && $exposure->room > 0.0f) {
             $rooms = $enclosures;
@@ -229,6 +233,7 @@ internal class PostChain
     {
         $this->dropGodRays();
         $this->dropExposure();
+        $this->dropGrade();
     }
 
     private function ensureToneChain(DeferredGpu $gpu) : ToneMapChain
@@ -249,6 +254,40 @@ internal class PostChain
             return $fresh;
         }
         return $have;
+    }
+
+    /**
+     * Hands the resolve the grade's table, or nothing when `$grade` changes no colour. Off frees
+     * the table; a neutral one keeps it for the next look.
+     */
+    private function addGrade(RenderContext $ctx, DeferredGpu $gpu, const ColorGrade& $grade) : void
+    {
+        if (!$grade->enabled) {
+            $this->dropGrade();
+            return;
+        }
+
+        $uniforms = gradeUniforms($grade);
+        if ($uniforms->neutral()) {
+            return;
+        }
+
+        if ($this->grade == null) {
+            $this->grade = GradeTable($this->device, $gpu);
+        }
+
+        GradeTable $table = guard $this->grade;
+        ToneMapData $data = $ctx->frame->get<ToneMapData>();
+        $data->grade = $table->prepare($ctx->pipeline, $grade, $uniforms);
+    }
+
+    private function dropGrade() : void
+    {
+        GradeTable $held = guard $this->grade else {
+            return;
+        }
+        $held->destroy();
+        $this->grade = null;
     }
 
     private function ensureExposure() : ExposureHistory

@@ -1,0 +1,227 @@
+/**
+ * cube → vtex. A colour look from any grading tool (Resolve, Photoshop, `tools/look`) becomes an
+ * rgba16f strip of `GRADE_SIZE` steps a colour, the texture `GradeLook.table` takes.
+ */
+
+namespace visu::asset;
+
+use visu::graphics::{GRADE_SIZE, floatToHalf};
+use visu::math::{Vec3, mix};
+
+public class LutCooker : Cooker
+{
+    public function kind() : string
+    {
+        return KIND_TEXTURE;
+    }
+
+    public function accepts(const string& $path) : bool
+    {
+        return str::lower($path)->ends('.cube');
+    }
+
+    public function cook(const Source& $src) : result<array<PackItem>, AssetError>
+    {
+        string $text = guard std::fs::readfile($src->path) else ($e) {
+            return .error(.io($src->path, $e->message()));
+        }
+        CubeLut $cube = guard parseCube($text, $src->id) else ($e) {
+            return .error($e);
+        }
+
+        array<PackItem> $items = array<PackItem>();
+        $items[] = PackItem($src->id, KIND_TEXTURE, encodeLut($cube));
+        return .ok($items);
+    }
+}
+
+/**
+ * A parsed `.cube`: `size` steps a colour, red running fastest, over the inputs `low` to `high`.
+ */
+public struct CubeLut
+{
+    public int32 $size;
+    public Vec3 $low;
+    public Vec3 $high;
+    public array<Vec3> $rows;
+
+    /**
+     * Rows a cube of this size has.
+     */
+    public const function entries() : usize
+    {
+        return ($this->size * $this->size * $this->size) as usize;
+    }
+
+    /**
+     * The colour for the input `$c`, mixed from the eight entries round it.
+     */
+    public const function at(Vec3 $c) : Vec3
+    {
+        float32 $last = ($this->size - 1) as float32;
+        float32 $r = cubeStep($c->x, $this->low->x, $this->high->x) * $last;
+        float32 $g = cubeStep($c->y, $this->low->y, $this->high->y) * $last;
+        float32 $b = cubeStep($c->z, $this->low->z, $this->high->z) * $last;
+        int32 $r0 = $r as int32;
+        int32 $g0 = $g as int32;
+        int32 $b0 = $b as int32;
+        float32 $fr = $r - ($r0 as float32);
+        float32 $fg = $g - ($g0 as float32);
+        float32 $fb = $b - ($b0 as float32);
+        Vec3 $near = mix($this->line($r0, $g0, $b0, $fr), $this->line($r0, $g0 + 1, $b0, $fr), $fg);
+        Vec3 $far = mix($this->line($r0, $g0, $b0 + 1, $fr), $this->line($r0, $g0 + 1, $b0 + 1, $fr), $fg);
+        return mix($near, $far, $fb);
+    }
+
+    private const function line(int32 $r, int32 $g, int32 $b, float32 $f) : Vec3
+    {
+        return mix($this->entry($r, $g, $b), $this->entry($r + 1, $g, $b), $f);
+    }
+
+    private const function entry(int32 $r, int32 $g, int32 $b) : Vec3
+    {
+        int32 $last = $this->size - 1;
+        int32 $x = std::math::min($r, $last);
+        int32 $y = std::math::min($g, $last);
+        int32 $z = std::math::min($b, $last);
+        return $this->rows[(($z * $this->size + $y) * $this->size + $x) as usize];
+    }
+}
+
+private function cubeStep(float32 $c, float32 $low, float32 $high) : float32
+{
+    return std::math::clamp(($c - $low) / ($high - $low), 0.0f, 1.0f);
+}
+
+/**
+ * Reads a 3D `.cube`. A 1D table, a size outside 2 to 65, a wrong number of rows and a line that
+ * is none of the format's are `decode` errors that say so.
+ */
+public function parseCube(const string& $text, const string& $id) : result<CubeLut, AssetError>
+{
+    CubeLut $out = CubeLut(0, Vec3(0.0f), Vec3(1.0f), array<Vec3>());
+    $lines = str::lines($text);
+    for (usize $i = 0; $i < $lines->count(); $i++) {
+        array<string> $words = cubeWords(string($lines->at($i)));
+        if ($words->empty() || $words[0]->starts('#') || $words[0] == 'TITLE') {
+            continue;
+        }
+
+        if ($words[0] == 'LUT_1D_SIZE') {
+            return .error(.decode($id, 'a 1D table, only 3D ones hold a look'));
+        }
+
+        if ($words[0] == 'LUT_3D_SIZE') {
+            float64 $size = 0.0;
+            if ($words->count() == 2) {
+                $size = str::float($words[1]) ?? 0.0;
+            }
+            if ($size < 2.0 || $size > 65.0) {
+                return .error(.decode($id, 'LUT_3D_SIZE is 2 to 65'));
+            }
+
+            $out->size = $size as int32;
+            $out->rows->reserve($out->entries());
+            continue;
+        }
+
+        if ($words[0] == 'DOMAIN_MIN' || $words[0] == 'DOMAIN_MAX') {
+            Vec3 $edge = guard cubeRow($words, 1) else {
+                return .error(.decode($id, "line {$i + 1}: three numbers after {$words[0]}"));
+            }
+            if ($words[0] == 'DOMAIN_MIN') {
+                $out->low = $edge;
+            } else {
+                $out->high = $edge;
+            }
+
+            continue;
+        }
+
+        Vec3 $row = guard cubeRow($words, 0) else {
+            return .error(.decode($id, "line {$i + 1}: not a colour"));
+        }
+        $out->rows[] = $row;
+    }
+
+    if ($out->size == 0) {
+        return .error(.decode($id, 'no LUT_3D_SIZE'));
+    }
+
+    $want = $out->entries();
+    if ($out->rows->count() != $want) {
+        return .error(.decode($id, "{$out->rows->count()} rows, {$want} wanted"));
+    }
+
+    if ($out->high->x <= $out->low->x || $out->high->y <= $out->low->y || $out->high->z <= $out->low->z) {
+        return .error(.decode($id, 'an empty domain'));
+    }
+
+    return .ok($out);
+}
+
+/**
+ * The words of one line, split at spaces and tabs.
+ */
+private function cubeWords(const string& $line) : array<string>
+{
+    array<string> $out = array<string>();
+    usize $from = 0;
+    usize $n = $line->size();
+    for (usize $i = 0; $i <= $n; $i++) {
+        if ($i < $n && $line->byte($i) != 32 && $line->byte($i) != 9 && $line->byte($i) != 13) {
+            continue;
+        }
+
+        if ($i > $from) {
+            $out[] = string($line->sub($from, $i - $from));
+        }
+
+        $from = $i + 1;
+    }
+
+    return $out;
+}
+
+private function cubeRow(const array<string>& $words, usize $from) : Vec3?
+{
+    if ($words->count() != $from + 3) {
+        return null;
+    }
+
+    float64 $r = guard str::float($words[$from]) else {
+        return null;
+    }
+    float64 $g = guard str::float($words[$from + 1]) else {
+        return null;
+    }
+    float64 $b = guard str::float($words[$from + 2]) else {
+        return null;
+    }
+    return Vec3($r as float32, $g as float32, $b as float32);
+}
+
+/**
+ * `$cube` resampled to the grade's strip, as a vtex blob.
+ */
+public function encodeLut(const CubeLut& $cube) : Blob
+{
+    string $out = '';
+    putTextureHeader($out, .rgba16f, GRADE_SIZE * GRADE_SIZE, GRADE_SIZE, 1);
+    float32 $last = (GRADE_SIZE - 1) as float32;
+    for (int32 $y = 0; $y < GRADE_SIZE; $y++) {
+        for (int32 $x = 0; $x < GRADE_SIZE * GRADE_SIZE; $x++) {
+            Vec3 $c = $cube->at(Vec3(
+                ($x % GRADE_SIZE) as float32 / $last,
+                $y as float32 / $last,
+                ($x / GRADE_SIZE) as float32 / $last
+            ));
+            putU16($out, floatToHalf($c->x));
+            putU16($out, floatToHalf($c->y));
+            putU16($out, floatToHalf($c->z));
+            putU16($out, floatToHalf(1.0f));
+        }
+    }
+
+    return Blob($out);
+}

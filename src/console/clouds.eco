@@ -1,0 +1,191 @@
+/**
+ * Console grammar and handler for the renderer's clouds. `clouds` alone prints the state; every
+ * other form edits `DeferredRenderer.clouds` and prints it again.
+ */
+
+namespace visu::console;
+
+use visu::graphics::{CLOUD_MAX_LIGHT_STEPS, CLOUD_MAX_STEPS, Clouds, DeferredRenderer};
+use visu::math::Vec2;
+use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
+use visu::signal::ConsoleCommandSignal;
+
+internal const CLOUDS_WORDS = 'on|off|coverage|density|base|thickness|scale|lumps|wisps|brightness|ambient|shade|distance|resolution|steps|lightsteps <x>|wind|start <x> <z>';
+
+/**
+ * Write the words after `clouds` onto `$clouds`. False, and nothing written, when they make no
+ * sense; `clouds` alone is true and writes nothing.
+ */
+public function editClouds(Clouds& $clouds, const array<string>& $parts) : bool
+{
+    usize $n = $parts->count();
+    if ($n == 1) {
+        return true;
+    }
+
+    string $verb = $parts[1];
+    if ($n == 2 && ($verb == 'on' || $verb == 'off')) {
+        $clouds->enabled = $verb == 'on';
+        return true;
+    }
+
+    if ($n == 4 && ($verb == 'wind' || $verb == 'start')) {
+        float64 $east = guard str::float($parts[2]) else {
+            return false;
+        }
+        float64 $south = guard str::float($parts[3]) else {
+            return false;
+        }
+        Vec2 $way = Vec2($east as float32, $south as float32);
+        if ($verb == 'wind') {
+            $clouds->wind = $way;
+        } else {
+            $clouds->start = $way;
+        }
+        return true;
+    }
+
+    if ($n != 3) {
+        return false;
+    }
+
+    float64 $raw = guard str::float($parts[2]) else {
+        return false;
+    }
+    float32 $x = $raw as float32;
+    if ($x < 0.0f) {
+        return false;
+    }
+
+    return editCloud($clouds, $verb, $x);
+}
+
+private function editCloud(Clouds& $clouds, const string& $verb, float32 $x) : bool
+{
+    if ($verb == 'density') {
+        $clouds->density = $x;
+        return true;
+    }
+
+    if ($verb == 'base') {
+        $clouds->base = $x;
+        return true;
+    }
+
+    if ($verb == 'brightness') {
+        $clouds->brightness = $x;
+        return true;
+    }
+
+    if ($verb == 'ambient') {
+        $clouds->ambient = $x;
+        return true;
+    }
+
+    if ($verb == 'lumps') {
+        $clouds->lumps = $x;
+        return true;
+    }
+
+    if ($verb == 'thickness' && $x >= 50.0f) {
+        $clouds->thickness = $x;
+        return true;
+    }
+
+    if ($verb == 'scale' && $x >= 1000.0f) {
+        $clouds->scale = $x;
+        return true;
+    }
+
+    if ($verb == 'distance' && $x >= 1000.0f) {
+        $clouds->distance = $x;
+        return true;
+    }
+
+    if ($verb == 'steps' && $x >= 1.0f && $x <= CLOUD_MAX_STEPS as float32) {
+        $clouds->steps = $x as int32;
+        return true;
+    }
+
+    if ($verb == 'lightsteps' && $x >= 1.0f && $x <= CLOUD_MAX_LIGHT_STEPS as float32) {
+        $clouds->lightSteps = $x as int32;
+        return true;
+    }
+
+    // the rest are shares
+    if ($x > 1.0f) {
+        return false;
+    }
+
+    if ($verb == 'coverage') {
+        $clouds->coverage = $x;
+        return true;
+    }
+
+    if ($verb == 'wisps') {
+        $clouds->wisps = $x;
+        return true;
+    }
+
+    if ($verb == 'shade') {
+        $clouds->shade = $x;
+        return true;
+    }
+
+    if ($verb == 'resolution' && $x >= 0.125f) {
+        $clouds->resolution = $x;
+        return true;
+    }
+
+    return false;
+}
+
+public class CloudsConsole : ConsoleCommandHandler
+{
+    public DeferredRenderer $renderer;
+
+    public constructor(DeferredRenderer $renderer)
+    {
+        $this->renderer = $renderer;
+    }
+
+    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    {
+        $registry->add('clouds', $this, CLOUDS_WORDS);
+        array<string> $names = array<string>();
+        $names[] = 'clouds';
+        return $names;
+    }
+
+    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
+    {
+        if (!$cmd->isAction('clouds')) {
+            return;
+        }
+
+        Clouds $clouds = $this->renderer->clouds;
+        if (!editClouds($clouds, $cmd->parts)) {
+            $console->writeLine(str::concat('usage: clouds ', CLOUDS_WORDS));
+            return;
+        }
+
+        $this->renderer->clouds = $clouds;
+        $console->writeLine($this->statusLine());
+    }
+
+    private function statusLine() : string
+    {
+        Clouds $c = $this->renderer->clouds;
+        string $state = 'off';
+        if ($c->enabled) {
+            $state = 'on';
+        }
+
+        string $live = 'idle';
+        if ($this->renderer->cloudsLive()) {
+            $live = 'running';
+        }
+
+        return "clouds: {$state} ({$live}), coverage {$c->coverage:.2f}, density {$c->density:.2f}, base {$c->base:.0f} m, thickness {$c->thickness:.0f} m, scale {$c->scale:.0f} m, wind {$c->wind->x:.1f} {$c->wind->y:.1f} m/s, start {$c->start->x:.0f} {$c->start->y:.0f} m, lumps {$c->lumps:.2f}, wisps {$c->wisps:.2f}, brightness {$c->brightness:.2f}, ambient {$c->ambient:.2f}, shade {$c->shade:.2f}, distance {$c->distance:.0f} m, resolution {$c->resolution:.2f}, steps {$c->steps} + {$c->lightSteps}";
+    }
+}
