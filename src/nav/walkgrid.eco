@@ -1,0 +1,737 @@
+/**
+ * Where a body can stand in and around a building, storey over storey: cells of 0.2 m, each with
+ * the heights a `WalkBody` fits at. It is fed boxes under a key, in the building's own frame, and
+ * works the rest out: a floor is the top of a floor's box with headroom over it, a stair is a row
+ * of tops one step apart, a doorway is what the walls leave open. No link is ever authored.
+ *
+ * Only a piece put as `floor:` is ever stood on. A wall, a table or a roof is in the way and
+ * nothing else.
+ *
+ * Cost: `put` and `drop` only note the cells they touch, `commit` works those out again, so an edit
+ * costs the cells round one piece. A question costs one cell, a ray or a ceiling one pass over the
+ * boxes. `WalkSearch` finds the ways through.
+ */
+
+namespace visu::nav;
+
+use visu::geo::{AABB, Ray};
+use visu::math::Vec3;
+
+public const float32 WALK_CELL = 0.2f;
+
+/**
+ * Cells along one side of the volume, 38.4 m.
+ */
+public const int32 WALK_WIDE = 192;
+
+/**
+ * Heights one cell keeps, lowest first.
+ */
+public const int32 WALK_LEVELS = 4;
+
+/**
+ * Metres of open ground round the building that belong to it, so a way round it exists.
+ */
+public const float32 WALK_MARGIN = 1.6f;
+
+/**
+ * Tops this close are one floor: a wall that ends just proud of the boards laid against it.
+ */
+private const float32 WALK_FLUSH = 0.05f;
+
+private const float32 WALK_NONE = -1000000.0f;
+
+/**
+ * What the volume's corner snaps to.
+ */
+private const float32 WALK_SNAP = 1.6f;
+
+/**
+ * Cells `x0` to `x1` and `z0` to `z1`, both ends in it. Empty when an end lies before its start.
+ */
+internal struct WalkRect
+{
+    public int32 $x0 = 0;
+    public int32 $z0 = 0;
+    public int32 $x1 = -1;
+    public int32 $z1 = -1;
+
+    public const function empty() : bool
+    {
+        return $this->x1 < $this->x0 || $this->z1 < $this->z0;
+    }
+
+    public const function has(int32 $x, int32 $z) : bool
+    {
+        return $x >= $this->x0 && $x <= $this->x1 && $z >= $this->z0 && $z <= $this->z1;
+    }
+}
+
+private struct WalkPiece
+{
+    public array<AABB> $boxes;
+    public bool $floor;
+    public AABB $around;
+
+    /**
+     * Cut away from view: a ray goes through it, a body does not.
+     */
+    public bool $shown = true;
+}
+
+private struct WalkBox
+{
+    public AABB $box;
+    public bool $floor;
+}
+
+public class WalkGrid
+{
+    public const WalkBody $body;
+
+    /**
+     * Moves on with every `commit` that changed something: a way found before it may be gone.
+     */
+    public int64 $version = 0;
+
+    /**
+     * The cells that count: the building and its margin. Outside them is open ground.
+     */
+    internal WalkRect $used;
+    private float32 $cornerX = 0.0f;
+    private float32 $cornerZ = 0.0f;
+    private map<int32, WalkPiece> $pieces;
+
+    /**
+     * `WALK_LEVELS` heights a cell, `WALK_NONE` past the last.
+     */
+    private array<float32> $levels;
+    private array<float32> $ground;
+    private function<float32(float32, float32)>? $sample = null;
+    private AABB? $stale = null;
+    private bool $whole = true;
+
+    /**
+     * Scratch for `commit`: the boxes near the stale cells, then near one row of them.
+     */
+    private array<WalkBox> $near;
+    private array<WalkBox> $row;
+
+    public constructor(WalkBody $body = WalkBody())
+    {
+        $this->body = $body;
+        $cells = (WALK_WIDE * WALK_WIDE) as usize;
+        $this->pieces = map<int32, WalkPiece>();
+        $this->levels = arr::room<float32>($cells * (WALK_LEVELS as usize));
+        $this->ground = arr::room<float32>($cells);
+        for (usize $i = 0; $i < $cells; $i++) {
+            $this->ground[] = 0.0f;
+            $this->levels[] = 0.0f;
+            for (int32 $k = 1; $k < WALK_LEVELS; $k++) {
+                $this->levels[] = WALK_NONE;
+            }
+        }
+
+        $this->near = arr::room<WalkBox>(2048);
+        $this->row = arr::room<WalkBox>(512);
+        $this->used = WalkRect();
+        $half = (WALK_WIDE as float32) * WALK_CELL * 0.5f;
+        $this->cornerX = -$half;
+        $this->cornerZ = -$half;
+    }
+
+    /**
+     * The height of the ground at an x and z of the building's frame. 0 everywhere until set; set
+     * again when the building moves.
+     */
+    public function stand(function<float32(float32, float32)> $ground) : void
+    {
+        $this->sample = $ground;
+        $this->whole = true;
+    }
+
+    /**
+     * Piece `$key` as `$boxes`, over whatever it was.
+     */
+    public function put(int32 $key, const array<AABB>& $boxes, floor: bool $floor = false) : void
+    {
+        $this->drop($key);
+        if ($boxes->count() == 0) {
+            return;
+        }
+
+        AABB $around = $boxes[0];
+        foreach ($boxes as const &$box) {
+            $around = $around->union($box);
+        }
+
+        $this->stale = joined($this->stale, $around);
+        $this->pieces[$key] = WalkPiece($boxes, $floor, $around);
+    }
+
+    /**
+     * Cut piece `$key` away from view, or bring it back. It keeps carrying and blocking.
+     */
+    public function show(int32 $key, bool $shown) : void
+    {
+        if ($this->pieces->has($key)) {
+            $this->pieces[$key]->shown = $shown;
+        }
+    }
+
+    public function drop(int32 $key) : void
+    {
+        if (!$this->pieces->has($key)) {
+            return;
+        }
+
+        $this->stale = joined($this->stale, $this->pieces[$key]->around);
+        $this->pieces->remove($key);
+    }
+
+    /**
+     * Work out the cells of what came and went since the last time. Whether there were any.
+     */
+    public function commit() : bool
+    {
+        if ($this->stale == null && !$this->whole) {
+            return false;
+        }
+
+        visu::profile::begin('nav/grid');
+        $this->follow();
+        if ($this->whole) {
+            $this->resample();
+        }
+
+        $this->rebuild($this->staleRect());
+        $this->stale = null;
+        $this->whole = false;
+        $this->version++;
+        visu::profile::end();
+        return true;
+    }
+
+    /**
+     * Whether the place belongs to this building rather than to the open ground.
+     */
+    public const function covers(float32 $x, float32 $z) : bool
+    {
+        return $this->used->has($this->cellX($x), $this->cellZ($z));
+    }
+
+    /**
+     * How much of the straight way from `$a` to `$b` lies before this building, 0 to 1; null when
+     * it passes by.
+     */
+    public const function crossed(Vec3 $a, Vec3 $b) : float32?
+    {
+        if ($this->used->empty()) {
+            return null;
+        }
+
+        $r = $this->used;
+        $box = AABB(
+            Vec3($this->cornerX + ($r->x0 as float32) * WALK_CELL, -1.0f, $this->cornerZ + ($r->z0 as float32) * WALK_CELL),
+            Vec3($this->cornerX + (($r->x1 + 1) as float32) * WALK_CELL, 1.0f, $this->cornerZ + (($r->z1 + 1) as float32) * WALK_CELL)
+        );
+        if ($this->covers($a->x, $a->z)) {
+            return 0.0f;
+        }
+
+        float32 $at = guard $box->hitDistance(Ray(Vec3($a->x, 0.0f, $a->z), Vec3($b->x - $a->x, 0.0f, $b->z - $a->z))) else {
+            return null;
+        }
+        if ($at > 1.0f) {
+            return null;
+        }
+
+        return $at;
+    }
+
+    /**
+     * What carries a body whose feet are at `$at`: the level nearest them within a step and a bit,
+     * so a floor overhead or below never answers. Null over an edge.
+     */
+    public const function support(Vec3 $at) : WalkSpot?
+    {
+        int32 $x = $this->cellX($at->x);
+        int32 $z = $this->cellZ($at->z);
+        int32 $level = $this->levelAt($x, $z, $at->y);
+        if ($level < 0) {
+            // slid off its cell along a wall: the nearest one beside it still carries it
+            float32 $best = 1000000.0f;
+            for (int32 $dz = -1; $dz <= 1; $dz++) {
+                for (int32 $dx = -1; $dx <= 1; $dx++) {
+                    int32 $other = $this->levelAt($x + $dx, $z + $dz, $at->y);
+                    if ($other < 0) {
+                        continue;
+                    }
+
+                    float32 $off = std::math::abs($this->height($other) - $at->y) + (($dx * $dx + $dz * $dz) as float32) * 0.1f;
+                    if ($off < $best) {
+                        $best = $off;
+                        $level = $other;
+                    }
+                }
+            }
+        }
+
+        if ($level < 0) {
+            return null;
+        }
+
+        float32 $h = $this->height($level);
+        return WalkSpot($h, std::math::abs($h - $this->ground[($level / WALK_LEVELS) as usize]) < 0.0005f);
+    }
+
+    /**
+     * The free place nearest `$at` within `$reach` metres, at about its height. Null without one.
+     */
+    public const function near(Vec3 $at, float32 $reach) : Vec3?
+    {
+        int32 $node = $this->nodeNear($at, $reach, array<AABB>());
+        if ($node < 0) {
+            return null;
+        }
+
+        return $this->place($node);
+    }
+
+    /**
+     * The floor a thing at `$at` stands over: the highest place not above it, right there or half a
+     * metre round it, so the foot of a wall is found from anywhere on the wall. Null without one.
+     */
+    public const function under(Vec3 $at) : Vec3?
+    {
+        int32 $x = $this->cellX($at->x);
+        int32 $z = $this->cellZ($at->z);
+        float32 $best = 1000000.0f;
+        int32 $found = -1;
+        for (int32 $j = -2; $j <= 2; $j++) {
+            for (int32 $i = -2; $i <= 2; $i++) {
+                if (!$this->used->has($x + $i, $z + $j)) {
+                    continue;
+                }
+
+                int32 $first = (($z + $j) * WALK_WIDE + $x + $i) * WALK_LEVELS;
+                for (int32 $k = 0; $k < WALK_LEVELS; $k++) {
+                    float32 $drop = $at->y + $this->body->step - $this->levels[($first + $k) as usize];
+                    float32 $off = $drop + std::math::sqrt(($i * $i + $j * $j) as float32) * WALK_CELL;
+                    if ($drop >= 0.0f && $drop < 100000.0f && $off < $best) {
+                        $best = $off;
+                        $found = $first + $k;
+                    }
+                }
+            }
+        }
+
+        if ($found < 0) {
+            return null;
+        }
+
+        return $this->place($found);
+    }
+
+    /**
+     * The lowest thing over the head of a body at `$at`, null under the open sky.
+     */
+    public const function ceiling(Vec3 $at) : float32?
+    {
+        float32? $found = null;
+        foreach ($this->pieces as $key => const &$piece) {
+            if ($piece->around->max->y < $at->y + $this->body->height || !over($piece->around, $at->x, $at->z)) {
+                continue;
+            }
+
+            foreach ($piece->boxes as const &$box) {
+                if ($box->min->y < $at->y + $this->body->height || !over($box, $at->x, $at->z)) {
+                    continue;
+                }
+
+                if ($box->min->y < ($found ?? 1000000.0f)) {
+                    $found = $box->min->y;
+                }
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * The first thing in view that `$ray` meets.
+     */
+    public const function hit(const Ray& $ray) : WalkHit?
+    {
+        WalkHit? $found = null;
+        float32 $best = 1000000.0f;
+        foreach ($this->pieces as $key => const &$piece) {
+            if (!$piece->shown || ($piece->around->hitDistance($ray) ?? $best) >= $best) {
+                continue;
+            }
+
+            foreach ($piece->boxes as const &$box) {
+                float32 $d = guard $box->hitDistance($ray) else {
+                    continue;
+                }
+                if ($d >= $best) {
+                    continue;
+                }
+
+                $best = $d;
+                Vec3 $at = $ray->at($d);
+                $found = WalkHit($at, faceOut($box, $at), $d, $piece->floor);
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * Where node `$node` stands: a cell's level, `cell * WALK_LEVELS + level`.
+     */
+    internal const function place(int32 $node) : Vec3
+    {
+        int32 $cell = $node / WALK_LEVELS;
+        return Vec3(
+            $this->cornerX + (($cell % WALK_WIDE) as float32 + 0.5f) * WALK_CELL,
+            $this->height($node),
+            $this->cornerZ + (($cell / WALK_WIDE) as float32 + 0.5f) * WALK_CELL
+        );
+    }
+
+    internal const function height(int32 $node) : float32
+    {
+        return $this->levels[$node as usize];
+    }
+
+    internal const function cellX(float32 $x) : int32
+    {
+        return std::math::floor(($x - $this->cornerX) / WALK_CELL) as int32;
+    }
+
+    internal const function cellZ(float32 $z) : int32
+    {
+        return std::math::floor(($z - $this->cornerZ) / WALK_CELL) as int32;
+    }
+
+    /**
+     * The node a body at height `$from` steps onto in cell `$x`, `$z`, or -1.
+     */
+    internal const function step(int32 $x, int32 $z, float32 $from) : int32
+    {
+        return $this->level($x, $z, $from, $this->body->step + 0.001f);
+    }
+
+    /**
+     * The node nearest `$at` on the plane, a little height counting as a lot of way; -1 when
+     * nothing is free of `$blocks` within `$reach`.
+     */
+    internal const function nodeNear(Vec3 $at, float32 $reach, const array<AABB>& $blocks) : int32
+    {
+        int32 $x = $this->cellX($at->x);
+        int32 $z = $this->cellZ($at->z);
+        int32 $r = std::math::ceil($reach / WALK_CELL) as int32;
+        float32 $best = 1000000.0f;
+        int32 $found = -1;
+        for (int32 $j = $z - $r; $j <= $z + $r; $j++) {
+            for (int32 $i = $x - $r; $i <= $x + $r; $i++) {
+                int32 $node = $this->level($i, $j, $at->y, 1.0f);
+                if ($node < 0) {
+                    continue;
+                }
+
+                Vec3 $p = $this->place($node);
+                float32 $dx = $p->x - $at->x;
+                float32 $dz = $p->z - $at->z;
+                float32 $flat = $dx * $dx + $dz * $dz;
+                if ($flat > ($reach + WALK_CELL) * ($reach + WALK_CELL)) {
+                    continue;
+                }
+
+                float32 $off = std::math::sqrt($flat) + std::math::abs($p->y - $at->y) * 4.0f;
+                if ($off < $best && !$this->blocked($p, $blocks)) {
+                    $best = $off;
+                    $found = $node;
+                }
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * Whether one of `$blocks` is in the way of a body standing at `$at`.
+     */
+    internal const function blocked(Vec3 $at, const array<AABB>& $blocks) : bool
+    {
+        foreach ($blocks as const &$box) {
+            if ($box->min->y < $at->y + $this->body->height && $box->max->y > $at->y + $this->body->step
+                && $this->against($box, $at->x, $at->z)
+            ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a body at `$x`, `$z` touches `$box`, seen from above.
+     */
+    private const function against(const AABB& $box, float32 $x, float32 $z) : bool
+    {
+        float32 $r = $this->body->radius;
+        float32 $dx = std::math::max(std::math::max($box->min->x - $x, $x - $box->max->x), 0.0f);
+        float32 $dz = std::math::max(std::math::max($box->min->z - $z, $z - $box->max->z), 0.0f);
+        return $dx * $dx + $dz * $dz < $r * $r;
+    }
+
+    private const function levelAt(int32 $x, int32 $z, float32 $y) : int32
+    {
+        // a body still on its way up a tread lags behind the level it is over
+        return $this->level($x, $z, $y, $this->body->step + 0.2f);
+    }
+
+    private const function level(int32 $x, int32 $z, float32 $y, float32 $within) : int32
+    {
+        if (!$this->used->has($x, $z)) {
+            return -1;
+        }
+
+        int32 $first = ($z * WALK_WIDE + $x) * WALK_LEVELS;
+        int32 $found = -1;
+        float32 $best = $within;
+        for (int32 $k = 0; $k < WALK_LEVELS; $k++) {
+            float32 $h = $this->levels[($first + $k) as usize];
+            if ($h == WALK_NONE) {
+                break;
+            }
+
+            float32 $off = std::math::abs($h - $y);
+            if ($off <= $best) {
+                $best = $off;
+                $found = $first + $k;
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * Fit `used` to the building and move the volume over one that grew out of it.
+     */
+    private function follow() : void
+    {
+        AABB? $all = null;
+        foreach ($this->pieces as $key => const &$piece) {
+            $all = joined($all, $piece->around);
+        }
+
+        AABB $box = guard $all else {
+            $this->used = WalkRect();
+            return;
+        }
+        float32 $side = (WALK_WIDE as float32) * WALK_CELL;
+        if ($box->min->x - WALK_MARGIN < $this->cornerX || $box->min->z - WALK_MARGIN < $this->cornerZ
+            || $box->max->x + WALK_MARGIN > $this->cornerX + $side || $box->max->z + WALK_MARGIN > $this->cornerZ + $side
+        ) {
+            Vec3 $mid = $box->center();
+            $this->cornerX = std::math::round($mid->x / WALK_SNAP) * WALK_SNAP - $side * 0.5f;
+            $this->cornerZ = std::math::round($mid->z / WALK_SNAP) * WALK_SNAP - $side * 0.5f;
+            $this->whole = true;
+        }
+
+        $this->used = $this->rect($box, WALK_MARGIN);
+    }
+
+    private const function staleRect() : WalkRect
+    {
+        if ($this->whole) {
+            $all = WalkRect();
+            $all->x1 = WALK_WIDE - 1;
+            $all->z1 = WALK_WIDE - 1;
+            return $all;
+        }
+
+        AABB $box = guard $this->stale else {
+            return WalkRect();
+        }
+        return $this->rect($box, $this->body->radius);
+    }
+
+    /**
+     * The cells within `$grow` metres of `$box`.
+     */
+    private const function rect(const AABB& $box, float32 $grow) : WalkRect
+    {
+        $r = WalkRect();
+        $r->x0 = std::math::max($this->cellX($box->min->x - $grow), 0);
+        $r->z0 = std::math::max($this->cellZ($box->min->z - $grow), 0);
+        $r->x1 = std::math::min($this->cellX($box->max->x + $grow), WALK_WIDE - 1);
+        $r->z1 = std::math::min($this->cellZ($box->max->z + $grow), WALK_WIDE - 1);
+        return $r;
+    }
+
+    private function resample() : void
+    {
+        function<float32(float32, float32)> $at = guard $this->sample else {
+            return;
+        }
+        for (int32 $z = 0; $z < WALK_WIDE; $z++) {
+            for (int32 $x = 0; $x < WALK_WIDE; $x++) {
+                $this->ground[($z * WALK_WIDE + $x) as usize] = $at(
+                    $this->cornerX + ($x as float32 + 0.5f) * WALK_CELL,
+                    $this->cornerZ + ($z as float32 + 0.5f) * WALK_CELL
+                );
+            }
+        }
+    }
+
+    private function rebuild(WalkRect $rect) : void
+    {
+        if ($rect->empty()) {
+            return;
+        }
+
+        float32 $r = $this->body->radius;
+        float32 $x0 = $this->cornerX + ($rect->x0 as float32) * WALK_CELL - $r;
+        float32 $x1 = $this->cornerX + (($rect->x1 + 1) as float32) * WALK_CELL + $r;
+        $this->near->clear();
+        foreach ($this->pieces as $key => const &$piece) {
+            if ($piece->around->max->x <= $x0 || $piece->around->min->x >= $x1) {
+                continue;
+            }
+
+            foreach ($piece->boxes as const &$box) {
+                if ($box->max->x > $x0 && $box->min->x < $x1) {
+                    $this->near[] = WalkBox($box, $piece->floor);
+                }
+            }
+        }
+
+        for (int32 $z = $rect->z0; $z <= $rect->z1; $z++) {
+            float32 $at = $this->cornerZ + ($z as float32 + 0.5f) * WALK_CELL;
+            $this->row->clear();
+            foreach ($this->near as const &$one) {
+                if ($one->box->max->z + $r > $at && $one->box->min->z - $r < $at) {
+                    $this->row[] = $one;
+                }
+            }
+
+            for (int32 $x = $rect->x0; $x <= $rect->x1; $x++) {
+                $this->solve($x, $z);
+            }
+        }
+    }
+
+    /**
+     * The heights a body fits at in one cell, out of the boxes in `row`.
+     */
+    private function solve(int32 $x, int32 $z) : void
+    {
+        float32 $px = $this->cornerX + ($x as float32 + 0.5f) * WALK_CELL;
+        float32 $pz = $this->cornerZ + ($z as float32 + 0.5f) * WALK_CELL;
+        int32 $cell = $z * WALK_WIDE + $x;
+        float32 $base = $this->ground[$cell as usize];
+        int32 $first = $cell * WALK_LEVELS;
+        for (int32 $k = 0; $k < WALK_LEVELS; $k++) {
+            $this->levels[($first + $k) as usize] = WALK_NONE;
+        }
+
+        if ($this->fits($px, $pz, $base)) {
+            $this->keep($first, $base);
+        }
+
+        foreach ($this->row as const &$one) {
+            float32 $top = $one->box->max->y;
+            if ($one->floor && $top > $base && over($one->box, $px, $pz) && $this->fits($px, $pz, $top)) {
+                $this->keep($first, $top);
+            }
+        }
+    }
+
+    /**
+     * Whether a body standing on `$y` is neither in something nor against it.
+     */
+    private const function fits(float32 $x, float32 $z, float32 $y) : bool
+    {
+        foreach ($this->row as const &$one) {
+            const AABB& $box = $one->box;
+            if ($box->min->y >= $y + $this->body->height || $box->max->y <= $y + WALK_FLUSH) {
+                continue;
+            }
+
+            // under a tread, a slab or a kerb: what is on top of it is the floor here
+            if (over($box, $x, $z) && $box->min->y < $y + WALK_FLUSH) {
+                return false;
+            }
+
+            if ($box->max->y > $y + $this->body->step && $this->against($box, $x, $z)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Sort `$y` into the cell's levels, the higher of two that are flush; the highest falls out of
+     * a full cell.
+     */
+    private function keep(int32 $first, float32 $y) : void
+    {
+        float32 $in = $y;
+        for (int32 $k = 0; $k < WALK_LEVELS; $k++) {
+            usize $i = ($first + $k) as usize;
+            float32 $have = $this->levels[$i];
+            if ($have == WALK_NONE) {
+                $this->levels[$i] = $in;
+                return;
+            }
+
+            if (std::math::abs($have - $in) < WALK_FLUSH) {
+                $this->levels[$i] = std::math::max($have, $in);
+                return;
+            }
+
+            if ($in < $have) {
+                $this->levels[$i] = $in;
+                $in = $have;
+            }
+        }
+    }
+}
+
+private function joined(AABB? $a, const AABB& $b) : AABB
+{
+    AABB $have = guard $a else {
+        return $b;
+    }
+    return $have->union($b);
+}
+
+private function over(const AABB& $box, float32 $x, float32 $z) : bool
+{
+    return $box->min->x <= $x && $box->max->x >= $x && $box->min->z <= $z && $box->max->z >= $z;
+}
+
+/**
+ * Out of the face of `$box` that `$at` lies on.
+ */
+private function faceOut(const AABB& $box, Vec3 $at) : Vec3
+{
+    Vec3 $out = Vec3(0.0f, 1.0f, 0.0f);
+    float32 $best = std::math::abs($at->y - $box->max->y);
+    float32 $d = std::math::abs($at->y - $box->min->y);
+    if ($d < $best) { $best = $d; $out = Vec3(0.0f, -1.0f, 0.0f); }
+    $d = std::math::abs($at->x - $box->min->x);
+    if ($d < $best) { $best = $d; $out = Vec3(-1.0f, 0.0f, 0.0f); }
+    $d = std::math::abs($at->x - $box->max->x);
+    if ($d < $best) { $best = $d; $out = Vec3(1.0f, 0.0f, 0.0f); }
+    $d = std::math::abs($at->z - $box->min->z);
+    if ($d < $best) { $best = $d; $out = Vec3(0.0f, 0.0f, -1.0f); }
+    $d = std::math::abs($at->z - $box->max->z);
+    if ($d < $best) { $out = Vec3(0.0f, 0.0f, 1.0f); }
+    return $out;
+}

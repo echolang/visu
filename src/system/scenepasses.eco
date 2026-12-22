@@ -12,7 +12,7 @@
 namespace visu::system;
 
 use visu::graphics::{
-    BlendMode, Device, GpuPass, ModelBank, Raster, SCENE_CLASSES_MAX, SceneClass, SceneDrawList, ScenePassTable, ShaderProgram,
+    Device, GpuPass, ModelBank, Raster, SCENE_CLASSES_MAX, SceneClass, SceneDrawList, ScenePassTable, ShaderProgram,
     VertexLayout
 };
 
@@ -24,11 +24,10 @@ internal class ScenePasses : ScenePassTable
     /**
      * The see-through classes, blended over the lit scene; they have no G-buffer pipeline.
      */
-    private array<GpuPass?> $glass;
     private array<GpuPass?> $pane;
 
     /**
-     * A bit per class in those lists.
+     * A bit per class in that list.
      */
     public uint32 $glassClasses = 0;
     private array<GpuPass?> $mirror;
@@ -54,7 +53,6 @@ internal class ScenePasses : ScenePassTable
     {
         $this->device = $device;
         $this->camera = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
-        $this->glass = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
         $this->pane = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
         $this->mirror = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
         $this->outline = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
@@ -73,7 +71,6 @@ internal class ScenePasses : ScenePassTable
     {
         $this->wireframe = $wireframe;
         $this->camera->clear();
-        $this->glass->clear();
         $this->pane->clear();
         $this->glassClasses = 0;
         $this->mirror->clear();
@@ -86,7 +83,6 @@ internal class ScenePasses : ScenePassTable
         int32 $i = 0;
         while ($i < SCENE_CLASSES_MAX) {
             $this->camera[] = $none;
-            $this->glass[] = $none;
             $this->pane[] = $none;
             $this->mirror[] = $none;
             $this->outline[] = $none;
@@ -111,8 +107,7 @@ internal class ScenePasses : ScenePassTable
                 SceneClass $c = $bank->gclass($k);
                 $this->outline[$k as usize] = $this->build($c, 2, false);
                 if ($c->glass) {
-                    $this->glass[$k as usize] = $this->blended($c, 'glass', .alpha);
-                    $this->pane[$k as usize] = $this->blended($c, 'pane', .premultiplied);
+                    $this->pane[$k as usize] = $this->paneOf($c);
                     $this->glassClasses = $this->glassClasses | ((1 as uint32) << ($k as uint32));
                 } else {
                     $this->camera[$k as usize] = $this->build($c, 0, false);
@@ -135,7 +130,6 @@ internal class ScenePasses : ScenePassTable
         return match ($list) {
             SceneDrawList::cameraDepth => $this->cameraDepth($class),
             SceneDrawList::camera => $this->camera($class),
-            SceneDrawList::glass => $this->glass[$class as usize],
             SceneDrawList::pane => $this->pane[$class as usize],
             SceneDrawList::mirror => $this->mirror($class),
             SceneDrawList::outline => $this->outline($class),
@@ -191,15 +185,15 @@ internal class ScenePasses : ScenePassTable
     /**
      * Glass class `$c` in the camera: blended, tested against the opaque depth, writing none.
      */
-    private function blended(const SceneClass& $c, string $kind, BlendMode $blend) : GpuPass
+    private function paneOf(const SceneClass& $c) : GpuPass
     {
-        string $name = "model_pull+{$kind}";
+        string $name = 'model_pull+pane';
         if ($c->skinned) {
-            $name = "model_pull+skinned_{$kind}";
+            $name = 'model_pull+skinned_pane';
         }
 
         Raster $raster = $this->raster($c, 0);
-        $raster->blend = $blend;
+        $raster->blend = .premultiplied;
         $raster->depthWrite = false;
         return GpuPass($this->program($name), VertexLayout::none(), $raster);
     }

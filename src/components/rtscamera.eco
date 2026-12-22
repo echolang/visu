@@ -85,6 +85,12 @@ public struct RtsCamera
     public Heightmap? $ground = null;
 
     /**
+     * Metres what it follows stands over `$ground` (an upper floor), glided. Sinks back to the
+     * ground once nothing is followed.
+     */
+    public float32 $rise = 0.0f;
+
+    /**
      * The entity the focus glides after, or null. `RtsCameraSystem` clears it when a pan key goes down.
      */
     public Entity? $target = null;
@@ -124,16 +130,19 @@ public struct RtsCamera
 
     /**
      * Move the focus `1 - $followDamp` of the way to `$at` over the ground. Y is the heightmap's
-     * when there is one, so only a camera without ground follows height.
+     * when there is one, and `$rise` takes what `$at` stands over it.
      */
     public function chase(Vec3 $at) : void
     {
         float32 $k = 1.0f - $this->followDamp;
         $this->focus->x = $this->focus->x + ($at->x - $this->focus->x) * $k;
         $this->focus->z = $this->focus->z + ($at->z - $this->focus->z) * $k;
-        if ($this->ground == null) {
+        Heightmap $map = guard $this->ground else {
             $this->focus->y = $this->focus->y + ($at->y - $this->focus->y) * $k;
+            return;
         }
+        float32 $over = std::math::max($at->y - ($map->sample($at->x, $at->z) ?? $at->y), 0.0f);
+        $this->rise = $this->rise + ($over - $this->rise) * $k;
     }
 
     /**
@@ -141,6 +150,10 @@ public struct RtsCamera
      */
     public function advance(Transform& $transform) : void
     {
+        if ($this->target == null) {
+            $this->rise = $this->rise * $this->followDamp;
+        }
+
         $this->focus = $this->focus + $this->focusVelocity;
         $transform->position = $transform->position + $this->focusVelocity;
         $this->focusVelocity = $this->focusVelocity * $this->focusDamp;
@@ -191,13 +204,13 @@ public struct RtsCamera
     }
 
     /**
-     * Ground focus, or `$clearance` above it when a heightmap is set.
+     * Ground focus, or `$clearance` and `$rise` above it when a heightmap is set.
      */
     private function aim() : Vec3
     {
         Vec3 $at = $this->focus;
         if ($this->ground != null) {
-            $at->y = $at->y + $this->clearance;
+            $at->y = $at->y + $this->clearance + $this->rise;
         }
 
         return $at;
