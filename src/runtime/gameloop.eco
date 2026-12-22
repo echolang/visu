@@ -5,6 +5,7 @@
  * Hitting the cap clamps leftover lag to one timestep so interpolation stays in [0, 1].
  * Time is monotonic (std::time::instant).
  * The clock for start() begins at start(), not construct; initialize time is not first-frame lag.
+ * The loop never keeps its delegate: whoever drives it hands the delegate in, so an app can own its loop.
  */
 
 namespace visu::runtime;
@@ -39,7 +40,6 @@ public class GameLoop
      */
     public float32 $compensation = 0.0f;
 
-    private GameLoopDelegate $delegate;
     private time::instant $origin;
     private int64 $lastNs;
     private int64 $lag;
@@ -48,15 +48,10 @@ public class GameLoop
     private array<int32> $tickCounts;
     private array<int64> $tickTimes;
 
-    public constructor(
-        GameLoopDelegate $delegate,
-        float64 $targetTickRate = 60.0,
-        int32 $maxUpdatesPerFrame = 10
-    )
+    public constructor(float64 $targetTickRate = 60.0, int32 $maxUpdatesPerFrame = 10)
     {
         assert($targetTickRate > 0.0, 'game loop: tick rate must be positive');
         assert($maxUpdatesPerFrame > 0, 'game loop: max updates per frame must be positive');
-        $this->delegate = $delegate;
         $this->targetTickRate = $targetTickRate;
         $this->maxUpdatesPerFrame = $maxUpdatesPerFrame;
         $this->timestepNs = ((1.0 / $targetTickRate) * 1000000000.0) as int64;
@@ -139,7 +134,7 @@ public class GameLoop
      * One frame at `$nowNs` (nanoseconds since this loop's origin).
      * Tests drive lag with this; start() calls it on the wall clock.
      */
-    public function advance(int64 $nowNs) : void
+    public function advance(GameLoopDelegate $delegate, int64 $nowNs) : void
     {
         int64 $delta = $nowNs - $this->lastNs;
         $this->lastNs = $nowNs;
@@ -157,7 +152,7 @@ public class GameLoop
             $this->lag = $this->lag - $this->timestepNs;
             int64 $t0 = $this->nowNs();
             $prof->begin('update');
-            $this->delegate->update();
+            $delegate->update();
             $prof->end();
             $this->push64($this->tickTimes, $this->nowNs() - $t0, $this->tickTimeSampleCount);
             $ticks = $ticks + 1;
@@ -167,7 +162,7 @@ public class GameLoop
             $this->lag = $this->timestepNs;
         }
 
-        if ($this->delegate->shouldStop() || $this->forceStop) {
+        if ($delegate->shouldStop() || $this->forceStop) {
             $prof->endFrame();
             return;
         }
@@ -178,7 +173,7 @@ public class GameLoop
         }
 
         $this->compensation = $compensation;
-        $this->delegate->render($compensation);
+        $delegate->render($compensation);
         $prof->endFrame();
 
         // the inter-frame delta, not how long advance() took: a frame that blocks on present must show up in the fps readout
@@ -202,11 +197,11 @@ public class GameLoop
      * Blocking pump: prepare, then advance until the delegate shouldStop()s or forceStop().
      * Display-link hosts call prepare()/pulse() instead; this still exists so tests can.
      */
-    public function start() : void
+    public function start(GameLoopDelegate $delegate) : void
     {
         $this->prepare();
-        while (!$this->delegate->shouldStop() && !$this->forceStop) {
-            $this->pulse();
+        while (!$delegate->shouldStop() && !$this->forceStop) {
+            $this->pulse($delegate);
         }
     }
 
@@ -214,11 +209,11 @@ public class GameLoop
      * One wall-clock frame.
      * Display-link hosts call this instead of start().
      */
-    public function pulse() : void
+    public function pulse(GameLoopDelegate $delegate) : void
     {
         // a pinned clock moves one tick per displayed frame, so every frame runs exactly one update
         stepClock($this->timestepNs);
-        $this->advance($this->frameNs());
+        $this->advance($delegate, $this->frameNs());
     }
 
     /**

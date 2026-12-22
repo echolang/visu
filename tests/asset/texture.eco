@@ -7,7 +7,7 @@ use std::io;
 use visu::graphics::{Device, PixelFormat, Pixels};
 use visu::asset::{
     AssetError, Assets, Blob, CookedImage, DirectoryStore, KIND_TEXTURE, Kitchen,
-    PackItem, TextureCooker, decodeTexture
+    PackItem, TextureCooker, decodeTexture, encodeTexture
 };
 
 function texTmp(string $tag) : string
@@ -308,4 +308,31 @@ test vtex_bleed_missing_mask_is_an_error
         return;
     }
     assert(false, 'a missing bleed mask must fail the cook');
+}
+
+test a_cooked_texture_knows_its_mean_colour
+{
+    array<uint8> $rgba = array<uint8>();
+    for (int32 $i = 0; $i < 64; $i++) {
+        $rgba[] = 200;
+        $rgba[] = 100;
+        $rgba[] = 40;
+        $rgba[] = 255;
+    }
+
+    $px = Pixels(8, 8, $rgba);
+    array<PixelFormat> $formats = [PixelFormat::rgba8, PixelFormat::bc7, PixelFormat::astc4x4];
+    foreach ($formats as $format) {
+        Blob $blob = guard encodeTexture($px, $format, true) else ($e) {
+            die($e->message());
+        }
+        CookedImage $image = guard decodeTexture(modelAssets(), $blob) else ($e) {
+            die($e->message());
+        }
+        $rgb = $image->mean();
+        // a bc7 endpoint shares its low bit, so a step of two
+        assert(std::math::abs($rgb->x * 255.0f - 200.0f) < 2.1f);
+        assert(std::math::abs($rgb->y * 255.0f - 100.0f) < 2.1f);
+        assert(std::math::abs($rgb->z * 255.0f - 40.0f) < 2.1f);
+    }
 }

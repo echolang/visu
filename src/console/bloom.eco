@@ -1,0 +1,82 @@
+/**
+ * Console grammar and handler for the glow round bright things (`DeferredRenderer.bloom`).
+ */
+
+namespace visu::console;
+
+use visu::graphics::{Bloom, DeferredRenderer};
+use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
+use visu::signal::ConsoleCommandSignal;
+
+internal const BLOOM_USAGE = 'usage: bloom [on|off|intensity <0..1>|spread <0..1>]';
+
+/**
+ * Write the words after `bloom` onto `$to`; false when they are none it knows. Pure, so the
+ * grammar is testable without a renderer.
+ */
+internal function applyBloom(const array<string>& $parts, Bloom& $to) : bool
+{
+    usize $n = $parts->count();
+    if ($n == 1) {
+        return true;
+    }
+
+    string $verb = $parts[1];
+    if ($n == 2 && ($verb == 'on' || $verb == 'off')) {
+        $to->enabled = $verb == 'on';
+        return true;
+    }
+
+    if ($n != 3 || ($verb != 'intensity' && $verb != 'spread')) {
+        return false;
+    }
+
+    float64 $x = guard str::float($parts[2]) else {
+        return false;
+    }
+    if ($x < 0.0 || $x > 1.0) {
+        return false;
+    }
+
+    if ($verb == 'spread') {
+        $to->spread = $x as float32;
+    } else {
+        $to->intensity = $x as float32;
+    }
+
+    return true;
+}
+
+public class BloomConsole : ConsoleCommandHandler
+{
+    public DeferredRenderer $renderer;
+
+    public constructor(DeferredRenderer $renderer)
+    {
+        $this->renderer = $renderer;
+    }
+
+    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    {
+        $registry->add('bloom', $this, 'on|off|intensity <x>|spread <x>');
+        array<string> $names = array<string>();
+        $names[] = 'bloom';
+        return $names;
+    }
+
+    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
+    {
+        if (!$cmd->isAction('bloom')) {
+            return;
+        }
+
+        Bloom $bloom = $this->renderer->bloom;
+        if (!applyBloom($cmd->parts, $bloom)) {
+            $console->writeLine(BLOOM_USAGE);
+            return;
+        }
+
+        $this->renderer->bloom = $bloom;
+        $console->writeLine("bloom: {$bloom->enabled}, intensity {$bloom->intensity:.3f}, spread {$bloom->spread:.2f}");
+    }
+}

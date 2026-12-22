@@ -45,22 +45,27 @@ float3 tm_row(thread const float4& r0, thread const float4& r1, thread const flo
 static inline __attribute__((always_inline))
 float3 tm_filmic(thread const float3& x, constant ToneMapUniforms& _44)
 {
-    float3 z = pow(fast::max(x, float3(0.0)), float3(_44.u_tm_curve.x));
-    return z / ((pow(z, float3(_44.u_tm_curve.y)) * _44.u_tm_curve.z) + float3(_44.u_tm_curve.w));
+    float3 z = powr(fast::max(x, float3(0.0)), float3(_44.u_tm_curve.x));
+    return z / ((powr(z, float3(_44.u_tm_curve.y)) * _44.u_tm_curve.z) + float3(_44.u_tm_curve.w));
 }
 
 static inline __attribute__((always_inline))
 float3 gamma_correct(thread const float3& color)
 {
-    return pow(color, float3(0.4545454680919647216796875));
+    return powr(color, float3(0.4545454680919647216796875));
 }
 
-fragment fs_out fs(constant ToneMapUniforms& _44 [[buffer(2)]], texture2d<float> u_scene [[texture(0)]], texture2d<float> u_exposure [[texture(1)]], sampler u_sceneSmplr [[sampler(0)]], sampler u_exposureSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+fragment fs_out fs(constant ToneMapUniforms& _44 [[buffer(2)]], texture2d<float> u_scene [[texture(0)]], texture2d<float> u_exposure [[texture(1)]], texture2d<float> u_bloom [[texture(4)]], sampler u_sceneSmplr [[sampler(0)]], sampler u_exposureSmplr [[sampler(1)]], sampler u_bloomSmplr [[sampler(4)]], float4 gl_FragCoord [[position]])
 {
     fs_out out = {};
     float4 hdr = u_scene.read(uint2(int2(gl_FragCoord.xy)), 0);
     float ev = tonemap_ev(u_exposure, u_exposureSmplr, _44);
-    float3 color = hdr.xyz * exp2(ev);
+    float3 color = hdr.xyz;
+    if (_44.u_tm_pass.x > 0.0)
+    {
+        color = mix(color, u_bloom.sample(u_bloomSmplr, (gl_FragCoord.xy / _44.u_tm_size.zw), level(0.0)).xyz, float3(_44.u_tm_pass.x));
+    }
+    color *= exp2(ev);
     color *= _44.u_tm_exposure.w;
     float4 param = _44.u_tm_in[0];
     float4 param_1 = _44.u_tm_in[1];

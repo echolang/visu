@@ -32,6 +32,15 @@ public class InputHub : WindowEventHandler
     private ClaimScope $scope;
     private Vec2 $pointerPos;
     private bool $pointerSeeded;
+
+    /**
+     * The cursor is captured: hidden and locked, the pointer pinned to the window's centre. `$rawAt`
+     * is the last position the window reported, which only the deltas are read from; the first
+     * report after a switch seeds it, so the switch itself never turns a view.
+     */
+    private bool $locked;
+    private Vec2 $rawAt;
+    private bool $rawSeeded;
     private Vec2 $pointerDownAt;
     private Vec2 $pointerUpAt;
     private PointerSource $pointerOrigin;
@@ -77,6 +86,9 @@ public class InputHub : WindowEventHandler
         $this->scope = .all;
         $this->pointerPos = Vec2(0.0f);
         $this->pointerSeeded = false;
+        $this->locked = false;
+        $this->rawAt = Vec2(0.0f);
+        $this->rawSeeded = false;
         $this->pointerDownAt = Vec2(0.0f);
         $this->pointerUpAt = Vec2(0.0f);
         $this->pointerOrigin = .none;
@@ -315,12 +327,12 @@ public class InputHub : WindowEventHandler
     }
 
     /**
-     * A hovering cursor exists (mouse moved).
+     * A hovering cursor exists (mouse moved), or a captured mouse aims at the centre.
      * Fingers do not hover.
      */
     public const function hovering() : bool
     {
-        return $this->mousePresent;
+        return $this->mousePresent || $this->locked;
     }
 
     public const function touches() : array<TouchState>
@@ -352,6 +364,10 @@ public class InputHub : WindowEventHandler
      */
     public const function normalizedPointer() : Vec2
     {
+        if ($this->locked) {
+            return Vec2(0.0f);
+        }
+
         Vec2 $pos = $this->pointerPos;
         float32 $w = $this->window->width() as float32;
         float32 $h = $this->window->height() as float32;
@@ -390,6 +406,40 @@ public class InputHub : WindowEventHandler
     public function setCursorMode(CursorMode $mode) : void
     {
         warpCursorMode($this->window, $mode);
+    }
+
+    /**
+     * Lock the mouse to the window for a view that turns with it: the cursor is hidden, the pointer
+     * stays at the window's centre whatever the mouse does, and `mouseDelta` keeps running. A press
+     * is a click at the centre and FlyUI hovers nothing. `false` gives the cursor back where it
+     * was. Cheap to call every update with the state wanted.
+     */
+    public function capture(bool $on) : void
+    {
+        if ($on == $this->locked) {
+            return;
+        }
+
+        $this->locked = $on;
+        $this->rawSeeded = false;
+        if ($on) {
+            warpCursorMode($this->window, .disabled);
+            $this->pointerPos = $this->centre();
+            return;
+        }
+
+        warpCursorMode($this->window, .normal);
+        $this->pointerPos = liveCursor($this->window) ?? $this->pointerPos;
+    }
+
+    public const function captured() : bool
+    {
+        return $this->locked;
+    }
+
+    private const function centre() : Vec2
+    {
+        return Vec2(($this->window->width() as float32) * 0.5f, ($this->window->height() as float32) * 0.5f);
     }
 
     public function endFrame() : void
@@ -619,6 +669,11 @@ public class InputHub : WindowEventHandler
     private function applyCursor(float64 $x, float64 $y) : void
     {
         $this->mousePresent = true;
+        if ($this->locked) {
+            $this->turnPointer(Vec2($x as float32, $y as float32));
+            return;
+        }
+
         $this->movePointer($x, $y, .cursor);
     }
 
@@ -780,6 +835,31 @@ public class InputHub : WindowEventHandler
                 $travel
             ));
         }
+    }
+
+    /**
+     * A captured mouse reached `$raw`: only the way it went counts.
+     */
+    private function turnPointer(Vec2 $raw) : void
+    {
+        Vec2 $step = $raw - $this->rawAt;
+        bool $first = !$this->rawSeeded;
+        $this->rawAt = $raw;
+        $this->rawSeeded = true;
+        $this->pointerPos = $this->centre();
+        $this->pointerOrigin = .cursor;
+        if ($first) {
+            return;
+        }
+
+        $this->pointerDelta = $this->pointerDelta + $step;
+        $this->mouseDelta = $this->mouseDelta + $step;
+        $this->dispatcher->dispatch(CursorSignal(
+            $this->pointerPos->x as float64,
+            $this->pointerPos->y as float64,
+            $step->x as float64,
+            $step->y as float64
+        ));
     }
 
     private function movePointer(float64 $x, float64 $y, PointerSource $source) : void

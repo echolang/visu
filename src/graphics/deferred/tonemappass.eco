@@ -63,7 +63,8 @@ public struct ToneMapUniforms
     public Vec4 $history;
 
     /**
-     * Per pass: x axis, y sigma, z radius, w slices of 64 x 32 cells.
+     * Per pass: x axis, y sigma, z radius, w slices of 64 x 32 cells. The resolve: x the share
+     * of `bloom` mixed in.
      */
     public Vec4 $pass;
 }
@@ -146,6 +147,11 @@ public class ToneMapData
     public TextureRef? $grid;
     public TextureRef? $base;
 
+    /**
+     * The spread light, null without bloom.
+     */
+    public TextureRef? $bloom;
+
     public constructor(ToneMapUniforms $uniforms, TextureRef $scene)
     {
         $this->uniforms = $uniforms;
@@ -156,6 +162,7 @@ public class ToneMapData
         $this->exposure = null;
         $this->grid = null;
         $this->base = null;
+        $this->bloom = null;
     }
 
     internal const function image(ToneImage $which) : TextureRef?
@@ -403,6 +410,17 @@ public class ExposurePass : Pass
     private GpuPass $probe;
 
     /**
+     * The same, and the light at the eye when it is inside a building.
+     */
+    private GpuPass $room;
+
+    /**
+     * The buildings to look the eye up in this frame, null to expose for the open air; the chain
+     * sets it before each add.
+     */
+    internal Enclosures? $enclosures = null;
+
+    /**
      * The renderer's history this frame; the chain sets it before each add.
      */
     internal ExposureHistory? $history;
@@ -414,6 +432,7 @@ public class ExposurePass : Pass
         $this->quad = $quad;
         $this->plain = tonePass($gpu, 'tonemap_exposure');
         $this->probe = tonePass($gpu, 'tonemap_exposure+probe');
+        $this->room = tonePass($gpu, 'tonemap_exposure+room');
         $this->history = null;
         $this->previous = null;
     }
@@ -477,6 +496,15 @@ public class ExposurePass : Pass
 
     private function open(RenderContext $ctx, bool $probe, Texture $out, ToneMapUniforms $uniforms) : RenderEncoder
     {
+        if ($probe && $this->enclosures != null) {
+            Enclosures $rooms = guard $this->enclosures;
+            RenderEncoder $enc = openStage($ctx, $this->room, $out, $uniforms);
+            $this->gpu->camera->bind($enc);
+            $rooms->bind($enc, $this->gpu, views: 2, blocks: 0, shown: 1);
+            $rooms->bindGlow($enc, $this->gpu, 2);
+            return $enc;
+        }
+
         if ($probe) {
             return openStage($ctx, $this->probe, $out, $uniforms);
         }
@@ -543,6 +571,10 @@ public class ToneMapPass : Pass
             $io->reads($grid);
             $io->reads($base);
         }
+        if ($data->bloom != null) {
+            TextureRef $bloom = guard $data->bloom;
+            $io->reads($bloom);
+        }
         $io->writes($target);
     }
 
@@ -565,6 +597,13 @@ public class ToneMapPass : Pass
                 return .error($e);
             }
             guard bindStage($ctx, $enc, 3, $data->base, $this->gpu->linear) else ($e) {
+                return .error($e);
+            }
+        }
+        if ($data->bloom == null) {
+            $enc->bindTexture(4, $this->gpu->white, $this->gpu->point);
+        } else {
+            guard bindStage($ctx, $enc, 4, $data->bloom, $this->gpu->linear) else ($e) {
                 return .error($e);
             }
         }
@@ -628,9 +667,9 @@ internal class ToneMapChain
     /**
      * Adds this frame's passes: the meter and auto exposure when `$history` is there, the grid
      * and the base when `$map.local`, then the resolve into `$output`. Needs `ToneMapData` on
-     * the frame already.
+     * the frame already. `$rooms`: the buildings the meter looks the eye up in, null for none.
      */
-    public function add(Pipeline $pipeline, const ToneMap& $map, ExposureHistory? $history, TargetRef $output) : void
+    public function add(Pipeline $pipeline, const ToneMap& $map, ExposureHistory? $history, Enclosures? $rooms, TargetRef $output) : void
     {
         bool $local = $map->local;
         if ($history != null || $local) {
@@ -644,6 +683,7 @@ internal class ToneMapChain
             ExposureHistory $held = guard $history;
             $pipeline->add($this->reduce);
             $this->exposure->history = $held;
+            $this->exposure->enclosures = $rooms;
             $pipeline->add($this->exposure);
             $held->filled = true;
         }

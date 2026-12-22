@@ -359,6 +359,68 @@ public class WalkGrid
     }
 
     /**
+     * The top of the floor piece right at `$at`, within `$slack` metres of its height. Unlike
+     * `support` this is the floor itself, up to the walls, whether a body fits there or not.
+     */
+    public const function floor(Vec3 $at, float32 $slack) : float32?
+    {
+        float32? $found = null;
+        float32 $best = $slack;
+        foreach ($this->pieces as $key => const &$piece) {
+            if (!$piece->floor || !over($piece->around, $at->x, $at->z)) {
+                continue;
+            }
+
+            foreach ($piece->boxes as const &$box) {
+                float32 $off = std::math::abs($box->max->y - $at->y);
+                if ($off <= $best && over($box, $at->x, $at->z)) {
+                    $best = $off;
+                    $found = $box->max->y;
+                }
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * Whether a box with half sides `$half.x` and `$half.z` and the height `$half.y`, its foot at
+     * `$foot` and its own x axis along `$along` (level, one long), runs into a piece.
+     */
+    public const function meets(Vec3 $foot, Vec3 $half, Vec3 $along) : bool
+    {
+        float32 $c = std::math::abs($along->x);
+        float32 $s = std::math::abs($along->z);
+        float32 $wide = $c * $half->x + $s * $half->z;
+        float32 $deep = $s * $half->x + $c * $half->z;
+        $round = AABB(Vec3($foot->x - $wide, $foot->y, $foot->z - $deep), Vec3($foot->x + $wide, $foot->y + $half->y, $foot->z + $deep));
+        foreach ($this->pieces as $key => const &$piece) {
+            if (!$piece->around->intersects($round)) {
+                continue;
+            }
+
+            foreach ($piece->boxes as const &$box) {
+                if (!$box->intersects($round)) {
+                    continue;
+                }
+
+                // the piece's box along the turned box's own two axes; its own two are `$round`
+                float32 $dx = ($box->min->x + $box->max->x) * 0.5f - $foot->x;
+                float32 $dz = ($box->min->z + $box->max->z) * 0.5f - $foot->z;
+                float32 $hx = ($box->max->x - $box->min->x) * 0.5f;
+                float32 $hz = ($box->max->z - $box->min->z) * 0.5f;
+                if (std::math::abs($dx * $along->x + $dz * $along->z) < $half->x + $c * $hx + $s * $hz
+                    && std::math::abs($dz * $along->x - $dx * $along->z) < $half->z + $s * $hx + $c * $hz
+                ) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * The first thing in view that `$ray` meets.
      */
     public const function hit(const Ray& $ray) : WalkHit?

@@ -2,7 +2,8 @@
  * Named actions bound to a key, a key chord, a mouse button, or a virtual click (press then release without travelling far).
  * A matching handle consumes the signal (`Flow::stop`).
  * A plain `.key` fires only while no Control, Alt or Super is held (Shift is allowed), so `S` and
- * `Cmd+S` are two actions. A chord matches its modifiers exactly. A `.clickWith` matches the
+ * `Cmd+S` are two actions. A chord matches its modifiers exactly. An `.anyMods` key fires whatever is
+ * held beside it, unless a chord takes the key: a walk key while Control crouches, or Control itself. A `.clickWith` matches the
  * click's modifiers exactly and fires beside the plain `.click`, not instead of it: a Shift+click
  * is still a click, and the reader of the modified one `take`s both when it acts.
  * Analog (composite WASD, virtual stick, control schemes) is the next layer; putting `evaluate(const InputHub&)` on this type currently trips an Echo `size<T>` instantiation limit.
@@ -16,6 +17,11 @@ public enum Binding
 {
     case key(Key $code);
     case chord(Key $code, int32 $mods);
+
+    /**
+     * A key that answers with any modifiers down. An exact chord on it still wins.
+     */
+    case anyMods(Key $code);
     case button(MouseButton $code);
     case click;
 
@@ -29,6 +35,7 @@ public enum Binding
         return match ($this) {
             .key($code) => "key {$code->value()}",
             .chord($code, $mods) => "key {$code->value()} mods {$mods}",
+            .anyMods($code) => "key {$code->value()} any mods",
             .button($code) => "button {$code->value()}",
             .click => 'click',
             .clickWith($mods) => "click mods {$mods}",
@@ -39,6 +46,11 @@ public enum Binding
 public class ActionMap
 {
     private map<int32, string> $keys;
+
+    /**
+     * The `keys` bound at no modifiers that answer under any.
+     */
+    private map<int32, bool> $loose;
     private map<int32, string> $keyAction;
     private map<int32, string> $buttons;
     private string? $click;
@@ -61,6 +73,7 @@ public class ActionMap
     public constructor()
     {
         $this->keys = map<int32, string>();
+        $this->loose = map<int32, bool>();
         $this->keyAction = map<int32, string>();
         $this->buttons = map<int32, string>();
         $this->click = null;
@@ -77,6 +90,7 @@ public class ActionMap
         return match ($binding) {
             .key($code) => $this->bindKey($action, $code, 0),
             .chord($code, $mods) => $this->bindKey($action, $code, $mods & MOD_CHORD_MASK),
+            .anyMods($code) => $this->bindLooseKey($action, $code),
             .button($code) => $this->bindButton($action, $code),
             .click => $this->bindClick($action),
             .clickWith($mods) => $this->bindModifiedClick($action, $mods & MOD_CHORD_MASK),
@@ -200,7 +214,7 @@ public class ActionMap
 
     /**
      * The action a key signal drives. A press looks up the chord first, then the plain key
-     * when no command modifier is down, and remembers the answer per key: the release then
+     * when no command modifier is down or the key takes any, and remembers the answer per key: the release then
      * ends the same action even if the modifier came up first.
      */
     private function resolve(const KeySignal& $signal) : string?
@@ -224,7 +238,8 @@ public class ActionMap
             return $hit;
         }
 
-        if (($mods & (MOD_CONTROL | MOD_ALT | MOD_SUPER)) == 0 && $this->keys->has($id)) {
+        bool $plainly = ($mods & (MOD_CONTROL | MOD_ALT | MOD_SUPER)) == 0 || $this->loose->has($id);
+        if ($plainly && $this->keys->has($id)) {
             string $plain = $this->keys->get($id);
             $this->keyAction[$id] = $plain;
             return $plain;
@@ -299,6 +314,16 @@ public class ActionMap
 
         $this->keys[$id] = $action;
         return .ok;
+    }
+
+    private function bindLooseKey(string $action, Key $code) : status<InputError>
+    {
+        status<InputError> $bound = $this->bindKey($action, $code, 0);
+        if (!$bound->failed()) {
+            $this->loose[$code->value()] = true;
+        }
+
+        return $bound;
     }
 
     private function bindButton(string $action, MouseButton $code) : status<InputError>

@@ -99,7 +99,7 @@ uint vsm_page_index(thread const uint& face, thread const uint& mip, thread cons
 }
 
 static inline __attribute__((always_inline))
-void clear_rect(thread const uint& slot, thread const uint& face, thread const float4& r, device PageTable& _242)
+void mark_rect(thread const uint& slot, thread const uint& face, thread const float4& r, device PageTable& _257)
 {
     for (uint m = 0u; m < 5u; m++)
     {
@@ -116,7 +116,12 @@ void clear_rect(thread const uint& slot, thread const uint& face, thread const f
                 uint param_4 = face;
                 uint param_5 = m;
                 uint2 param_6 = uint2(x, y);
-                _242.table[(slot * 2046u) + vsm_page_index(param_4, param_5, param_6)] = 4294967295u;
+                uint key = (slot * 2046u) + vsm_page_index(param_4, param_5, param_6);
+                uint entry = _257.table[key];
+                if (entry != 4294967295u)
+                {
+                    _257.table[key] = entry | 32768u;
+                }
             }
         }
     }
@@ -189,59 +194,59 @@ float3 vsm_view(thread const uint& face, thread const float3& d)
     return float3(dot(d, r), dot(d, u), dot(d, n));
 }
 
-kernel void cs(constant VsmParams& _280 [[buffer(2)]], const device LightTableBuffer& _345 [[buffer(6)]], device Generations& _320 [[buffer(7)]], const device Boxes& _371 [[buffer(8)]], device PageTable& _242 [[buffer(9)]], const device ChangedLights& _308 [[buffer(10)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(constant VsmParams& _293 [[buffer(2)]], device LightTableBuffer& _358 [[buffer(6)]], device Generations& _333 [[buffer(7)]], device Boxes& _384 [[buffer(8)]], device PageTable& _257 [[buffer(9)]], device ChangedLights& _321 [[buffer(10)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     uint slot = gl_GlobalInvocationID.x;
-    if (slot >= _280.u_vsm_counts.x)
+    if (slot >= _293.u_vsm_counts.x)
     {
         return;
     }
-    uint changed = uint(_280.u_vsm_shadow.y + 0.5);
+    uint changed = uint(_293.u_vsm_shadow.y + 0.5);
     for (uint i = 0u; i < changed; i++)
     {
-        if (_308.changedSlots[i] == slot)
+        if (_321.changedSlots[i] == slot)
         {
-            uint gen = ((_320.gens[slot] & 32767u) + 1u) & 32767u;
-            _320.gens[slot] = gen | ((_280.u_vsm_counts.y & 65535u) << 16u);
+            uint gen = ((_333.gens[slot] & 32767u) + 1u) & 32767u;
+            _333.gens[slot] = gen | ((_293.u_vsm_counts.y & 65535u) << 16u);
             return;
         }
     }
-    float4 pr = _345.lights[slot].position_radius;
+    float4 pr = _358.lights[slot].position_radius;
     if (pr.w <= 0.0)
     {
         return;
     }
-    float _471;
-    float _483;
-    float _495;
-    for (uint b = 0u; b < _280.u_vsm_counts.w; b++)
+    float _484;
+    float _496;
+    float _508;
+    for (uint b = 0u; b < _293.u_vsm_counts.w; b++)
     {
-        float3 lo = _371.boxes[b * 2u].xyz;
-        float3 hi = _371.boxes[(b * 2u) + 1u].xyz;
+        float3 lo = _384.boxes[b * 2u].xyz;
+        float3 hi = _384.boxes[(b * 2u) + 1u].xyz;
         float3 closest = fast::clamp(pr.xyz, lo, hi);
         float3 d = closest - pr.xyz;
         if (dot(d, d) > (pr.w * pr.w))
         {
             continue;
         }
-        bool _412 = all(pr.xyz >= lo);
-        bool _420;
-        if (_412)
+        bool _425 = all(pr.xyz >= lo);
+        bool _433;
+        if (_425)
         {
-            _420 = all(pr.xyz <= hi);
+            _433 = all(pr.xyz <= hi);
         }
         else
         {
-            _420 = _412;
+            _433 = _425;
         }
-        if (_420)
+        if (_433)
         {
             for (uint face = 0u; face < 6u; face++)
             {
                 uint param = slot;
                 uint param_1 = face;
                 float4 param_2 = float4(-1.0, -1.0, 1.0, 1.0);
-                clear_rect(param, param_1, param_2, _242);
+                mark_rect(param, param_1, param_2, _257);
             }
             continue;
         }
@@ -254,29 +259,29 @@ kernel void cs(constant VsmParams& _280 [[buffer(2)]], const device LightTableBu
             {
                 if ((c & 1u) != 0u)
                 {
-                    _471 = hi.x;
+                    _484 = hi.x;
                 }
                 else
                 {
-                    _471 = lo.x;
+                    _484 = lo.x;
                 }
                 if ((c & 2u) != 0u)
                 {
-                    _483 = hi.y;
+                    _496 = hi.y;
                 }
                 else
                 {
-                    _483 = lo.y;
+                    _496 = lo.y;
                 }
                 if ((c & 4u) != 0u)
                 {
-                    _495 = hi.z;
+                    _508 = hi.z;
                 }
                 else
                 {
-                    _495 = lo.z;
+                    _508 = lo.z;
                 }
-                float3 corner = float3(_471, _483, _495);
+                float3 corner = float3(_484, _496, _508);
                 uint param_3 = face_1;
                 float3 param_4 = corner - pr.xyz;
                 float3 v = vsm_view(param_3, param_4);
@@ -287,14 +292,14 @@ kernel void cs(constant VsmParams& _280 [[buffer(2)]], const device LightTableBu
                 }
                 front = true;
                 float2 f = v.xy / float2(v.z);
-                float4 _529 = r;
-                float2 _532 = fast::min(_529.xy, f);
-                r.x = _532.x;
-                r.y = _532.y;
-                float4 _537 = r;
-                float2 _540 = fast::max(_537.zw, f);
-                r.z = _540.x;
-                r.w = _540.y;
+                float4 _542 = r;
+                float2 _545 = fast::min(_542.xy, f);
+                r.x = _545.x;
+                r.y = _545.y;
+                float4 _550 = r;
+                float2 _553 = fast::max(_550.zw, f);
+                r.z = _553.x;
+                r.w = _553.y;
             }
             if (!front)
             {
@@ -304,42 +309,42 @@ kernel void cs(constant VsmParams& _280 [[buffer(2)]], const device LightTableBu
             {
                 r = float4(-1.0, -1.0, 1.0, 1.0);
             }
-            bool _557 = r.x > 1.0;
-            bool _564;
-            if (!_557)
+            bool _570 = r.x > 1.0;
+            bool _577;
+            if (!_570)
             {
-                _564 = r.y > 1.0;
+                _577 = r.y > 1.0;
             }
             else
             {
-                _564 = _557;
+                _577 = _570;
             }
-            bool _571;
-            if (!_564)
+            bool _584;
+            if (!_577)
             {
-                _571 = r.z < (-1.0);
+                _584 = r.z < (-1.0);
             }
             else
             {
-                _571 = _564;
+                _584 = _577;
             }
-            bool _578;
-            if (!_571)
+            bool _591;
+            if (!_584)
             {
-                _578 = r.w < (-1.0);
+                _591 = r.w < (-1.0);
             }
             else
             {
-                _578 = _571;
+                _591 = _584;
             }
-            if (_578)
+            if (_591)
             {
                 continue;
             }
             uint param_5 = slot;
             uint param_6 = face_1;
             float4 param_7 = fast::clamp(r, float4(-1.0), float4(1.0));
-            clear_rect(param_5, param_6, param_7, _242);
+            mark_rect(param_5, param_6, param_7, _257);
         }
     }
 }

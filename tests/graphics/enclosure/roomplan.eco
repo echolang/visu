@@ -1,0 +1,99 @@
+/**
+ * Where rooms are looked at from, and the words that switch their reflections.
+ */
+
+use visu::console::applyReflections;
+use visu::geo::AABB;
+use visu::graphics::{EnclosureGrid, RoomPlan, stacked};
+use visu::math::Vec3;
+
+/**
+ * Two rooms of 6 x 6 m side by side with a door between them, under one roof.
+ */
+private function twoRooms() : EnclosureGrid
+{
+    $grid = EnclosureGrid();
+    $grid->put(1, [
+        AABB(Vec3(-6.2f, -0.2f, -3.2f), Vec3(6.2f, 0.0f, 3.2f)),
+        AABB(Vec3(-6.2f, 3.0f, -3.2f), Vec3(6.2f, 3.2f, 3.2f)),
+        AABB(Vec3(-6.2f, 0.0f, -3.2f), Vec3(-5.8f, 3.0f, 3.2f)),
+        AABB(Vec3(5.8f, 0.0f, -3.2f), Vec3(6.2f, 3.0f, 3.2f)),
+        AABB(Vec3(-6.2f, 0.0f, -3.2f), Vec3(6.2f, 3.0f, -2.8f)),
+        AABB(Vec3(-6.2f, 0.0f, 2.8f), Vec3(6.2f, 3.0f, 3.2f)),
+        AABB(Vec3(-0.2f, 0.0f, -3.2f), Vec3(0.2f, 3.0f, 1.2f))
+    ]);
+    $grid->settle();
+    return $grid;
+}
+
+private function planned(EnclosureGrid $grid) : RoomPlan
+{
+    $plan = RoomPlan();
+    $plan->begin();
+    int32 $steps = 0;
+    while (!$plan->step($grid)) {
+        $steps++;
+        assert($steps < 200, 'the plan ends');
+    }
+
+    return $plan;
+}
+
+test every_room_gets_an_eye_of_its_own
+{
+    $plan = planned(twoRooms());
+    bool $left = false;
+    bool $right = false;
+    foreach ($plan->spots as const &$spot) {
+        assert($spot->holds($spot->eye) && $spot->eye->y > 1.0f && $spot->eye->y < 2.2f);
+        $left = $left || $spot->eye->x < 0.0f;
+        $right = $right || $spot->eye->x > 0.0f;
+    }
+
+    assert($left && $right);
+    assert($plan->spots->count() <= 4, 'a room is not looked at from everywhere');
+    // the first has the most room round it, and its box ends at the walls
+    $first = $plan->spots[0];
+    assert($first->clearance() > 1.5f);
+    assert(std::math::abs($first->hi->y - 3.0f) < 0.3f && std::math::abs($first->lo->y) < 0.3f);
+}
+
+test open_ground_gets_none_and_the_same_walls_the_same_eyes
+{
+    assert(planned(EnclosureGrid())->spots->count() == 0);
+    $a = planned(twoRooms());
+    $b = planned(twoRooms());
+    assert($a->spots->count() == $b->spots->count());
+    foreach ($a->spots as $i => const &$spot) {
+        assert($spot->eye == $b->spots[$i]->eye);
+    }
+}
+
+test reflections_words_reach_the_switches
+{
+    bool $rooms = false;
+    bool $screen = false;
+    array<string> $all = ['reflections', 'on'];
+    array<string> $less = ['reflections', 'screen', 'off'];
+    array<string> $odd = ['reflections', 'water', 'on'];
+    assert(applyReflections($all, $rooms, $screen) && $rooms && $screen);
+    assert(applyReflections($less, $rooms, $screen) && $rooms && !$screen);
+    assert(!applyReflections($odd, $rooms, $screen));
+}
+
+test the_kept_halvings_stack_beside_the_first
+{
+    assert(stacked(720) == 360 + 180 + 90 + 45 + 23);
+}
+
+test a_chair_moved_asks_for_the_pictures_and_no_light
+{
+    $e = visu::graphics::Enclosure(0);
+    $e->grid->put(1, [AABB(Vec3(-3.0f, 0.0f, -3.0f), Vec3(3.0f, 3.0f, 3.0f))]);
+    $e->commit();
+    int64 $light = $e->wanted;
+    int64 $look = $e->look();
+    assert($e->holds(Vec3(1.0f, 1.0f, 1.0f)) && !$e->holds(Vec3(5.0f, 1.0f, 1.0f)));
+    $e->redraw();
+    assert($e->wanted == $light && $e->look() != $look);
+}

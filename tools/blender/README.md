@@ -183,6 +183,10 @@ Each object carries two custom properties: `visu_atlas` (which texture set it sh
 
 `found` is the list of what is wrong with the result: wrong scale or origin, no tangents, faces inside out, overlapping UVs, uneven texel density, too many triangles. Empty means ship it.
 
+Three more keys. `sizes` gives one atlas its own size, `{"flame": 64}`, because a flame does not need 2048 texels. `halves` bakes extra maps at half size, `["rough"]`. And a material may not have the model's own name: both would cook to the same id, so `publish` stops you.
+
+Trees go through `foliage.publish(glb_path, spec)` instead. A tree is cards, not a surface to bake: the sprays are rendered once into an atlas with alpha, the far levels are rebuilt from fewer and larger cards, and the last one is a card you can plant fifty thousand times.
+
 Do not run two of these at once on one GPU. Cycles on Metal hangs, and it does not tell you.
 
 ## Import

@@ -27,6 +27,12 @@ internal struct EnclosureRegion
     public int32 $endY = 0;
     public int32 $endZ = 0;
 
+    public const function same(const EnclosureRegion& $o) : bool
+    {
+        return $this->x == $o->x && $this->y == $o->y && $this->z == $o->z
+            && $this->endX == $o->endX && $this->endY == $o->endY && $this->endZ == $o->endZ;
+    }
+
     public const function count() : int32
     {
         return ($this->endX - $this->x) * ($this->endY - $this->y) * ($this->endZ - $this->z);
@@ -67,6 +73,16 @@ public class Enclosure
     internal EnclosureRegion $lit;
     internal Vec3 $litCorner;
 
+    /**
+     * The light that bounces inside: what is wanted, and under which lights it was solved last.
+     */
+    internal GlowState $glow;
+
+    /**
+     * What its rooms reflect.
+     */
+    internal RoomState $rooms;
+
     public constructor(int32 $slot)
     {
         $this->slot = $slot;
@@ -75,6 +91,8 @@ public class Enclosure
         $this->region = EnclosureRegion();
         $this->lit = EnclosureRegion();
         $this->litCorner = Vec3(0.0f);
+        $this->glow = GlowState();
+        $this->rooms = RoomState();
     }
 
     /**
@@ -87,16 +105,50 @@ public class Enclosure
 
     /**
      * An edit is whole: ask for the light of the building as it stands now. Nothing happens when
-     * the same voxels are solid as before.
+     * the same voxels are solid as before, and only the bounced light is asked for when they
+     * merely changed their tone.
      */
     public function commit() : void
     {
-        if (!$this->grid->settle()) {
+        bool $settled = $this->grid->settle();
+        if ($this->grid->repainted()) {
+            $this->glow->wanted++;
+        }
+
+        if (!$settled) {
             return;
         }
 
         $this->region = $this->around();
         $this->ask();
+    }
+
+    /**
+     * Something in its rooms looks different and no wall did: a chair moved, a cupboard painted.
+     * Its light stands, the pictures its reflections come from are drawn again.
+     */
+    public function redraw() : void
+    {
+        $this->rooms->asked++;
+    }
+
+    /**
+     * The state the pictures of its rooms are wanted in: every edit and every `redraw` moves it on.
+     */
+    internal const function look() : int64
+    {
+        return $this->glow->wanted + $this->rooms->asked;
+    }
+
+    /**
+     * Whether `$at` in the world is inside the box round its pieces. O(pieces), for an edit.
+     */
+    public const function holds(Vec3 $at) : bool
+    {
+        AABB $box = guard $this->grid->box() else {
+            return false;
+        }
+        return $box->contains(conjugate($this->pose->orientation) * ($at - $this->pose->position));
     }
 
     /**
@@ -110,6 +162,7 @@ public class Enclosure
     internal function ask() : void
     {
         $this->wanted++;
+        $this->glow->wanted++;
     }
 
     /**
@@ -117,26 +170,55 @@ public class Enclosure
      */
     internal const function box() : AABB
     {
+        return $this->reach()->transformed($this->pose->local());
+    }
+
+    /**
+     * The same box in the building's own frame.
+     */
+    internal const function reach() : AABB
+    {
         $probe = Vec3(ENCLOSURE_VOXEL, ENCLOSURE_VOXEL_HIGH, ENCLOSURE_VOXEL) * (ENCLOSURE_STEP as float32);
         $r = $this->lit;
-        $box = AABB(
+        return AABB(
             $this->litCorner + Vec3($r->x as float32, $r->y as float32, $r->z as float32) * $probe,
             $this->litCorner + Vec3($r->endX as float32, $r->endY as float32, $r->endZ as float32) * $probe
         );
-        return $box->transformed($this->pose->local());
     }
 
-    internal const function view(float32 $response) : EnclosureView
+    /**
+     * `$bounced`: shade by the bounced light too, once there is some for the probes shown.
+     * `$rooms`: its pixels may read the pictures of its rooms.
+     */
+    internal const function view(float32 $response, bool $bounced, rooms: bool $rooms) : EnclosureView
     {
+        float32 $mirrors = 0.0f;
+        if ($rooms) {
+            $mirrors = 1.0f;
+        }
+
+        float32 $glows = 0.0f;
+        if ($bounced && $this->glowing()) {
+            $glows = 1.0f;
+        }
+
         $turn = conjugate($this->pose->orientation);
         $r = $this->lit;
         return EnclosureView(
             Vec4($this->pose->position, $this->slot as float32),
             Vec4($turn->x, $turn->y, $turn->z, $turn->w),
             Vec4($this->litCorner, $response * $this->shade),
-            Vec4($r->x as float32, $r->y as float32, $r->z as float32, 0.0f),
-            Vec4($r->endX as float32, $r->endY as float32, $r->endZ as float32, 0.0f)
+            Vec4($r->x as float32, $r->y as float32, $r->z as float32, $glows),
+            Vec4($r->endX as float32, $r->endY as float32, $r->endZ as float32, $mirrors)
         );
+    }
+
+    /**
+     * Whether bounced light was solved for the probes shown.
+     */
+    internal const function glowing() : bool
+    {
+        return $this->glow->lit && $this->glow->corner == $this->litCorner;
     }
 
     /**

@@ -86,6 +86,7 @@ kernel void cs(constant EnclosureTraceParams& _66 [[buffer(2)]], device Enclosur
         to.y = _191.y;
         to.z = _191.z;
     }
+    to.w = (to.w & 255u) | (from.w & 4294967040u);
     _153.u_shown[at] = to;
 }
 

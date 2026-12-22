@@ -5,6 +5,9 @@
  * A `CameraOverrideData` frame fact (DCapture) replaces the pose and optionally the fov for that frame; the Transform stays untouched.
  * `camera freeze` keeps the cull matrices on that pose while the entity (and the render matrices) keep moving.
  *
+ * `blend` eases the published view from where it was to a newly activated camera; no camera's own
+ * Transform is touched.
+ *
  * Bind this before any system that reads `CameraData`, and before the controllers so the snapshot lands before they move.
  */
 
@@ -16,14 +19,29 @@ use visu::geo::{Pose, Transform};
 use visu::graphics::{
     BackbufferData, Camera, CameraData, CameraOverrideData, RenderContext, SceneTargetData, TargetRef
 };
-use visu::math::Vec3;
+use visu::math::{Vec3, length, mix, slerp};
 use visu::runtime::DebugConsole;
+
+/**
+ * Metres past which a blend is a cut: flying that far in a moment shows nothing but a smear.
+ */
+public const float32 CAMERA_BLEND_REACH = 200.0f;
 
 public class CameraSystem : System
 {
     private bool $frozen;
     private Pose? $frozenPose;
     private Camera? $frozenLens;
+
+    /**
+     * What the last frame published, before any dcapture override, and the view a blend left from.
+     */
+    private Pose? $shown = null;
+    private float32 $shownFov = 0.0f;
+    private Pose? $left = null;
+    private float32 $leftFov = 0.0f;
+    private float64 $since = 0.0;
+    private float64 $seconds = 0.0;
 
     public constructor()
     {
@@ -73,6 +91,7 @@ public class CameraSystem : System
         // copy the lens so a scripted fov never writes back into the entity
         Camera $lens = $camera;
         Pose $pose = $transform->mix($ctx->compensation);
+        $pose = $this->ease($pose, $lens);
         CameraOverrideData? $maybeOverride = $ctx->frame->find<CameraOverrideData>();
         if ($maybeOverride != null) {
             CameraOverrideData $over = guard $maybeOverride;
@@ -115,6 +134,55 @@ public class CameraSystem : System
             $ctx->compensation
         );
         $ctx->frame->set($live->withCullFrom($cull));
+    }
+
+    /**
+     * Ease from the view on screen now to the active camera's over `$seconds`: call it beside
+     * `ActiveCamera::activate`. Before the first frame there is nothing to ease from. Cuts when
+     * the two eyes are farther apart than `CAMERA_BLEND_REACH`.
+     */
+    public function blend(float32 $seconds) : void
+    {
+        $this->left = $this->shown;
+        $this->leftFov = $this->shownFov;
+        $this->since = visu::runtime::seconds();
+        $this->seconds = $seconds as float64;
+    }
+
+    /**
+     * How far the last `blend` has come, 1 once it is over.
+     */
+    public const function blended() : float32
+    {
+        if ($this->left == null || $this->seconds <= 0.0) {
+            return 1.0f;
+        }
+
+        return std::math::clamp(((visu::runtime::seconds() - $this->since) / $this->seconds) as float32, 0.0f, 1.0f);
+    }
+
+    /**
+     * `$to` on the way from the view a blend left, its fov written to `$lens`.
+     */
+    private function ease(Pose $to, Camera& $lens) : Pose
+    {
+        Pose $out = $to;
+        if ($this->left != null) {
+            Pose $from = guard $this->left;
+            float32 $t = $this->blended();
+            if ($t >= 1.0f || length($to->position - $from->position) > CAMERA_BLEND_REACH) {
+                $this->left = null;
+            } else {
+                $t = $t * $t * (3.0f - 2.0f * $t);
+                $out->position = mix($from->position, $to->position, $t);
+                $out->orientation = slerp($from->orientation, $to->orientation, $t);
+                $lens->fov = $this->leftFov + ($lens->fov - $this->leftFov) * $t;
+            }
+        }
+
+        $this->shown = $out;
+        $this->shownFov = $lens->fov;
+        return $out;
     }
 
     /**

@@ -1,0 +1,47 @@
+#version 450
+
+// visu::graphics::BloomPass, one halving: 13 bilinear taps in five overlapping boxes (Jimenez
+// 2014), which neither shimmers nor turns blocky as a highlight moves. The first halving weighs each
+// box down by its own brightness, so a lone hot pixel does not become a blinking blob.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std140, set = 0, binding = 0) uniform BloomParams {
+    // xy the size written, zw one texel of the image read
+    vec4 u_size;
+    // x 1 for the first halving, y the spread
+    vec4 u_step;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D u_from;
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_to;
+
+vec3 tap(vec2 uv, float x, float y)
+{
+    // a half float holds no more, and one infinity would reach the whole screen
+    return clamp(textureLod(u_from, uv + vec2(x, y) * u_size.zw, 0.0).rgb, vec3(0.0), vec3(4096.0));
+}
+
+vec4 box(vec3 a, vec3 b, vec3 c, vec3 d, float share)
+{
+    vec3 mean = (a + b + c + d) * 0.25;
+    float weight = share;
+    if (u_step.x > 0.5) {
+        weight /= 1.0 + dot(mean, vec3(0.2126, 0.7152, 0.0722));
+    }
+    return vec4(mean, 1.0) * weight;
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(u_size.xy)))) {
+        return;
+    }
+    vec2 uv = (vec2(p) + 0.5) / u_size.xy;
+    vec3 a = tap(uv, -2.0, -2.0), b = tap(uv, 0.0, -2.0), c = tap(uv, 2.0, -2.0);
+    vec3 d = tap(uv, -2.0, 0.0), e = tap(uv, 0.0, 0.0), f = tap(uv, 2.0, 0.0);
+    vec3 g = tap(uv, -2.0, 2.0), h = tap(uv, 0.0, 2.0), i = tap(uv, 2.0, 2.0);
+    vec4 sum = box(tap(uv, -1.0, -1.0), tap(uv, 1.0, -1.0), tap(uv, -1.0, 1.0), tap(uv, 1.0, 1.0), 0.5)
+        + box(a, b, d, e, 0.125) + box(b, c, e, f, 0.125) + box(d, e, g, h, 0.125) + box(e, f, h, i, 0.125);
+    imageStore(u_to, p, vec4(sum.rgb / sum.w, 1.0));
+}

@@ -1,0 +1,208 @@
+"""Publish a tree: cut-out cards near, one closed opaque shell far.
+
+    from visu_io import foliage
+    foliage.publish(Path("resources/source/foliage/cypress/cypress.glb"), spec)
+
+A tree is not baked like a prop: its cards share one small picture of a few sprays, and its
+levels are authored, not collapsed. The open `.blend` holds three collections:
+
+  sprays   leaf geometry laid flat in the unit square, x right, y up, +z to the viewer. Seen from
+           above it is the card atlas: colour, alpha, normal.
+  shells   closed high-detail surfaces of revolution whose `uv` is their place in the far atlas,
+           each named by the `visu_source` collection of dense foliage baked onto it.
+  game     the meshes that ship, named `part`, `_L1_part`, .. with two material slots, `<name>_spray`
+           and `<name>_far`.
+
+`spec` keys: `cards` and `far` (texels), `parts` {name: {"distances": [..]}}, `materials` ({material:
+.vmat keys}), `depth` (how much the baked occlusion darkens the far colour, 0 to 1).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+try:
+    import bpy
+    import numpy as np
+except ImportError:  # pragma: no cover - tests import the package without Blender
+    bpy = None
+    np = None
+
+from . import bake, check, export, names
+
+
+def publish(glb_path: Path, spec: dict[str, Any]) -> list[str]:
+    folder, name = glb_path.parent, glb_path.stem
+    folder.mkdir(parents=True, exist_ok=True)
+    spray, far = f"{name}_spray", f"{name}_far"
+    colour, alpha, normal = cards(bpy.data.collections["sprays"], int(spec.get("cards", 1024)))
+    _write(folder, spray, colour, normal)
+    bake.save(folder / f"{spray}_alpha.png", np.repeat(alpha[..., None], 3, -1))
+    # a box filter thins a cut-out away with distance; `max` keeps what it covers
+    _vtex(folder / f"{spray}_alpha.vtex", {"srgb": False, "mip": "max", "format": "compressed"})
+    colour, normal = shells(bpy.data.collections["shells"], int(spec.get("far", 1024)), float(spec.get("depth", 0.5)))
+    _write(folder, far, colour, normal)
+
+    objects = list(bpy.data.collections["game"].objects)
+    for obj in bpy.data.objects:
+        obj.hide_render = obj not in objects
+    export.write_glb(bpy.context, objects, glb_path)
+    maps = lambda stem: {"albedo": f"{stem}_albedo", "normal": f"{stem}_normal"}
+    materials = {
+        spray: {**maps(spray), "alpha": f"{spray}_alpha", "alphaCutoff": 0.5, "roughnessFactor": 0.75},
+        far: {**maps(far), "roughnessFactor": 0.85},
+    }
+    for stem, keys in spec.get("materials", {}).items():
+        materials[stem].update(keys)
+    parts = [
+        {"name": part, "slots": {m: m for m in materials}, "lod": said["distances"], "cullDistance": 0}
+        for part, said in spec["parts"].items()
+    ]
+    export.write_asset(glb_path, export.assembly_for_parts(name, names.folder_id(glb_path), parts), materials, {})
+    return check.problems(glb_path, baked=False, centred=False)
+
+
+def _write(folder: Path, stem: str, colour, normal) -> None:
+    bake.save(folder / f"{stem}_albedo.png", colour, srgb=True)
+    bake.save(folder / f"{stem}_normal.png", normal, normal=True)
+    _vtex(folder / f"{stem}_albedo.vtex", {"format": "compressed"})
+    _vtex(folder / f"{stem}_normal.vtex", {"srgb": False, "format": "compressed"})
+
+
+def _vtex(path: Path, data: dict[str, Any]) -> None:
+    import json
+
+    path.write_text(json.dumps(data, indent=4) + "\n")
+
+
+def cards(collection, size: int):
+    """The unit square of `collection` seen from above: linear colour, alpha, normal."""
+    scene = bpy.context.scene
+    objects = list(collection.objects)
+    for obj in bpy.data.objects:
+        obj.hide_render = obj not in objects
+    data = bpy.data.cameras.new("cards")
+    data.type, data.ortho_scale = "ORTHO", 1.0
+    camera = bpy.data.objects.new("cards", data)
+    camera.location = (0.5, 0.5, 5.0)
+    scene.collection.objects.link(camera)
+    scene.camera = camera
+    scene.render.resolution_x = scene.render.resolution_y = size
+    scene.render.film_transparent = True
+    scene.cycles.samples = 32
+    scene.cycles.use_denoising = False
+    scene.view_settings.view_transform = "Raw"
+    seen = {s.material for o in objects for s in o.material_slots if s.material}
+    undo = [bake._emit(m, "Base Color") for m in seen]
+    colour = _shot(scene, size)
+    for back in undo:
+        back()
+    undo = [_emit_normal(m) for m in seen]
+    normal = _shot(scene, size)
+    for back in undo:
+        back()
+    bpy.data.objects.remove(camera)
+    alpha = colour[..., 3]
+    # what a render leaves is premultiplied
+    straight = lambda px: np.dstack([px[..., :3] / np.maximum(px[..., 3:], 1e-4), px[..., 3] > 0.35])
+    return bake.fill(straight(colour)), alpha, bake.fill(straight(normal))
+
+
+def _shot(scene, size: int):
+    path = Path(bpy.app.tempdir) / "cards.exr"
+    scene.render.image_settings.file_format = "OPEN_EXR"
+    scene.render.image_settings.color_mode = "RGBA"
+    scene.render.image_settings.color_depth = "32"
+    scene.render.filepath = str(path)
+    bpy.ops.render.render(write_still=True)
+    image = bpy.data.images.load(str(path))
+    px = np.empty(size * size * 4, np.float32)
+    image.pixels.foreach_get(px)
+    bpy.data.images.remove(image)
+    return px.reshape(size, size, 4)
+
+
+def _emit_normal(mat):
+    """Send the world normal to the output as a colour."""
+    tree = mat.node_tree
+    bsdf = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+    output = next(n for n in tree.nodes if n.type == "OUTPUT_MATERIAL")
+    geometry = tree.nodes.new("ShaderNodeNewGeometry")
+    scaled = tree.nodes.new("ShaderNodeVectorMath")
+    scaled.operation = "MULTIPLY_ADD"
+    scaled.inputs[1].default_value = scaled.inputs[2].default_value = (0.5, 0.5, 0.5)
+    emission = tree.nodes.new("ShaderNodeEmission")
+    tree.links.new(geometry.outputs["Normal"], scaled.inputs[0])
+    tree.links.new(scaled.outputs[0], emission.inputs[0])
+    tree.links.new(emission.outputs[0], output.inputs["Surface"])
+
+    def undo():
+        for node in (geometry, scaled, emission):
+            tree.nodes.remove(node)
+        tree.links.new(bsdf.outputs[0], output.inputs["Surface"])
+
+    return undo
+
+
+def _joined(collection) -> list:
+    """The collection as one mesh a material, colour attribute `tone` kept. A bake starts anew for
+    every object it reads, and a tree is thousands of copies of a few plumes."""
+    read = {}
+    for mesh in {o.data for o in collection.objects}:
+        co, loops = np.empty(len(mesh.vertices) * 3, np.float32), np.empty(len(mesh.loops), np.int32)
+        mesh.vertices.foreach_get("co", co)
+        mesh.loops.foreach_get("vertex_index", loops)
+        sizes = np.empty(len(mesh.polygons), np.int32)
+        mesh.polygons.foreach_get("loop_total", sizes)
+        tone = np.full(len(mesh.vertices) * 4, 0.3, np.float32)
+        if "tone" in mesh.color_attributes:
+            mesh.color_attributes["tone"].data.foreach_get("color", tone)
+        read[mesh.name] = np.c_[co.reshape(-1, 3), np.ones(len(mesh.vertices))], loops, sizes, tone
+    out = []
+    bpy.context.view_layer.update()
+    for material in {o.data.materials[0] for o in collection.objects}:
+        parts, base = [], 0
+        for obj in collection.objects:
+            if obj.data.materials[0] == material:
+                co, loops, sizes, tone = read[obj.data.name]
+                parts.append(((co @ np.array(obj.matrix_world).T)[:, :3], loops + base, sizes, tone))
+                base += len(co)
+        co, loops, sizes, tone = (np.concatenate(x) for x in zip(*parts))
+        mesh = bpy.data.meshes.new("dense")
+        mesh.vertices.add(len(co))
+        mesh.vertices.foreach_set("co", co.astype(np.float32).ravel())
+        mesh.loops.add(len(loops))
+        mesh.loops.foreach_set("vertex_index", loops.astype(np.int32))
+        mesh.polygons.add(len(sizes))
+        mesh.polygons.foreach_set("loop_start", np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int32))
+        mesh.update(calc_edges=True)
+        mesh.color_attributes.new("tone", "FLOAT_COLOR", "POINT").data.foreach_set("color", tone)
+        mesh.materials.append(material)
+        obj = bpy.data.objects.new("dense", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        out.append(obj)
+    return out
+
+
+def shells(collection, size: int, depth: float):
+    """Every shell's foliage in one atlas: linear colour darkened by its own occlusion, normal."""
+    whole = {}
+    for shell in collection.objects:
+        sources = _joined(bpy.data.collections[shell["visu_source"]])
+        for obj in bpy.data.objects:
+            obj.hide_render = obj not in sources
+        layer = shell.data.uv_layers.active
+        layer.name = bake.ATLAS_UV
+        reach = float(shell.get("visu_reach", 0.4))
+        for role in ("albedo", "normal", "ao"):
+            px = bake._bake(role, size, sources, [shell], reach)
+            if role in whole:
+                whole[role] = np.where(px[..., 3:] > 0.5, px, whole[role])
+            else:
+                whole[role] = px
+        for obj in sources:
+            bpy.data.meshes.remove(obj.data)
+    bake._drop_misses(whole)
+    colour, normal, shade = (bake.fill(whole[k]) for k in ("albedo", "normal", "ao"))
+    return colour * (1 - depth + depth * shade), normal

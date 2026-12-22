@@ -12,6 +12,7 @@ namespace visu::graphics;
 use json;
 use visu::asset::{AssetError, Assets, Blob, CookedModel, ModelLodDesc, Skeleton, Vmat, decodeCookedModel};
 use visu::geo::AABB;
+use visu::math::{Vec3, Vec4};
 
 public class Model
 {
@@ -48,6 +49,11 @@ public class Model
     public const Skeleton? $skeleton;
 
     /**
+     * What each joint moves, in the rest pose (`skinReach`); empty for a rigid model.
+     */
+    internal const array<AABB> $reach;
+
+    /**
      * The arena form GPU-driven views pull from, between `buildModel` and the bank's arena
      * upload; null once the `ModelBank` has moved it into its `MeshArena`.
      */
@@ -63,6 +69,17 @@ public class Model
      * null while ray tracing is off.
      */
     public RayModel? $ray;
+
+    /**
+     * Its mean colour, linear, over the area of its opaque slots: what it tints the light that
+     * bounces off it with. The bank sets it.
+     */
+    public Vec3 $tone = Vec3(0.5f);
+
+    /**
+     * The area of each slot, square metres at the coarsest LOD.
+     */
+    internal array<float32> $cover;
     private bool $dead;
 
     /**
@@ -82,9 +99,11 @@ public class Model
         $this->slots = $cooked->slots;
         $this->materials = $materials;
         $this->skeleton = $cooked->skeleton;
+        $this->reach = skinReach($cooked);
         $this->form = null;
         $this->arena = null;
         $this->ray = null;
+        $this->cover = array<float32>();
         $this->dead = false;
     }
 
@@ -103,9 +122,11 @@ public class Model
         $this->slots = $base->slots;
         $this->materials = $materials;
         $this->skeleton = $base->skeleton;
+        $this->reach = $base->reach;
         $this->form = null;
         $this->arena = null;
         $this->ray = null;
+        $this->cover = $base->cover;
         $this->dead = false;
         $this->borrowed = true;
     }
@@ -143,6 +164,14 @@ public class Model
     public const function lodCount() : int32
     {
         return $this->lods->count() as int32;
+    }
+
+    /**
+     * The box of the skin `$palette` poses, in part space.
+     */
+    public const function posed(const array<Vec4>& $palette) : AABB
+    {
+        return posedBounds($this->reach, $palette, $this->bounds);
     }
 
     public const function skinned() : bool

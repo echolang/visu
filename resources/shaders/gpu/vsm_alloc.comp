@@ -1,7 +1,9 @@
 #version 450
 
 // visu::graphics::ShadowAtlas, allocation: miss k (coarse mips first) takes candidate k (never
-// used, then stale, then last frame's), up to the frame's dirty budget. A page taken from
+// used, then stale, then last frame's), up to the frame's dirty budget. The pages a caster moved
+// through share that budget: they are redrawn where they are, light by light in turns when there
+// are more than fit, and neither kind can hold the other below half. A page taken from
 // another owner leaves that owner's entry empty (only if it still points here). The page's
 // entry, its dirty record, the six planes the scene culls its casters with, the ball round the
 // light that holds the page's frustum (the scene's local cull walks only the grid cells round
@@ -76,7 +78,10 @@ void main()
     for (uint l = 0u; l < 3u; l++) {
         candTotal += words[state_at(VSM_STATE_CANDIDATES + l)];
     }
-    uint taken = min(min(missTotal, budget), candTotal);
+    uint changed = words[state_at(VSM_STATE_LISTED)];
+    uint fresh = min(min(missTotal, candTotal), max(budget - min(changed, budget), budget / 2u));
+    uint again = min(changed, budget - fresh);
+    uint taken = fresh + again;
     if (k == 0u) {
         // keep the pool's demand (pages kept this frame plus the misses) near 60 to 90% of it
         uint demand = (VSM_PAGES - candTotal) + missTotal;
@@ -87,6 +92,8 @@ void main()
             bias = bias - min(bias, 4u);
         }
         words[state_at(VSM_STATE_BIAS)] = bias;
+        // as many turns as it takes to redraw every changed page once
+        words[state_at(VSM_STATE_TURNS)] = clamp((words[state_at(VSM_STATE_CHANGED)] + budget - 1u) / budget, 1u, VSM_TURNS_MAX);
         words[state_at(VSM_STATE_CLEAR)] = 6u;
         words[state_at(VSM_STATE_CLEAR + 1u)] = taken;
         words[state_at(VSM_STATE_CLEAR + 2u)] = 0u;
@@ -105,8 +112,9 @@ void main()
 
     // miss k, coarsest mip first
     uint key = VSM_NONE;
+    uint p = 0u;
     uint rest = k;
-    for (int m = int(VSM_MIPS) - 1; m >= 0; m--) {
+    for (int m = int(VSM_MIPS) - 1; m >= 0 && k < fresh; m--) {
         uint count = min(words[state_at(VSM_STATE_MISSES + uint(m))], VSM_MISS_MAX);
         if (rest < count) {
             key = misses[uint(m) * VSM_MISS_MAX + rest];
@@ -116,9 +124,8 @@ void main()
     }
 
     // candidate k, never used first
-    uint p = 0u;
     rest = k;
-    for (uint l = 0u; l < 3u; l++) {
+    for (uint l = 0u; l < 3u && k < fresh; l++) {
         uint count = words[state_at(VSM_STATE_CANDIDATES + l)];
         if (rest < count) {
             p = candidates[l * VSM_PAGES + rest];
@@ -127,10 +134,17 @@ void main()
         rest -= count;
     }
 
+    if (k >= fresh) {
+        // a changed page keeps its physical one; a new window of the list each frame gives every
+        // page its turn when even these lights' are too many
+        key = misses[VSM_CHANGED_LIST + (k - fresh + u_vsm_counts.y * again) % changed];
+        p = table[key] & VSM_ENTRY_PAGE;
+    }
+
     uint owner = phys[p].x;
-    if (owner != VSM_NONE) {
+    if (owner != VSM_NONE && k < fresh) {
         uint entry = table[owner];
-        if (entry != VSM_NONE && (entry & 0xFFFFu) == p) {
+        if (entry != VSM_NONE && (entry & VSM_ENTRY_PAGE) == p) {
             atomicCompSwap(table[owner], entry, VSM_NONE);
         }
     }

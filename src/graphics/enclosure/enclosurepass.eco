@@ -2,7 +2,8 @@
  * Reads the enclosures in view for every pixel of the G-buffer, over the normal and the
  * reflection, and hands the light pass its occlusion texture with the two shares beside the
  * screen-space occlusion: the light pass has no texture slot left for one more. The mirror's
- * light pass takes none. dcapture: `pool:enclosure.attachment.color_output`.
+ * light pass takes none. The light that bounces inside them it adds to the G-buffer's emissive,
+ * which the light pass passes on as it is. dcapture: `pool:enclosure.attachment.color_output`.
  */
 
 namespace visu::graphics;
@@ -61,6 +62,12 @@ public class EnclosurePass : Pass
      */
     private TextureRef? $ssao = null;
 
+    /**
+     * The pictures of the rooms and what was traced on the screen, null where there is none.
+     */
+    private TextureRef? $rooms = null;
+    private ScreenFound? $found = null;
+
     public constructor(DeferredGpu $gpu, Enclosures $enclosures)
     {
         $this->gpu = $gpu;
@@ -84,6 +91,25 @@ public class EnclosurePass : Pass
             $this->ssao = $found->blurred;
         }
 
+        if ($this->enclosures->glows) {
+            $io->reads($gbuffer->albedo);
+            $io->reads($gbuffer->material);
+            $io->reads($gbuffer->id);
+            $io->reads($gbuffer->emissive);
+            $io->writes($gbuffer->emissive);
+            if ($this->enclosures->mirrors) {
+                $this->rooms = $this->enclosures->rooms->import($pipeline);
+            }
+
+            $this->found = $frame->find<ScreenFound>();
+            foreach ([$this->rooms, $this->found?->color] as $mirrored) {
+                if ($mirrored != null) {
+                    TextureRef $read = guard $mirrored;
+                    $io->reads($read);
+                }
+            }
+        }
+
         TargetRef $target = $pipeline->createTarget('enclosure', $gbuffer->target->width, $gbuffer->target->height);
         TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .rgba16f));
         $frame->set(EnclosureData($target, $output));
@@ -94,6 +120,10 @@ public class EnclosurePass : Pass
     {
         EnclosureData $data = $ctx->frame->get<EnclosureData>();
         GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        if ($this->enclosures->glows) {
+            return $this->executeGlow($ctx, $data, $gbuffer);
+        }
+
         ShaderProgram $program = guard $this->gpu->shaders->program('enclosure') else ($e) {
             return .error(.shader($e));
         }
@@ -112,6 +142,89 @@ public class EnclosurePass : Pass
         $this->gpu->quad->draw($enc);
         $enc->endRender();
         return .ok;
+    }
+
+    /**
+     * The same with a second output, added to the emissive the G-buffer holds. One blend state
+     * serves both, so the first starts from zero.
+     */
+    private function executeGlow(RenderContext $ctx, EnclosureData $data, GBufferData $gbuffer) : status<PipelineError>
+    {
+        bool $mirrors = $this->rooms != null || $this->found != null;
+        string $name = 'enclosure+glow';
+        if ($mirrors) {
+            $name = 'enclosure+glow_mirror';
+        }
+
+        ShaderProgram $program = guard $this->gpu->shaders->program($name) else ($e) {
+            return .error(.shader($e));
+        }
+        // makes the target, or remakes it at this frame's size: the pool drops it while no
+        // enclosure is in view, and a texture alone is only looked up
+        guard $ctx->pool->getTarget($data->target) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $output = guard $ctx->pool->getTexture($data->occlusion) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $emissive = guard $ctx->pool->getTexture($gbuffer->emissive) else ($e) {
+            return .error(.pool($e));
+        }
+        ColorTarget $shares = ColorTarget($output);
+        $shares->load = .clear;
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->colors[] = $shares;
+        $desc->colors[] = ColorTarget($emissive);
+        RenderEncoder $enc = $ctx->device->beginRender($desc);
+        Raster $raster = Raster::none();
+        $raster->blend = .additive;
+        $this->gpu->quadPass($program, $raster)->bind($enc);
+        $this->gpu->camera->bind($enc);
+        $this->enclosures->bind($enc, $this->gpu, views: 0, blocks: 0, shown: 1);
+        $this->enclosures->bindGlow($enc, $this->gpu, 2);
+        guard $this->glowTextures($ctx, $enc, $gbuffer) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        if ($mirrors) {
+            guard $this->mirrorTextures($ctx, $enc) else ($e) {
+                $enc->endRender();
+                return .error($e);
+            }
+        }
+
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+
+    private function mirrorTextures(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    {
+        $this->enclosures->rooms->bind($enc, $this->gpu, 3);
+        $size = Vec4(0.0f, 0.0f, 1.0f, 1.0f);
+        if ($this->found == null) {
+            $enc->bindTexture(6, $this->gpu->white, $this->gpu->point);
+        } else {
+            ScreenFound $found = guard $this->found;
+            $size = Vec4(1.0f, 0.0f, $found->target->width as float32, $found->target->height as float32);
+            try bindPooled($ctx, $enc, 6, $found->color, $this->gpu->point);
+        }
+
+        $enc->upload($size, slot: 2);
+        TextureRef $rooms = guard $this->rooms else {
+            $enc->bindTexture(7, $this->gpu->white, $this->gpu->linear);
+            return .ok;
+        }
+        return bindPooled($ctx, $enc, 7, $rooms, $this->gpu->linear);
+    }
+
+    private function glowTextures(RenderContext $ctx, RenderEncoder $enc, GBufferData $gbuffer) : status<PipelineError>
+    {
+        Sampler $point = $this->gpu->point;
+        try $this->textures($ctx, $enc, $gbuffer);
+        try bindPooled($ctx, $enc, 3, $gbuffer->albedo, $point);
+        try bindPooled($ctx, $enc, 4, $gbuffer->material, $point);
+        return bindPooled($ctx, $enc, 5, $gbuffer->id, $point);
     }
 
     private function textures(RenderContext $ctx, RenderEncoder $enc, GBufferData $gbuffer) : status<PipelineError>

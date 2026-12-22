@@ -6,9 +6,10 @@ namespace visu::asset;
 
 use visu::graphics::{
     Device, PixelFormat, Pixels, Texture, TextureDesc, compressRgba, mipByteCount, mipRowBytes,
-    mipSize, pixelCode, srgbByte, srgbDecodeValue, TEXTURE_SAMPLED, TEXTURE_TRANSFER_DST,
+    mipSize, pixelCode, srgbByte, srgbDecodeValue, srgbToLinearRgb, TEXTURE_SAMPLED, TEXTURE_TRANSFER_DST,
     TEXTURE_TRANSFER_SRC
 };
+use visu::math::Vec3;
 
 internal const string TEXTURE_MAGIC = 'VTEX';
 internal const uint16 TEXTURE_VERSION = 1;
@@ -66,7 +67,28 @@ public class CookedImage
             $mip = $mip + 1;
         }
 
+        $tex->mean = $this->mean();
         return $tex;
+    }
+
+    /**
+     * The mean colour, linear: the 1 x 1 mip at the end of the chain. White for an image cooked
+     * without its mips and for a format no colour map comes in.
+     */
+    public const function mean() : Vec3
+    {
+        if (mipSize($this->width, $this->mips - 1) != 1 || mipSize($this->height, $this->mips - 1) != 1) {
+            return Vec3(1.0f);
+        }
+
+        Vec3 $rgb = guard texelColor($this->format, $this->texels) else {
+            return Vec3(1.0f);
+        }
+        if ($this->format->isSrgb()) {
+            return srgbToLinearRgb($rgb);
+        }
+
+        return $rgb;
     }
 
     /**
@@ -95,6 +117,53 @@ public class CookedImage
             $mip = $mip + 1;
         }
     }
+}
+
+/**
+ * The colour of the block or texel `$texels` ends with, as `compress.c` writes it: a block over a
+ * single texel holds one colour. Null for a format it cannot read.
+ */
+private function texelColor(PixelFormat $fmt, const string& $texels) : Vec3?
+{
+    usize $size = $texels->size();
+    if ($fmt == PixelFormat::rgba8 || $fmt == PixelFormat::rgba8Srgb) {
+        $at = $size - 4;
+        return Vec3($texels->byte($at) as float32, $texels->byte($at + 1) as float32, $texels->byte($at + 2) as float32) / 255.0f;
+    }
+
+    if ($fmt == PixelFormat::astc4x4 || $fmt == PixelFormat::astc4x4Srgb) {
+        // void extent: 16 bits a channel, the byte in the high half
+        $at = $size - 8;
+        return Vec3($texels->byte($at + 1) as float32, $texels->byte($at + 3) as float32, $texels->byte($at + 5) as float32) / 255.0f;
+    }
+
+    if ($fmt == PixelFormat::bc7 || $fmt == PixelFormat::bc7Srgb) {
+        // mode 6: the first endpoint, seven bits a channel and one low bit for all of them
+        $at = $size - 16;
+        uint32 $low = blockBits($texels, $at, 63, 1);
+        return Vec3(
+            (blockBits($texels, $at, 7, 7) * 2 + $low) as float32,
+            (blockBits($texels, $at, 21, 7) * 2 + $low) as float32,
+            (blockBits($texels, $at, 35, 7) * 2 + $low) as float32
+        ) / 255.0f;
+    }
+
+    return null;
+}
+
+/**
+ * `$count` bits of the block at `$at`, from bit `$start`, lowest first.
+ */
+private function blockBits(const string& $texels, usize $at, uint32 $start, uint32 $count) : uint32
+{
+    uint32 $out = 0;
+    for (uint32 $i = 0; $i < $count; $i++) {
+        uint32 $bit = $start + $i;
+        uint32 $byte = $texels->byte($at + (($bit >> 3) as usize)) as uint32;
+        $out = $out | ((($byte >> ($bit & 7)) & 1) << $i);
+    }
+
+    return $out;
 }
 
 public function encodeTexture(const Pixels& $pixels, PixelFormat $fmt, bool $mips, bool $maxFilter = false) : result<Blob, AssetError>

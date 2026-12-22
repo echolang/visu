@@ -49,6 +49,8 @@
 #define SCENE_VIEW_CLIP 1u
 #define SCENE_VIEW_SPHERE 2u
 #define SCENE_VIEW_CONE 4u
+// levels are picked from the view's own eye, and nothing of the active set or with a skin draws
+#define SCENE_VIEW_ROOM 8u
 
 // a chunk pair naming a block of the active set instead of a chunk
 #define SCENE_ACTIVE_BLOCK 0x80000000u
