@@ -39,7 +39,8 @@ layout(std140, set = 0, binding = 0) uniform SceneCullParams {
     // x mode (0 count, 1 write; scene_args: the step), y flags every instance needs, z the
     // depth bins of a G-buffer set (0 for a depth set), w passes
     uvec4 u_mode;
-    // x the debug view (SCENE_DEBUG_*), yzw unused
+    // x the debug view (SCENE_DEBUG_*), y how hard the wind blows and z the metres the farthest
+    // leaning row reaches past its box in it (float bits, 0: nothing sways), w unused
     uvec4 u_debug;
     // the chunk grid: x the world x of its west edge, y the z of its north edge, z metres a
     // cell, w how far a local window reaches past a view's sphere (the chunks' overhang)
@@ -47,11 +48,19 @@ layout(std140, set = 0, binding = 0) uniform SceneCullParams {
     // x cells a side of a local set's window (0: every view walks every occupied chunk), y the
     // grid's columns, z its rows, w a bit per G-buffer class that blends: those draw far to near
     uvec4 u_local;
+    // how levels change (scene_lod_next's step): x the share of a fade a frame takes, 0 in a set
+    // whose levels switch hard, y the metres the eye moved over the share of the distance a fade may take
+    vec4 u_lod;
+    // x, y the class a G-buffer class dissolves in, four bits a class, z a bit per class that can,
+    // w the frame the level words are stepped in
+    uvec4 u_fade;
 };
 
 // a G-buffer set's debug views: each meshlet tinted a colour hashed from its id
 #define SCENE_DEBUG_NONE 0u
 #define SCENE_DEBUG_MESHLETS 1u
+// and each fading row, its new level green and its old one red
+#define SCENE_DEBUG_FADES 2u
 
 // counters: the stage totals as kept, what each stage dropped, then one count per view
 #define SCENE_COUNTER_CHUNK_PAIRS 0u

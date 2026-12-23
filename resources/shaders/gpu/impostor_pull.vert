@@ -10,7 +10,7 @@ layout(location = 2) flat out uint v_item;
 layout(location = 3) flat out vec4 v_ball;
 
 #include "visu/camera.glsl"
-#include "visu/scene.glsl"
+#include "visu/scene_lod.glsl"
 
 layout(std430, set = 2, binding = 0) readonly buffer Words {
     uint words[];
@@ -47,9 +47,14 @@ void main()
     vec2 uv = vec2(uintBitsToFloat(words[at + SCENE_WORD_UV]), uintBitsToFloat(words[at + SCENE_WORD_UV + 1u]));
     float reach = length(corner_at(first, 0u) - middle) * 0.70710678;
 
-    mat4 model = scene_world(poses[item.head.y]);
+    ScenePose pose = poses[item.head.y];
+    mat4 model = scene_world(pose);
+    vec2 lean = unpackHalf2x16(item.wind.x);
     vec3 centre = (model * vec4(middle, 1.0)).xyz;
-    float radius = reach * length(model[0].xyz);
+    centre.xz += lean * (centre.y - pose.r1.w);
+    float ball = reach * length(model[0].xyz);
+    // the square covers the ball the wind pulled out of round
+    float radius = ball * (1.0 + length(lean));
     vec3 to_eye = u_camera_position.xyz - centre;
     float away = max(length(to_eye), radius * 1.05);
     vec3 front = to_eye / max(length(to_eye), 1e-6);
@@ -61,8 +66,8 @@ void main()
     vec3 world = centre + front * radius + (right * c.x + up * c.y) * side;
 
     v_position = world;
-    v_material = item.head.z;
+    v_material = item.head.z & SCENE_MATERIAL_MASK;
     v_item = index >> 6u;
-    v_ball = vec4(centre, radius);
+    v_ball = vec4(centre, ball);
     gl_Position = u_projection_view * vec4(world, 1.0);
 }

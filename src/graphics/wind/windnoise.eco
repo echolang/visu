@@ -1,0 +1,200 @@
+/**
+ * The wind's noise: one tiling texture, built once at a load and never in the displayed frame. R is
+ * ridged fractal noise (the gust fronts) and G a finer smooth noise that varies the flutter under
+ * them; both are read scrolled with the wind. B is a broad patch noise an app reads unscrolled. A is
+ * R without its fine octaves: the same fronts, as something the size of a crown feels them.
+ */
+
+namespace visu::graphics;
+
+public const int32 WIND_TEXELS = 256;
+
+/**
+ * Metres one tile covers.
+ */
+public const float32 WIND_TILE = 48.0f;
+public const uint32 WIND_SEED = 0x57A1D;
+
+/**
+ * Lattice cells across the tile for the lowest octave of each channel, and its octaves.
+ */
+internal const int32 WIND_GUST_CELLS = 4;
+internal const int32 WIND_GUST_OCTAVES = 4;
+internal const int32 WIND_CROWN_OCTAVES = 1;
+internal const int32 WIND_FLUTTER_CELLS = 16;
+internal const int32 WIND_FLUTTER_OCTAVES = 2;
+internal const int32 WIND_PATCH_CELLS = 3;
+internal const int32 WIND_PATCH_OCTAVES = 3;
+
+/**
+ * An RGBA8 wind tile, `size` texels square, periodic on both axes so a wrapping scroll has
+ * no seam. Each channel is stretched to the full byte range.
+ */
+public function windNoisePixels(int32 $size, uint32 $seed) : Pixels
+{
+    int32 $n = $size * $size;
+    array<float32> $gust = arr::room<float32>($n as usize);
+    array<float32> $flutter = arr::room<float32>($n as usize);
+    array<float32> $patch = arr::room<float32>($n as usize);
+    array<float32> $crown = arr::room<float32>($n as usize);
+    int32 $iz = 0;
+    while ($iz < $size) {
+        int32 $ix = 0;
+        while ($ix < $size) {
+            float32 $u = ($ix as float32) / ($size as float32);
+            float32 $v = ($iz as float32) / ($size as float32);
+            $gust[] = windOctaves($u, $v, WIND_GUST_CELLS, WIND_GUST_OCTAVES, $seed, ridged: true);
+            $flutter[] = windOctaves($u, $v, WIND_FLUTTER_CELLS, WIND_FLUTTER_OCTAVES, $seed + 101);
+            $patch[] = windOctaves($u, $v, WIND_PATCH_CELLS, WIND_PATCH_OCTAVES, $seed + 211);
+            $crown[] = windOctaves($u, $v, WIND_GUST_CELLS, WIND_CROWN_OCTAVES, $seed, ridged: true);
+            $ix = $ix + 1;
+        }
+
+        $iz = $iz + 1;
+    }
+
+    windStretch($gust);
+    windStretch($flutter);
+    windStretch($patch);
+    windStretch($crown);
+    array<uint8> $rgba = arr::room<uint8>(($n * 4) as usize);
+    int32 $i = 0;
+    while ($i < $n) {
+        $rgba[] = windByte($gust[$i as usize]);
+        $rgba[] = windByte($flutter[$i as usize]);
+        $rgba[] = windByte($patch[$i as usize]);
+        $rgba[] = windByte($crown[$i as usize]);
+        $i = $i + 1;
+    }
+
+    return Pixels($size, $size, $rgba);
+}
+
+/**
+ * Octaves of the periodic gradient noise, weighted 1, 1/2, 1/4 ... and divided by the weight
+ * sum. Ridged folds each octave at zero into a thin crest, so the field is mostly calm with
+ * bands of gust; plain keeps the signed noise.
+ */
+internal function windOctaves(
+    float32 $u,
+    float32 $v,
+    int32 $cells,
+    int32 $octaves,
+    uint32 $seed,
+    ridged: bool $ridged = false
+) : float32
+{
+    float32 $sum = 0.0f;
+    float32 $norm = 0.0f;
+    float32 $amp = 1.0f;
+    int32 $period = $cells;
+    int32 $o = 0;
+    while ($o < $octaves) {
+        float32 $g = windGradient($u * ($period as float32), $v * ($period as float32), $period, $seed + ($o as uint32) * 7919);
+        if ($ridged) {
+            float32 $r = 1.0f - std::math::abs($g * 1.4f);
+            if ($r < 0.0f) {
+                $r = 0.0f;
+            }
+
+            $g = $r * $r;
+        }
+
+        $sum = $sum + $g * $amp;
+        $norm = $norm + $amp;
+        $amp = $amp * 0.5f;
+        $period = $period * 2;
+        $o = $o + 1;
+    }
+
+    return $sum / $norm;
+}
+
+/**
+ * Gradient noise on an integer lattice that wraps every `period` cells. Roughly -0.7..0.7.
+ */
+internal function windGradient(float32 $x, float32 $z, int32 $period, uint32 $seed) : float32
+{
+    float32 $fx = std::math::floor($x);
+    float32 $fz = std::math::floor($z);
+    int32 $x0 = $fx as int32;
+    int32 $z0 = $fz as int32;
+    float32 $tx = $x - $fx;
+    float32 $tz = $z - $fz;
+    float32 $a = windCorner($x0, $z0, $period, $seed, $tx, $tz);
+    float32 $b = windCorner($x0 + 1, $z0, $period, $seed, $tx - 1.0f, $tz);
+    float32 $c = windCorner($x0, $z0 + 1, $period, $seed, $tx, $tz - 1.0f);
+    float32 $d = windCorner($x0 + 1, $z0 + 1, $period, $seed, $tx - 1.0f, $tz - 1.0f);
+    float32 $sx = windFade($tx);
+    float32 $sz = windFade($tz);
+    float32 $top = $a + ($b - $a) * $sx;
+    float32 $bottom = $c + ($d - $c) * $sx;
+    return $top + ($bottom - $top) * $sz;
+}
+
+internal function windCorner(int32 $ix, int32 $iz, int32 $period, uint32 $seed, float32 $dx, float32 $dz) : float32
+{
+    uint32 $h = windHash(windWrap($ix, $period), windWrap($iz, $period), $seed);
+    uint32 $bits = $h & 0xFFFF;
+    float64 $angle = ($bits as float64) * (std::math::TAU / 65536.0);
+    float32 $gx = std::math::cos($angle) as float32;
+    float32 $gz = std::math::sin($angle) as float32;
+    return $gx * $dx + $gz * $dz;
+}
+
+internal function windWrap(int32 $i, int32 $period) : int32
+{
+    int32 $m = $i % $period;
+    if ($m < 0) {
+        return $m + $period;
+    }
+
+    return $m;
+}
+
+internal function windHash(int32 $ix, int32 $iz, uint32 $seed) : uint32
+{
+    uint32 $h = ($ix as uint32) * 374761393 + ($iz as uint32) * 668265263 + $seed * 2246822519;
+    $h = ($h ^ ($h >> 13)) * 1274126177;
+    return $h ^ ($h >> 16);
+}
+
+internal function windFade(float32 $t) : float32
+{
+    return $t * $t * $t * ($t * ($t * 6.0f - 15.0f) + 10.0f);
+}
+
+/**
+ * Remap a channel so its lowest sample is 0 and its highest 1.
+ */
+internal function windStretch(array<float32>& $values) : void
+{
+    usize $n = $values->count();
+    if ($n == 0) {
+        return;
+    }
+
+    float32 $lo = $values[0];
+    float32 $hi = $values[0];
+    foreach ($values as $v) {
+        $lo = std::math::min($lo, $v);
+        $hi = std::math::max($hi, $v);
+    }
+
+    float32 $span = $hi - $lo;
+    if ($span < 0.000001f) {
+        $span = 1.0f;
+    }
+
+    usize $i = 0;
+    while ($i < $n) {
+        $values[$i] = ($values[$i] - $lo) / $span;
+        $i = $i + 1;
+    }
+}
+
+internal function windByte(float32 $v) : uint8
+{
+    float32 $c = std::math::clamp($v, 0.0f, 1.0f);
+    return std::math::round($c * 255.0f) as uint8;
+}

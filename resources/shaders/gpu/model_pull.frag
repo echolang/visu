@@ -100,8 +100,10 @@ float parallax_height(vec2 uv, vec2 dx, vec2 dy)
 #endif
 
 #ifdef PREPASS
+#include "visu/scene_lod.glsl"
 #ifndef SKINNED
 #include "visu/camera.glsl"
+#include "visu/dissolve.glsl"
 
 // metres a leaf card is looked at closely enough to tell it is flat, and how squarely it has to
 // face the eye to stand whole (the sine of the angle to its plane)
@@ -126,10 +128,11 @@ bool card_edge_on()
 
 void main()
 {
-    ModelMaterial mat = materials[v_material];
+    ModelMaterial mat = materials[v_material & SCENE_MATERIAL_MASK];
 #ifndef SKINNED
     // before any discard: it takes derivatives
     bool edge = card_edge_on() && (int(mat.factors.z + 0.5) & MODEL_LEAF) != 0;
+    edge = edge || dissolve_drops(v_material >> SCENE_FADE_MATERIAL_SHIFT, gl_FragCoord.xy);
 #else
     bool edge = false;
 #endif

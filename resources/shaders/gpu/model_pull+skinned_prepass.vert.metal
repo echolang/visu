@@ -27,12 +27,14 @@ struct SceneDrawItem
 {
     uint4 head;
     uint4 extra;
+    uint4 wind;
 };
 
 struct SceneDrawItem_1
 {
     uint4 head;
     uint4 extra;
+    uint4 wind;
 };
 
 struct DrawItems
@@ -104,7 +106,7 @@ float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, t
     return float4x4(float4(float4(r0.x, r1.x, r2.x, 0.0)), float4(float4(r0.y, r1.y, r2.y, 0.0)), float4(float4(r0.z, r1.z, r2.z, 0.0)), float4(float4(r0.w, r1.w, r2.w, 1.0)));
 }
 
-vertex vs_out vs(const device Words& _269 [[buffer(6)]], const device Detail& _312 [[buffer(7)]], constant CameraUniforms& _486 [[buffer(3)]], constant SkinPalette& _50 [[buffer(4)]], const device Poses& _369 [[buffer(10)]], const device DrawItems& _300 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
+vertex vs_out vs(const device Words& _269 [[buffer(6)]], const device Detail& _312 [[buffer(7)]], constant CameraUniforms& _488 [[buffer(3)]], constant SkinPalette& _50 [[buffer(4)]], const device Poses& _368 [[buffer(10)]], const device DrawItems& _300 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint index = uint(int(gl_VertexIndex));
@@ -112,6 +114,7 @@ vertex vs_out vs(const device Words& _269 [[buffer(6)]], const device Detail& _3
     SceneDrawItem _307;
     _307.head = _300.drawItems[_303].head;
     _307.extra = _300.drawItems[_303].extra;
+    _307.wind = _300.drawItems[_303].wind;
     SceneDrawItem item = _307;
     uint at = _312.detail[item.head.x + (index & 63u)];
     uint param = at;
@@ -121,11 +124,12 @@ vertex vs_out vs(const device Words& _269 [[buffer(6)]], const device Detail& _3
     float3 normal = word3(param_1, _269);
     uint param_2 = at + 8u;
     float4 tangent = float4(word3(param_2, _269), as_type<float>(_269.words[(at + 8u) + 3u]));
-    ScenePose _376;
-    _376.r0 = _369.poses[item.head.y].r0;
-    _376.r1 = _369.poses[item.head.y].r1;
-    _376.r2 = _369.poses[item.head.y].r2;
-    ScenePose param_3 = _376;
+    ScenePose _374;
+    _374.r0 = _368.poses[item.head.y].r0;
+    _374.r1 = _368.poses[item.head.y].r1;
+    _374.r2 = _368.poses[item.head.y].r2;
+    ScenePose pose = _374;
+    ScenePose param_3 = pose;
     float4x4 model = scene_world(param_3);
     uint j = _269.words[at + 12u];
     uint4 joints = uint4(j & 255u, (j >> 8u) & 255u, (j >> 16u) & 255u, j >> 24u);
@@ -142,7 +146,9 @@ vertex vs_out vs(const device Words& _269 [[buffer(6)]], const device Detail& _3
     out.v_uv = uv;
     out.v_tint = float4(float2(as_type<half2>(item.extra.x)), float2(as_type<half2>(item.extra.y)).x, abs(tangent.w));
     out.v_material = item.head.z;
-    out.gl_Position = _486.u_projection_view * world;
+    out.gl_Position = _488.u_projection_view * world;
+    float fresh = float(((item.head.z >> 16u) >> 8u) & 1u);
+    out.gl_Position.z -= ((out.gl_Position.z * fresh) * 2.3999999143597960937768220901489e-07);
     return out;
 }
 

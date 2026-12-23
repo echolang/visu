@@ -7,7 +7,7 @@
 
 using namespace metal;
 
-template<typename T, size_t Num>
+template<typename T, uint Num>
 struct spvUnsafeArray
 {
     T elements[Num ? Num : 1];
@@ -63,6 +63,8 @@ struct SceneCullParams
     uint4 u_debug;
     float4 u_grid;
     uint4 u_local;
+    float4 u_lod;
+    uint4 u_fade;
 };
 
 struct SceneView_1
@@ -237,9 +239,9 @@ bool scene_too_small(thread const SceneView& v, thread const float3& lo, thread 
     return r < (v.eye.w * length(fast::clamp(e, lo, hi) - e));
 }
 
-kernel void cs(constant SceneCullParams& _229 [[buffer(2)]], const device Chunks& _481 [[buffer(6)]], const device Views& _332 [[buffer(7)]], const device Occupied& _458 [[buffer(8)]], device ChunkPairs& _626 [[buffer(9)]], device Tiles& _355 [[buffer(10)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
+kernel void cs(constant SceneCullParams& _229 [[buffer(2)]], device Chunks& _481 [[buffer(6)]], device Views& _332 [[buffer(7)]], device Occupied& _458 [[buffer(8)]], device ChunkPairs& _638 [[buffer(9)]], device Tiles& _355 [[buffer(10)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
 {
-    threadgroup uint s_scan[256];
+    threadgroup spvUnsafeArray<uint, 256> s_scan;
     uint t = gl_LocalInvocationID.x;
     uint spatial = scene_spatial_candidates(_229);
     uint total = spatial + scene_active_blocks(_229);
@@ -325,54 +327,57 @@ kernel void cs(constant SceneCullParams& _229 [[buffer(2)]], const device Chunks
             _486.hi = _481.chunks[name].hi;
             _486.range = _481.chunks[name].range;
             SceneChunk c = _486;
-            bool _489 = c.range.y > 0u;
-            bool _498;
-            if (_489)
+            float lean = as_type<float>(_229.u_debug.z);
+            float3 lo_1 = c.lo.xyz - float3(lean, 0.0, lean);
+            float3 hi_1 = c.hi.xyz + float3(lean, 0.0, lean);
+            bool _509 = c.range.y > 0u;
+            bool _518;
+            if (_509)
             {
-                _498 = (c.range.z & require) == require;
+                _518 = (c.range.z & require) == require;
             }
             else
             {
-                _498 = _489;
+                _518 = _509;
             }
-            bool _512;
-            if (_498)
+            bool _528;
+            if (_518)
             {
                 SceneView param_2 = view;
-                float3 param_3 = c.lo.xyz;
-                float3 param_4 = c.hi.xyz;
-                _512 = scene_box_visible(param_2, param_3, param_4);
+                float3 param_3 = lo_1;
+                float3 param_4 = hi_1;
+                _528 = scene_box_visible(param_2, param_3, param_4);
             }
             else
             {
-                _512 = _498;
+                _528 = _518;
             }
-            bool _526;
-            if (_512)
+            bool _538;
+            if (_528)
             {
                 SceneView param_5 = view;
-                float3 param_6 = c.lo.xyz;
-                float3 param_7 = c.hi.xyz;
-                _526 = scene_box_reached(param_5, param_6, param_7);
+                float3 param_6 = lo_1;
+                float3 param_7 = hi_1;
+                _538 = scene_box_reached(param_5, param_6, param_7);
             }
             else
             {
-                _526 = _512;
+                _538 = _528;
             }
-            bool _545;
-            if (_526)
+            bool _557;
+            if (_538)
             {
                 SceneView param_8 = view;
                 float3 param_9 = c.lo.xyz;
                 float3 param_10 = c.hi.xyz;
                 float param_11 = as_type<float>(c.range.w);
-                _545 = !scene_too_small(param_8, param_9, param_10, param_11);
+                _557 = !scene_too_small(param_8, param_9, param_10, param_11);
             }
             else
             {
-                _545 = _526;
+                _557 = _538;
             }
-            keep = _545;
+            keep = _557;
         }
         else
         {
@@ -409,7 +414,7 @@ kernel void cs(constant SceneCullParams& _229 [[buffer(2)]], const device Chunks
         uint at = (_355.tiles[g] + s_scan[t]) - own;
         if (at < _229.u_caps.x)
         {
-            _626.chunkPairs[at] = uint2(name, v);
+            _638.chunkPairs[at] = uint2(name, v);
         }
     }
 }

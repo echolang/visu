@@ -5,7 +5,8 @@
 // every flag the set and the view require, when its candidate source is this list (a row of the
 // active set is never drawn from a chunk, nor a chunk member from the active set), when its box
 // meets the view and when it is inside its model's cull distance. Its level is picked from the
-// play eye with the CPU's lodIndex loop (an empty level is skipped rather than clamped), and
+// play eye with the CPU's lodIndex loop (an empty level is skipped rather than clamped) and
+// stepped by visu/scene_lod.glsl: the camera draws both levels of a row that changes, and
 // every material run of the level that has something to draw in this set becomes one pair of the
 // run's key (see visu/scenecull.glsl). Mode 0 counts the pairs per segment into the matrix;
 // mode 1 writes them at the scanned offsets, in member order then run order within a segment:
@@ -14,9 +15,10 @@
 layout(local_size_x = 64) in;
 
 #include "visu/scenecull.glsl"
+#include "visu/scene_lod.glsl"
 
-// pairs one member may emit in a round: the runs of its level that draw in this set
-#define SCENE_MEMBER_RUNS 8u
+// pairs one member may emit in a round: the runs of its levels that draw in this set
+#define SCENE_MEMBER_RUNS 16u
 #define SCENE_ROUND_PAIRS (64u * SCENE_MEMBER_RUNS)
 
 layout(std430, set = 2, binding = 0) readonly buffer ChunkPairs {
@@ -64,14 +66,20 @@ layout(std430, set = 2, binding = 10) writeonly buffer PairWalk {
     uint pairWalk[];
 };
 
+// each row's level word (visu/scene_lod.glsl), written by the camera's view in mode 0
+layout(std430, set = 2, binding = 11) buffer Levels {
+    uint levels[];
+};
+
 shared uint s_base[SCENE_KEYS_MAX];
 shared uint s_count[SCENE_KEYS_MAX];
 shared uint s_offset[64];
 shared uint s_keyOf[SCENE_ROUND_PAIRS];
 
 // the key run `run` sorts by in this set for an instance in depth bin `bin`, or none when it
-// draws nothing here
-uint run_key(SceneRun run, uint bin)
+// draws nothing here. A fading row draws in the class its own dissolves in; a class that has none
+// (glass) shows only the level that is past half
+uint run_key(SceneRun run, uint bin, uint tag, bool most)
 {
     if (run.range.y == 0u) {
         return SCENE_BUCKET_NONE;
@@ -81,9 +89,22 @@ uint run_key(SceneRun run, uint bin)
     if (u_mode.z == 0u) {
         key = run.range.w;
     } else {
+        uint gclass = run.range.z;
+        if (gclass * u_mode.z >= u_counts.w) {
+            return SCENE_BUCKET_NONE;
+        }
+
+        if (tag != 0u) {
+            if (((u_fade.z >> gclass) & 1u) != 0u) {
+                gclass = (u_fade[gclass >> 3u] >> ((gclass & 7u) * 4u)) & 15u;
+            } else if (!most) {
+                return SCENE_BUCKET_NONE;
+            }
+        }
+
         // glass blends over what is behind it, so its far panes come first
-        bool blends = ((u_local.w >> run.range.z) & 1u) != 0u;
-        key = run.range.z * u_mode.z + (blends ? u_mode.z - 1u - bin : bin);
+        bool blends = ((u_local.w >> gclass) & 1u) != 0u;
+        key = gclass * u_mode.z + (blends ? u_mode.z - 1u - bin : bin);
     }
     if (key >= u_counts.w) {
         return SCENE_BUCKET_NONE;
@@ -91,66 +112,115 @@ uint run_key(SceneRun run, uint bin)
     return key;
 }
 
-// the first and end run of the level `row` draws at in `view`, and its depth bin in z; an empty
-// range when it does not draw
-uvec3 member_runs(uint row, SceneView view, uint require, bool fromActive)
+// what a member draws: the runs of the level it shows, then those of the one it comes from (empty
+// unless it fades), its depth bin, and the fade tag of either, 0 for a row that shows whole
+struct MemberDraw {
+    uvec2 shows;
+    uvec2 from;
+    uint bin;
+    uint showsTag;
+    uint fromTag;
+    bool pastHalf;
+};
+
+uint member_count(MemberDraw d)
 {
+    return (d.shows.y - d.shows.x) + (d.from.y - d.from.x);
+}
+
+// the `i`th run of `d`: x the run, y its fade tag, z whether its level is the one past half
+uvec3 member_run(MemberDraw d, uint i)
+{
+    uint n = d.shows.y - d.shows.x;
+    if (i < n) {
+        return uvec3(d.shows.x + i, d.showsTag, d.pastHalf ? 1u : 0u);
+    }
+    return uvec3(d.from.x + i - n, d.fromTag, d.pastHalf ? 0u : 1u);
+}
+
+// nothing when `row` does not draw in `view`
+MemberDraw member_runs(uint row, SceneView view, uint require, bool fromActive)
+{
+    MemberDraw none = MemberDraw(uvec2(0u), uvec2(0u), 0u, 0u, 0u, true);
     SceneInstance inst = instances[row];
     uint flags = inst.meta.y;
     if ((flags & require) != require) {
-        return uvec3(0u);
+        return none;
     }
 
     bool listed = (flags & SCENE_INSTANCE_ACTIVE) != 0u;
     if (listed != fromActive) {
-        return uvec3(0u);
+        return none;
     }
 
     // a room's picture holds what stays where it is
     bool room = (view.meta.z & SCENE_VIEW_ROOM) != 0u;
     if (room && (fromActive || (flags & SCENE_INSTANCE_SKINNED) != 0u)) {
-        return uvec3(0u);
+        return none;
     }
 
-    if (!scene_box_visible(view, inst.lo.xyz, inst.hi.xyz) || !scene_box_reached(view, inst.lo.xyz, inst.hi.xyz)) {
-        return uvec3(0u);
+    // its box as wide as the wind may lean it
+    float lean = scene_sway(flags) * uintBitsToFloat(u_debug.y) * SCENE_LEAN_REACH * (inst.hi.y - inst.lo.y);
+    vec3 pad = vec3(lean, 0.0, lean);
+    if (!scene_box_visible(view, inst.lo.xyz - pad, inst.hi.xyz + pad) || !scene_box_reached(view, inst.lo.xyz - pad, inst.hi.xyz + pad)) {
+        return none;
     }
 
     float radius = length(inst.hi.xyz - inst.lo.xyz) * 0.5;
     if (radius < uintBitsToFloat(view.meta.w) || scene_too_small(view, inst.lo.xyz, inst.hi.xyz, radius)) {
-        return uvec3(0u);
+        return none;
     }
 
     SceneModel m = models[inst.meta.x];
     float dist = scene_box_distance(room ? view.eye.xyz : u_eye.xyz, inst.lo.xyz, inst.hi.xyz);
-    if (m.bias.y > 0.0 && dist > m.bias.y) {
-        return uvec3(0u);
+    MemberDraw d = none;
+    d.bin = scene_depth_bin(dist);
+    if (room) {
+        d.shows = scene_lod_runs(m, scene_lod_want(m, dist, inst.lo.w, u_eye.w));
+        return d;
     }
 
-    uint level = scene_lod_pick(m, dist, inst.lo.w, u_eye.w);
-    return uvec3(scene_lod_start(m, level), scene_lod_start(m, level + 1u), scene_depth_bin(dist));
+    uint word = scene_lod_next(levels[row], m, dist, inst.lo.w, u_eye.w, u_lod, u_fade.w);
+    // SCENE_PASS_CAMERA of a G-buffer set
+    if (u_mode.z != 0u && view.meta.x == 0u && u_lod.x > 0.0) {
+        if (u_mode.x == 0u) {
+            levels[row] = word;
+        }
+
+        if (scene_lod_fading(word)) {
+            d.shows = scene_lod_runs(m, word & 7u);
+            d.from = scene_lod_runs(m, (word >> 3u) & 7u);
+            d.showsTag = scene_fade_tag(word, true);
+            d.fromTag = scene_fade_tag(word, false);
+            d.pastHalf = scene_lod_past_half(word);
+            return d;
+        }
+    }
+
+    d.shows = scene_lod_runs(m, scene_lod_settled(word));
+    return d;
 }
 
 void main()
 {
     uint cp = gl_WorkGroupID.x;
     uint t = gl_LocalInvocationID.x;
-    uvec2 named = chunkPairs[cp];
-    uint v = named.y;
+    uvec2 from = chunkPairs[cp];
+    uint v = from.y;
     SceneView view = views[v];
     uint pass = view.meta.x;
     uint keys = u_counts.w;
     uint require = u_mode.y | view.meta.y | SCENE_INSTANCE_LIVE;
-    bool fromActive = (named.x & SCENE_ACTIVE_BLOCK) != 0u;
+    bool fromActive = (from.x & SCENE_ACTIVE_BLOCK) != 0u;
     uint first;
     uint count;
     if (fromActive) {
-        uint block = named.x & ~SCENE_ACTIVE_BLOCK;
+        uint block = from.x & ~SCENE_ACTIVE_BLOCK;
         SceneChunk set = chunks[0];
         first = set.range.x + block * SCENE_ACTIVE_BLOCK_ROWS;
         count = min(SCENE_ACTIVE_BLOCK_ROWS, u_counts.y - block * SCENE_ACTIVE_BLOCK_ROWS);
     } else {
-        SceneChunk c = chunks[named.x];
+        SceneChunk c = chunks[from.x];
         first = c.range.x;
         count = c.range.y;
     }
@@ -166,17 +236,19 @@ void main()
 
     for (uint i0 = 0u; i0 < count; i0 += 64u) {
         uint i = i0 + t;
-        uvec3 range = uvec3(0u);
+        MemberDraw draw = MemberDraw(uvec2(0u), uvec2(0u), 0u, 0u, 0u, true);
         uint row = 0u;
         if (i < count) {
             row = lists[first + i];
-            range = member_runs(row, view, require, fromActive);
+            draw = member_runs(row, view, require, fromActive);
         }
+        uint total = member_count(draw);
 
         // this member's pairs, at most SCENE_MEMBER_RUNS, then where they start in the round
         uint mine = 0u;
-        for (uint r = range.x; r < range.y && mine < SCENE_MEMBER_RUNS; r++) {
-            if (run_key(runs[r], range.z) != SCENE_BUCKET_NONE) {
+        for (uint r = 0u; r < total && mine < SCENE_MEMBER_RUNS; r++) {
+            uvec3 at = member_run(draw, r);
+            if (run_key(runs[at.x], draw.bin, at.y, at.z != 0u) != SCENE_BUCKET_NONE) {
                 mine += 1u;
             }
         }
@@ -192,8 +264,9 @@ void main()
 
         uint at = s_offset[t] - mine;
         uint n = 0u;
-        for (uint r = range.x; r < range.y && n < mine; r++) {
-            uint key = run_key(runs[r], range.z);
+        for (uint r = 0u; r < total && n < mine; r++) {
+            uvec3 named = member_run(draw, r);
+            uint key = run_key(runs[named.x], draw.bin, named.y, named.z != 0u);
             if (key != SCENE_BUCKET_NONE) {
                 s_keyOf[at + n] = key;
                 atomicAdd(s_count[key], 1u);
@@ -204,9 +277,10 @@ void main()
 
         if (writing) {
             n = 0u;
-            for (uint r = range.x; r < range.y && n < mine; r++) {
-                SceneRun run = runs[r];
-                uint key = run_key(run, range.z);
+            for (uint r = 0u; r < total && n < mine; r++) {
+                uvec3 named = member_run(draw, r);
+                SceneRun run = runs[named.x];
+                uint key = run_key(run, draw.bin, named.y, named.z != 0u);
                 if (key == SCENE_BUCKET_NONE) {
                     continue;
                 }
@@ -221,7 +295,9 @@ void main()
 
                 uint slot = s_base[key] + rank;
                 if (slot < u_caps.y) {
-                    pairs[slot] = uvec4(row, v, run.range.x, run.range.y);
+                    // a class that cannot dissolve shows its level whole
+                    uint tag = ((u_fade.z >> min(run.range.z, 31u)) & 1u) != 0u ? named.y : 0u;
+                    pairs[slot] = uvec4(row, v | (tag << SCENE_FADE_VIEW_SHIFT), run.range.x, run.range.y);
                     pairWalk[slot] = run.range.y;
                 }
                 n += 1u;

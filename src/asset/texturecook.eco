@@ -1,7 +1,8 @@
 /**
  * png → vtex. Cook knobs come from the folder `.vtex` view on `Source.$meta`.
  * `mip: "max"` keeps cutout coverage through the chain; box average is the default,
- * in linear light for an sRGB format. `premultiplied: true` divides rgb by alpha first.
+ * in linear light for an sRGB format. `mip: "coverage"` with the material's `cutoff` averages a mask
+ * and keeps as much of it over the cutoff as at full size. `premultiplied: true` divides rgb by alpha first.
  * `bleed: "self"` (own alpha) or `bleed: "<sibling png stem>"` (its red channel) marks the
  * covered texels and refills every other texel's rgb with the nearest covered colour, so a
  * cutout authored on black does not mip to black.
@@ -36,9 +37,19 @@ public class TextureCooker : Cooker
             return .error($e);
         }
         string $filter = str::lower(vmatStr($src->meta, 'mip', 'box'));
-        if (!$filter->equals('box') && !$filter->equals('max')) {
+        MipFilter $mip = .box;
+        if ($filter->equals('max')) {
+            $mip = .max;
+        } else if ($filter->equals('coverage')) {
+            if ($srgb) {
+                return .error(.decode($src->id, 'mip coverage is for a linear mask'));
+            }
+            $mip = .coverage;
+        } else if (!$filter->equals('box')) {
             return .error(.decode($src->id, "unknown mip '{$filter}'"));
         }
+        // the alphaCutoff of the material that reads it
+        float32 $cutoff = vmatF32($src->meta, 'cutoff', 0.5f);
 
         PixelFormat $fmt = guard cookPixelFormat($src->meta, $srgb) else ($e) {
             return .error($e);
@@ -57,7 +68,7 @@ public class TextureCooker : Cooker
             bleed($px, $cover);
         }
 
-        Blob $blob = guard encodeTexture($px, $fmt, $mips, $filter->equals('max')) else ($e) {
+        Blob $blob = guard encodeTexture($px, $fmt, $mips, $mip, $cutoff) else ($e) {
             return .error($e);
         }
         array<PackItem> $items = array<PackItem>();

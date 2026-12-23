@@ -182,12 +182,15 @@ internal function putTextureHeader(string& $out, PixelFormat $fmt, int32 $width,
     putU16($out, 0);
 }
 
-public function encodeTexture(const Pixels& $pixels, PixelFormat $fmt, bool $mips, bool $maxFilter = false) : result<Blob, AssetError>
+public function encodeTexture(const Pixels& $pixels, PixelFormat $fmt, bool $mips, MipFilter $filter = .box, float32 $cutoff = 0.5f) : result<Blob, AssetError>
 {
     string $rgba = rgbaToBytes($pixels->rgba);
     int32 $levels = 1;
     if ($mips) {
-        $levels = appendMips($rgba, $pixels->width, $pixels->height, $maxFilter, $fmt->isSrgb());
+        $levels = appendMips($rgba, $pixels->width, $pixels->height, $filter == MipFilter::max, $fmt->isSrgb());
+        if ($filter == MipFilter::coverage) {
+            $rgba = keepCoverage($rgba, $pixels->width, $pixels->height, $levels, $cutoff);
+        }
     }
 
     string $texels = $rgba;
@@ -393,6 +396,77 @@ internal function appendMips(string& $texels, int32 $width, int32 $height, bool 
     }
 
     return $levels;
+}
+
+/**
+ * Brighten or darken every level of a mask so that as much of it stands over `$cutoff` as of the
+ * first (Castaño, 'Computing Alpha Mipmaps'). The levels were averaged from one another before, so
+ * none of this adds up down the chain. The red channel says what is covered. A level of under 64
+ * texels is too coarse to measure and takes what the last one took.
+ */
+internal function keepCoverage(const string& $texels, int32 $width, int32 $height, int32 $levels, float32 $cutoff) : string
+{
+    string $out = '';
+    $out->reserve($texels->size());
+    float32 $edge = $cutoff * 255.0f;
+    float32 $share = 0.0f;
+    float32 $scale = 1.0f;
+    int32 $w = $width;
+    int32 $h = $height;
+    usize $off = 0;
+    for (int32 $level = 0; $level < $levels; $level++) {
+        int32 $count = $w * $h;
+        fixed_array<int32, 256> $bytes = fixed_array<int32, 256>();
+        for (int32 $i = 0; $i < $count; $i++) {
+            usize $value = $texels->byte($off + ($i as usize) * 4) as usize;
+            $bytes[$value] = $bytes[$value] + 1;
+        }
+
+        if ($level == 0) {
+            int32 $over = 0;
+            for (int32 $value = 0; $value < 256; $value++) {
+                if (($value as float32) >= $edge) {
+                    $over = $over + $bytes[$value as usize];
+                }
+            }
+            $share = ($over as float32) / ($count as float32);
+        } else if ($count >= 64) {
+            $scale = coverageScale($bytes, $share * ($count as float32), $edge);
+        }
+
+        for (int32 $i = 0; $i < $count; $i++) {
+            usize $at = $off + ($i as usize) * 4;
+            for (usize $c = 0; $c < 3; $c++) {
+                float32 $value = ($texels->byte($at + $c) as float32) * $scale + 0.5f;
+                $out->push(std::math::min($value, 255.0f) as uint8);
+            }
+            $out->push($texels->byte($at + 3));
+        }
+
+        $off = $off + ($count as usize) * 4;
+        $w = std::math::max($w / 2, 1);
+        $h = std::math::max($h / 2, 1);
+    }
+    return $out;
+}
+
+/**
+ * What takes the byte with about `$want` texels at or over it to `$edge`.
+ */
+internal function coverageScale(const fixed_array<int32, 256>& $bytes, float32 $want, float32 $edge) : float32
+{
+    int32 $best = 255;
+    float32 $off = $want;
+    int32 $over = 0;
+    for (int32 $value = 255; $value > 0; $value--) {
+        $over = $over + $bytes[$value as usize];
+        float32 $miss = std::math::abs(($over as float32) - $want);
+        if ($miss < $off) {
+            $off = $miss;
+            $best = $value;
+        }
+    }
+    return $edge / (($best as float32) - 0.5f);
 }
 
 internal function boxMip(

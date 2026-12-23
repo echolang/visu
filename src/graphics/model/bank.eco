@@ -170,6 +170,14 @@ public class ModelBank
     private bool $classesWarned;
 
     /**
+     * The class each class dissolves in, four bits a class: itself where its fragments may discard
+     * anyway, else its twin with a depth pre-pass. `fades` has a bit per class that has one; the
+     * rest (glass, skins) change level in one frame.
+     */
+    public uint32[2] $fadeClasses;
+    public uint32 $fades = 0;
+
+    /**
      * The roughest see-through material a model brought so far.
      */
     public float32 $roughestGlass = 0.0f;
@@ -194,6 +202,10 @@ public class ModelBank
         $this->materialBuffer = null;
         $this->classes = arr::room<SceneClass>(SCENE_CLASSES_MAX as usize);
         $this->classesWarned = false;
+        uint32[2] $none;
+        $none[0] = 0;
+        $none[1] = 0;
+        $this->fadeClasses = $none;
     }
 
     /**
@@ -494,7 +506,44 @@ public class ModelBank
         }
 
         $this->classes[] = $want;
+        if ($want->glass || $want->skinned) {
+            return $n;
+        }
+
+        if ($want->cutout || $want->impostor) {
+            $this->fadeIn($n, $n);
+            return $n;
+        }
+
+        $want->cutout = true;
+        int32 $twin = 0;
+        while ($twin <= $n && !$this->classes[$twin as usize]->same($want)) {
+            $twin = $twin + 1;
+        }
+
+        if ($twin > $n) {
+            if ($twin >= SCENE_CLASSES_MAX) {
+                info('model: no G-buffer class left to fade in; some models change level in one frame');
+                return $n;
+            }
+
+            $this->classes[] = $want;
+            $this->fadeIn($twin, $twin);
+        }
+
+        $this->fadeIn($n, $twin);
         return $n;
+    }
+
+    /**
+     * Class `$class` dissolves in class `$twin`.
+     */
+    private function fadeIn(int32 $class, int32 $twin) : void
+    {
+        int32 $word = $class / 8;
+        uint32 $at = (($class % 8) * 4) as uint32;
+        $this->fadeClasses[$word] = $this->fadeClasses[$word] | (($twin as uint32) << $at);
+        $this->fades = $this->fades | ((1 as uint32) << ($class as uint32));
     }
 
     public const function classCount() : int32
@@ -594,6 +643,9 @@ public class ModelBank
         $this->byIndex->clear();
         $this->dropTable();
         $this->classes->clear();
+        $this->fadeClasses[0] = 0;
+        $this->fadeClasses[1] = 0;
+        $this->fades = 0;
         $this->arena->clear();
         foreach ($ids as $id) {
             $this->assets->forget($id);
@@ -857,7 +909,7 @@ public class ModelBank
 
         // an impostor's square turns to the eye, so the way it was cut must not cull it
         bool $bothSides = $m->doubleSided || $m->material->impostor > 0;
-        return ArenaSlot($bucket, $m->index, $this->gbufferClass($m, $skinned), $bothSides);
+        return ArenaSlot($bucket, $m->index, $this->gbufferClass($m, $skinned), $bothSides, $m->material->leaf && $m->material->impostor == 0);
     }
 
     /**

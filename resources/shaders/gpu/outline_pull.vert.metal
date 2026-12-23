@@ -17,12 +17,14 @@ struct SceneDrawItem
 {
     uint4 head;
     uint4 extra;
+    uint4 wind;
 };
 
 struct SceneDrawItem_1
 {
     uint4 head;
     uint4 extra;
+    uint4 wind;
 };
 
 struct DrawItems
@@ -74,33 +76,55 @@ struct vs_out
 };
 
 static inline __attribute__((always_inline))
+ScenePose scene_lean(thread ScenePose& p, thread const float2& lean)
+{
+    float4 _90 = p.r1;
+    float4 _94 = p.r0;
+    float3 _96 = _94.xyz + (_90.xyz * lean.x);
+    p.r0.x = _96.x;
+    p.r0.y = _96.y;
+    p.r0.z = _96.z;
+    float4 _106 = p.r1;
+    float4 _110 = p.r2;
+    float3 _112 = _110.xyz + (_106.xyz * lean.y);
+    p.r2.x = _112.x;
+    p.r2.y = _112.y;
+    p.r2.z = _112.z;
+    return p;
+}
+
+static inline __attribute__((always_inline))
 float4x4 scene_world(thread const ScenePose& p)
 {
     return float4x4(float4(float4(p.r0.x, p.r1.x, p.r2.x, 0.0)), float4(float4(p.r0.y, p.r1.y, p.r2.y, 0.0)), float4(float4(p.r0.z, p.r1.z, p.r2.z, 0.0)), float4(float4(p.r0.w, p.r1.w, p.r2.w, 1.0)));
 }
 
-vertex vs_out vs(const device Words& _120 [[buffer(6)]], const device Detail& _104 [[buffer(7)]], constant CameraUniforms& _194 [[buffer(3)]], const device Poses& _142 [[buffer(10)]], const device DrawItems& _92 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
+vertex vs_out vs(const device Words& _163 [[buffer(6)]], const device Detail& _148 [[buffer(7)]], constant CameraUniforms& _241 [[buffer(3)]], const device Poses& _185 [[buffer(10)]], const device DrawItems& _136 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint index = uint(int(gl_VertexIndex));
-    uint _95 = index >> 6u;
-    SceneDrawItem _99;
-    _99.head = _92.drawItems[_95].head;
-    _99.extra = _92.drawItems[_95].extra;
-    SceneDrawItem item = _99;
-    uint at = _104.detail[item.head.x + (index & 63u)];
-    float3 position = float3(as_type<float>(_120.words[at]), as_type<float>(_120.words[at + 1u]), as_type<float>(_120.words[at + 2u]));
-    ScenePose _149;
-    _149.r0 = _142.poses[item.head.y].r0;
-    _149.r1 = _142.poses[item.head.y].r1;
-    _149.r2 = _142.poses[item.head.y].r2;
-    ScenePose param = _149;
-    float4x4 model = scene_world(param);
+    uint _139 = index >> 6u;
+    SceneDrawItem _143;
+    _143.head = _136.drawItems[_139].head;
+    _143.extra = _136.drawItems[_139].extra;
+    _143.wind = _136.drawItems[_139].wind;
+    SceneDrawItem item = _143;
+    uint at = _148.detail[item.head.x + (index & 63u)];
+    float3 position = float3(as_type<float>(_163.words[at]), as_type<float>(_163.words[at + 1u]), as_type<float>(_163.words[at + 2u]));
+    ScenePose _195;
+    _195.r0 = _185.poses[item.head.y].r0;
+    _195.r1 = _185.poses[item.head.y].r1;
+    _195.r2 = _185.poses[item.head.y].r2;
+    ScenePose param = _195;
+    float2 param_1 = float2(as_type<half2>(item.wind.x));
+    ScenePose _197 = scene_lean(param, param_1);
+    ScenePose param_2 = _197;
+    float4x4 model = scene_world(param_2);
     float4 world = model * float4(position, 1.0);
-    out.v_uv = float2(as_type<float>(_120.words[at + 3u]), as_type<float>(_120.words[(at + 3u) + 1u]));
+    out.v_uv = float2(as_type<float>(_163.words[at + 3u]), as_type<float>(_163.words[(at + 3u) + 1u]));
     out.v_material = item.head.z;
     out.v_style = float((item.extra.z >> 8u) & 7u);
-    out.gl_Position = _194.u_projection_view * world;
+    out.gl_Position = _241.u_projection_view * world;
     return out;
 }
 

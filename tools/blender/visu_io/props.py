@@ -81,6 +81,13 @@ def register():
         min=0.0,
         unit="LENGTH",
     )
+    bpy.types.Collection.visu_sway = FloatProperty(
+        name="Sway",
+        description="How far the top leans in a full gust, as a share of the height; 0 is rigid",
+        default=0.0,
+        min=0.0,
+        max=0.25,
+    )
     bpy.types.Collection.visu_lod_bias = FloatProperty(
         name="Switch LODs closer",
         description=(
@@ -220,6 +227,7 @@ def unregister():
         "visu_part",
         "visu_dynamic",
         "visu_cull_distance",
+        "visu_sway",
         "visu_lod_bias",
         "visu_lod_distances",
         "visu_impostor",

@@ -11,7 +11,8 @@
 // out in the same order every run
 layout(local_size_x = 64) in;
 
-#include "visu/scene.glsl"
+#include "visu/scene_lod.glsl"
+#include "visu/scene_wind.glsl"
 #include "visu/ray_mask.glsl"
 
 layout(std140, set = 0, binding = 0) uniform SceneRayParams {
@@ -27,6 +28,9 @@ layout(std140, set = 0, binding = 0) uniform SceneRayParams {
     uvec4 u_counts;
     // x most rows, y the mask every row carries, zw unused
     uvec4 u_rows;
+    // scene_lod_next's step and, in x, the frame the level words are stepped in
+    vec4 u_lod;
+    uvec4 u_fade;
 };
 
 layout(std430, set = 2, binding = 0) readonly buffer Chunks {
@@ -68,6 +72,11 @@ layout(std430, set = 2, binding = 8) buffer RayCount {
     uint rayCount[];
 };
 
+// each row's level word, stepped here like the cull steps it, never written
+layout(std430, set = 2, binding = 9) readonly buffer Levels {
+    uint levels[];
+};
+
 #include "visu/ray_rows.glsl"
 
 // a model row with no bottom levels
@@ -103,11 +112,11 @@ bool ray_member(uint row, bool fromActive, out uint bottomRow)
     }
 
     float dist = scene_box_distance(u_eye.xyz, inst.lo.xyz, inst.hi.xyz);
-    if (m.bias.y > 0.0 && dist > m.bias.y) {
+    uint level = scene_lod_settled(scene_lod_next(levels[row], m, dist, inst.lo.w, u_eye.w, u_lod, u_fade.x));
+    if (level >= m.head.x) {
         return false;
     }
 
-    uint level = scene_lod_pick(m, dist, inst.lo.w, u_eye.w);
     bottomRow = m.head.w + level;
     uvec4 b = bottoms[bottomRow];
     return b.x != 0u || b.y != 0u;
@@ -174,7 +183,9 @@ void main()
         if (writing && keep) {
             uint slot = base + s_total + s_scan[t] - 1u;
             if (slot < u_rows.x) {
-                ScenePose p = poses[instances[row].meta.z];
+                SceneInstance inst = instances[row];
+                ScenePose p = poses[inst.meta.z];
+                p = scene_lean(p, scene_lean_of(p, inst.meta.y, scene_box_distance(u_eye.xyz, inst.lo.xyz, inst.hi.xyz)));
                 uvec4 b = bottoms[bottomRow];
                 ray_row_write(slot, u_counts.w, p.r0, p.r1, p.r2, b.xy, bottomRow, u_rows.y, 0u);
             } else {

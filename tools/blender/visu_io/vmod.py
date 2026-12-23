@@ -35,6 +35,7 @@ def canonical(data: dict[str, Any], stem: str) -> dict[str, Any]:
         "lod": list(data.get("lod") or []),
         "lodBias": float(data.get("lodBias") or 1),
         "cullDistance": float(data.get("cullDistance") or 0),
+        "sway": float(data.get("sway") or 0),
         "slots": dict(data.get("slots") or {}),
         "dynamic": bool(data.get("dynamic") or False),
         "impostor": bool(data.get("impostor") or False),
@@ -64,6 +65,8 @@ def compact(data: dict[str, Any], stem: str = "") -> dict[str, Any]:
                 out["lodBias"] = part["lodBias"]
             if part.get("cullDistance"):
                 out["cullDistance"] = part["cullDistance"]
+            if part.get("sway"):
+                out["sway"] = part["sway"]
             if part.get("slots"):
                 out["slots"] = part["slots"]
             if part.get("dynamic"):

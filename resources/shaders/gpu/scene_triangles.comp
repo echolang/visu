@@ -10,6 +10,14 @@
 layout(local_size_x = 64) in;
 
 #include "visu/scenecull.glsl"
+#include "visu/scene_lod.glsl"
+#include "visu/scene_wind.glsl"
+
+// metres the leaves of a tree flutter in a full gust at strength 1, and the metres from the eye over
+// which that fades out, before the levels without cards take over
+#define SCENE_FLUTTER 0.035
+#define SCENE_FLUTTER_FROM 25.0
+#define SCENE_FLUTTER_TO 45.0
 
 layout(std430, set = 2, binding = 0) readonly buffer Items {
     uvec4 items[];
@@ -34,6 +42,30 @@ layout(std430, set = 2, binding = 4) readonly buffer Instances {
 layout(std430, set = 2, binding = 5) writeonly buffer DrawItems {
     SceneDrawItem drawItems[];
 };
+
+layout(std430, set = 2, binding = 6) readonly buffer Poses {
+    ScenePose poses[];
+};
+
+// SceneDrawItem.wind of a rigid row: nothing is looked up for one that neither sways nor has leaves
+uvec4 item_wind(SceneInstance inst, bool leaf)
+{
+    float dist = scene_box_distance(u_eye.xyz, inst.lo.xyz, inst.hi.xyz);
+    float sway = scene_sway_at(inst.meta.y, dist);
+    float flutter = leaf ? u_wind.z * SCENE_FLUTTER * (1.0 - smoothstep(SCENE_FLUTTER_FROM, SCENE_FLUTTER_TO, dist)) : 0.0;
+    if (sway <= 0.0 && flutter <= 0.0) {
+        return uvec4(0u);
+    }
+
+    ScenePose pose = poses[inst.meta.z];
+    vec2 root = vec2(pose.r0.w, pose.r2.w);
+    float gust = wind_gust(root);
+    float swings = scene_swings(inst.meta.y);
+    vec2 now = wind_lean(root, sway, swings, gust, u_wind_before.z);
+    vec2 before = wind_lean(root, sway, swings, wind_gust_before(root), u_wind_before.w);
+    flutter *= 0.3 + 0.7 * gust;
+    return uvec4(packHalf2x16(now), packHalf2x16(before), packHalf2x16(vec2(flutter, u_wind.w)), floatBitsToUint(u_wind_before.z));
+}
 
 // a bright, saturated colour for `id`, as two half pairs (the tint the albedo is multiplied by;
 // scaled past 1 so a dark texture still reads)
@@ -61,10 +93,16 @@ void main()
         // a skin's palette rows, this frame's here and last frame's in extra.w; a rigid row's
         // surface frame takes both words
         bool skinned = (inst.meta.y & SCENE_INSTANCE_SKINNED) != 0u;
-        d.head = uvec4(m.range.x, inst.meta.z, m.material.y, skinned ? floatBitsToUint(inst.hi.w) : inst.extra.w);
+        uint fade = item.z >> SCENE_FADE_VIEW_SHIFT;
+        d.head = uvec4(m.range.x, inst.meta.z, m.material.y | (fade << SCENE_FADE_MATERIAL_SHIFT), skinned ? floatBitsToUint(inst.hi.w) : inst.extra.w);
         d.extra = uvec4(inst.extra.x, inst.extra.y, inst.meta.y, inst.extra.z);
+        d.wind = skinned ? uvec4(0u) : item_wind(inst, (m.range.w & SCENE_MESHLET_LEAF) != 0u);
         if (u_debug.x == SCENE_DEBUG_MESHLETS) {
             d.extra.xy = debug_tint(item.x);
+        } else if (u_debug.x == SCENE_DEBUG_FADES && fade != 0u) {
+            bool fresh = (fade & SCENE_FADE_NEW) != 0u;
+            d.extra.x = packHalf2x16(fresh ? vec2(0.1, 4.0) : vec2(4.0, 0.1));
+            d.extra.y = packHalf2x16(vec2(0.1, 1.0));
         }
         drawItems[i] = d;
     }
