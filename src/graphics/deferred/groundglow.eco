@@ -1,0 +1,97 @@
+/**
+ * The key light a land throws back up: the green under a crown, the warm underside of a rock. The
+ * probes hold the ground's mean light for the whole land and every occlusion dims them; this is what
+ * the ground right here gives. An app shows its ground's colours once, at load.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4, normalize};
+
+public class GroundGlow
+{
+    public bool $enabled;
+
+    /**
+     * How much of it is taken: 1 is one bounce, more stands in for the ones after it.
+     */
+    public float32 $strength = 1.0f;
+
+    private Device $device;
+    private Texture? $map = null;
+    private Vec4 $frame;
+
+    internal constructor(Device $device, bool $enabled)
+    {
+        $this->device = $device;
+        $this->enabled = $enabled;
+        $this->frame = Vec4(0.0f);
+    }
+
+    /**
+     * Take the ground's colours: `$size` texels a side of sRGB bytes over `$metres`, row 0 at the low
+     * z of a land centred on the origin. Alpha is the share of the ground there that lies open to the
+     * light. At load: it makes the texture.
+     */
+    public function show(int32 $size, const array<uint8>& $rgba, float32 $metres) : void
+    {
+        assert($rgba->count() == ($size as usize) * ($size as usize) * 4, 'ground glow: four bytes a texel');
+        TextureDesc $desc = TextureDesc($format: .rgba8Srgb, $width: $size, $height: $size);
+        $desc->usage = TEXTURE_SAMPLED | TEXTURE_TRANSFER_DST;
+        $desc->label = 'groundglow.map';
+        Texture $map = Texture($this->device, 'groundglow.map', $desc);
+        $map->upload(0, ptr<const uint8>(&$rgba[0]), $rgba->count() as uint64, $size * 4);
+        $this->map = $map;
+        $this->frame = Vec4($metres * -0.5f, $metres * -0.5f, 1.0f / $metres, 0.0f);
+    }
+
+    /**
+     * Forget the land, so no pass is added.
+     */
+    public function clear() : void
+    {
+        $this->map = null;
+    }
+
+    public const function active() : bool
+    {
+        return $this->enabled && $this->strength > 0.0f && $this->map != null;
+    }
+
+    internal const function texture() : Texture?
+    {
+        return $this->map;
+    }
+
+    internal const function uniforms(const DirectionalLight& $key, bool $rooms) : GroundGlowUniforms
+    {
+        Vec4 $frame = $this->frame;
+        if ($rooms) {
+            $frame->w = 1.0f;
+        }
+        return GroundGlowUniforms($map: $frame, $light: groundGlowLight($key, $this->strength));
+    }
+}
+
+/**
+ * What `$key` puts on flat ground, over pi, times `$strength`. Zero with the light under the horizon.
+ */
+internal function groundGlowLight(const DirectionalLight& $key, float32 $strength) : Vec4
+{
+    float32 $up = -normalize($key->direction)->y;
+    if ($up <= 0.0f || $key->intensity <= 0.0f) {
+        return Vec4(0.0f);
+    }
+
+    Vec3 $light = $key->color * ($key->intensity * $up * $strength / std::math::PI_F32);
+    return Vec4($light->x, $light->y, $light->z, 0.0f);
+}
+
+/**
+ * `groundglow.frag`'s uniform (std140).
+ */
+internal struct GroundGlowUniforms
+{
+    public Vec4 $map;
+    public Vec4 $light;
+}
