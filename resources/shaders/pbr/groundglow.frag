@@ -28,6 +28,9 @@ layout(set = 1, binding = 12) uniform sampler2D gbuffer_ao;
 const float LEAF_ROUND = 0.5;
 // what falls through a crown, and what the lit ground round it sends in under it
 const float COVERED = 0.35;
+// the share of the light a closed crown lets down through its leaves: green and warm, where the sky
+// alone would leave the floor of a wood blue
+const vec3 CROWN_LIGHT = vec3(0.040, 0.042, 0.014);
 
 void main()
 {
@@ -38,8 +41,7 @@ void main()
         faces = mix(faces, 0.5, LEAF_ROUND);
     }
     vec4 position = texture(gbuffer_position, v_uv);
-    // the ground itself sees none of the ground: most of the screen leaves here
-    if (position.a < 0.5 || faces < 0.02 || id == GBUFFER_ID_UNLIT) {
+    if (position.a < 0.5 || id == GBUFFER_ID_UNLIT) {
         discard;
     }
 
@@ -49,9 +51,15 @@ void main()
     }
 
     vec4 ground = textureLod(ground_map, uv, 0.0);
+    float covered = id == GBUFFER_ID_FOLIAGE ? 0.0 : 1.0 - ground.a;
+    // open ground sees none of the ground and no crown: most of the screen leaves here
+    if (faces < 0.02 && covered < 0.05) {
+        discard;
+    }
     vec3 occlusion = texture(gbuffer_ao, v_uv).rgb;
-    float open = occlusion.r * mix(1.0, occlusion.g, u_map.w) * mix(COVERED, 1.0, ground.a) * (1.0 - normal.a);
+    float open = occlusion.r * mix(1.0, occlusion.g, u_map.w) * (1.0 - normal.a);
+    vec3 arrives = ground.rgb * (faces * mix(COVERED, 1.0, ground.a)) + CROWN_LIGHT * ((1.0 - faces) * covered);
     vec3 albedo = texture(gbuffer_albedo, v_uv).rgb * (1.0 - texture(gbuffer_material, v_uv).g);
     // additive blending weighs by alpha
-    fragment_color = vec4(albedo * ground.rgb * u_light.rgb * (faces * open), 1.0);
+    fragment_color = vec4(albedo * arrives * u_light.rgb * open, 1.0);
 }
