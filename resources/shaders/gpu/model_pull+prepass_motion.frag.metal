@@ -62,9 +62,9 @@ struct fs_in
 };
 
 static inline __attribute__((always_inline))
-bool card_edge_on(constant CameraUniforms& _129, thread float3& v_position, thread float2& v_uv)
+bool card_edge_on(constant CameraUniforms& _151, thread float3& v_position, thread float2& v_uv)
 {
-    float3 to_eye = _129.u_camera_position.xyz - v_position;
+    float3 to_eye = _151.u_camera_position.xyz - v_position;
     float away = length(to_eye);
     float3 plane = cross(dfdx(v_position), dfdy(v_position));
     float facing = abs(dot(plane, to_eye)) / fast::max(length(plane) * away, 9.9999999600419720025001879548654e-13);
@@ -74,11 +74,24 @@ bool card_edge_on(constant CameraUniforms& _129, thread float3& v_position, thre
 }
 
 static inline __attribute__((always_inline))
+bool dissolve_drops(thread const uint& tag, thread const float2& pixel, constant CameraUniforms& _151)
+{
+    if ((tag & 512u) == 0u)
+    {
+        return false;
+    }
+    float _noise = fract(52.98291778564453125 * fract(dot(floor(pixel), float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
+    _noise = fract(_noise + ((_151.u_jitter.x * _151.u_resolution.x) * 0.5));
+    bool fresh = (_noise * 255.0) < float(tag & 255u);
+    return fresh != ((tag & 256u) != 0u);
+}
+
+static inline __attribute__((always_inline))
 float4 table_sample(thread const uint& tex, thread const uint& samp, thread const float2& uv, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _36 = tex;
-    uint _46 = samp;
-    return u_tableTextures[_36].sample(u_tableSamplers[_46], uv);
+    uint _41 = tex;
+    uint _51 = samp;
+    return u_tableTextures[_41].sample(u_tableSamplers[_51], uv);
 }
 
 static inline __attribute__((always_inline))
@@ -101,46 +114,59 @@ bool table_alpha_cutout(thread const ModelMaterial& mat, thread const float2& me
         float2 param_5 = uv;
         alpha = table_sample(param_3, param_4, param_5, u_tableTextures, u_tableSamplers).x;
     }
-    bool _113 = mat.base_color.w > 0.0;
-    bool _120;
-    if (_113)
+    bool _118 = mat.base_color.w > 0.0;
+    bool _125;
+    if (_118)
     {
-        _120 = alpha < mat.base_color.w;
+        _125 = alpha < mat.base_color.w;
     }
     else
     {
-        _120 = _113;
+        _125 = _118;
     }
-    return _120;
+    return _125;
 }
 
-fragment void fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _129 [[buffer(3)]], const device MaterialTable& _197 [[buffer(14)]])
+fragment void fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _151 [[buffer(3)]], const device MaterialTable& _246 [[buffer(14)]], float4 gl_FragCoord [[position]])
 {
-    ModelMaterial _204;
-    _204.base_color = _197.materials[in.v_material].base_color;
-    _204.factors = _197.materials[in.v_material].factors;
-    _204.uv_scale = _197.materials[in.v_material].uv_scale;
-    _204.emissive = _197.materials[in.v_material].emissive;
-    _204.surface = _197.materials[in.v_material].surface;
-    _204.detail = _197.materials[in.v_material].detail;
-    _204.maps0 = _197.materials[in.v_material].maps0;
-    _204.maps1 = _197.materials[in.v_material].maps1;
-    ModelMaterial mat = _204;
-    bool _207 = card_edge_on(_129, in.v_position, in.v_uv);
-    bool _217;
-    if (_207)
+    uint _251 = in.v_material & 65535u;
+    ModelMaterial _255;
+    _255.base_color = _246.materials[_251].base_color;
+    _255.factors = _246.materials[_251].factors;
+    _255.uv_scale = _246.materials[_251].uv_scale;
+    _255.emissive = _246.materials[_251].emissive;
+    _255.surface = _246.materials[_251].surface;
+    _255.detail = _246.materials[_251].detail;
+    _255.maps0 = _246.materials[_251].maps0;
+    _255.maps1 = _246.materials[_251].maps1;
+    ModelMaterial mat = _255;
+    bool _257 = card_edge_on(_151, in.v_position, in.v_uv);
+    bool _267;
+    if (_257)
     {
-        _217 = (int(mat.factors.z + 0.5) & 256) != 0;
+        _267 = (int(mat.factors.z + 0.5) & 256) != 0;
     }
     else
     {
-        _217 = _207;
+        _267 = _257;
     }
-    bool edge = _217;
-    ModelMaterial param = mat;
-    float2 param_1 = in.v_uv;
-    bool _222 = table_alpha_cutout(param, param_1, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
-    if (_222 || edge)
+    bool edge = _267;
+    bool _281;
+    if (!edge)
+    {
+        uint param = in.v_material >> 16u;
+        float2 param_1 = gl_FragCoord.xy;
+        _281 = dissolve_drops(param, param_1, _151);
+    }
+    else
+    {
+        _281 = edge;
+    }
+    edge = _281;
+    ModelMaterial param_2 = mat;
+    float2 param_3 = in.v_uv;
+    bool _286 = table_alpha_cutout(param_2, param_3, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
+    if (_286 || edge)
     {
         discard_fragment();
     }

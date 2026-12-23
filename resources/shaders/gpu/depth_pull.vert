@@ -94,7 +94,8 @@ void main()
     v_uv = vec2(uintBitsToFloat(words[at + SCENE_WORD_UV]), uintBitsToFloat(words[at + SCENE_WORD_UV + 1u]));
     v_material = c.material.y;
 #endif
-    mat4 model = scene_world(poses[inst.meta.z]);
+    // the cull worked out how the row leans in the wind
+    mat4 model = scene_world(scene_lean(poses[inst.meta.z], unpackHalf2x16(item.w)));
     if ((c.range.w & SCENE_MESHLET_SKINNED) != 0u) {
         uint j = words[at + SCENE_WORD_JOINTS];
         uvec4 joints = uvec4(j & 0xFFu, (j >> 8u) & 0xFFu, (j >> 16u) & 0xFFu, j >> 24u);

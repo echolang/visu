@@ -15,6 +15,8 @@ struct SceneCullParams
     uint4 u_debug;
     float4 u_grid;
     uint4 u_local;
+    float4 u_lod;
+    uint4 u_fade;
 };
 
 struct Args
@@ -125,7 +127,7 @@ uint scene_matrix_at(thread const uint& first, thread const uint& n, thread cons
     return ((_34.u_counts.w * first) + (k * n)) + (cp - first);
 }
 
-kernel void cs(constant SceneCullParams& _34 [[buffer(2)]], device Counters& _154 [[buffer(6)]], device Args& _109 [[buffer(7)]], const device Matrix& _285 [[buffer(8)]], const device PairItems& _556 [[buffer(9)]], const device PairTriangles& _593 [[buffer(10)]], const device Tiles& _161 [[buffer(11)]], const device Views& _227 [[buffer(12)]], const device PairWalk& _324 [[buffer(13)]], const device WalkItems& _366 [[buffer(14)]], const device WalkTriangles& _382 [[buffer(15)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+kernel void cs(constant SceneCullParams& _34 [[buffer(2)]], device Counters& _154 [[buffer(6)]], device Args& _109 [[buffer(7)]], device Matrix& _285 [[buffer(8)]], device PairItems& _556 [[buffer(9)]], device PairTriangles& _593 [[buffer(10)]], device Tiles& _161 [[buffer(11)]], device Views& _227 [[buffer(12)]], device PairWalk& _324 [[buffer(13)]], device WalkItems& _366 [[buffer(14)]], device WalkTriangles& _382 [[buffer(15)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
 {
     uint t = gl_LocalInvocationID.x;
     uint _step = _34.u_mode.x;

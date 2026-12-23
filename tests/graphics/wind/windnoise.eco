@@ -1,0 +1,100 @@
+/**
+ * The wind's noise tile: it wraps without a seam, fills the byte range, and is the same field
+ * for the same seed.
+ */
+
+use visu::graphics::{Pixels, windNoisePixels};
+
+const int32 WIND_TEST_SIZE = 64;
+
+function windAt(const Pixels& $px, int32 $x, int32 $z, int32 $channel) : int32
+{
+    return $px->rgba[((($z * $px->width) + $x) * 4 + $channel) as usize] as int32;
+}
+
+function windStep(int32 $a, int32 $b) : int32
+{
+    int32 $d = $a - $b;
+    if ($d < 0) {
+        return -$d;
+    }
+
+    return $d;
+}
+
+/**
+ * The largest jump across the wrap edge on one axis, against the largest jump between any
+ * two interior neighbours on that axis. A seam shows as a wrap jump far above the interior.
+ */
+function windSeamOk(const Pixels& $px, int32 $channel) : bool
+{
+    int32 $n = $px->width;
+    int32 $inner = 0;
+    int32 $wrap = 0;
+    int32 $i = 0;
+    while ($i < $n) {
+        int32 $j = 0;
+        while ($j < $n - 1) {
+            $inner = std::math::max($inner, windStep(windAt($px, $j, $i, $channel), windAt($px, $j + 1, $i, $channel)));
+            $inner = std::math::max($inner, windStep(windAt($px, $i, $j, $channel), windAt($px, $i, $j + 1, $channel)));
+            $j = $j + 1;
+        }
+
+        $wrap = std::math::max($wrap, windStep(windAt($px, $n - 1, $i, $channel), windAt($px, 0, $i, $channel)));
+        $wrap = std::math::max($wrap, windStep(windAt($px, $i, $n - 1, $channel), windAt($px, $i, 0, $channel)));
+        $i = $i + 1;
+    }
+
+    return $wrap <= $inner + 2;
+}
+
+test wind_noise_tiles_without_a_seam
+{
+    Pixels $px = windNoisePixels(WIND_TEST_SIZE, 11 as uint32);
+    assert($px->width == WIND_TEST_SIZE && $px->height == WIND_TEST_SIZE, 'size');
+    assert($px->rgba->count() == (WIND_TEST_SIZE * WIND_TEST_SIZE * 4) as usize, 'rgba8');
+    assert(windSeamOk($px, 0), 'gust channel wraps');
+    assert(windSeamOk($px, 1), 'flutter channel wraps');
+    assert(windSeamOk($px, 2), 'patch channel wraps');
+    assert(windSeamOk($px, 3), 'crown channel wraps');
+}
+
+test wind_noise_fills_the_range
+{
+    Pixels $px = windNoisePixels(WIND_TEST_SIZE, 11 as uint32);
+    int32 $lo = 255;
+    int32 $hi = 0;
+    int32 $i = 0;
+    while ($i < WIND_TEST_SIZE * WIND_TEST_SIZE) {
+        int32 $r = $px->rgba[($i * 4) as usize] as int32;
+        $lo = std::math::min($lo, $r);
+        $hi = std::math::max($hi, $r);
+        $i = $i + 1;
+    }
+
+    assert($lo == 0 && $hi == 255, 'gust stretched to the byte range');
+}
+
+test wind_noise_is_seeded
+{
+    Pixels $a = windNoisePixels(WIND_TEST_SIZE, 11 as uint32);
+    Pixels $b = windNoisePixels(WIND_TEST_SIZE, 11 as uint32);
+    Pixels $c = windNoisePixels(WIND_TEST_SIZE, 12 as uint32);
+    bool $same = true;
+    bool $differs = false;
+    usize $i = 0;
+    while ($i < $a->rgba->count()) {
+        if ($a->rgba[$i] != $b->rgba[$i]) {
+            $same = false;
+        }
+
+        if ($a->rgba[$i] != $c->rgba[$i]) {
+            $differs = true;
+        }
+
+        $i = $i + 1;
+    }
+
+    assert($same, 'same seed, same field');
+    assert($differs, 'another seed, another field');
+}

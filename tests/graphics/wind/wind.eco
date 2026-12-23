@@ -1,0 +1,64 @@
+/**
+ * The scene's wind: one step a frame, a held step after a hitch, a scroll that wraps, and what a row's
+ * flags keep of a sway.
+ */
+
+use visu::geo::AABB;
+use visu::graphics::{SCENE_SWAY_SHIFT, SCENE_SWING_SHIFT, SceneRow, WIND_MOST, WIND_ROUND, Wind, WindUniforms, sceneFlags, windCycles, windSwayCode};
+use visu::math::{Vec3, Vec4};
+
+function windNear(float32 $a, float32 $b) : bool
+{
+    return std::math::abs($a - $b) < 0.0005f;
+}
+
+test wind_packs_a_unit_heading_and_holds_its_strength
+{
+    WindUniforms $east = Wind($strength: 1.0f, $heading: 0.0f)->uniforms();
+    assert(windNear($east->wind->x, 1.0f) && windNear($east->wind->y, 0.0f) && $east->wind->z == 1.0f);
+    WindUniforms $south = Wind($strength: 100.0f, $heading: 90.0f)->uniforms();
+    assert(windNear($south->wind->x, 0.0f) && windNear($south->wind->y, 1.0f) && $south->wind->z == WIND_MOST);
+    assert(Wind($strength: -3.0f)->force() == 0.0f && Wind(false, 1.0f)->force() == 0.0f);
+}
+
+test wind_carries_its_gusts_downwind_and_remembers_last_frame
+{
+    Wind $wind = Wind($strength: 1.0f, $heading: 0.0f);
+    $wind->advance(8.0);
+    WindUniforms $a = $wind->uniforms();
+    assert(windNear($a->tile->x, 0.5f) && windNear($a->tile->y, 0.0f), '24 of 48 metres');
+    $wind->advance(12.0);
+    WindUniforms $b = $wind->uniforms();
+    assert(windNear($b->tile->x, 0.25f), 'wrapped');
+    assert($b->before->x == $a->tile->x && $b->before->w == $a->before->z, 'last frame is kept');
+    assert(windNear($b->before->z, 20.0f / WIND_ROUND));
+}
+
+test wind_steps_once_a_frame_and_never_far
+{
+    Wind $wind = Wind($strength: 1.0f);
+    $wind->step(1);
+    float32 $start = $wind->uniforms()->before->z;
+    assert($start == 0.0f, 'the first frame has no last one');
+    $wind->step(1);
+    $wind->step(2);
+    WindUniforms $u = $wind->uniforms();
+    $wind->step(2);
+    assert($wind->uniforms()->before->z == $u->before->z, 'the second to ask finds it done');
+    assert($u->wind->w <= 0.1f, 'a hitch is held');
+}
+
+test wind_sway_rides_in_the_flags_beside_the_rest
+{
+    $box = AABB(Vec3(-2.0f, 0.0f, -2.0f), Vec3(2.0f, 9.0f, 2.0f));
+    $row = SceneRow(0, $box, 1.0f, Vec4(1.0f), 0.0f, true, false, true);
+    $row->outline = 7;
+    uint32 $still = sceneFlags($row);
+    $row->sway = 0.03f;
+    uint32 $flags = sceneFlags($row);
+    assert((($flags >> SCENE_SWAY_SHIFT) & 255) == 30 && windSwayCode(9.0f) == 255);
+    assert((($flags >> SCENE_SWING_SHIFT) & 255) == windCycles(9.0f) && windCycles(9.0f) == 32);
+    uint32 $low = 2047;
+    assert(($flags & $low) == $still && ($still >> SCENE_SWAY_SHIFT) == 0, 'and touches no other bit');
+    assert(windCycles(1.0f) > windCycles(4.0f) && windCycles(100.0f) > 0, 'a shrub swings faster');
+}

@@ -14,7 +14,7 @@ use visu::graphics::{IndexType, indexWidth};
 use visu::math::{Vec2, Vec3, Vec4};
 
 internal const string MODEL_MAGIC = 'VMDL';
-internal const uint16 MODEL_VERSION = 2;
+internal const uint16 MODEL_VERSION = 3;
 
 /**
  * Header flag: the blob ends with a skeleton section.
@@ -88,6 +88,12 @@ public class CookedModel
      * Instances further away than this are not drawn. 0 means never culled by distance.
      */
     public float32 $cullDistance;
+
+    /**
+     * The lean of its top in a full gust as a share of its height (`Wind`); 0 stands rigid. Files
+     * before version 3 have none.
+     */
+    public float32 $sway = 0.0f;
     public IndexType $indexType;
     public string $vertices;
     public string $indices;
@@ -186,6 +192,7 @@ public function encodeModel(const CookedModel& $model) : result<Blob, AssetError
     putAabb($out, $model->bounds);
     putF32($out, $model->lodBias);
     putF32($out, $model->cullDistance);
+    putF32($out, $model->sway);
 
     foreach ($model->slots as $slot) {
         putStr($out, $slot);
@@ -247,7 +254,7 @@ public function decodeCookedModel(Assets $assets, Blob $blob) : result<CookedMod
     uint16 $ver = guard getU16($s, $i, $id) else ($e) {
         return .error($e);
     }
-    if ($ver != 1 && $ver != MODEL_VERSION) {
+    if ($ver < 1 || $ver > MODEL_VERSION) {
         return .error(.corrupt($id, 'unsupported version'));
     }
 
@@ -295,6 +302,13 @@ public function decodeCookedModel(Assets $assets, Blob $blob) : result<CookedMod
     }
     float32 $cullDistance = guard getF32($s, $i, $id) else ($e) {
         return .error($e);
+    }
+    float32 $sway = 0.0f;
+    if ($ver >= 3) {
+        float32 $held = guard getF32($s, $i, $id) else ($e) {
+            return .error($e);
+        }
+        $sway = $held;
     }
 
     array<string> $slots = array<string>();
@@ -375,6 +389,7 @@ public function decodeCookedModel(Assets $assets, Blob $blob) : result<CookedMod
 
     CookedModel $model = CookedModel($slots, $lods, $bounds, $lodBias, $cullDistance, $indexType, $vertices, $indices);
     $model->format = $format;
+    $model->sway = $sway;
     if ($skinned) {
         Skeleton $skeleton = guard getSkeleton($s, $i, $id) else ($e) {
             return .error($e);

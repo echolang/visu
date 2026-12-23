@@ -43,11 +43,12 @@ layout(location = 8) flat out uint v_seed;
 #include "visu/camera.glsl"
 #ifndef SKINNED
 #include "visu/surface.glsl"
+#include "visu/leaf_flutter.glsl"
 #endif
 #ifdef SKINNED
 #include "visu/skin.glsl"
 #endif
-#include "visu/scene.glsl"
+#include "visu/scene_lod.glsl"
 
 layout(std430, set = 2, binding = 0) readonly buffer Words {
     uint words[];
@@ -81,7 +82,14 @@ void main()
     vec3 normal = word3(at + SCENE_WORD_NORMAL);
     vec4 tangent = vec4(word3(at + SCENE_WORD_TANGENT), uintBitsToFloat(words[at + SCENE_WORD_TANGENT + 3u]));
 
-    mat4 model = scene_world(poses[item.head.y]);
+    ScenePose pose = poses[item.head.y];
+#ifdef SKINNED
+    mat4 model = scene_world(pose);
+#else
+    mat4 model = scene_world(scene_lean(pose, unpackHalf2x16(item.wind.x)));
+    vec2 flutter = unpackHalf2x16(item.wind.z);
+    vec3 root = vec3(pose.r0.w, pose.r1.w, pose.r2.w);
+#endif
 #ifdef VISU_GBUFFER_MOTION
     // a mover's pose block keeps last frame's matrix in its fourth row (scene_resolve), and so
     // does a row whose writer knew it (a skin)
@@ -89,6 +97,11 @@ void main()
     if ((item.extra.z & (SCENE_INSTANCE_MOVING | SCENE_INSTANCE_PREVIOUS)) != 0u) {
         previous = scene_world(poses[item.head.y + SCENE_POSE_PREVIOUS]);
     }
+#ifndef SKINNED
+    else if (item.wind.x != item.wind.y) {
+        previous = scene_world(scene_lean(pose, unpackHalf2x16(item.wind.y)));
+    }
+#endif
 #endif
 #ifdef SKINNED
     uint j = words[at + SCENE_WORD_JOINTS];
@@ -105,6 +118,11 @@ void main()
 #endif
 #endif
     vec4 world = model * vec4(position, 1.0);
+#ifndef SKINNED
+    if (flutter.x > 0.0) {
+        world.xyz += leaf_flutter(position, root, flutter.x, abs(tangent.w), uintBitsToFloat(item.wind.w));
+    }
+#endif
     mat3 rotation = mat3(model);
 
     v_position = world.xyz;
@@ -114,14 +132,27 @@ void main()
     v_tangent = vec4(normalize(rotation * tangent.xyz), sign(tangent.w));
     v_uv = uv;
     v_tint = vec4(unpackHalf2x16(item.extra.x), unpackHalf2x16(item.extra.y).x, abs(tangent.w));
+#ifdef PREPASS
+    // with the fade over it, which only this pass acts on
     v_material = item.head.z;
+#else
+    v_material = item.head.z & SCENE_MATERIAL_MASK;
+#endif
 #ifndef SKINNED
     v_surface = surface_point(item.extra.w, item.head.w, position);
     v_seed = surface_seed(item.head.w);
 #endif
 #ifdef VISU_GBUFFER_MOTION
     v_previous = (previous * vec4(position, 1.0)).xyz;
+#ifndef SKINNED
+    if (flutter.x > 0.0) {
+        v_previous += leaf_flutter(position, root, flutter.x, abs(tangent.w), uintBitsToFloat(item.wind.w) - flutter.y / WIND_ROUND);
+    }
+#endif
 #endif
 
     gl_Position = u_projection_view * world;
+    // where both levels of a fade have the same surface, the depth says which of them a pixel took
+    float fresh = float((item.head.z >> SCENE_FADE_MATERIAL_SHIFT >> 8u) & 1u);
+    gl_Position.z -= gl_Position.z * fresh * SCENE_FADE_NUDGE;
 }

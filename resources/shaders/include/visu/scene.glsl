@@ -15,6 +15,8 @@
 #define SCENE_ITEM_VERTICES 192u
 
 #define SCENE_MESHLET_SKINNED 1u
+// of a leaf material: its vertices flutter (visu/leaf_flutter.glsl)
+#define SCENE_MESHLET_LEAF 2u
 #define SCENE_BUCKET_NONE 0xFFFFFFFFu
 
 // arena vertex words: position 0, uv 3, normal 5, tangent 8, joints 12, weights 13
@@ -41,6 +43,11 @@
 // a candidate of the active set, not of its chunk
 #define SCENE_INSTANCE_ACTIVE 64u
 #define SCENE_OUTLINE_SHIFT 8u
+// how far the row sways in thousandths of its height, and its swings in a round of the wind
+#define SCENE_SWAY_SHIFT 11u
+#define SCENE_SWING_SHIFT 19u
+// most of its sway a lean reaches (GpuScene WIND_LEAN_REACH)
+#define SCENE_LEAN_REACH 1.02
 
 // a GPU-written view holding nothing this frame
 #define SCENE_PASS_NONE 0xFFFFFFFFu
@@ -84,6 +91,9 @@ struct SceneRun {
 struct SceneDrawItem {
     uvec4 head;
     uvec4 extra;
+    // the wind: x how it leans now and y last frame (two halves each, metres along x and z per metre
+    // over its root), z the metres its leaves flutter and the seconds since last frame (two halves), w the place in the round (float bits)
+    uvec4 wind;
 };
 
 struct SceneInstance {
@@ -115,6 +125,20 @@ mat4 scene_world(ScenePose p)
         vec4(p.r0.z, p.r1.z, p.r2.z, 0.0),
         vec4(p.r0.w, p.r1.w, p.r2.w, 1.0)
     );
+}
+
+// the pose of something that leans `lean` metres along x and z per metre over its root: a shear, so
+// it stays one matrix and every view, the ray scene's rows included, can take it
+ScenePose scene_lean(ScenePose p, vec2 lean)
+{
+    p.r0.xyz += lean.x * p.r1.xyz;
+    p.r2.xyz += lean.y * p.r1.xyz;
+    return p;
+}
+
+float scene_sway(uint flags)
+{
+    return float((flags >> SCENE_SWAY_SHIFT) & 0xFFu) / 1000.0;
 }
 
 vec4 scene_tint(SceneInstance inst)

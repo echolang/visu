@@ -27,12 +27,14 @@ struct SceneDrawItem
 {
     uint4 head;
     uint4 extra;
+    uint4 wind;
 };
 
 struct SceneDrawItem_1
 {
     uint4 head;
     uint4 extra;
+    uint4 wind;
 };
 
 struct DrawItems
@@ -87,7 +89,7 @@ float4x4 scene_world(thread const ScenePose& p)
     return float4x4(float4(float4(p.r0.x, p.r1.x, p.r2.x, 0.0)), float4(float4(p.r0.y, p.r1.y, p.r2.y, 0.0)), float4(float4(p.r0.z, p.r1.z, p.r2.z, 0.0)), float4(float4(p.r0.w, p.r1.w, p.r2.w, 1.0)));
 }
 
-vertex vs_out vs(const device Words& _99 [[buffer(6)]], const device Detail& _89 [[buffer(7)]], constant CameraUniforms& _234 [[buffer(3)]], const device Poses& _205 [[buffer(10)]], const device DrawItems& _130 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
+vertex vs_out vs(const device Words& _99 [[buffer(6)]], const device Detail& _89 [[buffer(7)]], constant CameraUniforms& _260 [[buffer(3)]], const device Poses& _204 [[buffer(10)]], const device DrawItems& _130 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint index = uint(int(gl_VertexIndex));
@@ -95,6 +97,7 @@ vertex vs_out vs(const device Words& _99 [[buffer(6)]], const device Detail& _89
     SceneDrawItem _137;
     _137.head = _130.drawItems[_133].head;
     _137.extra = _130.drawItems[_133].extra;
+    _137.wind = _130.drawItems[_133].wind;
     SceneDrawItem item = _137;
     uint first = item.head.x;
     uint corner = index & 63u;
@@ -112,36 +115,44 @@ vertex vs_out vs(const device Words& _99 [[buffer(6)]], const device Detail& _89
     uint param_8 = first;
     uint param_9 = 0u;
     float reach = length(corner_at(param_8, param_9, _89, _99) - middle) * 0.707106769084930419921875;
-    ScenePose _212;
-    _212.r0 = _205.poses[item.head.y].r0;
-    _212.r1 = _205.poses[item.head.y].r1;
-    _212.r2 = _205.poses[item.head.y].r2;
-    ScenePose param_10 = _212;
+    ScenePose _210;
+    _210.r0 = _204.poses[item.head.y].r0;
+    _210.r1 = _204.poses[item.head.y].r1;
+    _210.r2 = _204.poses[item.head.y].r2;
+    ScenePose pose = _210;
+    ScenePose param_10 = pose;
     float4x4 model = scene_world(param_10);
+    float2 lean = float2(as_type<half2>(item.wind.x));
     float3 centre = (model * float4(middle, 1.0)).xyz;
-    float radius = reach * length(model[0].xyz);
-    float3 to_eye = _234.u_camera_position.xyz - centre;
+    float _231 = centre.y;
+    float3 _236 = centre;
+    float2 _238 = _236.xz + (lean * (_231 - pose.r1.w));
+    centre.x = _238.x;
+    centre.z = _238.y;
+    float ball = reach * length(model[0].xyz);
+    float radius = ball * (1.0 + length(lean));
+    float3 to_eye = _260.u_camera_position.xyz - centre;
     float away = fast::max(length(to_eye), radius * 1.0499999523162841796875);
     float3 front = to_eye / float3(fast::max(length(to_eye), 9.9999999747524270787835121154785e-07));
-    float3 _264;
+    float3 _290;
     if (abs(front.y) > 0.999000012874603271484375)
     {
-        _264 = float3(1.0, 0.0, 0.0);
+        _290 = float3(1.0, 0.0, 0.0);
     }
     else
     {
-        _264 = fast::normalize(float3(front.z, 0.0, -front.x));
+        _290 = fast::normalize(float3(front.z, 0.0, -front.x));
     }
-    float3 right = _264;
+    float3 right = _290;
     float3 up = cross(front, right);
     float side = (radius * (away - radius)) / sqrt((away * away) - (radius * radius));
     float2 c = (uv * 2.0) - float2(1.0);
     float3 world = (centre + (front * radius)) + (((right * c.x) + (up * c.y)) * side);
     out.v_position = world;
-    out.v_material = item.head.z;
+    out.v_material = item.head.z & 65535u;
     out.v_item = index >> 6u;
-    out.v_ball = float4(centre, radius);
-    out.gl_Position = _234.u_projection_view * float4(world, 1.0);
+    out.v_ball = float4(centre, ball);
+    out.gl_Position = _260.u_projection_view * float4(world, 1.0);
     return out;
 }
 

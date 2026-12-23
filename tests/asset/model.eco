@@ -74,6 +74,7 @@ internal function modelAssets() : Assets
 test model_round_trip_keeps_every_field
 {
     CookedModel $src = sampleModel();
+    $src->sway = 0.03f;
     Blob $blob = guard encodeModel($src) else ($e) {
         die($e->message());
     }
@@ -92,11 +93,30 @@ test model_round_trip_keeps_every_field
     assert(equal($got->bounds->max->y, 2.0f), 'model bounds');
     assert(equal($got->lodBias, 1.5f), 'lod bias');
     assert(equal($got->cullDistance, 900.0f), 'cull distance');
+    assert(equal($got->sway, 0.03f), 'sway');
     assert($got->indexType == IndexType::uint16, 'index type');
     assert($got->vertexCount() == 8, 'vertex count');
     assert($got->indexCount() == 12, 'index count');
     assert($got->vertices->byte(3) == 7, 'vertex bytes');
     assert($got->indices->byte(2) == 1 && $got->indices->byte(3) == 0, 'index bytes');
+}
+
+test model_from_before_the_wind_stands_still
+{
+    Blob $blob = guard encodeModel(sampleModel()) else ($e) {
+        die($e->message());
+    }
+    // magic 4, version 2, flags 2, format 4, width 1, lods 1, slots 2, box 24, lod bias 4, cull distance 4
+    usize $sway = 48;
+    string $old = $blob->bytes->sub(0, 4)->clone();
+    $old->push(2 as uint8);
+    $old->push(0 as uint8);
+    $old->append($blob->bytes->sub(6, $sway - 6)->clone());
+    $old->append($blob->bytes->sub($sway + 4, $blob->bytes->size() - $sway - 4)->clone());
+    CookedModel $got = guard decodeCookedModel(modelAssets(), Blob($old)) else ($e) {
+        die($e->message());
+    }
+    assert($got->sway == 0.0f && equal($got->cullDistance, 900.0f) && $got->indexCount() == 12);
 }
 
 test model_encode_rejects_bad_ranges

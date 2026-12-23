@@ -16,7 +16,8 @@ layout(depth_greater) out float gl_FragDepth;
 #include "visu/bindless.glsl"
 #include "visu/material_table.glsl"
 #include "visu/gbuffer_layout.glsl"
-#include "visu/scene.glsl"
+#include "visu/scene_lod.glsl"
+#include "visu/dissolve.glsl"
 #include "visu/impostor.glsl"
 #include "visu/leaf.glsl"
 
@@ -32,13 +33,20 @@ void main()
 {
     ModelMaterial mat = materials[v_material];
     SceneDrawItem item = drawItems[v_item];
+    bool drops = dissolve_drops(item.head.z >> SCENE_FADE_MATERIAL_SHIFT, gl_FragCoord.xy);
     mat4 world = scene_world(poses[item.head.y]);
     // placed with uniform scale: the transpose over it turns world to model
     mat3 turn = mat3(world) / length(world[0].xyz);
 
     // the ray in the model's frame, in reaches from its middle
-    vec3 eye = (u_camera_position.xyz - v_ball.xyz) * turn / v_ball.w;
-    vec3 ray = (v_position - u_camera_position.xyz) * turn / v_ball.w;
+    vec3 from = u_camera_position.xyz - v_ball.xyz;
+    vec3 way = v_position - u_camera_position.xyz;
+    // the pictures show it upright: bend the ray back instead of the tree, by the shear it leans with
+    vec2 lean = unpackHalf2x16(item.wind.x);
+    from.xz -= lean * from.y;
+    way.xz -= lean * way.y;
+    vec3 eye = from * turn / v_ball.w;
+    vec3 ray = way * turn / v_ball.w;
 
     float n = mat.factors.w;
     vec2 cell[3];
@@ -86,7 +94,7 @@ void main()
         along += (eye_height - (shape.a * 2.0 - 1.0)) / fall * share;
     }
 
-    if (colour.a < mat.base_color.a) {
+    if (drops || colour.a < mat.base_color.a) {
         discard;
     }
 

@@ -36,7 +36,7 @@ void main()
     SceneDrawItem item = drawItems[index >> 6u];
     uint at = detail[item.head.x + (index & 63u)];
     vec3 position = vec3(uintBitsToFloat(words[at]), uintBitsToFloat(words[at + 1u]), uintBitsToFloat(words[at + 2u]));
-    mat4 model = scene_world(poses[item.head.y]);
+    mat4 model = scene_world(scene_lean(poses[item.head.y], unpackHalf2x16(item.wind.x)));
 #ifdef SKINNED
     uint j = words[at + SCENE_WORD_JOINTS];
     uvec4 joints = uvec4(j & 0xFFu, (j >> 8u) & 0xFFu, (j >> 16u) & 0xFFu, j >> 24u);

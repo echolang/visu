@@ -18,10 +18,11 @@ A part whose spec says `cell` ends in an impostor (`impostor.py`): its nearest l
 from all round, `cell` texels a picture, on a square added to its last level. What the recipe put in
 that level is `<name>_shade`, a plain solid that only casts the shadow.
 
-`spec` keys: `cards` (texels, or [wide, tall]) and `far` (texels), `parts` {name: {"distances": [..], "cell": texels, "cullDistance": metres}}, `materials` ({material:
+`spec` keys: `cards` (texels, or [wide, tall]) and `far` (texels), `parts` {name: {"distances": [..], "cell": texels, "cullDistance": metres, "sway": share}}, `materials` ({material:
 .vmat keys}), `depth` (how much the baked occlusion darkens the far colour, 0 to 1),
 `cardMip` ("max" keeps thin sprays from fading with distance; "box" keeps the holes of full ones, whose
-leaves would close into one blade under "max").
+leaves would close into one blade under "max"; "coverage" keeps as much of a spray over the cutoff at
+every distance as up close).
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ except ImportError:  # pragma: no cover - tests import the package without Blend
 from . import bake, check, export, impostor, names
 
 PICTURES = 8     # along each side of an impostor's atlas
+CUTOFF = 0.5     # of a spray's mask, unless its material says another
 
 
 def publish(glb_path: Path, spec: dict[str, Any]) -> list[str]:
@@ -49,7 +51,10 @@ def publish(glb_path: Path, spec: dict[str, Any]) -> list[str]:
     colour, alpha, normal = cards(bpy.data.collections["sprays"], spec.get("cards", 1024))
     _write(folder, spray, colour, normal)
     bake.save(folder / f"{spray}_alpha.png", np.repeat(alpha[..., None], 3, -1))
-    _vtex(folder / f"{spray}_alpha.vtex", {"srgb": False, "mip": spec.get("cardMip", "max"), "format": "compressed"})
+    mask = {"srgb": False, "mip": spec.get("cardMip", "max"), "format": "compressed"}
+    if mask["mip"] == "coverage":
+        mask["cutoff"] = spec.get("materials", {}).get(spray, {}).get("alphaCutoff", CUTOFF)
+    _vtex(folder / f"{spray}_alpha.vtex", mask)
     game = {o.name: o for o in bpy.data.collections["game"].objects}
     solid = own_pictures(game.values(), folder)
     if "shells" in bpy.data.collections:
@@ -74,7 +79,7 @@ def publish(glb_path: Path, spec: dict[str, Any]) -> list[str]:
     export.write_glb(bpy.context, objects, glb_path)
     maps = lambda stem: {"albedo": f"{stem}_albedo", "normal": f"{stem}_normal"}
     materials = {
-        spray: {**maps(spray), "alpha": f"{spray}_alpha", "alphaCutoff": 0.5, "backfaceCull": False, "roughnessFactor": 0.75, "leaf": True},
+        spray: {**maps(spray), "alpha": f"{spray}_alpha", "alphaCutoff": CUTOFF, "backfaceCull": False, "roughnessFactor": 0.75, "leaf": True},
     }
     for stem in solid:
         materials[stem] = {**maps(stem), "roughnessFactor": 0.85, "leaf": True} if stem == far else {**maps(stem), "roughnessFactor": 0.9}
@@ -86,7 +91,7 @@ def publish(glb_path: Path, spec: dict[str, Any]) -> list[str]:
         materials[stem].update(keys)
     used = {part: {m.name for o in objects if o.name == part or re.fullmatch(rf"_L\d+_{re.escape(part)}", o.name) for m in o.data.materials} for part in spec["parts"]}
     parts = [
-        {"name": part, "slots": {m: m for m in materials if m in used[part]}, "lod": said["distances"], "cullDistance": said.get("cullDistance", 0)}
+        {"name": part, "slots": {m: m for m in materials if m in used[part]}, "lod": said["distances"], "cullDistance": said.get("cullDistance", 0), "sway": said.get("sway", 0)}
         for part, said in spec["parts"].items()
     ]
     export.write_asset(glb_path, export.assembly_for_parts(name, names.folder_id(glb_path), parts), materials, {})

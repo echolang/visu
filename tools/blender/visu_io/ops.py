@@ -130,6 +130,7 @@ def apply_imported(context, path: Path, assembly: dict, materials: dict[str, dic
         sub.visu_dynamic = bool(part.get("dynamic"))
         sub.visu_lod_bias = float(part.get("lodBias") or 1)
         sub.visu_cull_distance = float(part.get("cullDistance") or 0)
+        sub.visu_sway = float(part.get("sway") or 0)
         lods = part.get("lod") or []
         sub.visu_lod_distances = ",".join(str(x) for x in lods)
         sub.visu_impostor = bool(part.get("impostor"))

@@ -84,6 +84,13 @@ public const uint32 SCENE_INSTANCE_PREVIOUS = 128;
 internal const int32 SCENE_POSE_PREVIOUS = 3;
 internal const uint32 SCENE_OUTLINE_SHIFT = 8;
 
+/**
+ * Where a row's flags hold how far it sways (`windSwayCode`) and how often it swings
+ * (`windCycles`), 8 bits each.
+ */
+internal const uint32 SCENE_SWAY_SHIFT = 11;
+internal const uint32 SCENE_SWING_SHIFT = 19;
+
 public const uint32 SCENE_VIEW_CLIP = 1;
 public const uint32 SCENE_VIEW_SPHERE = 2;
 public const uint32 SCENE_VIEW_CONE = 4;
@@ -148,6 +155,17 @@ internal const int32 SCENE_COUNTER_WALK_SCAN = SCENE_COUNTER_WALK + 1;
  * A G-buffer set's debug views (`visu/scenecull.glsl` SCENE_DEBUG_*).
  */
 internal const uint32 SCENE_DEBUG_MESHLETS = 1;
+
+/**
+ * Its other one: the new level of a fading row green, the old one red.
+ */
+internal const uint32 SCENE_DEBUG_FADES = 2;
+
+/**
+ * Share of its distance the eye may move while a row fades. A fast eye fades faster, so no more
+ * than a ring this wide ever draws two levels, and a jump is over at once.
+ */
+internal const float32 SCENE_LOD_REACH = 0.1f;
 
 /**
  * Meshlets a set's meshlet stage may walk per item it holds (`visu/scenecull.glsl`); what passes
@@ -228,6 +246,11 @@ public struct SceneRow
      * A rigid row's place in the whole it is part of; a skin has none.
      */
     public SurfaceFrame $surface = SurfaceFrame();
+
+    /**
+     * How far its top leans in a full gust, as a share of its height (`Model.sway`).
+     */
+    public float32 $sway = 0.0f;
 }
 
 /**
@@ -322,6 +345,19 @@ public struct SceneViewGpu
 }
 
 /**
+ * One frame's step of every row that changes its level (`scene_lod_next` in visu/scene_lod.glsl):
+ * the share of a fade it takes, 0 for levels that switch hard, and the metres the eye moved over
+ * `SCENE_LOD_REACH`.
+ */
+internal struct SceneLodStep
+{
+    public float32 $time = 0.0f;
+    public float32 $eye = 0.0f;
+    public float32 $pad0 = 0.0f;
+    public float32 $pad1 = 0.0f;
+}
+
+/**
  * The culling kernels' uniform (std140 `SceneCullParams`).
  */
 internal struct SceneCullParams
@@ -340,8 +376,13 @@ internal struct SceneCullParams
     public uint32 $gbuffer;
     public uint32 $passes;
     public uint32 $debug = 0;
-    public uint32 $debugPad0 = 0;
-    public uint32 $debugPad1 = 0;
+
+    /**
+     * How hard the wind blows, and the metres the tallest swaying thing reaches past its box in it
+     * (float bits); 0 for a set that stands still.
+     */
+    public float32 $windForce = 0.0f;
+    public float32 $windReach = 0.0f;
     public uint32 $debugPad2 = 0;
 
     /**
@@ -361,6 +402,15 @@ internal struct SceneCullParams
      * A bit per G-buffer class that blends (`GpuScene.blending`): those draw far to near.
      */
     public uint32 $blending = 0;
+
+    /**
+     * How levels change this frame; nothing fades in a set that leaves it as it is.
+     */
+    public SceneLodStep $lod = SceneLodStep();
+    public uint32 $fadeLow = 0;
+    public uint32 $fadeHigh = 0;
+    public uint32 $fades = 0;
+    public uint32 $lodFrame = 1;
 }
 
 /**
@@ -498,6 +548,33 @@ public class GpuScene
     public bool $showMeshlets;
 
     /**
+     * Seconds a row takes from one level to the next (`--flag scene.lodfade`, 0 switches in one
+     * frame), and whether to tint the rows that do (`gpuscene fades on`).
+     */
+    public float32 $lodFade;
+    public bool $showFades = false;
+
+    /**
+     * Each row's level word (visu/scene_lod.glsl), written by the camera's cull alone, and the rows
+     * it has room for. Fresh words are zero, which no frame is, so such a row takes its level at once.
+     */
+    private Buffer? $levels = null;
+    private int32 $levelRoom = 0;
+
+    /**
+     * Rows `reserve` was told of.
+     */
+    private int32 $rowFloor = 0;
+
+    /**
+     * This frame's step and the count of frames stepped, 1 to 65535 and round again.
+     */
+    internal SceneLodStep $lodStep = SceneLodStep();
+    internal uint32 $lodFrame = 0;
+    private Vec3 $lodEye = Vec3(0.0f);
+    private float64 $lodSeconds = 0.0;
+
+    /**
      * The frame's interpolation alpha the moving rows resolve at. `ModelSystem` sets it in `fill`.
      */
     public float32 $interpolation;
@@ -560,6 +637,16 @@ public class GpuScene
     private bool $raysWanted;
 
     /**
+     * What its rows sway in: the renderer's, or a calm one of its own.
+     */
+    public Wind $wind;
+
+    /**
+     * Metres the farthest leaning row written since the last clear moves its top in a full gust.
+     */
+    private float32 $swayReach;
+
+    /**
      * The view of a room this frame draws once more (`look`), null in every other frame.
      */
     private SceneViewGpu? $roomView = null;
@@ -593,6 +680,7 @@ public class GpuScene
         $this->splitCull = $settings->splitCull;
         $this->minPixels = $settings->minPixels;
         $this->showMeshlets = $settings->showMeshlets;
+        $this->lodFade = $settings->lodFade;
         $this->interpolation = 1.0f;
         $this->chunks = SceneChunks($device);
         $this->transitions = 0;
@@ -623,6 +711,8 @@ public class GpuScene
         $this->jobs = arr::room<SceneCullJob>(3);
         $this->modelRefs = array<Model?>();
         $this->raysWanted = false;
+        $this->wind = Wind();
+        $this->swayReach = 0.0f;
     }
 
     /**
@@ -634,6 +724,7 @@ public class GpuScene
         $this->splitCull = $settings->splitCull;
         $this->minPixels = $settings->minPixels;
         $this->showMeshlets = $settings->showMeshlets;
+        $this->lodFade = $settings->lodFade;
     }
 
     /**
@@ -796,6 +887,7 @@ public class GpuScene
     public function reserve(int32 $rows, int32 $movers) : void
     {
         $this->instances->reserve($rows);
+        $this->rowFloor = std::math::max($this->rowFloor, $rows);
         $this->poses->reserve($rows + $movers * SCENE_MOVING_POSE_ROWS);
         $this->movingTable->reserve($movers);
         $this->freeRows->reserve($rows as usize);
@@ -1024,11 +1116,15 @@ public class GpuScene
      */
     public function clear() : void
     {
+        $this->swayReach = 0.0f;
         $this->modelRefs->clear();
         $this->models->clear();
         $this->instances->clear();
         $this->poses->clear();
         $this->movingTable->clear();
+        $this->levels = dropBuffer($this->levels);
+        $this->levelRoom = 0;
+        $this->rowFloor = 0;
         $this->chunks->clear();
         $this->freeRows->clear();
         $this->rowCount = 0;
@@ -1071,12 +1167,15 @@ public class GpuScene
             return false;
         }
 
+        $this->wind->load($this->device);
+        $this->wind->step($frame);
         ComputeProgram $scatter = sceneKernel($this->device, $this->device->gpuShaders, 'scene_scatter');
         ComputeProgram $resolve = sceneKernel($this->device, $this->device->gpuShaders, 'scene_resolve');
         $this->models->grow($ctx);
         $this->instances->grow($ctx);
         $this->poses->grow($ctx);
         $this->movingTable->grow($ctx);
+        $this->stepLevels($ctx);
         $this->chunks->list->grow($ctx);
         $this->chunks->table->grow($ctx);
         $this->chunks->occupiedTable->grow($ctx);
@@ -1101,6 +1200,51 @@ public class GpuScene
         $this->prepared = true;
         $this->preparedFrame = $frame;
         return true;
+    }
+
+    /**
+     * Room for every row's level word, and how far this frame takes a fade. Outside any encoder.
+     */
+    private function stepLevels(RenderContext $ctx) : void
+    {
+        if ($this->levels == null || $this->levelRoom < $this->instances->rows) {
+            int32 $room = std::math::max($this->levelRoom, 64);
+            while ($room < $this->instances->rows || $room < $this->rowFloor) {
+                $room = $room * 2;
+            }
+
+            $this->levels = dropBuffer($this->levels);
+            uint64 $bytes = ($room as uint64) * 4;
+            Buffer $fresh = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $bytes, 'scene.levels'));
+            $this->device->fillBuffer($fresh, 0 as uint64, $bytes, 0 as uint32);
+            $this->levels = $fresh;
+            $this->levelRoom = $room;
+        }
+
+        $this->lodFrame = $this->lodFrame % 65535 + 1;
+        float64 $now = visu::runtime::seconds();
+        float32 $passed = ($now - $this->lodSeconds) as float32;
+        $this->lodSeconds = $now;
+        $this->lodStep = SceneLodStep();
+        CameraData $camera = guard $ctx->frame->find<CameraData>() else {
+            return;
+        }
+
+        Vec3 $eye = $camera->cullPosition;
+        if ($this->lodFade > 0.0f) {
+            // never 0, which would switch hard
+            $this->lodStep->time = std::math::clamp($passed / $this->lodFade, 0.0001f, 1.0f);
+            $this->lodStep->eye = visu::math::length($eye - $this->lodEye) / SCENE_LOD_REACH;
+        }
+        $this->lodEye = $eye;
+    }
+
+    /**
+     * The level words, for a kernel to bind. `prepare` ran.
+     */
+    internal const function levelBuffer() : Buffer
+    {
+        return sceneHeld($this->levels);
     }
 
     /**
@@ -1521,10 +1665,25 @@ public class GpuScene
         );
         if ($set->gbuffer && $this->showMeshlets) {
             $params->debug = SCENE_DEBUG_MESHLETS;
+        } else if ($set->gbuffer && $this->showFades) {
+            $params->debug = SCENE_DEBUG_FADES;
         }
 
         if ($set->gbuffer) {
             $params->blending = $this->blending;
+        }
+
+        // lamp shadow pages are kept from frame to frame, so nothing sways in them
+        // and no level fades there
+        if ($gpuViews == null) {
+            $params->windForce = $this->wind->force();
+            $params->windReach = $this->swayReach * $params->windForce;
+            $params->lod = $this->lodStep;
+            $params->lodFrame = $this->lodFrame;
+            ModelBank $bank = guard $this->bank;
+            $params->fadeLow = $bank->fadeClasses[0];
+            $params->fadeHigh = $bank->fadeClasses[1];
+            $params->fades = $bank->fades;
         }
 
         return SceneCullJob($set, $cpuViews, $gpuViews, $views, $params);
@@ -1654,6 +1813,8 @@ public class GpuScene
             $enc->bindStorage(3, sceneHeld($set->indices));
             $enc->bindStorage(4, $this->instances->buffer());
             $enc->bindStorage(5, sceneHeld($set->drawItems));
+            $enc->bindStorage(6, $this->poses->buffer());
+            $this->wind->bind($enc, 1, 6);
             $enc->dispatchIndirect(sceneHeld($set->args), (SCENE_ARGS_TRIANGLES * 4) as uint64);
         }
         $this->closeStage($enc);
@@ -1736,6 +1897,7 @@ public class GpuScene
         $enc->bindStorage(8, sceneHeld($set->pairs));
         $enc->bindStorage(9, sceneHeld($set->counters));
         $enc->bindStorage(10, sceneHeld($set->pairWalk));
+        $enc->bindStorage(11, $this->levelBuffer());
         $enc->dispatchIndirect(sceneHeld($set->args), (SCENE_ARGS_MEMBERS * 4) as uint64);
     }
 
@@ -1758,6 +1920,7 @@ public class GpuScene
         $enc->bindStorage(9, sceneHeld($set->pairWalk));
         $enc->bindStorage(10, sceneHeld($set->walkItems));
         $enc->bindStorage(11, sceneHeld($set->walkTriangles));
+        $this->wind->bind($enc, 1, 6, $still: $p->windForce <= 0.0f);
         $enc->dispatchIndirect(sceneHeld($set->args), (SCENE_ARGS_MESHLETS * 4) as uint64);
     }
 
@@ -1820,6 +1983,10 @@ public class GpuScene
      */
     private function place(int32 $id, bool $active, const SceneRow& $row) : int32
     {
+        if ($row->sway > 0.0f) {
+            $this->swayReach = std::math::max($this->swayReach, $row->sway * WIND_LEAN_REACH * ($row->bounds->max->y - $row->bounds->min->y));
+        }
+
         int32 $home = $this->homeOf[$id as usize];
         if ($active) {
             if ($home != SCENE_HOME_ACTIVE) {
@@ -2186,6 +2353,10 @@ internal function sceneFlags(const SceneRow& $row) : uint32
 
     if ($row->skinned) {
         $flags = $flags | SCENE_INSTANCE_SKINNED;
+    }
+
+    if ($row->sway > 0.0f) {
+        $flags = $flags | (windSwayCode($row->sway) << SCENE_SWAY_SHIFT) | (windCycles($row->bounds->max->y - $row->bounds->min->y) << SCENE_SWING_SHIFT);
     }
 
     return $flags;

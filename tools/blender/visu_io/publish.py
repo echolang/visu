@@ -181,6 +181,7 @@ def _sidecars(glb_path: Path, base, keys: dict, spec: dict[str, Any], root: Path
         "slots": {stem: stem for stem in materials},
         "lod": spec.get("distances", []),
         "cullDistance": spec.get("cullDistance", 0),
+        "sway": spec.get("sway", 0),
     }
     assembly = export.assembly_for_parts(glb_path.stem, names.folder_id(glb_path), [part])
     export.write_asset(glb_path, assembly, materials, {})

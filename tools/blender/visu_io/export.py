@@ -52,6 +52,8 @@ def assembly_for_parts(
             "impostor": bool(spec.get("impostor") or False),
             "slots": slots,
         }
+        if spec.get("sway"):
+            rec["sway"] = float(spec["sway"])
         model = spec.get("model")
         if model:
             rec["model"] = model
@@ -292,6 +294,7 @@ def _parts_from_objects(objects: list, folder: str, glb_stem: str) -> list[dict[
                     "lod": _parse_lods(getattr(coll_part, "visu_lod_distances", "")),
                     "lodBias": float(getattr(coll_part, "visu_lod_bias", 1) or 1),
                     "cullDistance": float(getattr(coll_part, "visu_cull_distance", 0) or 0),
+                    "sway": round(float(getattr(coll_part, "visu_sway", 0) or 0), 4),
                     "dynamic": bool(getattr(coll_part, "visu_dynamic", False) or _object_animated(obj)),
                     "impostor": bool(getattr(coll_part, "visu_impostor", False)),
                     "mat_names": [],

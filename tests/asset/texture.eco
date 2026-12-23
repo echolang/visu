@@ -142,6 +142,69 @@ test vtex_max_mips_keep_cutout_coverage
     assert($img->texels->byte(16) == 255, 'max keeps the opaque texel');
 }
 
+/**
+ * How much of level `$level` of a square mask stands over `$cutoff`.
+ */
+private function coverageOf(const CookedImage& $image, int32 $size, int32 $level, float32 $cutoff) : float32
+{
+    usize $off = 0;
+    int32 $w = $size;
+    for (int32 $i = 0; $i < $level; $i++) {
+        $off = $off + (($w * $w * 4) as usize);
+        $w = $w / 2;
+    }
+
+    float32 $over = 0.0f;
+    for (int32 $i = 0; $i < $w * $w; $i++) {
+        if ($image->texels->byte($off + (($i * 4) as usize)) as float32 >= $cutoff * 255.0f) {
+            $over = $over + 1.0f;
+        }
+    }
+    return $over / (($w * $w) as float32);
+}
+
+test vtex_coverage_mips_keep_a_mask_as_dense
+{
+    // thin crossing blades at odd distances: the plain mean loses nearly all of them
+    int32 $size = 256;
+    array<uint8> $rgba = array<uint8>();
+    for (int32 $y = 0; $y < $size; $y++) {
+        for (int32 $x = 0; $x < $size; $x++) {
+            // soft at the edge, as a drawn leaf is
+            float32 $one = std::math::abs((($x * 7 + $y * 3) / 4 % 61 - 30) as float32);
+            float32 $two = std::math::abs((($x * 2 + $y * 9) / 4 % 83 - 41) as float32);
+            uint8 $v = std::math::clamp(255.0f - std::math::min($one, $two) * 30.0f, 0.0f, 255.0f) as uint8;
+            $rgba[] = $v;
+            $rgba[] = $v;
+            $rgba[] = $v;
+            $rgba[] = 255;
+        }
+    }
+
+    $px = Pixels($size, $size, $rgba);
+    Blob $plainBlob = guard encodeTexture($px, .rgba8, true) else ($e) {
+        die($e->message());
+    }
+    CookedImage $plain = guard decodeTexture(modelAssets(), $plainBlob) else ($e) {
+        die($e->message());
+    }
+    Blob $keptBlob = guard encodeTexture($px, .rgba8, true, .coverage, 0.42f) else ($e) {
+        die($e->message());
+    }
+    CookedImage $kept = guard decodeTexture(modelAssets(), $keptBlob) else ($e) {
+        die($e->message());
+    }
+
+    float32 $want = coverageOf($kept, $size, 0, 0.42f);
+    assert($want == coverageOf($plain, $size, 0, 0.42f), 'the first level stays as it is');
+    // down to 16 texels a side there is enough to measure
+    for (int32 $level = 1; $level <= 4; $level++) {
+        float32 $got = coverageOf($kept, $size, $level, 0.42f);
+        assert(std::math::abs($got - $want) < 0.05f, 'every level covers about as much');
+    }
+    assert(std::math::abs(coverageOf($plain, $size, 4, 0.42f) - $want) > 0.1f, 'which the mean alone does not');
+}
+
 test vtex_cook_vmat_linear
 {
     string $src = texTmp('vmat-lin-src');

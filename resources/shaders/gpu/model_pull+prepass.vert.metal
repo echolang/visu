@@ -22,12 +22,14 @@ struct SceneDrawItem
 {
     uint4 head;
     uint4 extra;
+    uint4 wind;
 };
 
 struct SceneDrawItem_1
 {
     uint4 head;
     uint4 extra;
+    uint4 wind;
 };
 
 struct DrawItems
@@ -79,15 +81,45 @@ struct vs_out
 };
 
 static inline __attribute__((always_inline))
-float3 word3(thread const uint& at, const device Words& _182)
+float3 word3(thread const uint& at, const device Words& _312)
 {
-    return float3(as_type<float>(_182.words[at]), as_type<float>(_182.words[at + 1u]), as_type<float>(_182.words[at + 2u]));
+    return float3(as_type<float>(_312.words[at]), as_type<float>(_312.words[at + 1u]), as_type<float>(_312.words[at + 2u]));
+}
+
+static inline __attribute__((always_inline))
+ScenePose scene_lean(thread ScenePose& p, thread const float2& lean)
+{
+    float4 _277 = p.r1;
+    float4 _281 = p.r0;
+    float3 _283 = _281.xyz + (_277.xyz * lean.x);
+    p.r0.x = _283.x;
+    p.r0.y = _283.y;
+    p.r0.z = _283.z;
+    float4 _293 = p.r1;
+    float4 _297 = p.r2;
+    float3 _299 = _297.xyz + (_293.xyz * lean.y);
+    p.r2.x = _299.x;
+    p.r2.y = _299.y;
+    p.r2.z = _299.z;
+    return p;
 }
 
 static inline __attribute__((always_inline))
 float4x4 scene_world(thread const ScenePose& p)
 {
     return float4x4(float4(float4(p.r0.x, p.r1.x, p.r2.x, 0.0)), float4(float4(p.r0.y, p.r1.y, p.r2.y, 0.0)), float4(float4(p.r0.z, p.r1.z, p.r2.z, 0.0)), float4(float4(p.r0.w, p.r1.w, p.r2.w, 1.0)));
+}
+
+static inline __attribute__((always_inline))
+float3 leaf_flutter(thread const float3& p, thread const float3& root, thread const float& most, thread const float& open, thread const float& time)
+{
+    float own = dot(root.xz, float2(1.7000000476837158203125, 2.900000095367431640625));
+    float turn = time * 6.283185482025146484375;
+    float slow = sin(((turn * 71.0) + dot(p, float3(2.099999904632568359375, 1.2999999523162841796875, 1.7000000476837158203125))) + own);
+    float quick = sin(((turn * 139.0) + dot(p, float3(-3.099999904632568359375, 4.30000019073486328125, 3.7000000476837158203125))) + (own * 1.2999999523162841796875));
+    float up = sin(((turn * 97.0) + dot(p, float3(2.900000095367431640625, -1.89999997615814208984375, 3.2999999523162841796875))) + (own * 0.699999988079071044921875));
+    float3 way = float3((slow * 0.699999988079071044921875) + (quick * 0.300000011920928955078125), up * 0.60000002384185791015625, (slow * 0.3499999940395355224609375) - (quick * 0.5));
+    return way * (most * mix(0.25, 1.0, open));
 }
 
 static inline __attribute__((always_inline))
@@ -115,30 +147,50 @@ uint surface_seed(thread const uint& high)
     return high >> 24u;
 }
 
-vertex vs_out vs(const device Words& _182 [[buffer(6)]], const device Detail& _226 [[buffer(7)]], constant CameraUniforms& _374 [[buffer(3)]], const device Poses& _281 [[buffer(10)]], const device DrawItems& _214 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
+vertex vs_out vs(const device Words& _312 [[buffer(6)]], const device Detail& _356 [[buffer(7)]], constant CameraUniforms& _554 [[buffer(3)]], const device Poses& _409 [[buffer(10)]], const device DrawItems& _344 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint index = uint(int(gl_VertexIndex));
-    uint _217 = index >> 6u;
-    SceneDrawItem _221;
-    _221.head = _214.drawItems[_217].head;
-    _221.extra = _214.drawItems[_217].extra;
-    SceneDrawItem item = _221;
-    uint at = _226.detail[item.head.x + (index & 63u)];
+    uint _347 = index >> 6u;
+    SceneDrawItem _351;
+    _351.head = _344.drawItems[_347].head;
+    _351.extra = _344.drawItems[_347].extra;
+    _351.wind = _344.drawItems[_347].wind;
+    SceneDrawItem item = _351;
+    uint at = _356.detail[item.head.x + (index & 63u)];
     uint param = at;
-    float3 position = word3(param, _182);
-    float2 uv = float2(as_type<float>(_182.words[at + 3u]), as_type<float>(_182.words[(at + 3u) + 1u]));
+    float3 position = word3(param, _312);
+    float2 uv = float2(as_type<float>(_312.words[at + 3u]), as_type<float>(_312.words[(at + 3u) + 1u]));
     uint param_1 = at + 5u;
-    float3 normal = word3(param_1, _182);
+    float3 normal = word3(param_1, _312);
     uint param_2 = at + 8u;
-    float4 tangent = float4(word3(param_2, _182), as_type<float>(_182.words[(at + 8u) + 3u]));
-    ScenePose _288;
-    _288.r0 = _281.poses[item.head.y].r0;
-    _288.r1 = _281.poses[item.head.y].r1;
-    _288.r2 = _281.poses[item.head.y].r2;
-    ScenePose param_3 = _288;
-    float4x4 model = scene_world(param_3);
+    float4 tangent = float4(word3(param_2, _312), as_type<float>(_312.words[(at + 8u) + 3u]));
+    ScenePose _415;
+    _415.r0 = _409.poses[item.head.y].r0;
+    _415.r1 = _409.poses[item.head.y].r1;
+    _415.r2 = _409.poses[item.head.y].r2;
+    ScenePose pose = _415;
+    ScenePose param_3 = pose;
+    float2 param_4 = float2(as_type<half2>(item.wind.x));
+    ScenePose _424 = scene_lean(param_3, param_4);
+    ScenePose param_5 = _424;
+    float4x4 model = scene_world(param_5);
+    float2 flutter = float2(as_type<half2>(item.wind.z));
+    float3 root = float3(pose.r0.w, pose.r1.w, pose.r2.w);
     float4 world = model * float4(position, 1.0);
+    if (flutter.x > 0.0)
+    {
+        float3 param_6 = position;
+        float3 param_7 = root;
+        float param_8 = flutter.x;
+        float param_9 = abs(tangent.w);
+        float param_10 = as_type<float>(item.wind.w);
+        float4 _469 = world;
+        float3 _471 = _469.xyz + leaf_flutter(param_6, param_7, param_8, param_9, param_10);
+        world.x = _471.x;
+        world.y = _471.y;
+        world.z = _471.z;
+    }
     float3x3 rotation = float3x3(model[0].xyz, model[1].xyz, model[2].xyz);
     out.v_position = world.xyz;
     out.v_normal = fast::normalize(rotation * normal);
@@ -146,13 +198,15 @@ vertex vs_out vs(const device Words& _182 [[buffer(6)]], const device Detail& _2
     out.v_uv = uv;
     out.v_tint = float4(float2(as_type<half2>(item.extra.x)), float2(as_type<half2>(item.extra.y)).x, abs(tangent.w));
     out.v_material = item.head.z;
-    uint param_4 = item.extra.w;
-    uint param_5 = item.head.w;
-    float3 param_6 = position;
-    out.v_surface = surface_point(param_4, param_5, param_6);
-    uint param_7 = item.head.w;
-    out.v_seed = surface_seed(param_7);
-    out.gl_Position = _374.u_projection_view * world;
+    uint param_11 = item.extra.w;
+    uint param_12 = item.head.w;
+    float3 param_13 = position;
+    out.v_surface = surface_point(param_11, param_12, param_13);
+    uint param_14 = item.head.w;
+    out.v_seed = surface_seed(param_14);
+    out.gl_Position = _554.u_projection_view * world;
+    float fresh = float(((item.head.z >> 16u) >> 8u) & 1u);
+    out.gl_Position.z -= ((out.gl_Position.z * fresh) * 2.3999999143597960937768220901489e-07);
     return out;
 }
 

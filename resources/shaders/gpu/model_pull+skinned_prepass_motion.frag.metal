@@ -103,21 +103,22 @@ bool table_alpha_cutout(thread const ModelMaterial& mat, thread const float2& me
 
 fragment void fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], const device MaterialTable& _125 [[buffer(14)]])
 {
-    ModelMaterial _132;
-    _132.base_color = _125.materials[in.v_material].base_color;
-    _132.factors = _125.materials[in.v_material].factors;
-    _132.uv_scale = _125.materials[in.v_material].uv_scale;
-    _132.emissive = _125.materials[in.v_material].emissive;
-    _132.surface = _125.materials[in.v_material].surface;
-    _132.detail = _125.materials[in.v_material].detail;
-    _132.maps0 = _125.materials[in.v_material].maps0;
-    _132.maps1 = _125.materials[in.v_material].maps1;
-    ModelMaterial mat = _132;
+    uint _130 = in.v_material & 65535u;
+    ModelMaterial _134;
+    _134.base_color = _125.materials[_130].base_color;
+    _134.factors = _125.materials[_130].factors;
+    _134.uv_scale = _125.materials[_130].uv_scale;
+    _134.emissive = _125.materials[_130].emissive;
+    _134.surface = _125.materials[_130].surface;
+    _134.detail = _125.materials[_130].detail;
+    _134.maps0 = _125.materials[_130].maps0;
+    _134.maps1 = _125.materials[_130].maps1;
+    ModelMaterial mat = _134;
     bool edge = false;
     ModelMaterial param = mat;
     float2 param_1 = in.v_uv;
-    bool _142 = table_alpha_cutout(param, param_1, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
-    if (_142 || edge)
+    bool _144 = table_alpha_cutout(param, param_1, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
+    if (_144 || edge)
     {
         discard_fragment();
     }
