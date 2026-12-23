@@ -41,7 +41,7 @@ uint gbuffer_id_decode(thread const float& t)
     return uint((t * 255.0) + 0.5);
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant GroundGlowUniforms& _95 [[buffer(2)]], constant CameraUniforms& _85 [[buffer(3)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d<float> gbuffer_normal [[texture(1)]], texture2d<float> gbuffer_albedo [[texture(2)]], texture2d<float> gbuffer_material [[texture(3)]], texture2d<float> ground_map [[texture(4)]], texture2d<float> gbuffer_id [[texture(5)]], texture2d<float> gbuffer_ao [[texture(12)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler gbuffer_normalSmplr [[sampler(1)]], sampler gbuffer_albedoSmplr [[sampler(2)]], sampler gbuffer_materialSmplr [[sampler(3)]], sampler ground_mapSmplr [[sampler(4)]], sampler gbuffer_idSmplr [[sampler(5)]], sampler gbuffer_aoSmplr [[sampler(12)]])
+fragment fs_out fs(fs_in in [[stage_in]], constant GroundGlowUniforms& _91 [[buffer(2)]], constant CameraUniforms& _81 [[buffer(3)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d<float> gbuffer_normal [[texture(1)]], texture2d<float> gbuffer_albedo [[texture(2)]], texture2d<float> gbuffer_material [[texture(3)]], texture2d<float> ground_map [[texture(4)]], texture2d<float> gbuffer_id [[texture(5)]], texture2d<float> gbuffer_ao [[texture(12)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler gbuffer_normalSmplr [[sampler(1)]], sampler gbuffer_albedoSmplr [[sampler(2)]], sampler gbuffer_materialSmplr [[sampler(3)]], sampler ground_mapSmplr [[sampler(4)]], sampler gbuffer_idSmplr [[sampler(5)]], sampler gbuffer_aoSmplr [[sampler(12)]])
 {
     fs_out out = {};
     float4 normal = gbuffer_normal.sample(gbuffer_normalSmplr, in.v_uv);
@@ -53,30 +53,45 @@ fragment fs_out fs(fs_in in [[stage_in]], constant GroundGlowUniforms& _95 [[buf
         faces = mix(faces, 0.5, 0.5);
     }
     float4 position = gbuffer_position.sample(gbuffer_positionSmplr, in.v_uv);
-    if (((position.w < 0.5) || (faces < 0.0199999995529651641845703125)) || (id == 5u))
+    if ((position.w < 0.5) || (id == 5u))
     {
         discard_fragment();
     }
-    float2 uv = ((position.xz + _85.u_camera_position.xz) - _95.u_map.xy) * _95.u_map.z;
-    bool _111 = any(uv < float2(0.0));
-    bool _120;
-    if (!_111)
+    float2 uv = ((position.xz + _81.u_camera_position.xz) - _91.u_map.xy) * _91.u_map.z;
+    bool _107 = any(uv < float2(0.0));
+    bool _116;
+    if (!_107)
     {
-        _120 = any(uv > float2(1.0));
+        _116 = any(uv > float2(1.0));
     }
     else
     {
-        _120 = _111;
+        _116 = _107;
     }
-    if (_120)
+    if (_116)
     {
         discard_fragment();
     }
     float4 ground = ground_map.sample(ground_mapSmplr, uv, level(0.0));
+    float _128;
+    if (id == 4u)
+    {
+        _128 = 0.0;
+    }
+    else
+    {
+        _128 = 1.0 - ground.w;
+    }
+    float covered = _128;
+    if ((faces < 0.0199999995529651641845703125) && (covered < 0.0500000007450580596923828125))
+    {
+        discard_fragment();
+    }
     float3 occlusion = gbuffer_ao.sample(gbuffer_aoSmplr, in.v_uv).xyz;
-    float open = ((occlusion.x * mix(1.0, occlusion.y, _95.u_map.w)) * mix(0.3499999940395355224609375, 1.0, ground.w)) * (1.0 - normal.w);
+    float open = (occlusion.x * mix(1.0, occlusion.y, _91.u_map.w)) * (1.0 - normal.w);
+    float3 arrives = (ground.xyz * (faces * mix(0.3499999940395355224609375, 1.0, ground.w))) + (float3(0.039999999105930328369140625, 0.0419999994337558746337890625, 0.01400000043213367462158203125) * ((1.0 - faces) * covered));
     float3 albedo = gbuffer_albedo.sample(gbuffer_albedoSmplr, in.v_uv).xyz * (1.0 - gbuffer_material.sample(gbuffer_materialSmplr, in.v_uv).y);
-    out.fragment_color = float4(((albedo * ground.xyz) * _95.u_light.xyz) * (faces * open), 1.0);
+    out.fragment_color = float4(((albedo * arrives) * _91.u_light.xyz) * open, 1.0);
     return out;
 }
 

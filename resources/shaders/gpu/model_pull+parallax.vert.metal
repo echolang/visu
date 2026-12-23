@@ -115,7 +115,7 @@ uint surface_seed(thread const uint& high)
     return high >> 24u;
 }
 
-vertex vs_out vs(const device Words& _182 [[buffer(6)]], const device Detail& _226 [[buffer(7)]], constant CameraUniforms& _371 [[buffer(3)]], const device Poses& _281 [[buffer(10)]], const device DrawItems& _214 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
+vertex vs_out vs(const device Words& _182 [[buffer(6)]], const device Detail& _226 [[buffer(7)]], constant CameraUniforms& _374 [[buffer(3)]], const device Poses& _281 [[buffer(10)]], const device DrawItems& _214 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint index = uint(int(gl_VertexIndex));
@@ -142,9 +142,9 @@ vertex vs_out vs(const device Words& _182 [[buffer(6)]], const device Detail& _2
     float3x3 rotation = float3x3(model[0].xyz, model[1].xyz, model[2].xyz);
     out.v_position = world.xyz;
     out.v_normal = fast::normalize(rotation * normal);
-    out.v_tangent = float4(fast::normalize(rotation * tangent.xyz), tangent.w);
+    out.v_tangent = float4(fast::normalize(rotation * tangent.xyz), sign(tangent.w));
     out.v_uv = uv;
-    out.v_tint = float4(float2(as_type<half2>(item.extra.x)), float2(as_type<half2>(item.extra.y)));
+    out.v_tint = float4(float2(as_type<half2>(item.extra.x)), float2(as_type<half2>(item.extra.y)).x, abs(tangent.w));
     out.v_material = item.head.z;
     uint param_4 = item.extra.w;
     uint param_5 = item.head.w;
@@ -152,7 +152,7 @@ vertex vs_out vs(const device Words& _182 [[buffer(6)]], const device Detail& _2
     out.v_surface = surface_point(param_4, param_5, param_6);
     uint param_7 = item.head.w;
     out.v_seed = surface_seed(param_7);
-    out.gl_Position = _371.u_projection_view * world;
+    out.gl_Position = _374.u_projection_view * world;
     return out;
 }
 

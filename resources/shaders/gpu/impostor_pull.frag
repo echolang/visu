@@ -18,6 +18,7 @@ layout(depth_greater) out float gl_FragDepth;
 #include "visu/gbuffer_layout.glsl"
 #include "visu/scene.glsl"
 #include "visu/impostor.glsl"
+#include "visu/leaf.glsl"
 
 layout(std430, set = 2, binding = 4) readonly buffer Poses {
     ScenePose poses[];
@@ -97,5 +98,7 @@ void main()
     int flags = int(mat.factors.z + 0.5);
     uint kind = (flags & MODEL_LEAF) != 0 ? GBUFFER_ID_FOLIAGE : GBUFFER_ID_OPAQUE;
     gbuffer_write(position, normalize(turn * normal), albedo, mat.factors.y, mat.factors.x, vec3(0.0), 1.0, kind);
-    gbuffer_finish(mat.detail.w);
+    // a picture knows no depth in the crown, but where its surface lies: the further in, the deeper
+    float reach = length((position - v_ball.xyz) / v_ball.w);
+    gbuffer_finish(kind == GBUFFER_ID_FOLIAGE ? leaf_pack(mat.detail.w, smoothstep(0.10, 0.90, reach)) : mat.detail.w);
 }

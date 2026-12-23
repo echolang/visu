@@ -104,7 +104,7 @@ float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, t
     return float4x4(float4(float4(r0.x, r1.x, r2.x, 0.0)), float4(float4(r0.y, r1.y, r2.y, 0.0)), float4(float4(r0.z, r1.z, r2.z, 0.0)), float4(float4(r0.w, r1.w, r2.w, 1.0)));
 }
 
-vertex vs_out vs(const device Words& _269 [[buffer(6)]], const device Detail& _312 [[buffer(7)]], constant CameraUniforms& _483 [[buffer(3)]], constant SkinPalette& _50 [[buffer(4)]], const device Poses& _369 [[buffer(10)]], const device DrawItems& _300 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
+vertex vs_out vs(const device Words& _269 [[buffer(6)]], const device Detail& _312 [[buffer(7)]], constant CameraUniforms& _486 [[buffer(3)]], constant SkinPalette& _50 [[buffer(4)]], const device Poses& _369 [[buffer(10)]], const device DrawItems& _300 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint index = uint(int(gl_VertexIndex));
@@ -138,11 +138,11 @@ vertex vs_out vs(const device Words& _269 [[buffer(6)]], const device Detail& _3
     float3x3 rotation = float3x3(model[0].xyz, model[1].xyz, model[2].xyz);
     out.v_position = world.xyz;
     out.v_normal = fast::normalize(rotation * normal);
-    out.v_tangent = float4(fast::normalize(rotation * tangent.xyz), tangent.w);
+    out.v_tangent = float4(fast::normalize(rotation * tangent.xyz), sign(tangent.w));
     out.v_uv = uv;
-    out.v_tint = float4(float2(as_type<half2>(item.extra.x)), float2(as_type<half2>(item.extra.y)));
+    out.v_tint = float4(float2(as_type<half2>(item.extra.x)), float2(as_type<half2>(item.extra.y)).x, abs(tangent.w));
     out.v_material = item.head.z;
-    out.gl_Position = _483.u_projection_view * world;
+    out.gl_Position = _486.u_projection_view * world;
     return out;
 }
 
