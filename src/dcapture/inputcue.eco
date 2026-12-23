@@ -1,0 +1,137 @@
+/**
+ * One thing a hand does, for scripts: a step's `"input"` is a list of these in words, fed one a frame.
+ *
+ *   move <x> <y>             the cursor, in window points
+ *   down | up [right|middle] a mouse button, the left one when none is named
+ *   press <key>              down on one frame, up on the next
+ *   hold | release <key>     for a modifier held over what follows
+ *   scroll <n>
+ *   wait <frames>
+ */
+
+namespace visu::dcapture;
+
+use visu::os::input::{Key, MouseButton};
+
+public enum InputCue
+{
+    case move(float64 $x, float64 $y);
+    case button(MouseButton $button, bool $down);
+    case key(Key $key, bool $down);
+    case scroll(float64 $by);
+    case wait;
+}
+
+/**
+ * Add what `$text` says to `$out`. False when it says nothing known.
+ */
+public function parseInputCue(const string& $text, array<InputCue>& $out) : bool
+{
+    array<string> $parts = array<string>();
+    foreach (str::split(str::trim($text), ' ') as $part) {
+        $parts[] = str::from($part);
+    }
+
+    string $word = $parts[0];
+    string $rest = '';
+    if ($parts->count() > 1) {
+        $rest = $parts[1];
+    }
+
+    if ($word == 'move') {
+        if ($parts->count() != 3) {
+            return false;
+        }
+
+        float64 $x = guard str::float($parts[1]) else {
+            return false;
+        }
+        float64 $y = guard str::float($parts[2]) else {
+            return false;
+        }
+        $out[] = .move($x, $y);
+        return true;
+    }
+
+    if ($word == 'down' || $word == 'up') {
+        MouseButton $button = MouseButton::left;
+        if ($rest == 'right') {
+            $button = MouseButton::right;
+        } else if ($rest == 'middle') {
+            $button = MouseButton::middle;
+        } else if (!$rest->empty() && $rest != 'left') {
+            return false;
+        }
+
+        $out[] = .button($button, $word == 'down');
+        return true;
+    }
+
+    if ($word == 'press' || $word == 'hold' || $word == 'release') {
+        Key $key = guard keyCalled($rest) else {
+            return false;
+        }
+        if ($word != 'release') {
+            $out[] = .key($key, true);
+        }
+
+        if ($word != 'hold') {
+            $out[] = .key($key, false);
+        }
+
+        return true;
+    }
+
+    float64 $n = guard str::float($rest) else {
+        return false;
+    }
+    if ($word == 'scroll') {
+        $out[] = .scroll($n);
+        return true;
+    }
+
+    if ($word != 'wait' || $n < 0.0 || $n > 3600.0) {
+        return false;
+    }
+
+    for (int32 $i = 0; $i < $n as int32; $i++) {
+        $out[] = .wait;
+    }
+
+    return true;
+}
+
+/**
+ * A key by what is printed on it: a letter, a digit, a bracket, or its name.
+ */
+public function keyCalled(const string& $name) : Key?
+{
+    if ($name->size() == 1) {
+        int32 $c = $name->byte(0) as int32;
+        if ($c >= 97 && $c <= 122) {
+            return Key::from(Key::a->value() + $c - 97);
+        }
+
+        if ($c >= 48 && $c <= 57) {
+            return Key::from(Key::num0->value() + $c - 48);
+        }
+    }
+
+    if ($name == '[') { return .leftBracket; }
+    if ($name == ']') { return .rightBracket; }
+    if ($name == 'escape') { return .escape; }
+    if ($name == 'enter') { return .enter; }
+    if ($name == 'tab') { return .tab; }
+    if ($name == 'space') { return .space; }
+    if ($name == 'delete') { return .delete; }
+    if ($name == 'backspace') { return .backspace; }
+    if ($name == 'left') { return .left; }
+    if ($name == 'right') { return .right; }
+    if ($name == 'up') { return .up; }
+    if ($name == 'down') { return .down; }
+    if ($name == 'shift') { return .leftShift; }
+    if ($name == 'control') { return .leftControl; }
+    if ($name == 'alt') { return .leftAlt; }
+    if ($name == 'super') { return .leftSuper; }
+    return null;
+}
