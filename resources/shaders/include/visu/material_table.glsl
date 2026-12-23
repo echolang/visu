@@ -21,7 +21,8 @@ struct ModelMaterial {
     // x 1 when each copy is cropped by its seed, y breakup strength, z 1 / its size in metres,
     // w the detail map's table slot
     vec4 surface;
-    // x detail tiles per tile of the other maps, y its strength (0 = none), z unused, w the
+    // x detail tiles per tile of the other maps, y its strength (0 = none), z the
+    // metres of a tile of its grain (visu/grain.glsl, 0 = none), w the
     // finish the light pass reads (visu/finish.glsl; 1 = plain)
     vec4 detail;
     // albedo, normal, roughness, metallic
