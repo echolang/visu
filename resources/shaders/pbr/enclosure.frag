@@ -78,7 +78,8 @@ vec4 screen_found(vec3 at, vec3 N)
 // highlight from the reflection, which is all a probe a pace apart can tell of a room
 vec3 bounce(vec3 N, vec3 V, float ao)
 {
-    if (gbuffer_id_decode(texture(gbuffer_id, v_uv).r) == GBUFFER_ID_UNLIT) {
+    uint id = gbuffer_id_decode(texture(gbuffer_id, v_uv).r);
+    if (id == GBUFFER_ID_UNLIT) {
         return vec3(0.0);
     }
     vec3 albedo = texture(gbuffer_albedo, v_uv).rgb;
@@ -101,7 +102,7 @@ vec3 bounce(vec3 N, vec3 V, float ao)
     // the cap every ambient highlight of a rough dielectric has (pbr_dielectric_spec_limit)
     float peak = max(specular.r, max(specular.g, specular.b));
     float cap = max(diffuse.r, max(diffuse.g, diffuse.b));
-    float capped = (1.0 - material.g) * roughness * (1.0 - finish_decode(material.a).x);
+    float capped = (1.0 - material.g) * roughness * (1.0 - finish_decode(material.a, id).x);
     specular *= mix(1.0, min(1.0, cap / max(peak, 1e-5)), capped);
     return (diffuse + specular) * ao * material.b * u_count.w;
 }

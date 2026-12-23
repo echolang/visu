@@ -74,6 +74,7 @@ void main()
 }
 #else
 #include "visu/gbuffer_layout.glsl"
+#include "visu/leaf.glsl"
 
 #ifdef VISU_GBUFFER_MOTION
 layout(location = 6) in vec3 v_previous;
@@ -246,7 +247,7 @@ void main()
 
     uint kind = (flags & MODEL_LEAF) != 0 ? GBUFFER_ID_FOLIAGE : GBUFFER_ID_OPAQUE;
     gbuffer_write(v_position, n, albedo, metallic, roughness, emissive, ao, kind);
-    gbuffer_finish(mat.detail.w);
+    gbuffer_finish(kind == GBUFFER_ID_FOLIAGE ? leaf_pack(mat.detail.w, v_tint.a) : mat.detail.w);
 #ifdef VISU_GBUFFER_MOTION
     gbuffer_motion(v_position, v_previous);
 #endif

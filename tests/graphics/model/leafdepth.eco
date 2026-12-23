@@ -1,0 +1,71 @@
+/**
+ * How open leaves lie in their crown: a heart of cards is darker than its skin, the sign beside it
+ * stays, and what is no leaf keeps its tangent.
+ */
+
+use visu::graphics::{ARENA_RIGID_WORDS, FormMeshlet, MESHLET_CONE_OPEN, ModelForm, leafDepth};
+use visu::math::Vec3;
+
+private function crownPush(ModelForm $form, Vec3 $p, float32 $sign) : void
+{
+    array<float32> $row = [$p->x, $p->y, $p->z, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, $sign];
+    foreach ($row as $w) {
+        $form->words[] = mem::bit_cast<uint32, float32>($w);
+    }
+}
+
+/**
+ * Nine by nine by nine cards a metre apart, each its own meshlet, in slot 0; one more in slot 1.
+ */
+private function crown() : ModelForm
+{
+    ModelForm $form = ModelForm(ARENA_RIGID_WORDS);
+    $form->lodStart[] = 0;
+    for (int32 $i = 0; $i < 730; $i++) {
+        $at = Vec3(($i % 9) as float32, (($i / 9) % 9) as float32, (($i / 81) % 9) as float32);
+        float32 $sign = 1.0f;
+        if ($i % 2 == 1) {
+            $sign = -1.0f;
+        }
+        crownPush($form, $at, $sign);
+        crownPush($form, $at + Vec3(1.2f, 0.0f, 0.0f), $sign);
+        crownPush($form, $at + Vec3(0.0f, 1.2f, 1.2f), $sign);
+        for (int32 $v = 0; $v < 3; $v++) {
+            $form->vertexList[] = ($i * 3 + $v) as uint32;
+        }
+        $form->triangles[] = 0x020100;
+        $form->meshlets[] = FormMeshlet(
+            $firstVertex: $i * 3, $vertices: 3, $firstTriangle: $i, $triangles: 1, $slot: $i / 729,
+            $center: $at, $radius: 2.0f, $axis: Vec3(0.0f, 1.0f, 0.0f), $cutoff: MESHLET_CONE_OPEN
+        );
+    }
+    $form->lodStart[] = 730;
+    return $form;
+}
+
+private function openOf(ModelForm $form, int32 $card) : float32
+{
+    return mem::bit_cast<float32, uint32>($form->words[$card * 3 * ARENA_RIGID_WORDS + 11]);
+}
+
+test the_heart_of_a_crown_is_darker_than_its_skin
+{
+    ModelForm $form = crown();
+    leafDepth($form, [true, false]);
+    int32 $heart = 4 * 81 + 4 * 9 + 4;
+    int32 $top = 4 * 81 + 8 * 9 + 4;
+    int32 $foot = 4 * 81 + 4;
+    float32 $h = std::math::abs(openOf($form, $heart));
+    float32 $t = std::math::abs(openOf($form, $top));
+    float32 $f = std::math::abs(openOf($form, $foot));
+    assert($h > 0.0f && $h < $t * 0.6f, 'the heart lies deep');
+    assert($t > $f && $t <= 1.0f, 'the sky comes from above');
+}
+
+test the_sign_stays_and_wood_is_left_alone
+{
+    ModelForm $form = crown();
+    leafDepth($form, [true, false]);
+    assert(openOf($form, 0) > 0.0f && openOf($form, 1) < 0.0f);
+    assert(openOf($form, 729) == -1.0f, 'slot 1 is no leaf');
+}

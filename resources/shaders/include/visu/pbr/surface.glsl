@@ -38,7 +38,7 @@ PBRSurface pbr_surface_make(
     s.roughness = clamp(gbuffer.roughness, 0.04, 1.0);
     s.ao        = clamp(gbuffer.ao, 0.0, 1.0);
     s.emissive  = gbuffer.emissive;
-    vec2 finish = finish_decode(gbuffer.finish);
+    vec2 finish = finish_decode(gbuffer.finish, gbuffer.id);
     s.specular  = finish.x;
     s.sheen     = finish.y;
 

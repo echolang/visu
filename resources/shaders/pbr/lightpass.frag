@@ -26,6 +26,7 @@ layout(location = 0) out vec4 fragment_color;
 #include "visu/gbuffer_uniform.glsl"
 #include "visu/pbr/surface.glsl"
 #include "visu/pbr/shade.glsl"
+#include "visu/leaf.glsl"
 #include "visu/shadow.glsl"
 
 #define VISU_AERIAL_SLOT 14
@@ -58,7 +59,8 @@ layout(std140, set = 0, binding = 2) uniform LightUniforms {
     // shadow distance
     vec4 u_vsm;
     // x 1 when occlusion dims the ambient light only, y 1 when ambient reflections take theirs from
-    // the view and the gloss
+    // the view and the gloss, z how much light leaves let through (0: the plain wrap), w the metres
+    // toward the light past which a shadow is no longer the leaf's own crown's
     vec4 u_shade;
 };
 
@@ -144,19 +146,38 @@ void main()
 #endif
     keyVis *= gbuffer.sunlit;
 
+    // a leaf's own crown dims the light behind it but does not stop it: only what stands beyond does
+    bool crown = gbuffer.id == GBUFFER_ID_FOLIAGE && u_shade.z > 0.0;
+    vec2 leaf = vec2(0.0);
+    float beyond = 1.0;
+    if (crown) {
+        leaf = leaf_unpack(gbuffer.finish);
+        leaf.x *= u_shade.z;
+        if (u_shadow.y > 0.5) {
+            vec3 toKey = -normalize(moonKey ? u_moon_direction.xyz : u_sun_direction.xyz);
+            vec3 past = s.P + toKey * u_shade.w;
+            int c = csm_pick(past);
+            beyond = 1.0 - shadow_sample(shadowmap, past, toKey, toKey, u_light_space[c], c);
+        }
+        beyond *= gbuffer.sunlit;
+    }
+    float wrap = crown ? 0.0 : gbuffer_id_wrap(gbuffer.id);
+    float thickness = crown ? 0.0 : gbuffer_id_thickness(gbuffer.id);
+
     if (u_sun_direction.w > 0.0) {
         vec3 L = normalize(-u_sun_direction.xyz);
         vec3 radiance = u_sun_color.rgb * u_sun_direction.w;
         float vis = moonKey ? 1.0 : keyVis;
-        float wrap = gbuffer_id_wrap(gbuffer.id);
         Lo += pbr_shade_wrapped(s, L, radiance, wrap) * vis;
         if (s.sheen > 0.0) {
             Lo += pbr_sheen(s, L, radiance) * vis;
         }
-        float thickness = gbuffer_id_thickness(gbuffer.id);
         if (thickness > 0.0) {
             float t = pow(clamp(dot(s.V, -L), 0.0, 1.0), 2.0);
             transmitted = s.albedo * radiance * t * thickness * vis;
+        }
+        if (crown) {
+            transmitted = radiance * leaf_through(s.N, s.V, L, s.albedo, leaf, vis, moonKey ? 1.0 : beyond);
         }
     }
 
@@ -165,12 +186,13 @@ void main()
         vec3 L = normalize(-u_moon_direction.xyz);
         vec3 radiance = u_moon_color.rgb * u_moon_direction.w;
         float vis = moonKey ? keyVis : 1.0;
-        float wrap = gbuffer_id_wrap(gbuffer.id);
         Lo += pbr_shade_wrapped(s, L, radiance, wrap) * vis;
-        float thickness = gbuffer_id_thickness(gbuffer.id);
         if (thickness > 0.0) {
             float t = pow(clamp(dot(s.V, -L), 0.0, 1.0), 2.0);
             transmitted += s.albedo * radiance * t * thickness * vis;
+        }
+        if (crown) {
+            transmitted += radiance * leaf_through(s.N, s.V, L, s.albedo, leaf, vis, moonKey ? beyond : 1.0);
         }
     }
 
@@ -184,8 +206,6 @@ void main()
             uint base = light_tile_base(pixel, u_cluster_head);
             // the world size of one screen pixel here, which picks the shadow page level
             float footprint = vsm_footprint(viewDepth, u_projection[1][1], u_resolution.y);
-            float wrap = gbuffer_id_wrap(gbuffer.id);
-            float thickness = gbuffer_id_thickness(gbuffer.id);
             for (uint w = range.x >> 5u; w <= (range.y >> 5u); w++) {
                 uint bits = light_word(base, w, range);
                 while (bits != 0u) {
@@ -224,6 +244,10 @@ void main()
                     if (thickness > 0.0) {
                         float t = pow(clamp(dot(s.V, -Lc), 0.0, 1.0), 2.0);
                         transmitted += s.albedo * radiance * t * thickness * vis;
+                    }
+                    // a lamp stands close, so what shades the leaf is as likely a wall as its crown
+                    if (crown) {
+                        transmitted += radiance * leaf_through(s.N, s.V, Lc, s.albedo, leaf, vis, vis);
                     }
                 }
             }
@@ -278,7 +302,13 @@ void main()
         // is green and warm where the sky is blue, and they hide most of what it would mirror
         if (gbuffer_id_soft_ao(gbuffer.id)) {
             float day = max(-u_sun_direction.y, 0.0) * u_sun_direction.w;
-            diffuseIBL += s.albedo * u_sun_color.rgb * LEAF_GLOW * (day * gbuffer.sunlit);
+            float glow = day * gbuffer.sunlit;
+            if (crown) {
+                glow *= leaf_fill(s.N, -normalize(u_sun_direction.xyz), leaf.y, keyVis);
+                diffuseIBL *= leaf_sky(s.N, leaf.y);
+                specIBL *= leaf.y;
+            }
+            diffuseIBL += s.albedo * u_sun_color.rgb * LEAF_GLOW * glow;
             specIBL *= LEAF_MIRROR;
         }
 

@@ -110,9 +110,10 @@ void main()
     v_position = world.xyz;
     // mat3(model), not the inverse transpose: models are placed with uniform scale
     v_normal = normalize(rotation * normal);
-    v_tangent = vec4(normalize(rotation * tangent.xyz), tangent.w);
+    // a leaf's tangent says in its length how open it lies in its crown (LeafDepth), beside its sign
+    v_tangent = vec4(normalize(rotation * tangent.xyz), sign(tangent.w));
     v_uv = uv;
-    v_tint = vec4(unpackHalf2x16(item.extra.x), unpackHalf2x16(item.extra.y));
+    v_tint = vec4(unpackHalf2x16(item.extra.x), unpackHalf2x16(item.extra.y).x, abs(tangent.w));
     v_material = item.head.z;
 #ifndef SKINNED
     v_surface = surface_point(item.extra.w, item.head.w, position);
