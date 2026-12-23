@@ -1,5 +1,5 @@
 /**
- * Clipped column with a wheel-driven offset stored on the slot.
+ * Clipped column whose offset, stored on the slot, the wheel and the bar move.
  */
 
 namespace visu::ui;
@@ -12,13 +12,15 @@ internal function uiBeginScroll(Ui $ui, float32 $maxHeight, const string& $id) :
     uint64 $wid = $ui->makeId($id, 'scroll');
     Slot $slot = $ui->slots[$wid];
     ScrollPersist $sc = scrollData($slot);
-    if (!$ui->covered() && over($slot, $ui->io->pointer) && $ui->io->scroll->y != 0.0f) {
+    // an open dropdown hangs where its box stood, so the page holds still under it
+    if (!$ui->covered() && !$ui->dropUp && over($slot, $ui->io->pointer) && $ui->io->scroll->y != 0.0f) {
         $sc->offset = $sc->offset - $ui->io->scroll->y * 24.0f;
         if ($sc->offset < 0.0f) {
             $sc->offset = 0.0f;
         }
     }
 
+    dragScrollBar($ui, $wid, $sc);
     setScroll($slot, $sc);
     $ui->slots[$wid] = $slot;
     Layout $l = Layout();
@@ -36,6 +38,40 @@ internal function uiBeginScroll(Ui $ui, float32 $maxHeight, const string& $id) :
         $ui->nodes->at($i as usize)->v = .fit;
         $ui->nodes->at($i as usize)->prefH = $maxHeight;
     }
+}
+
+/**
+ * The bar in hand: the thumb follows the pointer from where it was taken. A press beside the
+ * thumb brings its middle there.
+ */
+private function dragScrollBar(Ui $ui, uint64 $wid, ScrollPersist& $sc) : void
+{
+    uint64 $bar = mixId($wid, 'bar');
+    if ($sc->content <= $sc->view + 0.5f || !$ui->drag($bar)) {
+        return;
+    }
+
+    float32 $at = $ui->io->pointer->y - $ui->slots[$bar]->pos->y;
+    float32 $thumb = scrollThumb($sc);
+    float32 $run = $sc->view - $thumb;
+    float32 $most = $sc->content - $sc->view;
+    if ($run <= 0.0f) {
+        return;
+    }
+
+    if ($ui->io->leftPressed) {
+        $sc->grab = $at - $sc->offset / $most * $run;
+        if ($sc->grab < 0.0f || $sc->grab > $thumb) {
+            $sc->grab = $thumb * 0.5f;
+        }
+    }
+
+    $sc->offset = std::math::min(std::math::max(($at - $sc->grab) / $run, 0.0f), 1.0f) * $most;
+}
+
+private function scrollThumb(const ScrollPersist& $sc) : float32
+{
+    return std::math::max($sc->view * $sc->view / $sc->content, 12.0f);
 }
 
 internal function uiEndScroll(Ui $ui) : void
@@ -66,8 +102,11 @@ internal function applyScroll(Ui $ui) : void
                 $sc->offset = 0.0f;
             }
 
+            $sc->view = $node->size->y;
+            $sc->content = $content;
             setScroll($s, $sc);
             $ui->slots[$node->id] = $s;
+            placeScrollBar($ui, $node);
             if ($sc->offset != 0.0f) {
                 offsetSubtree($ui->nodes, $i as int32, 0.0f, -$sc->offset);
             }
@@ -75,6 +114,21 @@ internal function applyScroll(Ui $ui) : void
 
         $i = $i + 1;
     }
+}
+
+/**
+ * Where the bar takes the pointer: its lane, the gap beside it included.
+ */
+private function placeScrollBar(Ui $ui, const Node& $n) : void
+{
+    uint64 $bar = mixId($n->id, 'bar');
+    float32 $lane = $ui->theme->scroll->bar + 4.0f;
+    touchSlot($ui->slots, $bar, $ui->stamp);
+    Slot $s = $ui->slots[$bar];
+    $s->pos = Vec2($n->pos->x + $n->size->x - $lane, $n->pos->y);
+    $s->size = Vec2($lane, $n->size->y);
+    $s->seen = SEEN_ALL;
+    $ui->slots[$bar] = $s;
 }
 
 internal function scrollContentHeight(const array<Node>& $nodes, int32 $root) : float32
@@ -106,13 +160,12 @@ internal function offsetSubtree(array<Node>& $nodes, int32 $root, float32 $dx, f
     }
 }
 
-internal function emitScrollBox(Ui $ui, const Node& $n, int32 $index, float32 $pad) : void
+internal function emitScrollBox(Ui $ui, const Node& $n, float32 $pad) : void
 {
     ScrollStyle $st = $ui->theme->scroll;
     Slot $s = $ui->slots[$n->id];
     ScrollPersist $sc = scrollData($s);
-    float32 $content = scrollContentHeight($ui->nodes, $index);
-    if ($content <= $n->size->y + 0.5f) {
+    if ($sc->content <= $sc->view + 0.5f) {
         return;
     }
 
@@ -120,18 +173,8 @@ internal function emitScrollBox(Ui $ui, const Node& $n, int32 $index, float32 $p
     Vec2 $track = Vec2($n->pos->x + $n->size->x - $barW, $n->pos->y);
     Vec2 $trackSize = Vec2($barW, $n->size->y);
     fillBox($ui, $track, $trackSize, $barW * 0.5f, $st->track, $pad);
-    float32 $ratio = $n->size->y / $content;
-    float32 $thumbH = $n->size->y * $ratio;
-    if ($thumbH < 12.0f) {
-        $thumbH = 12.0f;
-    }
-
-    float32 $maxOff = $content - $n->size->y;
-    float32 $t = 0.0f;
-    if ($maxOff > 0.0f) {
-        $t = $sc->offset / $maxOff;
-    }
-
+    float32 $thumbH = scrollThumb($sc);
+    float32 $t = $sc->offset / ($sc->content - $sc->view);
     float32 $thumbY = $n->pos->y + ($n->size->y - $thumbH) * $t;
     fillBox($ui, Vec2($track->x, $thumbY), Vec2($barW, $thumbH), $barW * 0.5f, $st->thumb, $pad);
 }
