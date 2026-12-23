@@ -52,6 +52,8 @@ public class Ui
     internal array<SliderRun> $sliders;
     internal array<ImageRun> $images;
     internal array<IconRun> $iconButtons;
+    internal array<TileRun> $tiles;
+    internal array<EntryRun> $entries;
     internal array<SlotRun> $slotRuns;
     /**
      * The slot drag in hand, across frames until the button comes up.
@@ -78,6 +80,17 @@ public class Ui
      * `beginFloat` layouts this frame in call order; each draws as its own layer.
      */
     internal array<int32> $floats;
+    /**
+     * Modals this frame in call order; each draws as its own layer over the main tree.
+     */
+    internal array<int32> $lifts;
+    /**
+     * How many modals the widgets being pushed stand in, and whether last frame drew one: a
+     * widget before the modal in call order has to know before the modal is pushed.
+     */
+    internal int32 $modalDepth;
+    internal bool $modalUp;
+    internal bool $drawingLift = false;
     internal array<int32> $animated;
     internal bool $open;
     internal bool $hoverAny;
@@ -124,6 +137,10 @@ public class Ui
         $this->sliders = array<SliderRun>();
         $this->images = array<ImageRun>();
         $this->iconButtons = array<IconRun>();
+        $this->tiles = array<TileRun>();
+        $this->tiles->reserve(64);
+        $this->entries = array<EntryRun>();
+        $this->entries->reserve(32);
         $this->slotRuns = array<SlotRun>();
         $this->carry = DragState();
         $this->tip = TooltipState();
@@ -143,6 +160,10 @@ public class Ui
         $this->overlays = array<int32>();
         $this->floats = array<int32>();
         $this->floats->reserve(32);
+        $this->lifts = array<int32>();
+        $this->lifts->reserve(4);
+        $this->modalDepth = 0;
+        $this->modalUp = false;
         $this->animated = array<int32>();
         $this->open = false;
         $this->hoverAny = false;
@@ -298,6 +319,8 @@ public class Ui
         $this->sliders->clear();
         $this->images->clear();
         $this->iconButtons->clear();
+        $this->tiles->clear();
+        $this->entries->clear();
         $this->slotRuns->clear();
         $this->tip->seen = false;
         $this->tip->show = false;
@@ -312,6 +335,8 @@ public class Ui
         $this->ids->clear();
         $this->overlays->clear();
         $this->floats->clear();
+        $this->lifts->clear();
+        $this->modalDepth = 0;
         $this->animated->clear();
 
         Node $root = Node();
@@ -332,6 +357,7 @@ public class Ui
         assert($this->open, 'ui endFrame without beginFrame');
         assert($this->parents->count() == 1, 'ui endFrame with unclosed begin');
         assert($this->disabledStack->count() == 0, 'ui endFrame with unclosed beginDisabled');
+        $this->modalUp = $this->lifts->count() > 0;
         layoutTree($this->nodes, $this->frame);
         applyScroll($this);
         writeRects($this);
@@ -754,6 +780,72 @@ public class Ui
     }
 
     /**
+     * Catalogue tile: `$icon` over a one-line `$caption`. Without an icon the caption stands alone
+     * in the same box. `$width` 0 takes `theme.tile.width`. `$id` must be stable per tile.
+     */
+    public function tile(
+        const string& $id,
+        Icon? $icon,
+        const string& $caption,
+        selected: bool $selected = false,
+        width: float32 $width = 0.0f
+    ) : bool
+    {
+        return uiTile($this, $id, $icon, $caption, $selected, $width);
+    }
+
+    /**
+     * Pick one of many short labels, in lines that break at `$width`. True when the pick changed.
+     */
+    public function chips(const array<Choice>& $choices, string& $value, id: const string& $id, width: float32 $width) : bool
+    {
+        return uiChips($this, $choices, $value, $id, $width);
+    }
+
+    /**
+     * Row button across the parent: an optional icon, `$label`, and `$hint` at the right end (a
+     * hotkey, a count).
+     */
+    public function entry(
+        const string& $label,
+        id: const string& $id,
+        icon: Icon? $icon = null,
+        hint: const string& $hint = '',
+        selected: bool $selected = false
+    ) : bool
+    {
+        return uiEntry($this, $label, $id, $icon, $hint, $selected, .none);
+    }
+
+    /**
+     * Header of a part that folds away: a click flips `$open`. Returns `$open`, so the caller
+     * writes `if ($ui->fold('More', &$more, id: 'more')) { ... }`.
+     */
+    public function fold(const string& $title, bool& $open, id: const string& $id) : bool
+    {
+        return uiFold($this, $title, $open, $id);
+    }
+
+    /**
+     * Text wrapped at spaces to `$width`, one node a line.
+     */
+    public function paragraph(
+        const string& $s,
+        width: float32 $width,
+        size: float32 $size = 0.0f,
+        color: Color? $color = null
+    ) : void
+    {
+        float32 $sz = $size;
+
+        if ($sz <= 0.0f) {
+            $sz = $this->theme->fontSize;
+        }
+
+        uiParagraph($this, $s, $width, $sz, $color ?? $this->theme->textColor);
+    }
+
+    /**
      * The payload of the live slot drag, or null while nothing is being dragged.
      */
     public const function dragging() : int32?
@@ -839,6 +931,7 @@ public class Ui
     /**
      * `$readout` draws the value right of the label with that many decimals (-1 hides it),
      * then `$unit`. `$fill` stretches the track across the parent instead of the theme width.
+     * `$curve` over 1 gives the low end more of the track: 2 for a range of 1 to 100, 3 for more.
      */
     public function slider(
         string $label,
@@ -849,10 +942,11 @@ public class Ui
         id: string $id = '',
         readout: int32 $readout = -1,
         unit: string $unit = '',
-        fill: bool $fill = false
+        fill: bool $fill = false,
+        curve: float32 $curve = 1.0f
     ) : bool
     {
-        return uiSlider($this, $label, $value, $min, $max, $step, $id, $readout, $unit, $fill);
+        return uiSlider($this, $label, $value, $min, $max, $step, $id, $readout, $unit, $fill, $curve);
     }
 
     public function slider(
@@ -899,9 +993,17 @@ public class Ui
         return uiNumberField($this, $label, $value, $id, $decimals);
     }
 
-    public function textField(string $label, string& $value, id: string $id = '') : bool
+    /**
+     * `$placeholder` shows dimmed while the field is empty: a search field has no label.
+     */
+    public function textField(
+        string $label,
+        string& $value,
+        id: string $id = '',
+        placeholder: string $placeholder = ''
+    ) : bool
     {
-        return uiTextField($this, $label, $value, $id);
+        return uiTextField($this, $label, $value, $id, $placeholder);
     }
 
     public function beginModal(string $title, bool& $open) : bool
@@ -999,9 +1101,45 @@ public class Ui
     }
 
     /**
+     * Open a layer over the main tree; the caller ends it.
+     */
+    internal function lift(Node $n, const string& $id) : void
+    {
+        int32 $i = $this->push($n);
+        $this->lifts[] = $i;
+        $this->parents[] = $i;
+        $this->ids[] = hash::combine(0x6c696674 as uint64, hash::of($id));
+        $this->modalDepth = $this->modalDepth + 1;
+    }
+
+    /**
+     * A modal stands over the widget being pushed.
+     */
+    internal const function covered() : bool
+    {
+        return $this->modalUp && $this->modalDepth == 0;
+    }
+
+    /**
+     * A modal stands over a placed node, asked while drawing.
+     */
+    internal const function covered(const Node& $n) : bool
+    {
+        return $this->modalUp && !$this->drawingLift;
+    }
+
+    /**
+     * The pointer is on the part of `$n` that shows and takes it.
+     */
+    internal const function hot(const Node& $n) : bool
+    {
+        return !$n->dim && !$this->covered($n) && within($n->seen, $this->io->pointer) && contains($n, $this->io->pointer);
+    }
+
+    /**
      * Push a `.text` node for `$run`, measured over its own bytes or its arena range.
      */
-    private function pushText(mv TextRun $run) : void
+    internal function pushText(mv TextRun $run) : void
     {
         Node $n = Node();
         $n->kind = .text;
@@ -1049,13 +1187,13 @@ public class Ui
 
     internal function click(uint64 $id) : bool
     {
-        if ($this->io->consumed || $this->disabledDepth > 0) {
+        if ($this->io->consumed || $this->disabledDepth > 0 || $this->covered()) {
             return false;
         }
 
         touchSlot($this->slots, $id, $this->stamp);
         Slot $s = $this->slots[$id];
-        bool $over = contains($s->pos, $s->size, $this->io->pointer);
+        bool $over = over($s, $this->io->pointer);
         bool $fire = false;
 
         // arm on the press edge only: a press that started elsewhere (a drag, a pan) never
@@ -1082,13 +1220,13 @@ public class Ui
      */
     internal function drag(uint64 $id) : bool
     {
-        if ($this->io->consumed || $this->disabledDepth > 0) {
+        if ($this->io->consumed || $this->disabledDepth > 0 || $this->covered()) {
             return false;
         }
 
         touchSlot($this->slots, $id, $this->stamp);
         Slot $s = $this->slots[$id];
-        bool $over = contains($s->pos, $s->size, $this->io->pointer);
+        bool $over = over($s, $this->io->pointer);
 
         if ($over && $this->io->leftPressed) {
             $s->pressed = true;
@@ -1121,12 +1259,12 @@ public class Ui
     {
         touchSlot($this->slots, $id, $this->stamp);
 
-        if ($this->disabledDepth > 0) {
+        if ($this->disabledDepth > 0 || $this->covered()) {
             return .none;
         }
 
         Slot $s = $this->slots[$id];
-        bool $over = contains($s->pos, $s->size, $this->io->pointer);
+        bool $over = over($s, $this->io->pointer);
 
         if ($this->carry->live) {
             if ($this->io->leftReleased && $over && $this->carry->source != $id) {
@@ -1261,7 +1399,7 @@ public class Ui
         while (!$this->hoverAny && $pointerIn && $i < $n) {
             Node $node = $this->nodes[$i];
 
-            if ((interactive($node->kind) || $node->solid) && contains($node, $this->io->pointer)) {
+            if ((interactive($node->kind) || $node->solid) && within($node->seen, $this->io->pointer) && contains($node, $this->io->pointer)) {
                 $this->hoverAny = true;
             }
 

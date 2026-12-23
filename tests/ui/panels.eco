@@ -1,0 +1,212 @@
+/**
+ * What a tool window is made of: scroll areas that clip and give room, modals that cover, folds,
+ * tiles, rows, wrapped text and a caret.
+ */
+
+use visu::graphics::Device;
+use visu::math::Vec2;
+use visu::os::input::Key;
+use visu::ui::{Choice, Kind, Node, Ui};
+
+const Vec2 PANEL_FRAME = Vec2(400.0f, 300.0f);
+
+function panelMid(const Node& $n) : Vec2
+{
+    return Vec2($n->pos->x + $n->size->x * 0.5f, $n->pos->y + $n->size->y * 0.5f);
+}
+
+/**
+ * Six buttons in a scroll area `$tall` high. Answers the one clicked, -1 for none.
+ */
+function scrolledFrame(Ui $ui, float32 $tall, int32 $buttons = 6) : int32
+{
+    int32 $hit = -1;
+    $ui->beginFrame(PANEL_FRAME);
+    $ui->beginColumn();
+    $ui->beginScroll($tall, id: 'list');
+    for (int32 $i = 0; $i < $buttons; $i++) {
+        if ($ui->button("row {$i}")) {
+            $hit = $i;
+        }
+    }
+
+    $ui->endScroll();
+    $ui->end();
+    $ui->endFrame();
+    return $hit;
+}
+
+test ui_scroll_is_as_tall_as_what_it_holds_up_to_its_limit
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    scrolledFrame($ui, 60.0f);
+    assert(firstKind($ui, Kind::scroll)->size->y == 60.0f, 'limited');
+    assert($ui->nodes[1]->size->y == 60.0f, 'and its column knows');
+    scrolledFrame($ui, 250.0f, $buttons: 1);
+    float32 $one = nthKind($ui, Kind::button, 0)->size->y;
+    assert(firstKind($ui, Kind::scroll)->size->y == $one, 'one row tall');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+test ui_scrolled_out_widget_takes_no_click
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    scrolledFrame($ui, 40.0f);
+    Vec2 $below = panelMid(nthKind($ui, Kind::button, 5));
+    assert($below->y > 40.0f, 'hangs out of the area');
+    $ui->seed($below, true, false, true);
+    scrolledFrame($ui, 40.0f);
+    $ui->seed($below, false, true, false);
+    assert(scrolledFrame($ui, 40.0f) == -1, 'no hit');
+    Vec2 $first = panelMid(nthKind($ui, Kind::button, 0));
+    $ui->seed($first, true, false, true);
+    scrolledFrame($ui, 40.0f);
+    $ui->seed($first, false, true, false);
+    assert(scrolledFrame($ui, 40.0f) == 0, 'the one that shows');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+function coveredFrame(Ui $ui, bool $modal, bool& $under, bool& $inside) : void
+{
+    $ui->beginFrame(PANEL_FRAME);
+    $under = $ui->button('Under');
+    if ($ui->beginModal('Ask', &$modal)) {
+        $inside = $ui->button('Yes');
+        $ui->endModal();
+    }
+
+    $ui->endFrame();
+}
+
+test ui_modal_covers_the_frame_and_what_is_under_it
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    bool $under = false;
+    bool $inside = false;
+    coveredFrame($ui, true, &$under, &$inside);
+    Node $dim = $ui->nodes[$ui->lifts[0]];
+    assert($dim->size->x == 400.0f && $dim->size->y == 300.0f, 'whole frame');
+    Vec2 $at = panelMid(nthKind($ui, Kind::button, 0));
+    $ui->seed($at, true, false, true);
+    coveredFrame($ui, true, &$under, &$inside);
+    $ui->seed($at, false, true, false);
+    coveredFrame($ui, true, &$under, &$inside);
+    assert(!$under, 'covered');
+    $at = panelMid(nthKind($ui, Kind::button, 1));
+    $ui->seed($at, true, false, true);
+    coveredFrame($ui, true, &$under, &$inside);
+    $ui->seed($at, false, true, false);
+    coveredFrame($ui, true, &$under, &$inside);
+    assert($inside, 'the modal answers');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+test ui_fold_flips_and_tile_and_entry_click
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    bool $open = false;
+    bool $tile = false;
+    bool $row = false;
+    $frame = function(bool& $open, bool& $tile, bool& $row) : void {
+        $ui->beginFrame(PANEL_FRAME);
+        $ui->fold('More', $open, id: 'more');
+        $tile = $ui->tile('oak', null, 'Oak wood');
+        $row = $ui->entry('Land', id: 'land', hint: '2');
+        $ui->endFrame();
+    };
+    $frame(&$open, &$tile, &$row);
+    Vec2 $at = panelMid(nthKind($ui, Kind::entry, 0));
+    $ui->seed($at, true, false, true);
+    $frame(&$open, &$tile, &$row);
+    $ui->seed($at, false, true, false);
+    $frame(&$open, &$tile, &$row);
+    assert($open, 'unfolded');
+    $at = panelMid(firstKind($ui, Kind::tile));
+    $ui->seed($at, true, false, true);
+    $frame(&$open, &$tile, &$row);
+    $ui->seed($at, false, true, false);
+    $frame(&$open, &$tile, &$row);
+    assert($tile && !$row, 'tile alone');
+    assert(nthKind($ui, Kind::entry, 1)->size->x == 400.0f, 'a row is as wide as its parent');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+test ui_paragraph_breaks_at_spaces
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    $ui->beginFrame(PANEL_FRAME);
+    // without fonts a letter is half its size wide: 5 at size 10
+    $ui->paragraph('aaaa bbbb cccc', width: 46.0f, size: 10.0f);
+    $ui->paragraph('unbreakable', width: 10.0f, size: 10.0f);
+    $ui->endFrame();
+    assert(nthKind($ui, Kind::text, 0)->measured->x == 45.0f, 'two words');
+    assert(nthKind($ui, Kind::text, 1)->measured->x == 20.0f, 'the third');
+    assert(nthKind($ui, Kind::text, 2)->measured->x == 55.0f, 'a long word stays whole');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+test ui_text_field_edits_at_the_caret
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    string $value = 'oak';
+    $frame = function(string& $value) : void {
+        $ui->beginFrame(PANEL_FRAME);
+        $ui->textField('', $value, id: 'find', placeholder: 'Search');
+        $ui->endFrame();
+    };
+    $frame(&$value);
+    Vec2 $at = panelMid(firstKind($ui, Kind::field));
+    $ui->seed($at, true, false, true);
+    $frame(&$value);
+    $ui->seed($at, false, true, false);
+    $frame(&$value);
+    $ui->seed($at, false, false, false);
+    $ui->seedKey(Key::home);
+    $frame(&$value);
+    $ui->seedChars([115]);
+    $frame(&$value);
+    assert($value == 'soak', 'typed in front');
+    $ui->seedKey(Key::delete);
+    $frame(&$value);
+    assert($value == 'sak', 'deleted after');
+    $ui->seedKey(Key::backspace);
+    $frame(&$value);
+    assert($value == 'ak', 'deleted before');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+test ui_chips_break_where_the_width_ends
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    array<Choice> $choices = [Choice('a', 'aaaaaaaaaa'), Choice('b', 'bbbbbbbbbb'), Choice('c', 'cccccccccc')];
+    string $value = 'a';
+    $frame = function(string& $value) : void {
+        $ui->beginFrame(PANEL_FRAME);
+        $ui->chips($choices, $value, id: 'pick', width: 160.0f);
+        $ui->endFrame();
+    };
+    $frame(&$value);
+    assert(nthKind($ui, Kind::tile, 1)->pos->y == nthKind($ui, Kind::tile, 0)->pos->y, 'two fit');
+    assert(nthKind($ui, Kind::tile, 2)->pos->y > nthKind($ui, Kind::tile, 0)->pos->y, 'the third does not');
+    Vec2 $at = panelMid(nthKind($ui, Kind::tile, 2));
+    $ui->seed($at, true, false, true);
+    $frame(&$value);
+    $ui->seed($at, false, true, false);
+    $frame(&$value);
+    assert($value == 'c', 'picked');
+    $ui->destroy();
+    $device->shutdown();
+}

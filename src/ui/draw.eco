@@ -28,13 +28,16 @@ internal function emitUi(Ui $ui) : void
         return;
     }
     $white = $g->white;
-    emitFloats($ui);
+    emitLayers($ui, $ui->floats);
     beginRun($ui->batch);
     emitBoxes($ui, 0);
     endRun($ui->batch);
     beginRun($ui->batch);
     emitGlyphs($ui, 0);
     endRun($ui->batch);
+    $ui->drawingLift = true;
+    emitLayers($ui, $ui->lifts);
+    $ui->drawingLift = false;
     beginRun($ui->batch);
     emitOverlayBoxes($ui);
     endRun($ui->batch);
@@ -81,6 +84,26 @@ internal function clipBox(Vec2 $pos, Vec2 $size) : Vec4
     );
 }
 
+/**
+ * The part two clips share. A zero extent means no clip, so an empty overlap keeps a hair of one.
+ */
+internal function meetClip(Vec4 $a, Vec4 $b) : Vec4
+{
+    if ($a->z <= 0.0f) {
+        return $b;
+    }
+
+    if ($b->z <= 0.0f) {
+        return $a;
+    }
+
+    float32 $x0 = std::math::max($a->x - $a->z, $b->x - $b->z);
+    float32 $y0 = std::math::max($a->y - $a->w, $b->y - $b->w);
+    float32 $x1 = std::math::max(std::math::min($a->x + $a->z, $b->x + $b->z), $x0 + 0.001f);
+    float32 $y1 = std::math::max(std::math::min($a->y + $a->w, $b->y + $b->w), $y0 + 0.001f);
+    return clipBox(Vec2($x0, $y0), Vec2($x1 - $x0, $y1 - $y0));
+}
+
 internal function fillBox(Ui $ui, Vec2 $pos, Vec2 $size, float32 $r, Color $color, float32 $pad) : void
 {
     emitBox($ui->batch, $pos, $size, $r, $color, $ui->clip, $pad);
@@ -95,7 +118,7 @@ internal function strokeRing(
     float32 $pad
 ) : void
 {
-    emitStrokeBox($ui->batch, $pos, $size, $r, $color, noClip(), $pad);
+    emitStrokeBox($ui->batch, $pos, $size, $r, $color, $ui->clip, $pad);
 }
 
 internal function outlineColor(Kind $kind) : Color
@@ -118,6 +141,8 @@ internal function outlineColor(Kind $kind) : Color
         Kind::scroll => Color(0.55f, 0.4f, 0.95f, 0.95f),
         Kind::iconButton => Color(0.2f, 0.9f, 0.4f, 0.95f),
         Kind::slot => Color(0.95f, 0.75f, 0.3f, 0.95f),
+        Kind::tile => Color(0.95f, 0.75f, 0.3f, 0.95f),
+        Kind::entry => Color(0.2f, 0.9f, 0.4f, 0.95f),
     };
 }
 
@@ -189,13 +214,19 @@ internal function emitBoxes(Ui $ui, int32 $i) : void
         Kind::slot => {
             emitSlotBox($ui, $n, $pad);
         },
+        Kind::tile => {
+            emitTileBox($ui, $n, $pad);
+        },
+        Kind::entry => {
+            emitEntryBox($ui, $n, $pad);
+        },
         else => {
         },
     };
 
     Vec4 $prev = $ui->clip;
     if ($n->kind == Kind::scroll) {
-        $ui->clip = clipBox($n->pos, $n->size);
+        $ui->clip = meetClip($prev, clipBox($n->pos, $n->size));
     }
 
     int32 $c = $n->firstChild;
@@ -218,7 +249,7 @@ internal function emitGlyphs(Ui $ui, int32 $i) : void
     emitNodeGlyphs($ui, $n);
     Vec4 $prev = $ui->clip;
     if ($n->kind == Kind::scroll) {
-        $ui->clip = clipBox($n->pos, $n->size);
+        $ui->clip = meetClip($prev, clipBox($n->pos, $n->size));
     }
 
     int32 $c = $n->firstChild;
@@ -237,17 +268,17 @@ internal function emitGlyphs(Ui $ui, int32 $i) : void
 /**
  * Each float is one layer, its boxes then its text, in call order, so a later float covers an
  * earlier one whole. Floats hang in the world, so they draw first: the screen's panels, overlays
- * and the tooltip all sit above them.
+ * and the tooltip all sit above them. Modals are layers too, drawn after the main tree.
  */
-internal function emitFloats(Ui $ui) : void
+internal function emitLayers(Ui $ui, const array<int32>& $layers) : void
 {
-    usize $n = $ui->floats->count();
+    usize $n = $layers->count();
     usize $i = 0;
     Vec4 $prev = $ui->clip;
     $ui->clip = noClip();
 
     while ($i < $n) {
-        int32 $idx = $ui->floats[$i];
+        int32 $idx = $layers[$i];
         beginRun($ui->batch);
         emitBoxes($ui, $idx);
         emitGlyphs($ui, $idx);
@@ -264,6 +295,7 @@ internal function emitOverlayBoxes(Ui $ui) : void
     usize $i = 0;
     float32 $pad = aaPad($ui);
     $ui->batch->fade = 1.0f;
+    $ui->clip = noClip();
 
     while ($i < $n) {
         int32 $idx = $ui->overlays[$i];
@@ -346,6 +378,16 @@ internal function emitNodeGlyphs(Ui $ui, const Node& $n) : void
         emitSlot($ui, $n);
         return;
     }
+
+    if ($n->kind == Kind::tile) {
+        emitTile($ui, $n);
+        return;
+    }
+
+    if ($n->kind == Kind::entry) {
+        emitEntry($ui, $n);
+        return;
+    }
 }
 
 /**
@@ -426,6 +468,7 @@ internal function paintTextRange(
         return null;
     }
 
+    $clip = meetClip($ui->clip, $clip);
     float32 $scale = $ui->scale;
     float32 $px = quantizePx($size * $scale);
     float32 $inv = 1.0f / $scale;

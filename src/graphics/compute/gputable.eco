@@ -20,6 +20,12 @@ internal struct ScatterParams
     public uint32 $pad1 = 0;
 }
 
+/**
+ * Bytes of queued rows the frame's ring takes. An edit of a whole country queues more than the ring
+ * holds, and goes up in a buffer of its own.
+ */
+internal const usize TABLE_RING_BYTES = 2097152;
+
 public class GpuTable<T>
 {
     private Device $device;
@@ -45,6 +51,12 @@ public class GpuTable<T>
     private array<int32> $pendingAt;
     private int32 $records;
 
+    /**
+     * This frame's queue where it is too large for the ring, and the words in it.
+     */
+    private Buffer? $spill;
+    private usize $spilled;
+
     public constructor(Device $device, string $label)
     {
         assert((mem::size<T>() % 4) == 0, 'gpu table: row size is a multiple of four bytes');
@@ -57,6 +69,8 @@ public class GpuTable<T>
         $this->pending = array<uint32>();
         $this->pendingAt = array<int32>();
         $this->records = 0;
+        $this->spill = null;
+        $this->spilled = 0;
     }
 
     /**
@@ -137,6 +151,14 @@ public class GpuTable<T>
      */
     public function grow(RenderContext $ctx) : void
     {
+        usize $words = $this->pending->count();
+        if ($words * 4 > TABLE_RING_BYTES) {
+            // uploaded here, for a compute encoder may not copy
+            $this->spill = dropBuffer($this->spill);
+            $this->spill = Buffer($this->device, BUFFER_STORAGE, ptr<const uint8>(&$this->pending[0]), ($words * 4) as uint64);
+            $this->spilled = $words;
+        }
+
         // a table nothing was set in still gets a buffer, so a kernel can bind it
         if ($this->table != null && $this->rows <= $this->capacity && $this->floor <= $this->capacity) {
             return;
@@ -170,14 +192,20 @@ public class GpuTable<T>
         }
 
         Buffer $table = $this->buffer();
-        uint64 $bytes = ($this->pending->count() as uint64) * 4;
-        TransientSlice $slice = $this->device->allocTransient($bytes, $this->device->limits->storageAlign);
-        $slice->write<uint32>(ptr<const uint32>(&$this->pending[0]), $this->pending->count());
         uint32 $rowWords = (mem::size<T>() / 4) as uint32;
         $enc->setKernel($kernel);
         $enc->upload(ScatterParams($rowWords: $rowWords, $records: $this->records as uint32), slot: 0);
         $enc->bindStorage(0, $table);
-        $enc->bindStorage(1, transient: $slice);
+        if ($this->spill != null && $this->spilled == $this->pending->count()) {
+            Buffer $held = guard $this->spill;
+            $enc->bindStorage(1, $held);
+        } else {
+            uint64 $bytes = ($this->pending->count() as uint64) * 4;
+            TransientSlice $slice = $this->device->allocTransient($bytes, $this->device->limits->storageAlign);
+            $slice->write<uint32>(ptr<const uint32>(&$this->pending[0]), $this->pending->count());
+            $enc->bindStorage(1, transient: $slice);
+        }
+
         $enc->dispatch($rowWords * ($this->records as uint32));
         $this->forgetPending();
     }
@@ -222,5 +250,8 @@ public class GpuTable<T>
 
         $this->pending->clear();
         $this->records = 0;
+        // the device keeps it until the frame has read it
+        $this->spill = dropBuffer($this->spill);
+        $this->spilled = 0;
     }
 }

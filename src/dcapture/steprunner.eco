@@ -33,6 +33,13 @@ public class StepRunner
     private array<float64> $clickYs;
     private DumpQueue? $clickNotes;
 
+    /**
+     * Cues still to be fed, and how many of them were.
+     */
+    private array<InputCue> $cues;
+    private usize $cue;
+    private int32 $cueFrame;
+
     public constructor()
     {
         $this->camera = null;
@@ -44,6 +51,9 @@ public class StepRunner
         $this->clickXs->reserve(CLICK_QUEUE);
         $this->clickYs->reserve(CLICK_QUEUE);
         $this->clickNotes = null;
+        $this->cues = array<InputCue>();
+        $this->cue = 0;
+        $this->cueFrame = -1;
     }
 
     /**
@@ -108,6 +118,10 @@ public class StepRunner
             }
         }
 
+        foreach ($step->input as const &$cue) {
+            $this->cues[] = $cue;
+        }
+
         foreach ($step->console as $line) {
             DebugConsole $target = guard $console else {
                 $dumps->fail("console line '{$line}' dropped: no debug console");
@@ -170,6 +184,43 @@ public class StepRunner
         $this->noteClick("click pressed at {$x:.0f} {$y:.0f}");
     }
 
+    /**
+     * Feed the next cue of a hand's work, one a displayed frame. The Host calls it where the window's
+     * own events come in, so whoever reads the edges of a poll sees a scripted key like a real one.
+     */
+    public function hand(InputHub $input, Window $window) : void
+    {
+        if ($this->frame == $this->cueFrame) {
+            return;
+        }
+
+        $this->cueFrame = $this->frame;
+        if ($this->cue >= $this->cues->count()) {
+            $this->cues->clear();
+            $this->cue = 0;
+            return;
+        }
+
+        InputCue $cue = $this->cues[$this->cue];
+        $this->cue = $this->cue + 1;
+        match ($cue) {
+            InputCue::move($x, $y) => {
+                $input->handle($window, HostEvent::cursor($x, $y));
+            },
+            InputCue::button($button, $down) => {
+                $input->handle($window, HostEvent::button($button, cuePhase($down), $input->mods()));
+            },
+            InputCue::key($key, $down) => {
+                $input->handle($window, HostEvent::key($key, 0, cuePhase($down), $input->mods()));
+            },
+            InputCue::scroll($by) => {
+                $input->handle($window, HostEvent::scroll(0.0, $by));
+            },
+            InputCue::wait => {
+            },
+        }
+    }
+
     private function noteClick(string $text) : void
     {
         DumpQueue $dumps = guard $this->clickNotes else {
@@ -186,4 +237,13 @@ public class StepRunner
         float32 $z = $position->z;
         $dumps->note("camera at {$x:.2f} {$y:.2f} {$z:.2f}");
     }
+}
+
+private function cuePhase(bool $down) : KeyPhase
+{
+    if ($down) {
+        return .press;
+    }
+
+    return .release;
 }
