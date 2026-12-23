@@ -137,6 +137,11 @@ void main()
     }
 }
 #else
+#ifndef SKINNED
+#include "visu/camera.glsl"
+#include "visu/grain.glsl"
+#endif
+
 void main()
 {
     ModelMaterial mat = materials[v_material];
@@ -205,6 +210,18 @@ void main()
         vec2 tilt = (fine.xy * 2.0 - 1.0) * mat.detail.y;
         n = normalize(n + t * tilt.x + b * tilt.y);
         albedo *= mix(1.0, fine.z * 2.0, min(mat.detail.y, 1.0));
+#ifndef SKINNED
+        if (mat.detail.z > 0.0) {
+            vec3 dx = dFdx(v_position);
+            vec3 dy = dFdy(v_position);
+            float near = 1.0 - smoothstep(GRAIN_FADE.x, GRAIN_FADE.y, length(u_camera_position.xyz - v_position));
+            if (near > 0.0) {
+                vec4 grain = surface_grain(uint(mat.surface.w + 0.5), v_position, dx, dy, normalize(v_normal), mat.detail.z, near);
+                n = normalize(n + grain.xyz);
+                albedo *= grain.a;
+            }
+        }
+#endif
     }
 
     float roughness = mat.factors.x;
