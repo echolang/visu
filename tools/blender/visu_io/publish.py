@@ -1,7 +1,7 @@
 """One call from detailed source meshes to a folder the cooker takes, without the UI.
 
     from visu_io import publish
-    publish.publish(objects, Path("resources/source/props/bed/bed.glb"), spec)
+    publish.publish(objects, Path("assets/cook/props/bed/bed.glb"), spec)
 
 `spec` is plain data, so a prop keeps it as JSON beside its `.blend`:
 

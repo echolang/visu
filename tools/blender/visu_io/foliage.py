@@ -1,7 +1,7 @@
 """Publish a tree: cut-out cards near, pictures of itself or one closed shell far.
 
     from visu_io import foliage
-    foliage.publish(Path("resources/source/foliage/cypress/cypress.glb"), spec)
+    foliage.publish(Path("assets/cook/foliage/cypress/cypress.glb"), spec)
 
 A tree is not baked like a prop: its cards share one small picture of a few sprays, and its
 levels are authored, not collapsed. The open `.blend` holds three collections:

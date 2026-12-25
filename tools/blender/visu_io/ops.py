@@ -301,7 +301,7 @@ class EXPORT_SCENE_OT_visu_model(*( (bpy.types.Operator, ExportHelper) if bpy el
     bl_description = (
         "Write the selected mesh into a folder the game can load: the .glb, PNG copies of "
         "its textures, and small JSON files for materials. Save under the game's "
-        "resources/source directory, then run: echoc run --target cook"
+        "assets/cook directory, then run: echoc run --target cook"
     )
     filename_ext = ".glb"
     filter_glob: StringProperty(default="*.glb", options={"HIDDEN"})

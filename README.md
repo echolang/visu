@@ -88,7 +88,7 @@ Do not run `epm install` / `epm update` while `vendor/echolang/*` are sibling-re
 
 ## Cooked assets
 
-PNG, wav and glTF under `resources/source/` cook to vtex / vsnd / vmodel. One `rock.vmat` JSON per material folder; sibling `albedo.png` / `normal.png` bind by name unless the file names them. Cook knobs (`format`, `mips`, `srgb`) live on that object too. Host `load<Texture>` / `load<Vmat>` / `load<AudioClip>` / `load<Model>`. A `.glb` cooks to one
+PNG, wav and glTF under `assets/cook/` cook to vtex / vsnd / vmodel. One `rock.vmat` JSON per material folder; sibling `albedo.png` / `normal.png` bind by name unless the file names them. Cook knobs (`format`, `mips`, `srgb`) live on that object too. Host `load<Texture>` / `load<Vmat>` / `load<AudioClip>` / `load<Model>`. A `.glb` cooks to one
 model per object in it (`props/crate/crate`), with `_L1_name` .. `_L5_name` nodes as LOD levels and
 their switch distances on the folder sheet; `ModelBank` + `visu::system::ModelSystem` draw them.
 `model bounds` and `model octree` on the console (or the `model.bounds` / `model.octree` flags)

@@ -1,7 +1,7 @@
 """Publish a kit: many pieces that stand alone and share a few atlases.
 
     from visu_io import kit
-    kit.publish(sources, Path("resources/source/rocks/limestone/limestone.glb"), spec, home)
+    kit.publish(sources, Path("assets/cook/rocks/limestone/limestone.glb"), spec, home)
 
 Every source object is one part of the game model, under its own name. Its light mesh gets a fresh
 unwrap and the detailed one is baked onto it, each part apart from the rest. `visu_atlas` and

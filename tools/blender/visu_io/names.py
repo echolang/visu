@@ -24,10 +24,10 @@ def file_stem(name: str, known: set[str] | None = None) -> str:
 
 
 def folder_id(glb_path: Path) -> str:
-    """`props/testsrobot` when saved under `resources/source`; else the parent folder name."""
+    """`props/testsrobot` when saved under `assets/cook`; else the parent folder name."""
     parent = glb_path.parent.resolve()
     for p in (parent, *parent.parents):
-        if p.name == "source" and p.parent.name == "resources":
+        if p.name == "cook" and p.parent.name == "assets":
             rel = parent.relative_to(p)
             return rel.as_posix() if str(rel) != "." else ""
     return parent.name
