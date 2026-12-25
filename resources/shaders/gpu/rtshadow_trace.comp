@@ -3,8 +3,8 @@
 #extension GL_EXT_nonuniform_qualifier : require
 
 // visu::graphics::RayShadows, the trace: one ray a pixel from the G-buffer toward a point of the
-// key light's disk, through the terrain's heightfield and then the frame's top level (alpha
-// tested). Writes visibility (0 or 1), the nearest blocker's distance (0 when lit), the share of
+// key light's disk, through the terrain's heightfield, the frame's top level (alpha tested) and the
+// people's own shadow maps. Writes visibility (0 or 1), the nearest blocker's distance (0 when lit), the share of
 // the traced value the light pass takes (1 inside the range, fading to 0 at its edge) and the
 // pixel's distance from the eye. Sky and pixels past the range trace nothing.
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -29,6 +29,13 @@ layout(std140, set = 0, binding = 0) uniform RayShadowTraceParams {
 
 layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
 layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_id;
+
+// people move with their bones, so no ray meets them: they stand in the way with their own maps
+#define PERSON_SHADOW_UNIFORM_SLOT 1
+#define PERSON_SHADOW_MAP_SLOT 3
+#include "visu/gbuffer_id.glsl"
+#include "visu/person_shadow.glsl"
 
 layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_raw;
 
@@ -77,6 +84,12 @@ void main()
     float blocker = ray_hit_distance(origin, dir, 0.001, far, RAY_MASK_ALL, u_size.z);
     if (blocker >= 0.0) {
         hit = blocker;
+    }
+
+    // on people themselves people_shadow.frag reads the maps, unblurred
+    uint id = gbuffer_id_decode(texelFetch(gbuffer_id, p, 0).r);
+    if (hit < 0.0 && u_person_head.x > 0.0 && (id < GBUFFER_ID_SKIN || id > GBUFFER_ID_CLOTH)) {
+        hit = person_hit(position.xyz, n, vec2(cos(phi), sin(phi)) * sqrt(u1));
     }
 
     imageStore(u_raw, p, vec4(hit >= 0.0 ? 0.0 : 1.0, max(hit, 0.0), weight, dist));

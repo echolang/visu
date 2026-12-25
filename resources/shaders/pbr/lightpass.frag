@@ -16,8 +16,16 @@
 #pragma visu variant ibl_spot_rtshadow USE_IBL=1 VISU_SPOTS=1 VISU_RTSHADOW=1
 #pragma visu variant env_cubemap_spot_rtshadow USE_ENV_CUBEMAP=1 VISU_SPOTS=1 VISU_RTSHADOW=1
 
+// people once more over their pixels (visu::graphics::PeoplePass): skin, hair and eyes lit as what
+// they are, skin's diffuse light apart so it can be spread
+#pragma visu variant people_ibl VISU_PEOPLE=1 USE_IBL=1
+#pragma visu variant people_ibl_spot VISU_PEOPLE=1 USE_IBL=1 VISU_SPOTS=1
+
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 fragment_color;
+#ifdef VISU_PEOPLE
+layout(location = 1) out vec4 fragment_skin;
+#endif
 
 #include "visu/camera.glsl"
 #include "visu/constants.glsl"
@@ -28,6 +36,9 @@ layout(location = 0) out vec4 fragment_color;
 #include "visu/pbr/shade.glsl"
 #include "visu/leaf.glsl"
 #include "visu/shadow.glsl"
+#ifdef VISU_PEOPLE
+#include "visu/people_light.glsl"
+#endif
 
 #define VISU_AERIAL_SLOT 14
 #define VISU_FOG_RAYS
@@ -79,7 +90,13 @@ layout(set = 1, binding = 9) uniform samplerCube ibl_irradiance_map_b;
 layout(set = 1, binding = 10) uniform samplerCube ibl_prefilter_map_b;
 #endif
 
+#ifdef VISU_PEOPLE
+// what people_shadow.frag found: r the share of the key light that arrives, g the share that arrives
+// on the far side of thin skin
+layout(set = 1, binding = 11) uniform sampler2D people_shadow;
+#else
 layout(set = 1, binding = 11) uniform sampler2DArray shadowmap;
+#endif
 
 #ifdef VISU_RTSHADOW
 // the key light's denoised traced visibility (r) and the share of it to take (g: 1 inside the
@@ -110,11 +127,20 @@ void main()
         discard;
     }
 
+#ifdef VISU_PEOPLE
+    uint person = gbuffer_id_decode(texture(gbuffer_id, v_uv).r);
+    if (person < GBUFFER_ID_SKIN || person > GBUFFER_ID_CLOTH) {
+        discard;
+    }
+#endif
     GBuffer gbuffer = gbuffer_make(v_uv, position);
 
     PBRSurface s = pbr_surface_make(gbuffer, u_camera_position.xyz);
     vec3 Lo = vec3(0.0);
     vec3 transmitted = vec3(0.0);
+#ifdef VISU_PEOPLE
+    people_begin(gbuffer, s);
+#endif
 
     if (gbuffer.id == GBUFFER_ID_UNLIT) {
         fragment_color = vec4(fog_apply_rays(s.emissive, gbuffer.relative, v_uv), 1.0);
@@ -123,6 +149,11 @@ void main()
 
     // the cascades belong to whichever of sun and moon is brighter; the other goes unshadowed
     bool moonKey = u_moon_color.w > 0.5;
+#ifdef VISU_PEOPLE
+    vec2 key = texture(people_shadow, v_uv).rg * gbuffer.sunlit;
+    float keyVis = key.x;
+    float through = key.y;
+#else
     float keyVis = 1.0;
 #ifdef VISU_RTSHADOW
     vec2 traced = texture(rtshadow, v_uv).rg;
@@ -145,6 +176,7 @@ void main()
     keyVis = mix(keyVis, traced.x, traced.y);
 #endif
     keyVis *= gbuffer.sunlit;
+#endif
 
     // a leaf's own crown dims the light behind it but does not stop it: only what stands beyond does
     bool crown = gbuffer.id == GBUFFER_ID_FOLIAGE && u_shade.z > 0.0;
@@ -153,12 +185,14 @@ void main()
     if (crown) {
         leaf = leaf_unpack(gbuffer.finish);
         leaf.x *= u_shade.z;
+#ifndef VISU_PEOPLE
         if (u_shadow.y > 0.5) {
             vec3 toKey = -normalize(moonKey ? u_moon_direction.xyz : u_sun_direction.xyz);
             vec3 past = s.P + toKey * u_shade.w;
             int c = csm_pick(past);
             beyond = 1.0 - shadow_sample(shadowmap, past, toKey, toKey, u_light_space[c], c);
         }
+#endif
         beyond *= gbuffer.sunlit;
     }
     float wrap = crown ? 0.0 : gbuffer_id_wrap(gbuffer.id);
@@ -168,9 +202,14 @@ void main()
         vec3 L = normalize(-u_sun_direction.xyz);
         vec3 radiance = u_sun_color.rgb * u_sun_direction.w;
         float vis = moonKey ? 1.0 : keyVis;
+#ifdef VISU_PEOPLE
+        Lo += people_lit(s, L, L, radiance, vis, moonKey ? 1.0 : through);
+#else
         Lo += pbr_shade_wrapped(s, L, radiance, wrap) * vis;
+#endif
         if (s.sheen > 0.0) {
             Lo += pbr_sheen(s, L, radiance) * vis;
+            Lo += s.albedo / PI * radiance * (pbr_cloth_facing(s, L) - max(dot(s.N, L), 0.0)) * vis;
         }
         if (thickness > 0.0) {
             float t = pow(clamp(dot(s.V, -L), 0.0, 1.0), 2.0);
@@ -186,7 +225,11 @@ void main()
         vec3 L = normalize(-u_moon_direction.xyz);
         vec3 radiance = u_moon_color.rgb * u_moon_direction.w;
         float vis = moonKey ? keyVis : 1.0;
+#ifdef VISU_PEOPLE
+        Lo += people_lit(s, L, L, radiance, vis, moonKey ? through : 1.0);
+#else
         Lo += pbr_shade_wrapped(s, L, radiance, wrap) * vis;
+#endif
         if (thickness > 0.0) {
             float t = pow(clamp(dot(s.V, -L), 0.0, 1.0), 2.0);
             transmitted += s.albedo * radiance * t * thickness * vis;
@@ -240,7 +283,12 @@ void main()
                             vsmDebug += seen < -1.5 ? vec3(1.0, 0.0, 1.0) : (seen < -0.5 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, seen, 1.0 - seen));
                         }
                     }
+#ifdef VISU_PEOPLE
+                    float beside = vis > 0.0 ? vis * people_contact(Lc, 0.05) : 0.0;
+                    Lo += people_lit(s, Lc, Ls, radiance, beside, vis);
+#else
                     Lo += pbr_shade_sphere(s, Lc, Ls, radiance, wrap) * vis;
+#endif
                     if (thickness > 0.0) {
                         float t = pow(clamp(dot(s.V, -Lc), 0.0, 1.0), 2.0);
                         transmitted += s.albedo * radiance * t * thickness * vis;
@@ -315,7 +363,30 @@ void main()
         // inside a building only what comes through its openings is left of the outdoor light
         vec2 openness = mix(vec2(1.0), gbuffer.openness, u_ibl.w);
         vec3 diffuse = kD * diffuseIBL * openness.x;
+#ifdef VISU_PEOPLE
+        if (g_person == GBUFFER_ID_SKIN) {
+            // light that got lost in a fold went through skin, so what comes out of it is red
+            // and what comes from below has the chest and the cheeks in its way
+            float below = clamp(-s.N.y, 0.0, 1.0);
+            diffuse *= mix(vec3(1.0), vec3(0.34, 0.38, 0.42), below * (2.0 - below));
+            g_skin += diffuse * pow(vec3(s.ao), vec3(0.62, 0.92, 1.0)) / max(sqrt(s.albedo), vec3(1e-3));
+            diffuse = vec3(0.0);
+            // so does what the ground throws up at a chin, which would be a stain otherwise
+            vec3 up = s.emissive / max(sqrt(s.albedo), vec3(1e-3));
+            g_skin += mix(vec3(dot(up, vec3(0.30, 0.59, 0.11))), up, 0.3) * s.ao;
+            s.emissive = vec3(0.0);
+        } else if (g_person == GBUFFER_ID_HAIR) {
+            // the sky glints along a strand from all round it, and gets lost among them
+            // and its blue with it, or black hair reads as slate
+            specIBL = mix(prefiltered, vec3(dot(prefiltered, vec3(0.30, 0.59, 0.11))) * vec3(1.06, 1.0, 0.93), 0.75) * mix(0.007, 0.019, g_open);
+            // what gets in among strands meets many before it comes out: the sky's blue is lost on the way
+            diffuse = mix(diffuse, s.albedo * dot(diffuse / max(s.albedo, vec3(1e-3)), vec3(0.30, 0.59, 0.11)), 0.6) * 1.1;
+        }
+#endif
         specIBL *= openness.y;
+#ifdef VISU_PEOPLE
+        if (g_person == GBUFFER_ID_CLOTH)
+#endif
         specIBL = pbr_dielectric_spec_limit(specIBL, diffuse, s.metallic, s.roughness * (1.0 - s.specular));
         if (u_shade.y > 0.5) {
             // a smooth surface sees one way only, so a crease hides less of it (Lagarde and de
@@ -355,4 +426,9 @@ void main()
         color = display_linear(clamp(vsmDebug, 0.0, 1.0));
     }
     fragment_color = vec4(color, 1.0);
+#ifdef VISU_PEOPLE
+    // fog over the sum of both is one fade and one glow; the glow is in `color` already
+    vec3 veil = fog_apply_rays(vec3(0.0), gbuffer.relative, v_uv);
+    fragment_skin = vec4(max(fog_apply_rays(g_skin, gbuffer.relative, v_uv) - veil, vec3(0.0)), g_person == GBUFFER_ID_SKIN ? 1.0 : 0.0);
+#endif
 }

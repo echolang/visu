@@ -61,6 +61,7 @@ internal function rayShadowJitter(int64 $frame) : Vec4
 public class RayShadowPass : Pass
 {
     private RayShadows $shadows;
+    private PersonShadows $persons;
     private TemporalHistory $history;
     private Sampler $point;
     private Sampler $linear;
@@ -76,9 +77,10 @@ public class RayShadowPass : Pass
     private Vec3 $prevEye;
     private int64 $frame;
 
-    public constructor(RayShadows $shadows, TemporalHistory $history, Sampler $point, Sampler $linear, Vec3 $toLight, bool $moonKey)
+    public constructor(RayShadows $shadows, PersonShadows $persons, TemporalHistory $history, Sampler $point, Sampler $linear, Vec3 $toLight, bool $moonKey)
     {
         $this->shadows = $shadows;
+        $this->persons = $persons;
         $this->history = $history;
         $this->point = $point;
         $this->linear = $linear;
@@ -106,6 +108,12 @@ public class RayShadowPass : Pass
         CameraData $camera = $frame->get<CameraData>();
         $io->reads($gbuffer->position);
         $io->reads($gbuffer->normal);
+        $io->reads($gbuffer->id);
+        PersonShadowData? $maps = $frame->find<PersonShadowData>();
+        if ($maps != null) {
+            PersonShadowData $found = guard $maps;
+            $io->reads($found->map);
+        }
 
         int32 $w = $gbuffer->target->width;
         int32 $h = $gbuffer->target->height;
@@ -162,6 +170,9 @@ public class RayShadowPass : Pass
             return .error(.pool($e));
         }
         Texture $normal = guard $ctx->pool->getTexture($gbuffer->normal) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $id = guard $ctx->pool->getTexture($gbuffer->id) else ($e) {
             return .error(.pool($e));
         }
         TargetRef $rawRef = guard $this->raw else {
@@ -230,6 +241,9 @@ public class RayShadowPass : Pass
         }
         $enc->bindTexture(0, $position, $point);
         $enc->bindTexture(1, $normal, $point);
+        $enc->bindTexture(2, $id, $point);
+        $enc->bindTexture(3, $this->persons->texture(), $point);
+        $enc->upload($this->persons->uniforms($camera->position), slot: 1);
         $enc->bindStorageTexture(0, $raw);
         $enc->dispatch($w, $h);
         $enc->endCompute();

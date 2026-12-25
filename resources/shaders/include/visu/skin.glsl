@@ -1,13 +1,13 @@
 /**
- * The frame's joint palette at slot 2 and the four-influence blend. Mirrors
- * visu::graphics::SKIN_PALETTE_ROWS. Each joint is three rows: the rows of the top 3x4 of its
+ * The frame's joint palette, storage slot 9 (visu::graphics::SKIN_PALETTE_SLOT), and the
+ * four-influence blend. Each joint is three rows: the rows of the top 3x4 of its
  * column-major skinning matrix. An instance's joints start at its palette base row.
  */
 #ifndef VISU_SKIN_GLSL
 #define VISU_SKIN_GLSL
 
-layout(std140, set = 0, binding = 2) uniform SkinPalette {
-    vec4 u_skin_rows[3072];
+layout(std430, set = 2, binding = 9) readonly buffer SkinPalette {
+    vec4 u_skin_rows[];
 };
 
 // blend the rows first, then build one matrix: 12 madds per influence instead of 16

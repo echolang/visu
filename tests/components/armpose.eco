@@ -1,0 +1,86 @@
+/**
+ * Arms that hang beside a trunk, however wide it is.
+ */
+
+use visu::asset::{BodyGirth, Skeleton};
+use visu::components::SkinPose;
+use visu::math::{Mat4, Quat, Vec3, Vec4, length};
+
+/**
+ * A pelvis, a chest and two arms that hang 0.2 m from the middle, `$wide` metres of trunk to each side.
+ */
+internal function twoArms(float32 $wide) : Skeleton
+{
+    array<string> $names = array<string>();
+    array<int32> $parents = array<int32>();
+    array<Vec3> $at = array<Vec3>();
+    $names[] = 'pelvis'; $parents[] = -1; $at[] = Vec3(0.0f, 0.95f, 0.0f);
+    $names[] = 'spine_03'; $parents[] = 0; $at[] = Vec3(0.0f, 0.3f, 0.0f);
+    $names[] = 'upperarm_l'; $parents[] = 1; $at[] = Vec3(0.2f, 0.15f, 0.0f);
+    $names[] = 'lowerarm_l'; $parents[] = 2; $at[] = Vec3(0.0f, -0.28f, 0.0f);
+    $names[] = 'hand_l'; $parents[] = 3; $at[] = Vec3(0.0f, -0.25f, 0.0f);
+    $names[] = 'middle_01_l'; $parents[] = 4; $at[] = Vec3(0.0f, -0.09f, 0.0f);
+    $names[] = 'upperarm_r'; $parents[] = 1; $at[] = Vec3(-0.2f, 0.15f, 0.0f);
+    $names[] = 'lowerarm_r'; $parents[] = 6; $at[] = Vec3(0.0f, -0.28f, 0.0f);
+    $names[] = 'hand_r'; $parents[] = 7; $at[] = Vec3(0.0f, -0.25f, 0.0f);
+    $names[] = 'middle_01_r'; $parents[] = 8; $at[] = Vec3(0.0f, -0.09f, 0.0f);
+    array<Quat> $turn = array<Quat>();
+    array<Vec3> $scale = array<Vec3>();
+    array<Mat4> $back = array<Mat4>();
+    array<Vec3> $stands = array<Vec3>();
+    for (usize $i = 0; $i < 10; $i++) {
+        $turn[] = Quat();
+        $scale[] = Vec3(1.0f);
+        Vec3 $p = $at[$i];
+        if ($parents[$i] >= 0) {
+            $p = $p + $stands[$parents[$i] as usize];
+        }
+        $stands[] = $p;
+        Mat4 $m = Mat4();
+        $m->c3 = Vec4(-$p->x, -$p->y, -$p->z, 1.0f);
+        $back[] = $m;
+    }
+
+    Skeleton $out = Skeleton($names, $parents, $at, $turn, $scale, $back, Mat4());
+    BodyGirth $girth = BodyGirth([0, 1]);
+    $girth->middle[0] = $stands[0];
+    $girth->middle[1] = $stands[1];
+    $girth->size[0] = Vec3($wide, 0.12f, 0.12f);
+    $girth->size[1] = Vec3($wide, 0.12f, 0.12f);
+    $girth->arm = Vec3(0.04f, 0.04f, 0.03f);
+    $out->girth = $girth;
+    return $out;
+}
+
+test arms_beside_a_slim_body_stay
+{
+    Skeleton $body = twoArms(0.12f);
+    SkinPose $pose = SkinPose($body, []);
+    $pose->carry();
+    $pose->arms?->clear($pose->world, $body);
+    assert(std::math::abs($pose->world[3]->c3->x - 0.2f) < 0.0001f);
+    assert(std::math::abs($pose->world[8]->c3->x + 0.2f) < 0.0001f);
+}
+
+test arms_go_round_a_wide_body
+{
+    Skeleton $body = twoArms(0.22f);
+    SkinPose $pose = SkinPose($body, []);
+    $pose->carry();
+    $pose->arms?->clear($pose->world, $body);
+    // the elbow and the hand clear it, on both sides alike, and no bone grew
+    assert($pose->world[3]->c3->x > 0.255f);
+    assert($pose->world[4]->c3->x > 0.24f);
+    assert(std::math::abs($pose->world[3]->c3->x + $pose->world[7]->c3->x) < 0.0001f);
+    Vec4 $a = $pose->world[3]->c3;
+    Vec4 $b = $pose->world[4]->c3;
+    assert(std::math::abs(length(Vec3($a->x - $b->x, $a->y - $b->y, $a->z - $b->z)) - 0.25f) < 0.0001f);
+}
+
+test nobody_measured_nobody_moved
+{
+    Skeleton $body = twoArms(0.22f);
+    $body->girth = null;
+    SkinPose $pose = SkinPose($body, []);
+    assert($pose->arms == null);
+}

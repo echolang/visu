@@ -6,7 +6,7 @@
 namespace visu::graphics;
 
 use json;
-use visu::asset::{AssetError, AssetRef, Assets, Vmat, parentId, vmatBool, vmatF32, vmatMap, vmatRgb, vmatVec2};
+use visu::asset::{AssetError, AssetRef, Assets, Vmat, parentId, vmatBool, vmatF32, vmatMap, vmatRgb, vmatStr, vmatVec2};
 use visu::math::{Vec2, Vec3, Vec4};
 
 /**
@@ -189,7 +189,49 @@ public class Material
      * `detail`. GPU scene only.
      */
     public AssetRef? $detail = null;
-    public AssetRef? $albedo;
+
+    /**
+     * Cloth: the metres of it that one tile of its maps covers, which is what lets a pattern lie on
+     * it in its own size. JSON `clothMetres`, default 0, takes no pattern.
+     */
+    public float32 $clothMetres = 0.0f;
+
+    /**
+     * Cloth: a tiling pattern, red where its second colour lies, green where the third, blue how
+     * light the threads are around a half (`PeopleLook.second`, `third`, `repeat`). JSON `pattern`, or an app sets it.
+     */
+    public AssetRef? $pattern = null;
+
+    /**
+     * Cloth: folds that come where a pose pushes it together, a tile of slopes for four directions
+     * (visu/cloth.glsl), and how deep they get. Needs `clothMetres`. JSON `folds`, `foldStrength`.
+     */
+    public AssetRef? $folds = null;
+    public float32 $foldStrength = 1.0f;
+    public AssetRef? $albedo = null;
+
+    /**
+     * A person's skin, hair, eye or cloth, and what it looks like. JSON `people`, `tint`.
+     */
+    public PeopleSurface $people = .none;
+    public PeopleLook $look;
+
+    /**
+     * Skin: where lips, lids, blush and brows lie (rgba). Eye: the iris, fibres in red, the ring
+     * round the pupil in green. JSON `mask`.
+     */
+    public AssetRef? $mask = null;
+
+    /**
+     * Skin: freckles, moles, stubble, and in alpha how much light comes through. JSON `marks`.
+     */
+    public AssetRef? $marks = null;
+
+    /**
+     * Skin: red and green how old skin leans (age lays it over any other), blue the share of the
+     * sky a place sees, alpha up to a half how oily it is and from there on how wet. JSON `form`.
+     */
+    public AssetRef? $form = null;
     public AssetRef? $normal;
     public AssetRef? $roughness;
     public AssetRef? $metal;
@@ -217,6 +259,7 @@ public class Material
         $this->depthBias = 0.0f;
         $this->depthSlope = 0.0f;
         $this->emissiveFactor = Vec3(0.0f, 0.0f, 0.0f);
+        $this->look = PeopleLook();
         $this->albedo = null;
         $this->normal = null;
         $this->roughness = null;
@@ -250,6 +293,7 @@ public class Material
         $this->depthBias = 0.0f;
         $this->depthSlope = 0.0f;
         $this->emissiveFactor = Vec3(0.0f, 0.0f, 0.0f);
+        $this->look = PeopleLook();
         $this->albedo = null;
         $this->normal = null;
         $this->roughness = null;
@@ -258,6 +302,47 @@ public class Material
         $this->ao = null;
         $this->emissive = null;
         $this->alpha = null;
+    }
+
+    /**
+     * `$base` once more under `$id`, over the same maps: a copy an app may give values of its own
+     * (one person's skin).
+     */
+    public constructor(variant: Material $base, string $id)
+    {
+        $this->id = $id;
+        $this->sheet = $base->sheet;
+        $this->root = $base->root;
+        $this->folder = $base->folder;
+        $this->textureScale = $base->textureScale;
+        $this->diffuseColor = $base->diffuseColor;
+        $this->roughnessFactor = $base->roughnessFactor;
+        $this->metallicFactor = $base->metallicFactor;
+        $this->alphaCutoff = $base->alphaCutoff;
+        $this->backfaceCull = $base->backfaceCull;
+        $this->parallaxDepth = $base->parallaxDepth;
+        $this->parallaxSteps = $base->parallaxSteps;
+        $this->parallaxFade = $base->parallaxFade;
+        $this->castShadow = $base->castShadow;
+        $this->depthBias = $base->depthBias;
+        $this->depthSlope = $base->depthSlope;
+        $this->emissiveFactor = $base->emissiveFactor;
+        $this->read();
+        $this->look = $base->look;
+        $this->albedo = $base->albedo;
+        $this->normal = $base->normal;
+        $this->roughness = $base->roughness;
+        $this->metal = $base->metal;
+        $this->height = $base->height;
+        $this->ao = $base->ao;
+        $this->emissive = $base->emissive;
+        $this->alpha = $base->alpha;
+        $this->detail = $base->detail;
+        $this->mask = $base->mask;
+        $this->marks = $base->marks;
+        $this->form = $base->form;
+        $this->pattern = $base->pattern;
+        $this->folds = $base->folds;
     }
 
     /**
@@ -296,7 +381,14 @@ public class Material
         $this->detailScale = vmatF32($this->root, 'detailScale', 8.0f);
         $this->detailStrength = std::math::max(0.0f, vmatF32($this->root, 'detailStrength', 1.0f));
         $this->grainMetres = std::math::max(0.0f, vmatF32($this->root, 'grainMetres', 0.0f));
+        $this->clothMetres = std::math::max(0.0f, vmatF32($this->root, 'clothMetres', 0.0f));
+        $this->foldStrength = std::math::max(0.0f, vmatF32($this->root, 'foldStrength', 1.0f));
         $this->breakupMetres = std::math::max(0.01f, vmatF32($this->root, 'breakupMetres', MATERIAL_BREAKUP_METRES));
+        $this->people = PeopleSurface::of(vmatStr($this->root, 'people', ''));
+        $this->look = PeopleLook();
+        if ($this->people != PeopleSurface::none) {
+            $this->look->tint = vmatRgb($this->root, 'tint', vmatRgb($this->root, 'fallback', Vec3(1.0f)));
+        }
         $this->emissiveFactor = vmatRgb($this->root, 'emissiveFactor', Vec3(0.0f, 0.0f, 0.0f));
     }
 
@@ -365,6 +457,11 @@ public class Material
         $this->height = materialSlot($assets, $folder, vmatMap($root, 'height'));
         $this->ao = materialSlot($assets, $folder, vmatMap($root, 'ao'));
         $this->detail = materialSlot($assets, $folder, vmatMap($root, 'detail'));
+        $this->mask = materialSlot($assets, $folder, vmatMap($root, 'mask'));
+        $this->marks = materialSlot($assets, $folder, vmatMap($root, 'marks'));
+        $this->pattern = materialSlot($assets, $folder, vmatMap($root, 'pattern'));
+        $this->folds = materialSlot($assets, $folder, vmatMap($root, 'folds'));
+        $this->form = materialSlot($assets, $folder, vmatMap($root, 'form'));
         $this->emissive = materialSlot($assets, $folder, vmatMap($root, 'emissive'));
         $this->alpha = materialSlot($assets, $folder, vmatMap($root, 'alpha', 'opacity'));
     }

@@ -33,6 +33,31 @@ public struct AnimationPlayer
     public float32 $fadeElapsed;
     public float32 $fadeLength;
 
+    /**
+     * Counts every change of clip, so whoever poses from this player can tell that one happened.
+     */
+    public int32 $cuts = 0;
+
+    /**
+     * The clip that plays now goes to its end once and stays there (`fadeTo` with `once:`), and
+     * whether the one fading out did.
+     */
+    public bool $single = false;
+    public bool $fadeSingle = false;
+
+    /**
+     * The body is off the ground: `SkinSystem` leaves its feet to the clip until it is down again.
+     */
+    public bool $aloft = false;
+
+    /**
+     * A clip laid over whatever plays, for the joints from `$overJoint` down: an arm that carries
+     * something while the legs walk. `$overWeight` 0 leaves it out. Its owner eases the weight.
+     */
+    public int32 $over = -1;
+    public string $overJoint = '';
+    public float32 $overWeight = 0.0f;
+
     public constructor()
     {
         $this->clips = array<Clip>();
@@ -145,6 +170,10 @@ public struct AnimationPlayer
      */
     public const function sampleTime(float32 $lag) : float32
     {
+        if ($this->single) {
+            return clampTime($this->time - $lag * $this->speed, $this->duration());
+        }
+
         if (!$this->playing || $lag == 0.0f) {
             return $this->time;
         }
@@ -153,13 +182,17 @@ public struct AnimationPlayer
     }
 
     /**
-     * The fading clip's playhead `$lag` seconds ago. It always loops.
+     * The fading clip's playhead `$lag` seconds ago. It loops, unless it was played once.
      */
     public const function fadeSampleTime(float32 $lag) : float32
     {
         Clip $out = guard $this->fadeClip() else {
             return 0.0f;
         }
+        if ($this->fadeSingle) {
+            return clampTime($this->fadeTime - $lag * $this->speed, $out->duration);
+        }
+
         return loopTime($this->fadeTime - $lag * $this->speed, $out->duration);
     }
 
@@ -189,9 +222,11 @@ public struct AnimationPlayer
     /**
      * Switch to `$name` and blend the current clip out over `$seconds`. Asking for the clip
      * that already plays does nothing, so a caller may repeat it every update. Zero seconds,
-     * or nothing playing yet, is a hard cut.
+     * or nothing playing yet, is a hard cut. The new clip starts at `$at` of its length, 0 to 1:
+     * `at: $player->share()` keeps two gaits in step. With `once` it goes to its end and stays there
+     * until another clip is asked for: a jump, a turn.
      */
-    public function fadeTo(string $name, float32 $seconds) : void
+    public function fadeTo(string $name, float32 $seconds, at: float32 $at = 0.0f, once: bool $once = false) : void
     {
         int32 $i = $this->find($name);
         if ($i < 0) {
@@ -205,15 +240,49 @@ public struct AnimationPlayer
         if ($seconds > 0.0f && $this->index >= 0 && $this->playing) {
             $this->fadeFrom = $this->index;
             $this->fadeTime = $this->time;
+            $this->fadeSingle = $this->single;
             $this->fadeElapsed = 0.0f;
             $this->fadeLength = $seconds;
         } else {
             $this->fadeFrom = -1;
+            $this->fadeLength = 0.0f;
         }
 
         $this->index = $i;
-        $this->time = 0.0f;
+        $this->single = $once;
+        $this->time = $at * $this->duration();
         $this->playing = true;
+        $this->cuts = $this->cuts + 1;
+    }
+
+    /**
+     * How far through its length the current clip is, 0 to 1.
+     */
+    public const function share() : float32
+    {
+        float32 $d = $this->duration();
+        if ($d <= 0.0f) {
+            return 0.0f;
+        }
+
+        return std::math::min($this->time / $d, 1.0f);
+    }
+
+    /**
+     * Whether a clip played `once` has come to its end.
+     */
+    public const function finished() : bool
+    {
+        return $this->single && $this->time >= $this->duration();
+    }
+
+    /**
+     * Lay clip `$name` over the joints from `$joint` down, as much as `overWeight` says.
+     */
+    public function lay(string $name, string $joint) : void
+    {
+        $this->over = $this->find($name);
+        $this->overJoint = $joint;
     }
 
     public function play(string $name) : void
@@ -224,9 +293,12 @@ public struct AnimationPlayer
         }
 
         $this->index = $i;
+        $this->single = false;
         $this->time = 0.0f;
         $this->playing = true;
         $this->fadeFrom = -1;
+        $this->fadeLength = 0.0f;
+        $this->cuts = $this->cuts + 1;
     }
 
     public function pause() : void
@@ -266,6 +338,12 @@ public struct AnimationPlayer
         }
 
         $this->time = $this->time + $dt * $this->speed;
+        if ($this->single) {
+            // a step past the end at most, so a moment before the last one is still the end
+            $this->time = std::math::min($this->time, $d + $dt * std::math::abs($this->speed));
+            return;
+        }
+
         match ($this->wrap) {
             AnimationWrap::once => {
                 if ($this->time >= $d) {
@@ -300,7 +378,12 @@ public struct AnimationPlayer
             return;
         }
 
-        $this->fadeTime = loopTime($this->fadeTime + $dt * $this->speed, $out->duration);
+        $this->fadeTime = $this->fadeTime + $dt * $this->speed;
+        if ($this->fadeSingle) {
+            $this->fadeTime = clampTime($this->fadeTime, $out->duration);
+        } else {
+            $this->fadeTime = loopTime($this->fadeTime, $out->duration);
+        }
     }
 
     /**

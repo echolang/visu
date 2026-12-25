@@ -490,6 +490,13 @@ public class GpuScene
     public SceneCullSet $pages;
 
     /**
+     * People's own shadow maps (`PersonShadows`): their set, and this frame's views, which draw
+     * nothing but skins. The renderer fills them before the cull runs.
+     */
+    public SceneCullSet $persons;
+    public array<Frustum> $people;
+
+    /**
      * Cells a side of the window the last page cull walked round each light, 0 when it walked
      * every occupied chunk.
      */
@@ -670,6 +677,8 @@ public class GpuScene
         $this->changed = arr::room<AABB>(SCENE_CHANGED_MAX as usize);
         $this->cascades = SceneCullSet('scene.cascades', false, 16384, 262144, 1048576, 0, SHADOW_CASCADES, SCENE_SHADOW_BUCKETS, 0);
         $this->pages = SceneCullSet('scene.pages', false, 8192, 65536, 262144, 0, 1, SCENE_SHADOW_BUCKETS, 0);
+        $this->persons = SceneCullSet('scene.persons', false, 256, 4096, 65536, 0, PERSON_SHADOW_TILES, SCENE_SHADOW_BUCKETS, 0);
+        $this->people = arr::room<Frustum>(PERSON_SHADOW_TILES as usize);
         $this->pageWindow = 0;
         $this->moverRoom = 0;
         $this->main = SceneCullSet('scene.main', true, 4096, 65536, 262144, 4194304, SCENE_MAIN_PASSES, SCENE_CLASSES_MAX, SCENE_DEPTH_BINS);
@@ -708,7 +717,7 @@ public class GpuScene
         $this->opaque = null;
         $this->alpha = null;
         $this->scan = null;
-        $this->jobs = arr::room<SceneCullJob>(3);
+        $this->jobs = arr::room<SceneCullJob>(4);
         $this->modelRefs = array<Model?>();
         $this->raysWanted = false;
         $this->wind = Wind();
@@ -1142,6 +1151,7 @@ public class GpuScene
         $this->changed->clear();
         $this->cascades->culled = false;
         $this->pages->culled = false;
+        $this->persons->culled = false;
         $this->main->culled = false;
         $this->mainViews = false;
         $this->outlining = false;
@@ -1254,6 +1264,7 @@ public class GpuScene
     public function cullFrame(RenderContext $ctx) : void
     {
         $this->cascades->culled = false;
+        $this->persons->culled = false;
         $this->main->culled = false;
         CameraData $camera = guard $ctx->frame->find<CameraData>() else {
             return;
@@ -1278,6 +1289,10 @@ public class GpuScene
 
             TransientSlice $slice = transientRows<SceneViewGpu>($this->device, $this->views, 1);
             $this->jobs[] = $this->job($camera, $this->cascades, $slice, null, SHADOW_CASCADES, SHADOW_CASCADES, SCENE_SHADOW_BUCKETS, SCENE_INSTANCE_CASTS, SCENE_CASCADE_CHUNK_SHARE);
+        }
+
+        if ($this->people->count() > 0) {
+            $this->jobs[] = $this->personJob($camera);
         }
 
         if ($this->mainViews) {
@@ -1307,6 +1322,19 @@ public class GpuScene
         visu::profile::begin('scene');
         $this->cull($ctx);
         visu::profile::end();
+    }
+
+    private function personJob(CameraData $camera) : SceneCullJob
+    {
+        $this->views->clear();
+        foreach ($this->people as $i => const &$frustum) {
+            SceneViewGpu $v = SceneViewGpu($frustum, $i as int32);
+            $v->require = SCENE_INSTANCE_SKINNED;
+            $this->views[] = $v;
+        }
+
+        TransientSlice $slice = transientRows<SceneViewGpu>($this->device, $this->views, 1);
+        return $this->job($camera, $this->persons, $slice, null, $this->views->count() as int32, PERSON_SHADOW_TILES, SCENE_SHADOW_BUCKETS, SCENE_INSTANCE_CASTS, 1.0f);
     }
 
     /**
@@ -1350,10 +1378,26 @@ public class GpuScene
     }
 
     /**
+     * Record the map of person `$pass` into an open depth encoder whose camera (slot 1) is that
+     * map's.
+     */
+    internal function drawPerson(RenderEncoder $enc, int32 $pass) : void
+    {
+        $this->ensurePasses();
+        GpuPass $opaque = guard $this->opaque else {
+            return;
+        }
+        GpuPass $alpha = guard $this->alpha else {
+            return;
+        }
+        $this->draw($enc, $this->persons, $pass, $opaque, $alpha);
+    }
+
+    /**
      * Record `$set`'s pass `$pass`: the opaque bucket with `$opaque`, the cut-out one with
      * `$alpha` and the texture table bound; one indirect draw each, whatever the GPU kept. Binds
      * the arena, the instances, the poses and the items at storage 0..5, the material table at 8
-     * and the palette at slot 2; storage 6 and 7 are the caller's.
+     * and the palette at 9; storage 6 and 7 are the caller's.
      */
     public function draw(RenderEncoder $enc, SceneCullSet $set, int32 $pass, GpuPass $opaque, GpuPass $alpha) : void
     {
@@ -1510,6 +1554,7 @@ public class GpuScene
         $this->clear();
         $this->cascades->destroy();
         $this->pages->destroy();
+        $this->persons->destroy();
         $this->main->destroy();
     }
 
@@ -1532,8 +1577,9 @@ public class GpuScene
             return $held;
         }
 
-        uint64 $bytes = (SKIN_PALETTE_ROWS as uint64) * (mem::size<Vec4>() as uint64);
-        TransientSlice $fresh = $this->device->allocTransient($bytes, $this->device->limits->uniformAlign);
+        // one joint: nothing reads it
+        uint64 $bytes = 3 * (mem::size<Vec4>() as uint64);
+        TransientSlice $fresh = $this->device->allocTransient($bytes, $this->device->limits->storageAlign);
         $this->standIn = $fresh;
         $this->standInFrame = $frame;
         return $fresh;
@@ -1541,7 +1587,7 @@ public class GpuScene
 
     private function bindPulled(RenderEncoder $enc, SceneCullSet $set, ModelBank $bank) : void
     {
-        $enc->bindUniform(SKIN_PALETTE_SLOT, $this->paletteOrStandIn());
+        $enc->bindStorage(SKIN_PALETTE_SLOT, transient: $this->paletteOrStandIn());
         $enc->bindStorage(0, $bank->arena->vertices());
         $enc->bindStorage(1, $bank->arena->detailBuffer());
         $enc->bindStorage(2, $bank->arena->meshletBuffer());

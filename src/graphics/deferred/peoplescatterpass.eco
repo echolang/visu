@@ -1,0 +1,79 @@
+/**
+ * Spreads the light in skin and writes the people of `PeoplePass` over the lit scene
+ * (people_scatter.frag).
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+internal struct PeopleScatterUniforms
+{
+    public Vec4 $spread;
+
+    public constructor(Vec4 $spread)
+    {
+        $this->spread = $spread;
+    }
+}
+
+internal class PeopleScatterPass : Pass
+{
+    private DeferredGpu $gpu;
+    private PeopleLight $people;
+
+    public constructor(DeferredGpu $gpu, PeopleLight $people)
+    {
+        $this->gpu = $gpu;
+        $this->people = $people;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.people.scatter';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        PeopleData $data = $frame->get<PeopleData>();
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($data->rest);
+        $io->reads($data->skin);
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->albedo);
+        $io->writes($frame->get<LightPassData>()->target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        ShaderProgram $program = guard $this->gpu->shaders->program('people_scatter') else ($e) {
+            return .error(.shader($e));
+        }
+        RenderEncoder $enc = guard $ctx->beginRender($ctx->frame->get<LightPassData>()->target) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        $this->gpu->camera->bind($enc);
+        // the taps turn with the frame, which TAA averages; the same turn every run at a pinned clock
+        float32 $turn = (($ctx->device->frameIndex() % (8 as uint64)) as float32) * 0.7853982f;
+        $enc->upload(PeopleScatterUniforms(Vec4($this->people->spread, $turn)), slot: 0);
+        guard $this->bindInputs($ctx, $enc) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+
+    private function bindInputs(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    {
+        PeopleData $data = $ctx->frame->get<PeopleData>();
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        Sampler $point = $this->gpu->point;
+        try bindPooled($ctx, $enc, 0, $data->rest, $point);
+        try bindPooled($ctx, $enc, 1, $data->skin, $point);
+        try bindPooled($ctx, $enc, 2, $gbuffer->position, $point);
+        return bindPooled($ctx, $enc, 3, $gbuffer->albedo, $point);
+    }
+}

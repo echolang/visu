@@ -11,9 +11,16 @@ namespace visu::system;
 
 use visu::app::info;
 use visu::asset::{Clip, Skeleton};
-use visu::components::{AnimationLayers, AnimationPlayer, SkinPose, SkinnedModel};
+use visu::components::{AnimationLayers, AnimationPlayer, FootGround, LegPose, PoseGlide, SkinPose, SkinnedModel};
 use visu::ecs::{Entities, Entity, EntityHook, Schedule, System};
-use visu::graphics::{Model, ModelBank, RenderContext};
+use visu::geo::Transform;
+use visu::graphics::{CameraData, Model, ModelBank, RenderContext, Wind};
+use visu::math::{Mat4, Vec2, Vec3, length};
+
+/**
+ * Metres a second a full gust blows through hair and skirts at wind force 1.
+ */
+private const float32 SOFT_WIND = 5.0f;
 
 public class SkinSystem : System
 {
@@ -28,6 +35,33 @@ public class SkinSystem : System
      * Instances posed by the last render, for the console and tests.
      */
     public int32 $posed;
+
+    /**
+     * Whether skirts and hair swing at all, and how far from the eye they do, metres; no more than
+     * `softMost` bodies at once.
+     */
+    public bool $soft = true;
+    public float32 $softReach = 14.0f;
+    public int32 $softMost = 12;
+
+    /**
+     * What blows through them; none while null.
+     */
+    public Wind? $wind = null;
+
+    /**
+     * What bodies with legs stand on. While set, whoever is within `legReach` metres of the eye has
+     * each foot brought to the ground under it and leans into its turns; null leaves every clip
+     * on the flat floor it was made on.
+     */
+    public FootGround? $ground = null;
+    public float32 $legReach = 40.0f;
+
+    /**
+     * Bodies whose cloth or hair moved in the last render.
+     */
+    public int32 $swung = 0;
+    private float64 $softAt = 0.0;
     private EntityHook $attachHook;
 
     public constructor(ModelBank $bank, float32 $dt = 0.016666668f)
@@ -73,6 +107,11 @@ public class SkinSystem : System
         visu::profile::begin('skin');
         float32 $lag = (1.0f - $ctx->compensation) * $this->dt;
         $this->posed = 0;
+        $this->swung = 0;
+        float64 $now = visu::runtime::seconds();
+        float32 $span = ($now - $this->softAt) as float32;
+        $this->softAt = $now;
+        CameraData? $view = $ctx->frame->find<CameraData>();
         foreach ($entities->view<SkinnedModel>() as $id => &$skin) {
             if ($skin->hidden) {
                 continue;
@@ -82,7 +121,7 @@ public class SkinSystem : System
                 continue;
             }
             Entity $animator = $skin->animator;
-            $pose->rest();
+            bool $aloft = false;
             if ($animator != Entity::none() && $entities->has<AnimationPlayer>($animator)) {
                 AnimationPlayer& $player = $entities->get<AnimationPlayer>($animator);
                 if ($pose->binds->count() != $player->clips->count()) {
@@ -91,13 +130,84 @@ public class SkinSystem : System
                     $pose->bind($player->clips);
                 }
 
-                posePlayer($pose, $player, $lag);
+                posePlayer($pose, $player, $lag, $span);
+                $aloft = $player->aloft;
             }
 
-            $pose->compose();
+            $pose->carry();
+            $pose->arms?->clear($pose->world, $pose->skeleton);
+            $this->plant($entities, $id, $pose, $aloft, $ctx->compensation, $span, $view);
+            $pose->fill();
+            if (!$pose->soft->empty()) {
+                $this->swing($entities, $id, $pose, $ctx->compensation, $span, $view);
+            }
             $this->posed = $this->posed + 1;
         }
 
+        visu::profile::end();
+    }
+
+    /**
+     * Set the feet of `$pose` on the ground, when it has any and is near enough to see. Two
+     * lookups of the ground a body, none while it is `$aloft`.
+     */
+    private function plant(Entities $entities, Entity $id, SkinPose $pose, bool $aloft, float32 $alpha, float32 $span, CameraData? $view) : void
+    {
+        LegPose $legs = guard $pose->legs else {
+            return;
+        }
+        FootGround $ground = guard $this->ground else {
+            return;
+        }
+        CameraData $eye = guard $view else {
+            $legs->forget();
+            return;
+        }
+        Mat4 $root = $entities->get<Transform>($id)->world($entities, $alpha);
+        if (length(Vec3($root->c3->x, $root->c3->y, $root->c3->z) - $eye->cullPosition) > $this->legReach) {
+            $legs->forget();
+            return;
+        }
+
+        visu::profile::begin('legs');
+        $legs->stand($pose->world, $root, $ground, $span, $pose->glide->live(), $aloft);
+        visu::profile::end();
+    }
+
+    /**
+     * Move `$pose`'s cloth and hair on by `$span` seconds, or leave them to the bones when nobody is
+     * near enough to see. O(soft points), and only for bodies within `softReach`.
+     */
+    private function swing(Entities $entities, Entity $id, SkinPose $pose, float32 $alpha, float32 $span, CameraData? $view) : void
+    {
+        CameraData $eye = guard $view else {
+            $pose->hang();
+            return;
+        }
+        Mat4 $world = $entities->get<Transform>($id)->world($entities, $alpha);
+        Vec3 $at = Vec3($world->c3->x, $world->c3->y, $world->c3->z);
+        bool $near = $this->soft && $this->swung < $this->softMost && length($at - $eye->cullPosition) < $this->softReach;
+        bool $moving = $near;
+        foreach ($pose->soft as $body) {
+            $moving = $moving || $body->moving();
+        }
+        if (!$moving) {
+            $pose->hang();
+            return;
+        }
+
+        visu::profile::begin('soft');
+        Vec3 $blow = Vec3(0.0f);
+        Wind? $air = $this->wind;
+        if ($air != null) {
+            Wind $wind = guard $air;
+            Vec2 $way = $wind->direction() * ($wind->force() * SOFT_WIND * (0.15f + $wind->gustAt($at->x, $at->z)));
+            $blow = Vec3($way->x, 0.0f, $way->y);
+        }
+        foreach ($pose->soft as $body) {
+            $body->step($pose->palette, $world, $blow, $span, $near, $pose->skeleton->capsules);
+        }
+        $this->swung = $this->swung + 1;
         visu::profile::end();
     }
 
@@ -134,22 +244,45 @@ public class SkinSystem : System
 
         SkinPose $pose = SkinPose($skeleton, $clips);
         $pose->compose();
+        $pose->hang();
         SkinnedModel& $again = $entities->get<SkinnedModel>($e);
         $again->pose = $pose;
     }
 }
 
 /**
- * The fading clip at full weight, then the current clip over it by the fade weight.
+ * The current clip `$lag` seconds ago onto the joints. When the clip has changed since the last
+ * frame the pose glides over from where it was seen, `$span` seconds before.
  */
-internal function posePlayer(SkinPose $pose, const AnimationPlayer& $player, float32 $lag) : void
+internal function posePlayer(SkinPose $pose, const AnimationPlayer& $player, float32 $lag, float32 $span) : void
 {
+    PoseGlide $glide = $pose->glide;
+    if ($glide->cut != $player->cuts) {
+        $glide->cut = $player->cuts;
+        if ($player->fadeLength > 0.0f && $glide->ready($span)) {
+            // where the new clip would have been in the two frames seen last: what lies between is
+            // the way to go, and how fast it was closing
+            poseClip($pose, $player, $lag + $span * 2.0f);
+            $glide->before($pose->position, $pose->orientation);
+            poseClip($pose, $player, $lag + $span);
+            $glide->start($pose->position, $pose->orientation, $span, $player->fadeLength);
+        } else {
+            $glide->stop();
+        }
+    }
+
+    poseClip($pose, $player, $lag);
+    $glide->lay($pose->position, $pose->orientation, $span);
+    if ($player->over >= 0 && $player->overWeight > 0.0f && ($player->over as usize) < $player->clips->count()) {
+        $pose->lay($player->over, $player->clips[$player->over as usize], $player->overJoint, $player->overWeight);
+    }
+}
+
+private function poseClip(SkinPose $pose, const AnimationPlayer& $player, float32 $lag) : void
+{
+    $pose->rest();
     AnimationLayers $layers = guard $player->layers($lag) else {
         return;
     }
-    if ($layers->fade >= 0) {
-        $pose->apply($layers->fade, $player->clips[$layers->fade as usize], $layers->fadeTime, 1.0f);
-    }
-
-    $pose->apply($layers->index, $player->clips[$layers->index as usize], $layers->time, $layers->weight);
+    $pose->apply($layers->index, $player->clips[$layers->index as usize], $layers->time, 1.0f);
 }

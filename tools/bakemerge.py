@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Keep the committed bytes of every baked program not named on the command line.
 
-    bakemerge.py <old.eco> <new.eco> [program ...]
+    bakemerge.py <old.eco> <new.eco> [program | program:kind ...]
 
 The local glslang / spirv-cross emit different bytes for unchanged sources; this keeps the
 committed ones so a rebake only changes the programs whose sources actually changed.
@@ -20,7 +20,7 @@ for ao, an in zip(arms_old, arms_new):
     olds = {(m.group(2), m.group(3)): m.group(4) for m in PAT.finditer(ao)}
     def sub(m):
         key = (m.group(2), m.group(3))
-        if key in olds and m.group(2) not in keep_new:
+        if key in olds and m.group(2) not in keep_new and f'{m.group(2)}:{m.group(3)}' not in keep_new:
             return m.group(1) + olds[key] + m.group(5)
         return m.group(0)
     out.append(PAT.sub(sub, an))

@@ -321,6 +321,48 @@ public class ModelBank
     }
 
     /**
+     * Room in the arena for skins of so many vertices and triangles that will be adopted while the
+     * game runs. A load step.
+     */
+    public function reserve(int32 $vertices, int32 $triangles) : void
+    {
+        $this->arena->reserve($vertices, $triangles);
+    }
+
+    /**
+     * Move vertices `$first` to `$first + $count` of an adopted skin to where `$words` has them
+     * (the whole model's, `SkinMesh.words`). Costs those vertices only, so an edit or a blink may
+     * call it in a frame. `$words` stays the app's.
+     */
+    public function reshape(Model $model, const array<uint32>& $words, int32 $first, int32 $count) : void
+    {
+        assert($this->adopted->has($model->id), 'bank: only an adopted model is reshaped');
+        ArenaModel $placed = guard $model->arena else {
+            return;
+        }
+        $this->arena->rewrite($placed, $words, $first, $count);
+    }
+
+    /**
+     * Read `$material` again after its values or maps changed; every model that draws with its id
+     * shows it. What sorts it into a pipeline (its cutoff, its sides, whether it is glass) must
+     * stay as it was.
+     */
+    public function repaint(Material $material) : void
+    {
+        if (!$this->materials->has($material->id)) {
+            $this->materialGpu($material);
+            return;
+        }
+
+        int32 $index = $this->materials[$material->id]->index;
+        MaterialGpu $gpu = $this->mint($material, $index);
+        $this->materials[$material->id] = $gpu;
+        $this->byIndex[$index as usize] = $gpu;
+        $this->tableRow($gpu);
+    }
+
+    /**
      * Destroy an adopted model's mesh, or what a finished one added; an adopted model's finishes
      * go before it. Its materials stay: other models share them. Evict the id
      * from every `ModelSystem` first; the device keeps the buffers until no frame reads them.
@@ -616,6 +658,9 @@ public class ModelBank
             rememberMap($ids, $gpu->material->emissive);
             rememberMap($ids, $gpu->material->alpha);
             rememberMap($ids, $gpu->material->detail);
+            rememberMap($ids, $gpu->material->mask);
+            rememberMap($ids, $gpu->material->marks);
+            rememberMap($ids, $gpu->material->form);
         }
 
         array<Model> $live = array<Model>();
@@ -658,6 +703,18 @@ public class ModelBank
             return $this->materials[$material->id];
         }
 
+        MaterialGpu $gpu = $this->mint($material, $this->byIndex->count() as int32);
+        $this->materials[$material->id] = $gpu;
+        $this->byIndex[] = $gpu;
+        $this->tableRow($gpu);
+        return $gpu;
+    }
+
+    /**
+     * The GPU side of `$material` at dense index `$index`, its textures loaded.
+     */
+    private function mint(Material $material, int32 $index) : MaterialGpu
+    {
         Texture $white = $this->whiteTexture();
         Texture $flat = $this->flatNormalTexture();
         int32 $flags = 0;
@@ -697,7 +754,6 @@ public class ModelBank
             Vec4($scale->x, $scale->y, $material->parallaxSteps, $material->parallaxFade),
             Vec4($glow->x, $glow->y, $glow->z, $material->opacity)
         );
-        int32 $index = $this->byIndex->count() as int32;
         MaterialGpu $gpu = MaterialGpu(
             $index,
             $material,
@@ -721,9 +777,6 @@ public class ModelBank
             }
         }
 
-        $this->materials[$material->id] = $gpu;
-        $this->byIndex[] = $gpu;
-        $this->tableRow($gpu);
         return $gpu;
     }
 
@@ -774,8 +827,15 @@ public class ModelBank
             $emissiveMap: $this->tableSlot($gpu->emissive),
             $height: $this->tableSlot($gpu->height)
         );
-        assert(($gpu->index as usize) == $this->materialRows->count(), 'bank: material rows follow the dense index');
-        $this->materialRows[] = $row;
+        if ($gpu->material->people != PeopleSurface::none) {
+            $row = $this->peopleRow($row, $gpu->material);
+        }
+        assert(($gpu->index as usize) <= $this->materialRows->count(), 'bank: material rows follow the dense index');
+        if (($gpu->index as usize) == $this->materialRows->count()) {
+            $this->materialRows[] = $row;
+        } else {
+            $this->materialRows[$gpu->index as usize] = $row;
+        }
         uint64 $rowBytes = mem::size<ModelMaterialGpu>() as uint64;
         uint64 $need = ($this->materialRows->count() as uint64) * $rowBytes;
         Buffer? $have = $this->materialBuffer;
@@ -802,6 +862,70 @@ public class ModelBank
         Buffer $buffer = guard $this->materialBuffer;
         ptr<const ModelMaterialGpu> $src = ptr<const ModelMaterialGpu>(&$this->materialRows[$gpu->index as usize]);
         $buffer->upload(ptr<const uint8>($src:$), $rowBytes, ($gpu->index as uint64) * $rowBytes);
+    }
+
+    /**
+     * `$row` for a person's surface: what plain materials keep in it (parallax, glow, crop, the
+     * maps a skin has none of) holds the look instead. `visu/people.glsl` names each field.
+     */
+    private function peopleRow(ModelMaterialGpu $row, Material $m) : ModelMaterialGpu
+    {
+        PeopleLook $look = $m->look;
+        ModelMaterialGpu $out = $row;
+        $out->baseColor = Vec4($look->tint->x, $look->tint->y, $look->tint->z, $row->baseColor->w);
+        $out->factors->z = (($row->factors->z as int32) | $m->people->flag()) as float32;
+        if ($m->people == PeopleSurface::cloth) {
+            if ($m->folds != null && $m->clothMetres > 0.0f) {
+                int32 $creased = 0;
+                $out->alpha = $this->tableSlot($this->mapOr($m->folds, $this->whiteTexture(), PEOPLE_MARKS, $creased));
+                $out->factors->z = $out->factors->z + ($creased as float32);
+                $out->factors->w = $m->foldStrength;
+                $out->uvScale->z = $m->clothMetres;
+            }
+
+            if ($m->pattern == null || $look->repeat <= 0.0f || $m->clothMetres <= 0.0f) {
+                return $out;
+            }
+
+            int32 $drawn = 0;
+            $out->emissiveMap = $this->tableSlot($this->mapOr($m->pattern, $this->whiteTexture(), PEOPLE_MASK, $drawn));
+            $out->factors->z = $out->factors->z + ($drawn as float32);
+            $out->emissive = Vec4($look->second->x, $look->second->y, $look->second->z, $row->emissive->w);
+            $out->surface->x = $m->clothMetres / $look->repeat;
+            $out->height = packPaint(Vec4($look->third * 0.5f, 1.0f));
+            return $out;
+        }
+
+        $out->factors->y = $look->marks->x;
+        $out->factors->w = $look->marks->y;
+        $out->uvScale->z = $look->marks->z;
+        $out->uvScale->w = $look->marks->w;
+        $out->emissive = Vec4($look->second->x, $look->second->y, $look->second->z, $row->emissive->w);
+        $out->surface->x = $look->gloss->x;
+        $out->surface->y = $look->gloss->y;
+        $out->surface->z = $look->gloss->z;
+        int32 $found = 0;
+        $out->ao = $this->tableSlot($this->mapOr($m->mask, $this->whiteTexture(), PEOPLE_MASK, $found));
+        $out->roughness = $this->tableSlot($this->mapOr($m->marks, $this->whiteTexture(), PEOPLE_MARKS, $found));
+        $out->factors->z = $out->factors->z + ($found as float32);
+        if ($m->people != PeopleSurface::skin) {
+            return $out;
+        }
+
+        $out->emissive = Vec4($look->weather->x, $look->weather->y, $look->weather->z, $row->emissive->w);
+        // where a stone has its grain's metres; slot 0 is the white fallback, so nothing is none
+        int32 $formed = 0;
+        Texture $form = $this->mapOr($m->form, $this->whiteTexture(), 1, $formed);
+        $out->detail->z = 0.0f;
+        if ($formed != 0) {
+            $out->detail->z = $this->tableSlot($form) as float32;
+        }
+        $out->detail->w = $look->liner;
+        $out->metallic = packPaint($look->lips);
+        $out->alpha = packPaint($look->lids);
+        $out->emissiveMap = packPaint($look->cheeks);
+        $out->height = packPaint($look->brows);
+        return $out;
     }
 
     /**

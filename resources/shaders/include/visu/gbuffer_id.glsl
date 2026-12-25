@@ -11,6 +11,11 @@ const uint GBUFFER_ID_TERRAIN = 2u;
 const uint GBUFFER_ID_GRASS = 3u;
 const uint GBUFFER_ID_FOLIAGE = 4u;
 const uint GBUFFER_ID_UNLIT = 5u;
+// a person's, lit again by the people pass (visu/people_light.glsl)
+const uint GBUFFER_ID_SKIN = 6u;
+const uint GBUFFER_ID_HAIR = 7u;
+const uint GBUFFER_ID_EYE = 8u;
+const uint GBUFFER_ID_CLOTH = 9u;
 
 uint gbuffer_id_decode(float t)
 {

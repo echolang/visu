@@ -1,0 +1,104 @@
+/**
+ * Turns a `SkinMesh` into a `Model` in bites, so an app can make one while the game runs without
+ * losing a frame: call `step` until it says true, then `model`. `buildSkin` is all of it at once.
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::asset::ModelPrimitive;
+use visu::geo::AABB;
+
+/**
+ * Triangles one step cuts into meshlets, and vertices it measures.
+ */
+internal const int32 SKIN_BUILD_TRIANGLES = 4096;
+internal const int32 SKIN_BUILD_VERTICES = 16384;
+
+public class SkinBuild
+{
+    private SkinMesh $mesh;
+    private ModelForm $form;
+
+    /**
+     * For each vertex the meshlet that holds it last, and its place in there.
+     */
+    private array<int32> $owner;
+    private array<int32> $local;
+    private array<AABB> $reach;
+
+    /**
+     * Where `step` goes on: the level, its primitive, the first index of that; then the vertex.
+     */
+    private usize $lod = 0;
+    private usize $prim = 0;
+    private int32 $index = 0;
+    private int32 $vertex = 0;
+
+    public constructor(SkinMesh $mesh)
+    {
+        $this->mesh = $mesh;
+        $this->form = ModelForm(ARENA_SKINNED_WORDS);
+        $this->form->words = $mesh->words;
+        $this->form->strands = $mesh->strands;
+        $this->form->lodStart[] = 0;
+        usize $n = $mesh->vertices() as usize;
+        $this->owner = arr::room<int32>($n);
+        $this->local = arr::room<int32>($n);
+        for (usize $v = 0; $v < $n; $v++) {
+            $this->owner[] = -1;
+            $this->local[] = 0;
+        }
+        $this->reach = emptyReach($mesh->skeleton->posable());
+    }
+
+    /**
+     * One bite. True once nothing is left.
+     */
+    public function step() : bool
+    {
+        if ($this->lod < $this->mesh->lods->count()) {
+            $this->cut();
+            return false;
+        }
+
+        int32 $n = $this->mesh->vertices();
+        int32 $end = math::min($this->vertex + SKIN_BUILD_VERTICES, $n);
+        extendReach($this->form, $this->reach, $this->vertex, $end);
+        $this->vertex = $end;
+        return $end >= $n;
+    }
+
+    /**
+     * The model named `$id`, once `step` said true.
+     */
+    public function model(string $id) : Model
+    {
+        return Model(skin: $this->form, $id, $this->mesh, $this->reach);
+    }
+
+    private function cut() : void
+    {
+        int32 $left = SKIN_BUILD_TRIANGLES * 3;
+        while ($left > 0 && $this->lod < $this->mesh->lods->count()) {
+            if ($this->prim >= $this->mesh->lods[$this->lod]->primitives->count()) {
+                $this->form->lodStart[] = $this->form->meshlets->count() as int32;
+                $this->lod = $this->lod + 1;
+                $this->prim = 0;
+                continue;
+            }
+
+            ModelPrimitive $run = $this->mesh->lods[$this->lod]->primitives[$this->prim];
+            int32 $n = math::min($run->indexCount - $this->index, $left);
+            $run->firstIndex = $run->firstIndex + $this->index;
+            $this->index = $this->index + $n;
+            if ($this->index >= $run->indexCount) {
+                $this->index = 0;
+                $this->prim = $this->prim + 1;
+            }
+            $run->indexCount = $n;
+            formMeshlets($this->form, $this->mesh->indices, $run, $this->owner, $this->local);
+            $left = $left - math::max($n, 1);
+        }
+    }
+}

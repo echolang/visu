@@ -29,6 +29,8 @@ layout(set = 1, binding = 4) uniform sampler2D gbuffer_albedo;
 
 const float PI = 3.14159265;
 const float HALF_PI = 1.57079633;
+// the least a crease keeps of its ambient light
+const float DARKEST = 0.22;
 
 // the cosine of the highest thing met along `dir`, from `low`, the surface's own horizon
 float horizon(vec3 P, vec3 V, vec2 dir, float reach, float low, int steps, float jitter)
@@ -96,6 +98,9 @@ void main()
 
     vec3 V = normalize(-P);
     vec3 N = normalize(mat3(u_view) * texture(gbuffer_normal, v_uv).xyz);
+    // a smoothed normal may look away from the eye, on a rim or the back of a cloth: nothing would be
+    // open over it, and the pixel black
+    N = normalize(N + V * max(0.12 - dot(N, V), 0.0));
     // a hair toward the eye, so a flat wall does not find itself
     P *= 0.998;
 
@@ -133,5 +138,6 @@ void main()
     }
     ao = pow(ao, u_params.z);
     ao = returned(ao, dot(texture(gbuffer_albedo, v_uv).rgb, vec3(0.2126, 0.7152, 0.0722)));
-    frag_ao.x = mix(1.0, clamp(ao, 0.0, 1.0), fade);
+    // the inside of a collar is two fingers from a neck and still not black: light goes round more than once
+    frag_ao.x = mix(1.0, clamp(ao, DARKEST, 1.0), fade);
 }

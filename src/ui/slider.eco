@@ -19,7 +19,8 @@ internal function uiSlider(
     int32 $readout = -1,
     string $unit = '',
     bool $fill = false,
-    float32 $curve = 1.0f
+    float32 $curve = 1.0f,
+    bool $centred = false
 ) : bool
 {
     uint64 $wid = $ui->makeId($id, $label);
@@ -40,7 +41,8 @@ internal function uiSlider(
         float32 $t = 0.0f;
 
         if ($s->size->x > 0.0f) {
-            $t = ($ui->io->pointer->x - $s->pos->x) / $s->size->x;
+            float32 $left = sliderLeft($ui->theme->slider, $label);
+            $t = ($ui->io->pointer->x - $s->pos->x - $left) / std::math::max($s->size->x - $left, 1.0f);
         }
 
         if ($t < 0.0f) {
@@ -91,7 +93,7 @@ internal function uiSlider(
 
     usize $to = $ui->arena->size();
     int32 $p = $ui->sliders->count() as int32;
-    $ui->sliders[] = SliderRun($label, $value, $lo, $hi, $from, $to, $curve);
+    $ui->sliders[] = SliderRun($label, $value, $lo, $hi, $from, $to, $curve, $centred);
     SliderStyle $st = $ui->theme->slider;
     Node $n = Node();
     $n->kind = .slider;
@@ -100,7 +102,7 @@ internal function uiSlider(
     float32 $h = $st->height;
     float32 $labelH = 0.0f;
 
-    if (!$label->empty() || $to > $from) {
+    if ($st->beside <= 0.0f && (!$label->empty() || $to > $from)) {
         $labelH = $ui->theme->labelHeight;
     }
 
@@ -120,14 +122,15 @@ internal function emitSliderBox(Ui $ui, const Node& $n, float32 $pad) : void
     SliderStyle $st = $ui->theme->slider;
     float32 $labelH = 0.0f;
 
-    if (!$run->label->empty() || $run->to > $run->from) {
+    if ($st->beside <= 0.0f && (!$run->label->empty() || $run->to > $run->from)) {
         $labelH = $ui->theme->labelHeight;
     }
 
     float32 $trackH = $st->trackHeight;
     float32 $y = $n->pos->y + $labelH + ($st->height - $trackH) * 0.5f;
-    Vec2 $track = Vec2($n->pos->x, $y);
-    Vec2 $trackSize = Vec2($n->size->x, $trackH);
+    float32 $left = sliderLeft($st, $run->label);
+    Vec2 $track = Vec2($n->pos->x + $left, $y);
+    Vec2 $trackSize = Vec2($n->size->x - $left, $trackH);
     fillBox($ui, $track, $trackSize, $trackH * 0.5f, $st->track, $pad);
     float32 $span = $run->max - $run->min;
     float32 $t = 0.0f;
@@ -148,10 +151,15 @@ internal function emitSliderBox(Ui $ui, const Node& $n, float32 $pad) : void
         $t = std::math::pow($t, 1.0f / $run->curve);
     }
 
-    float32 $fillW = $trackSize->x * $t;
-    fillBox($ui, $track, Vec2($fillW, $trackH), $trackH * 0.5f, $st->fill, $pad);
+    float32 $from = 0.0f;
+    float32 $to = $t;
+    if ($run->centred) {
+        $from = std::math::min($t, 0.5f);
+        $to = std::math::max($t, 0.5f);
+    }
+    fillBox($ui, $track + Vec2($trackSize->x * $from, 0.0f), Vec2($trackSize->x * ($to - $from), $trackH), $trackH * 0.5f, $st->fill, $pad);
     float32 $thumb = $st->thumb;
-    float32 $tx = $n->pos->x + $trackSize->x * $t - $thumb * 0.5f;
+    float32 $tx = $track->x + $trackSize->x * $t - $thumb * 0.5f;
     float32 $ty = $n->pos->y + $labelH + ($st->height - $thumb) * 0.5f;
     fillBox($ui, Vec2($tx, $ty), Vec2($thumb, $thumb), $thumb * 0.5f, $st->fill, $pad);
     float32 $inner = $thumb * 0.45f;
@@ -171,9 +179,13 @@ internal function emitSliderText(Ui $ui, const Node& $n) : visu::graphics::Textu
     visu::graphics::Texture? $atlas = null;
 
     if (!$run->label->empty()) {
+        Vec2 $at = $n->pos;
+        if ($ui->theme->slider->beside > 0.0f) {
+            $at->y = $at->y + ($n->size->y - $ui->measureText($run->label, $ui->theme->labelFontSize, true)->y) * 0.5f;
+        }
         $atlas = paintText(
             $ui,
-            $n->pos,
+            $at,
             $run->label,
             $ui->theme->labelFontSize,
             $ui->theme->labelTextColor,
@@ -193,4 +205,15 @@ internal function emitSliderText(Ui $ui, const Node& $n) : visu::graphics::Textu
     }
 
     return $atlas;
+}
+
+/**
+ * Where the track starts, from the slider's left edge.
+ */
+private function sliderLeft(const SliderStyle& $st, const string& $label) : float32
+{
+    if ($label->empty()) {
+        return 0.0f;
+    }
+    return $st->beside;
 }

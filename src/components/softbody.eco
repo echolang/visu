@@ -1,0 +1,948 @@
+/**
+ * One `SoftGrid` in motion: a skirt or long hair on one body. Points are kept in the body's own
+ * space, carried back by however the body moved since the last frame, so they lag behind it as cloth
+ * does; the first row hangs on the bones. Position based: a few short steps a frame, each drawing a
+ * point back to where the bones want it, then holding the lengths and keeping it out of the limbs.
+ * It fills a joint matrix a point, which makes cards, hairs, shadows and motion vectors follow alike.
+ * No allocation after the constructor. Cost: points x (steps x (4 + limbs)).
+ */
+
+namespace visu::components;
+
+use std::math;
+use visu::asset::{SoftCapsule, SoftGrid, alongLimb};
+use visu::math::{Mat4, Vec3, Vec4, cross, dot, length, normalize};
+
+/**
+ * Seconds of one step at most, and steps of one frame.
+ */
+private const float32 SOFT_STEP = 0.0084f;
+private const int32 SOFT_STEPS = 4;
+private const int32 SOFT_TURNS = 3;
+
+/**
+ * Metres a body moves in one frame when it was put there and did not walk.
+ */
+private const float32 SOFT_JUMP = 1.2f;
+
+/**
+ * Metres a second a point is never faster than, against its body.
+ */
+private const float32 SOFT_FASTEST = 6.0f;
+private const float32 SOFT_GRAVITY = 9.81f;
+
+/**
+ * How much of its neighbours' way a point takes in a step.
+ */
+private const float32 SOFT_EVEN = 0.16f;
+
+/**
+ * How much of its neighbours' offset a point of a skirt is drawn with.
+ */
+private const float32 SOFT_SHARED = 0.6f;
+
+/**
+ * How much of a bend down a skirt is taken out in a step.
+ */
+private const float32 SOFT_STRAIGHT = 0.5f;
+
+/**
+ * How much of its pull a skirt keeps over a thigh that lies level, as when somebody kneels: there it lies
+ * on the leg and falls from the knee.
+ */
+private const float32 SOFT_LIMP = 0.12f;
+
+/**
+ * How far from a limb, in squares of its width, a point on the wrong side of it is still brought back.
+ */
+private const float32 SOFT_CAUGHT = 8.0f;
+
+/**
+ * How far it is brought back at once, in widths of the limb: a hem would crack like a whip.
+ */
+private const float32 SOFT_BACK = 0.8f;
+
+/**
+ * How much of a start, a stop or a turn of the way the body goes reaches its cloth. A walker is at full
+ * speed within a frame, which nobody is, and all of it would throw a skirt over the head.
+ */
+private const float32 SOFT_JOLT = 0.32f;
+
+/**
+ * Metres a second a body goes up to which air holds its hair by its speed alone. Faster it holds it by the
+ * square, as air does: at a sprint the locks before the shoulders stream back and do not fall ahead of a body
+ * that leans. The wind does not count, a gust would be a storm to whoever stands.
+ */
+private const float32 SOFT_BREEZE = 1.6f;
+
+/**
+ * The share of the wind that hair gets: a head shelters what hangs from it, a skirt stands in the open.
+ */
+private const float32 SOFT_SHELTER = 0.64f;
+
+/**
+ * The share of a skirt's depth that always stays open between its front and its back.
+ */
+private const float32 SOFT_OPEN = 0.3f;
+
+/**
+ * Metres between the two that their folds need, or one comes through the other.
+ */
+private const float32 SOFT_FOLDS = 0.09f;
+
+/**
+ * How many times as hard as at a walk air holds the hair of a body that goes at `$speed`.
+ */
+internal function drag(float32 $speed) : float32
+{
+    return math::clamp($speed / SOFT_BREEZE, 1.0f, 3.0f);
+}
+
+public class SoftBody
+{
+    public SoftGrid $grid;
+
+    /**
+     * Where each point is and how fast, in the body's axes; the speed is the world's.
+     */
+    public array<Vec3> $at;
+    private array<Vec3> $speed;
+
+    /**
+     * Where the bones want each point now and wanted it before, in the body's space.
+     */
+    private array<Vec3> $want;
+    private array<Vec3> $wanted;
+
+    /**
+     * How far each point is drawn from where the bones want it.
+     */
+    private array<Vec3> $off;
+
+    /**
+     * How much of the motion shows, 0 to 1: it comes and goes over a moment, so nobody far off is seen
+     * to stiffen.
+     */
+    private float32 $awake = 0.0f;
+    private bool $begun = false;
+    private Mat4 $before;
+
+    /**
+     * How fast the body went in the last frame, metres a second in the world.
+     */
+    private Vec3 $pace;
+    private usize $first;
+    private array<Vec3> $ends;
+
+    /**
+     * Where they were a frame ago and are to be, so a step has them on their way: a running leg goes
+     * farther in a frame than it is thick.
+     */
+    private array<Vec3> $endsWere;
+    private array<Vec3> $endsNow;
+
+    /**
+     * Of a ring, a row a point: which way out of each limb it belongs. What hangs before a leg (+Z) goes
+     * by that leg's own bone: where the bones together want it is under the thigh once one knee is up.
+     * What hangs behind goes by all of them, or a shin that folds back throws the hem up.
+     */
+    private array<Vec3> $sides;
+
+    /**
+     * Of a ring: the share of its pull each point keeps as the bones tilt it (`limp`), and how wide each
+     * limb is. A point keeps as far from a limb as it was draped, and the limb's whole width once it is
+     * tilted: a knee that is bent stands out farther than one in a skirt that hangs.
+     */
+    private array<float32> $firmly;
+    private array<float32> $wide;
+
+    public constructor(SoftGrid $grid, int32 $first)
+    {
+        $this->grid = $grid;
+        $this->first = $first as usize;
+        $this->before = Mat4();
+        $this->pace = Vec3(0.0f);
+        usize $n = $grid->points() as usize;
+        $this->at = arr::room<Vec3>($n);
+        $this->speed = arr::room<Vec3>($n);
+        $this->want = arr::room<Vec3>($n);
+        $this->wanted = arr::room<Vec3>($n);
+        $this->off = arr::room<Vec3>($n);
+        for (usize $i = 0; $i < $n; $i++) {
+            $this->at[] = $grid->place[$i];
+            $this->speed[] = Vec3(0.0f);
+            $this->want[] = $grid->place[$i];
+            $this->wanted[] = $grid->place[$i];
+            $this->off[] = Vec3(0.0f);
+        }
+        $this->ends = arr::room<Vec3>(($grid->limbs * 2) as usize);
+        $this->endsWere = arr::room<Vec3>(($grid->limbs * 2) as usize);
+        $this->endsNow = arr::room<Vec3>(($grid->limbs * 2) as usize);
+        for (int32 $k = 0; $k < $grid->limbs; $k++) {
+            for (int32 $end = 0; $end < 2; $end++) {
+                $this->ends[] = Vec3(0.0f);
+                $this->endsWere[] = Vec3(0.0f);
+                $this->endsNow[] = Vec3(0.0f);
+            }
+        }
+        $this->firmly = arr::room<float32>($n);
+        for (usize $i = 0; $i < $n; $i++) {
+            $this->firmly[] = 1.0f;
+        }
+        $this->wide = arr::room<float32>($grid->limbs as usize);
+        for (int32 $k = 0; $k < $grid->limbs; $k++) {
+            $this->wide[] = 0.0f;
+        }
+        $this->sides = arr::room<Vec3>($n * ($grid->limbs as usize));
+        for (usize $i = 0; $i < $n * ($grid->limbs as usize); $i++) {
+            $this->sides[] = Vec3(0.0f);
+        }
+    }
+
+    /**
+     * Whether any of its motion still shows.
+     */
+    public const function moving() : bool
+    {
+        return $this->awake > 0.0f;
+    }
+
+    /**
+     * Every point where the bones take it.
+     */
+    public function rest(array<Vec4>& $palette) : void
+    {
+        $this->begun = false;
+        $this->awake = 0.0f;
+        usize $n = $this->at->count();
+        for (usize $i = 0; $i < $n; $i++) {
+            $this->bones($palette, $i);
+        }
+    }
+
+    /**
+     * Move `$seconds` on. `$palette` holds the bones' rows as they are now and takes the points';
+     * `$world` is where the body stands, `$wind` metres a second, `$near` whether it is close enough
+     * to go on moving, `$limbs` the skeleton's capsules.
+     */
+    public function step(array<Vec4>& $palette, const Mat4& $world, Vec3 $wind, float32 $seconds, bool $near, const array<SoftCapsule>& $limbs) : void
+    {
+        usize $n = $this->at->count();
+        for (usize $i = 0; $i < $n; $i++) {
+            usize $row = ($this->first + $i) * 3;
+            $this->bones($palette, $i);
+            $this->wanted[$i] = $this->want[$i];
+            $this->want[$i] = through($palette, $row, $this->grid->place[$i]);
+        }
+
+        float32 $span = math::clamp($seconds, 0.0f, 0.05f);
+        if ($near) {
+            $this->awake = math::min($this->awake + $span * 3.0f, 1.0f);
+        } else {
+            $this->awake = $this->awake - $span * 2.0f;
+        }
+        if ($this->awake <= 0.0f) {
+            $this->awake = 0.0f;
+            $this->begun = false;
+            return;
+        }
+
+        bool $fresh = !$this->begun;
+        $this->carry($world, $span);
+        $this->seat($palette, $limbs, $fresh);
+        if ($span > 0.0f) {
+            int32 $steps = math::min(math::ceil($span / SOFT_STEP) as int32, SOFT_STEPS);
+            Vec3 $blow = back($world, $wind);
+            Vec3 $down = back($world, Vec3(0.0f, -SOFT_GRAVITY, 0.0f));
+            if ($this->grid->ring) {
+                $this->tilt($palette, $down);
+            } else {
+                $blow = $blow * SOFT_SHELTER;
+            }
+            for (int32 $s = 0; $s < $steps; $s++) {
+                $this->bend((($s + 1) as float32) / ($steps as float32));
+                $this->advance($palette, $span / ($steps as float32), 1.0f / (($steps - $s) as float32), $span, $blow, $down);
+            }
+        }
+        $this->pose($palette);
+    }
+
+    /**
+     * Take the points from the space the body had to the one it has.
+     */
+    private function carry(const Mat4& $world, float32 $span) : void
+    {
+        usize $n = $this->at->count();
+        Vec3 $moved = Vec3($world->c3->x - $this->before->c3->x, $world->c3->y - $this->before->c3->y, $world->c3->z - $this->before->c3->z);
+        bool $jumped = !$this->begun || length($moved) > SOFT_JUMP;
+        $this->begun = true;
+        Vec3 $pace = Vec3(0.0f);
+        if (!$jumped && $span > 0.0f) {
+            $pace = $moved * (1.0f / $span);
+        }
+        Vec3 $along = back($world, $pace - $this->pace) * (1.0f - SOFT_JOLT);
+        $this->pace = $pace;
+        Mat4 $was = $this->before;
+        $this->before = $world;
+        for (usize $i = 0; $i < $n; $i++) {
+            if ($jumped) {
+                $this->at[$i] = $this->want[$i];
+                $this->wanted[$i] = $this->want[$i];
+                $this->speed[$i] = Vec3(0.0f);
+                continue;
+            }
+            $this->at[$i] = back($world, turned($was, $this->at[$i]) - $moved);
+            $this->wanted[$i] = back($world, turned($was, $this->wanted[$i]) - $moved);
+            $this->speed[$i] = back($world, turned($was, $this->speed[$i])) + $along;
+        }
+    }
+
+    /**
+     * The limbs where the bones have them.
+     */
+    private function seat(const array<Vec4>& $palette, const array<SoftCapsule>& $limbs, bool $fresh) : void
+    {
+        for (usize $n = 0; $n < $this->grid->limbs as usize; $n++) {
+            usize $k = $n * 2;
+            const SoftCapsule& $limb = $limbs->at(($this->grid->firstLimb as usize) + $n);
+            $this->endsWere[$k] = $this->endsNow[$k];
+            $this->endsWere[$k + 1] = $this->endsNow[$k + 1];
+            $this->wide[$n] = math::max($limb->wide, $limb->narrow) + $this->grid->padding;
+            $this->endsNow[$k] = through($palette, ($limb->from * 3) as usize, $limb->a);
+            $this->endsNow[$k + 1] = through($palette, ($limb->to * 3) as usize, $limb->b);
+            if ($fresh) {
+                $this->endsWere[$k] = $this->endsNow[$k];
+                $this->endsWere[$k + 1] = $this->endsNow[$k + 1];
+            }
+            if ($this->grid->ring) {
+                $this->face($palette, $n, ($limb->from * 3) as usize, $limb->a->z);
+            }
+        }
+    }
+
+    /**
+     * Which way out of limb `$k` each point belongs; `$row` is where its bone's rows begin and `$middle`
+     * how far ahead the limb is.
+     */
+    private function face(const array<Vec4>& $palette, usize $k, usize $row, float32 $middle) : void
+    {
+        Vec3 $a = $this->endsNow[$k * 2];
+        Vec3 $b = $this->endsNow[$k * 2 + 1];
+        usize $limbs = $this->grid->limbs as usize;
+        usize $n = $this->at->count();
+        for (usize $i = 0; $i < $n; $i++) {
+            Vec3 $p = $this->want[$i];
+            if ($this->grid->place[$i]->z > $middle) {
+                $p = through($palette, $row, $this->grid->place[$i]);
+            }
+            $this->sides[$i * $limbs + $k] = $p - ($a + ($b - $a) * alongLimb($a, $b, $p));
+        }
+    }
+
+    /**
+     * How far over the bones have each point; `$down` is what its weight pulls it by.
+     */
+    private function tilt(const array<Vec4>& $palette, Vec3 $down) : void
+    {
+        usize $n = $this->at->count();
+        for (usize $i = 0; $i < $n; $i++) {
+            usize $row = ($this->first + $i) * 3;
+            Vec3 $drape = Vec3($palette[$row]->y, $palette[$row + 1]->y, $palette[$row + 2]->y);
+            $this->firmly[$i] = limp(dot($drape, $down) / -SOFT_GRAVITY);
+        }
+    }
+
+    /**
+     * The limbs `$part` of their way through the frame.
+     */
+    private function bend(float32 $part) : void
+    {
+        usize $n = $this->ends->count();
+        for (usize $i = 0; $i < $n; $i++) {
+            $this->ends[$i] = $this->endsWere[$i] + ($this->endsNow[$i] - $this->endsWere[$i]) * $part;
+        }
+    }
+
+    private function advance(const array<Vec4>& $palette, float32 $h, float32 $part, float32 $span, Vec3 $blow, Vec3 $down) : void
+    {
+        SoftGrid $grid = $this->grid;
+        int32 $rows = $grid->rows;
+        float32 $air = $grid->air;
+        if (!$grid->ring) {
+            $air = $air * drag(length($this->pace));
+        }
+        for (int32 $c = 0; $c < $grid->columns; $c++) {
+            usize $top = ($c * $rows) as usize;
+            // the hung row goes where its bones went, its share of the frame's way each step
+            $this->at[$top] = $this->at[$top] + ($this->want[$top] - $this->at[$top]) * $part;
+            for (int32 $r = 1; $r < $rows; $r++) {
+                usize $i = $top + ($r as usize);
+                float32 $f = (($r - 1) as float32) / (math::max($rows - 2, 1) as float32);
+                float32 $pull = $grid->firm + ($grid->loose - $grid->firm) * $f;
+                Vec3 $body = ($this->want[$i] - $this->wanted[$i]) * (1.0f / $span);
+                Vec3 $v = $this->speed[$i];
+                usize $row = ($this->first + $i) * 3;
+                // tilted from how it was draped, its weight pulls it over
+                Vec3 $drape = Vec3($palette[$row]->y, $palette[$row + 1]->y, $palette[$row + 2]->y) * -SOFT_GRAVITY;
+                $pull = $pull * $this->firmly[$i];
+                Vec3 $push = ($this->want[$i] - $this->at[$i]) * $pull + ($down - $drape);
+                $push = $push - ($v - $body) * $grid->calm - ($v - $blow) * $air;
+                Vec3 $own = $v + $push * $h - $body;
+                float32 $fast = length($own);
+                if ($fast > SOFT_FASTEST) {
+                    $own = $own * (SOFT_FASTEST / $fast);
+                }
+                $this->speed[$i] = $body + $own;
+            }
+        }
+
+        // the speeds now say where each wants to be; hold it back, then see how fast it really was
+        for (int32 $c = 0; $c < $grid->columns; $c++) {
+            for (int32 $r = 1; $r < $rows; $r++) {
+                usize $i = ($c * $rows + $r) as usize;
+                Vec3 $from = $this->at[$i];
+                $this->at[$i] = $from + $this->speed[$i] * $h;
+                $this->speed[$i] = $from;
+            }
+        }
+
+        $this->even();
+        if ($this->grid->ring) {
+            $this->straighten();
+        }
+        for (int32 $turn = 0; $turn < SOFT_TURNS; $turn++) {
+            $this->hold();
+            if ($this->grid->ring) {
+                $this->open();
+            }
+            $this->clear();
+        }
+
+        for (int32 $c = 0; $c < $grid->columns; $c++) {
+            for (int32 $r = 1; $r < $rows; $r++) {
+                usize $i = ($c * $rows + $r) as usize;
+                $this->speed[$i] = ($this->at[$i] - $this->speed[$i]) * (1.0f / $h);
+            }
+        }
+    }
+
+    /**
+     * A point goes some of the way its neighbours in the row went, or the sheet folds over itself where
+     * a leg pushes one and the wind the next.
+     */
+    private function even() : void
+    {
+        SoftGrid $grid = $this->grid;
+        for (int32 $r = 1; $r < $grid->rows; $r++) {
+            for (int32 $c = 0; $c < $grid->columns; $c++) {
+                usize $i = ($c * $grid->rows + $r) as usize;
+                usize $a = ($grid->beside($c, -1) * $grid->rows + $r) as usize;
+                usize $b = ($grid->beside($c, 1) * $grid->rows + $r) as usize;
+                Vec3 $theirs = ($this->at[$a] - $this->want[$a] + $this->at[$b] - $this->want[$b]) * 0.5f;
+                $this->at[$i] = $this->at[$i] + ($theirs - ($this->at[$i] - $this->want[$i])) * SOFT_EVEN;
+            }
+        }
+    }
+
+    /**
+     * Cloth falls in long lines: what each point is off by goes evenly down its column, or a skirt
+     * blows up in the middle and curls under at the hem.
+     */
+    private function straighten() : void
+    {
+        int32 $rows = $this->grid->rows;
+        for (int32 $c = 0; $c < $this->grid->columns; $c++) {
+            usize $top = ($c * $rows) as usize;
+            Vec3 $a = $this->at[$top] - $this->want[$top];
+            Vec3 $b = $this->at[$top + 1] - $this->want[$top + 1];
+            for (int32 $r = 2; $r < $rows; $r++) {
+                usize $i = $top + ($r as usize);
+                Vec3 $d = $this->at[$i] - $this->want[$i];
+                // the bend at the point between goes half to it, half to the one below
+                Vec3 $bend = ($a + $d - $b * 2.0f) * (SOFT_STRAIGHT * 0.5f);
+                $this->at[$i - 1] = $this->at[$i - 1] + $bend;
+                $this->at[$i] = $this->at[$i] - $bend;
+                $a = $b + $bend;
+                $b = $d - $bend;
+            }
+        }
+    }
+
+    /**
+     * Neither longer nor much shorter than it is.
+     */
+    private function hold() : void
+    {
+        SoftGrid $grid = $this->grid;
+        int32 $rows = $grid->rows;
+        int32 $last = $grid->columns - 1;
+        if ($grid->ring) {
+            $last = $grid->columns;
+        }
+
+        for (int32 $r = 1; $r < $rows; $r++) {
+            for (int32 $c = 0; $c < $last; $c++) {
+                usize $i = ($c * $rows + $r) as usize;
+                usize $j = ($grid->beside($c, 1) * $rows + $r) as usize;
+                if ($i == $j) {
+                    continue;
+                }
+                Vec3 $way = $this->at[$j] - $this->at[$i];
+                float32 $far = length($way);
+                float32 $rest = $grid->across[$i];
+                float32 $right = math::clamp($far, $rest * $grid->least, $rest * $grid->most);
+                if ($far > 0.0001f && $right != $far) {
+                    Vec3 $by = $way * (($far - $right) / $far * 0.5f);
+                    $this->at[$i] = $this->at[$i] + $by;
+                    $this->at[$j] = $this->at[$j] - $by;
+                }
+            }
+        }
+
+        for (int32 $c = 0; $c < $grid->columns; $c++) {
+            usize $top = ($c * $rows) as usize;
+            for (int32 $r = 1; $r < $rows; $r++) {
+                usize $i = $top + ($r as usize);
+                Vec3 $way = $this->at[$i] - $this->at[$i - 1];
+                float32 $far = math::max(length($way), 0.0001f);
+                Vec3 $by = $way * (($far - $grid->up[$i]) / $far);
+                // what hangs gives way, not what it hangs on
+                if ($r > 1) {
+                    $this->at[$i - 1] = $this->at[$i - 1] + $by * 0.2f;
+                    $by = $by * 0.8f;
+                }
+                $this->at[$i] = $this->at[$i] - $by;
+
+                Vec3 $whole = $this->at[$i] - $this->at[$top];
+                float32 $reach = length($whole);
+                if ($reach > $grid->long[$i]) {
+                    $this->at[$i] = $this->at[$top] + $whole * ($grid->long[$i] / $reach);
+                }
+            }
+        }
+    }
+
+    /**
+     * The front of a ring stays before its back. Between two legs nothing else holds them apart, and air at
+     * a run pushes the one through the other.
+     */
+    private function open() : void
+    {
+        SoftGrid $grid = $this->grid;
+        int32 $rows = $grid->rows;
+        int32 $half = $grid->around() / 2;
+        // column 0 is the middle of the back, `half` that of the front
+        for (int32 $c = $half / 2 + 1; $c < $half + $half - $half / 2 + $grid->columns - $grid->around(); $c++) {
+            int32 $o = $grid->opposite($c);
+            for (int32 $r = 1; $r < $rows; $r++) {
+                usize $i = ($c * $rows + $r) as usize;
+                usize $j = ($o * $rows + $r) as usize;
+                Vec3 $way = $this->want[$i] - $this->want[$j];
+                float32 $far = math::max(dot($way, $way), 0.000001f);
+                // at the sides both lie close: there it takes room for the folds
+                float32 $room = math::clamp(SOFT_FOLDS / math::sqrt($far), SOFT_OPEN, 0.8f);
+                float32 $short = $room - dot($this->at[$i] - $this->at[$j], $way) / $far;
+                if ($short > 0.0f) {
+                    Vec3 $by = $way * ($short * 0.5f);
+                    $this->at[$i] = $this->at[$i] + $by;
+                    $this->at[$j] = $this->at[$j] - $by;
+                }
+            }
+        }
+    }
+
+    /**
+     * Out of the limbs.
+     */
+    private function clear() : void
+    {
+        SoftGrid $grid = $this->grid;
+        usize $limbs = $grid->limbs as usize;
+        usize $rows = $grid->rows as usize;
+        usize $n = $this->at->count();
+        bool $ring = $grid->ring;
+        for (usize $k = 0; $k < $limbs; $k++) {
+            Vec3 $a = $this->ends[$k * 2];
+            Vec3 $way = $this->ends[$k * 2 + 1] - $a;
+            float32 $per = 1.0f / math::max(dot($way, $way), 0.000001f);
+            for (usize $i = 0; $i < $n; $i++) {
+                // the hung row stays where its bones are
+                if ($i % $rows == 0) {
+                    continue;
+                }
+                Vec3 $p = $this->at[$i];
+                Vec3 $from = $p - $a;
+                Vec3 $out = $from - $way * math::clamp(dot($from, $way) * $per, 0.0f, 1.0f);
+                float32 $room = $grid->clear[$i * $limbs + $k];
+                $room = $room + math::max($this->wide[$k] - $room, 0.0f) * (1.0f - $this->firmly[$i]);
+                float32 $far = dot($out, $out);
+                if ($far > $room * $room * SOFT_CAUGHT) {
+                    continue;
+                }
+                // what slipped through a leg would be held inside by it: it goes back to the side it
+                // belongs on
+                Vec3 $side = $this->want[$i] - ($p - $out);
+                if ($ring) {
+                    $side = $this->sides[$i * $limbs + $k];
+                }
+                float32 $off = dot($side, $side);
+                if (dot($out, $side) < 0.0f && $off > 0.000001f) {
+                    Vec3 $by = $side * (math::min($room / math::sqrt($off), 1.0f)) - $out;
+                    $this->at[$i] = $p + $by * math::min($room * SOFT_BACK / math::max(length($by), 0.0001f), 1.0f);
+                    continue;
+                }
+                if ($far < $room * $room && $far > 0.0000001f) {
+                    $far = math::sqrt($far);
+                    $this->at[$i] = $p + $out * (($room - $far) / $far);
+                }
+            }
+        }
+    }
+
+    /**
+     * A matrix a point: where it is, turned as the sheet about it has turned from where the bones
+     * would have it.
+     */
+    private function pose(array<Vec4>& $palette) : void
+    {
+        SoftGrid $grid = $this->grid;
+        int32 $rows = $grid->rows;
+        $this->show();
+        for (int32 $c = 0; $c < $grid->columns; $c++) {
+            usize $before = ($grid->beside($c, -1) * $rows) as usize;
+            usize $after = ($grid->beside($c, 1) * $rows) as usize;
+            usize $own = ($c * $rows) as usize;
+            for (int32 $r = 1; $r < $rows; $r++) {
+                usize $k = $r as usize;
+                usize $i = $own + $k;
+                usize $below = $own + (math::min($r + 1, $rows - 1) as usize);
+                SheetFrame $was = SheetFrame($this->want[$below] - $this->want[$i - 1], $this->want[$after + $k] - $this->want[$before + $k]);
+                SheetFrame $is = SheetFrame($this->shown($below) - $this->shown($i - 1), $this->shown($after + $k) - $this->shown($before + $k));
+                usize $row = ($this->first + $i) * 3;
+                Vec3 $x = Vec3($palette[$row]->x, $palette[$row + 1]->x, $palette[$row + 2]->x);
+                Vec3 $y = Vec3($palette[$row]->y, $palette[$row + 1]->y, $palette[$row + 2]->y);
+                Vec3 $z = Vec3($palette[$row]->z, $palette[$row + 1]->z, $palette[$row + 2]->z);
+                Vec3 $t = Vec3($palette[$row]->w, $palette[$row + 1]->w, $palette[$row + 2]->w);
+                $x = $is->from($was, $x);
+                $y = $is->from($was, $y);
+                $z = $is->from($was, $z);
+                $t = $this->shown($i) + $is->from($was, $t - $this->want[$i]);
+                $palette[$row] = Vec4($x->x, $y->x, $z->x, $t->x);
+                $palette[$row + 1] = Vec4($x->y, $y->y, $z->y, $t->y);
+                $palette[$row + 2] = Vec4($x->z, $y->z, $z->z, $t->z);
+            }
+        }
+    }
+
+    /**
+     * The rows of point `$i` as the bones it hangs on have it.
+     */
+    private function bones(array<Vec4>& $palette, usize $i) : void
+    {
+        uint32 $joints = $this->grid->joints[$i];
+        uint32 $weights = $this->grid->weights[$i];
+        Vec4 $x = Vec4(0.0f, 0.0f, 0.0f, 0.0f);
+        Vec4 $y = $x;
+        Vec4 $z = $x;
+        for (uint32 $k = 0; $k < 32; $k = $k + 8) {
+            float32 $w = (($weights >> $k) & 255) as float32 / 255.0f;
+            if ($w > 0.0f) {
+                usize $from = ((($joints >> $k) & 255) * 3) as usize;
+                $x = $x + $palette[$from] * $w;
+                $y = $y + $palette[$from + 1] * $w;
+                $z = $z + $palette[$from + 2] * $w;
+            }
+        }
+        usize $row = ($this->first + $i) * 3;
+        $palette[$row] = $x;
+        $palette[$row + 1] = $y;
+        $palette[$row + 2] = $z;
+    }
+
+    /**
+     * How far off each point is drawn. In a skirt it takes a share of its neighbours: where a knee comes up
+     * and the sheet lies in a fold, two points beside each other would turn their cloth against each other,
+     * and what hangs between them would stand out as spikes.
+     */
+    private function show() : void
+    {
+        SoftGrid $grid = $this->grid;
+        usize $n = $this->at->count();
+        for (usize $i = 0; $i < $n; $i++) {
+            $this->off[$i] = ($this->at[$i] - $this->want[$i]) * $this->awake;
+        }
+        if (!$grid->ring) {
+            return;
+        }
+        int32 $rows = $grid->rows;
+        for (int32 $r = 1; $r < $rows; $r++) {
+            // round the ring in place, with what the last one and the first were before
+            Vec3 $first = $this->off[$r as usize];
+            Vec3 $last = $this->off[(($grid->columns - 1) * $rows + $r) as usize];
+            for (int32 $c = 0; $c < $grid->columns; $c++) {
+                usize $i = ($c * $rows + $r) as usize;
+                Vec3 $next = $first;
+                if ($c + 1 < $grid->columns) {
+                    $next = $this->off[$i + ($rows as usize)];
+                }
+                Vec3 $own = $this->off[$i];
+                // an edge goes its own way
+                if ($c == $grid->slit) {
+                    $next = $own;
+                }
+                if ($grid->slit >= 0 && $c == $grid->slit + 1) {
+                    $last = $own;
+                }
+                $this->off[$i] = $own + (($last + $next) * 0.5f - $own) * SOFT_SHARED;
+                $last = $own;
+            }
+        }
+        for (int32 $c = 0; $c < $grid->columns; $c++) {
+            usize $top = ($c * $rows) as usize;
+            Vec3 $last = $this->off[$top];
+            for (int32 $r = 1; $r < $rows - 1; $r++) {
+                usize $i = $top + ($r as usize);
+                Vec3 $own = $this->off[$i];
+                $this->off[$i] = $own + (($last + $this->off[$i + 1]) * 0.5f - $own) * SOFT_SHARED;
+                $last = $own;
+            }
+        }
+    }
+
+    private const function shown(usize $i) : Vec3
+    {
+        return $this->want[$i] + $this->off[$i];
+    }
+}
+
+/**
+ * `$p` through the three rows of `$palette` from `$row` on.
+ */
+private function through(const array<Vec4>& $palette, usize $row, Vec3 $p) : Vec3
+{
+    Vec4 $x = $palette[$row];
+    Vec4 $y = $palette[$row + 1];
+    Vec4 $z = $palette[$row + 2];
+    return Vec3(
+        $x->x * $p->x + $x->y * $p->y + $x->z * $p->z + $x->w,
+        $y->x * $p->x + $y->y * $p->y + $y->z * $p->z + $y->w,
+        $z->x * $p->x + $z->y * $p->y + $z->z * $p->z + $z->w
+    );
+}
+
+/**
+ * Direction `$v` of the space `$m` stands for in the world, and a world's in that space. `$m` turns
+ * and does not scale.
+ */
+private function turned(const Mat4& $m, Vec3 $v) : Vec3
+{
+    return Vec3(
+        $m->c0->x * $v->x + $m->c1->x * $v->y + $m->c2->x * $v->z,
+        $m->c0->y * $v->x + $m->c1->y * $v->y + $m->c2->y * $v->z,
+        $m->c0->z * $v->x + $m->c1->z * $v->y + $m->c2->z * $v->z
+    );
+}
+
+private function back(const Mat4& $m, Vec3 $v) : Vec3
+{
+    return Vec3(
+        $m->c0->x * $v->x + $m->c0->y * $v->y + $m->c0->z * $v->z,
+        $m->c1->x * $v->x + $m->c1->y * $v->y + $m->c1->z * $v->z,
+        $m->c2->x * $v->x + $m->c2->y * $v->y + $m->c2->z * $v->z
+    );
+}
+
+/**
+ * Which way a sheet lies at a point: down it, and out of it.
+ */
+internal struct SheetFrame
+{
+    public Vec3 $down;
+    public Vec3 $side;
+    public Vec3 $out;
+
+    public constructor(Vec3 $down, Vec3 $side)
+    {
+        $this->down = normalize($down + Vec3(0.0f, -0.000001f, 0.0f));
+        $this->out = normalize(cross($this->down, $side) + Vec3(0.0f, 0.0f, 0.0000001f));
+        $this->side = cross($this->out, $this->down);
+    }
+
+    /**
+     * `$v`, which lies so in `$was`, as it lies in this one.
+     */
+    public const function from(const SheetFrame& $was, Vec3 $v) : Vec3
+    {
+        return $this->down * dot($was->down, $v) + $this->side * dot($was->side, $v) + $this->out * dot($was->out, $v);
+    }
+}
+
+/**
+ * A strip a metre long that hangs on joint 0, two points wide and three high.
+ */
+private function hangingStrip() : SoftGrid
+{
+    SoftGrid $grid = SoftGrid(2, 3, false);
+    for (int32 $c = 0; $c < 2; $c++) {
+        for (int32 $r = 0; $r < 3; $r++) {
+            $grid->place[] = Vec3($c as float32 * 0.2f, 1.0f - $r as float32 * 0.5f, 0.0f);
+            $grid->joints[] = 0;
+            $grid->weights[] = 255;
+        }
+    }
+    $grid->settle(array<SoftCapsule>());
+    return $grid;
+}
+
+private function standingRows() : array<Vec4>
+{
+    array<Vec4> $rows = array<Vec4>();
+    for (int32 $j = 0; $j < 7; $j++) {
+        $rows[] = Vec4(1.0f, 0.0f, 0.0f, 0.0f);
+        $rows[] = Vec4(0.0f, 1.0f, 0.0f, 0.0f);
+        $rows[] = Vec4(0.0f, 0.0f, 1.0f, 0.0f);
+    }
+    return $rows;
+}
+
+/**
+ * The share of its pull a skirt keeps where the bones tilt it so far that its weight falls `$along` (1 as
+ * it was draped, 0 a quarter turn over). A stride leaves it whole.
+ */
+internal function limp(float32 $along) : float32
+{
+    float32 $k = math::clamp(($along - 0.35f) / 0.45f, 0.0f, 1.0f);
+    return SOFT_LIMP + (1.0f - SOFT_LIMP) * $k * $k * (3.0f - 2.0f * $k);
+}
+
+test a_stride_keeps_the_pull_of_a_skirt_and_a_level_thigh_takes_it
+{
+    assert(limp(1.0f) == 1.0f);
+    assert(limp(0.82f) == 1.0f);
+    assert(math::abs(limp(0.2f) - SOFT_LIMP) < 0.0001f);
+}
+
+test cloth_on_a_body_that_stands_hangs_as_it_was_draped
+{
+    SoftBody $cloth = SoftBody(hangingStrip(), 1);
+    array<Vec4> $rows = standingRows();
+    for (int32 $i = 0; $i < 120; $i++) {
+        $cloth->step($rows, Mat4(), Vec3(0.0f), 0.0167f, true, array<SoftCapsule>());
+    }
+    assert(length($cloth->at[2] - Vec3(0.0f)) < 0.001f);
+    assert(math::abs($rows[9]->x - 1.0f) < 0.001f && math::abs($rows[9]->w) < 0.001f);
+}
+
+test cloth_trails_a_body_that_walks_and_comes_back
+{
+    SoftBody $cloth = SoftBody(hangingStrip(), 1);
+    array<Vec4> $rows = standingRows();
+    Mat4 $world = Mat4();
+    for (int32 $i = 0; $i < 300; $i++) {
+        $world->c3 = Vec4(0.0f, 0.0f, $i as float32 * 0.07f, 1.0f);
+        $cloth->step($rows, $world, Vec3(0.0f), 0.0167f, true, array<SoftCapsule>());
+    }
+    assert($cloth->at[2]->z < -0.05f);
+    // and it is no longer for it
+    assert(length($cloth->at[2] - $cloth->at[0]) < 1.01f);
+    for (int32 $i = 0; $i < 400; $i++) {
+        $cloth->step($rows, $world, Vec3(0.0f), 0.0167f, true, array<SoftCapsule>());
+    }
+    assert(math::abs($cloth->at[2]->z) < 0.01f);
+}
+
+test a_leg_pushes_cloth_before_it
+{
+    SoftGrid $grid = hangingStrip();
+    SoftCapsule $leg = SoftCapsule(0, 0, 0.1f, 0.1f, Vec3(0.0f), Vec3(0.0f));
+    $leg->a = Vec3(-1.0f, 0.0f, -0.3f);
+    $leg->b = Vec3(1.0f, 0.0f, -0.3f);
+    $grid->limbs = 1;
+    $grid->settle([$leg]);
+    SoftBody $cloth = SoftBody($grid, 1);
+    array<Vec4> $rows = standingRows();
+    for (int32 $i = 0; $i < 60; $i++) {
+        $cloth->step($rows, Mat4(), Vec3(0.0f, 0.0f, -12.0f), 0.0167f, true, [$leg]);
+    }
+    assert($cloth->at[2]->z > -0.21f);
+}
+
+test a_knee_that_rises_keeps_the_cloth_before_it
+{
+    // a tube round one leg, hung on the hips: joint 0 stays, joint 1 is the leg
+    SoftGrid $grid = SoftGrid(8, 5, true);
+    for (int32 $c = 0; $c < 8; $c++) {
+        float32 $turn = $c as float32 * 0.7853982f;
+        for (int32 $r = 0; $r < 5; $r++) {
+            $grid->place[] = Vec3(math::sin($turn) * 0.16f, 1.0f - $r as float32 * 0.15f, math::cos($turn) * 0.16f);
+            $grid->joints[] = 0;
+            $grid->weights[] = 255;
+        }
+    }
+    SoftCapsule $leg = SoftCapsule(1, 1, 0.1f, 0.1f, Vec3(0.0f), Vec3(0.0f));
+    $leg->a = Vec3(0.0f, 1.0f, 0.0f);
+    $leg->b = Vec3(0.0f, 0.5f, 0.0f);
+    $grid->limbs = 1;
+    $grid->settle([$leg]);
+    SoftBody $cloth = SoftBody($grid, 2);
+    array<Vec4> $rows = array<Vec4>();
+    for (int32 $j = 0; $j < 42; $j++) {
+        $rows[] = Vec4(1.0f, 0.0f, 0.0f, 0.0f);
+        $rows[] = Vec4(0.0f, 1.0f, 0.0f, 0.0f);
+        $rows[] = Vec4(0.0f, 0.0f, 1.0f, 0.0f);
+    }
+    for (int32 $i = 0; $i < 90; $i++) {
+        // the leg turns forward about the hip, up to 80 degrees in half a second
+        float32 $turn = math::min($i as float32 / 30.0f, 1.0f) * 1.4f;
+        float32 $cos = math::cos($turn);
+        float32 $sin = math::sin($turn);
+        $rows[3] = Vec4(1.0f, 0.0f, 0.0f, 0.0f);
+        $rows[4] = Vec4(0.0f, $cos, $sin, 1.0f - $cos);
+        $rows[5] = Vec4(0.0f, -$sin, $cos, $sin);
+        $cloth->step($rows, Mat4(), Vec3(0.0f), 0.0167f, true, [$leg]);
+    }
+    // the front of the tube, half way down, lies over the thigh and has not gone through it
+    Vec3 $front = $cloth->at[2];
+    float32 $thigh = 1.0f - $front->z * math::cos(1.4f) / math::sin(1.4f);
+    assert($front->y > $thigh);
+}
+
+test wind_never_blows_the_front_of_a_skirt_through_its_back
+{
+    SoftGrid $grid = SoftGrid(8, 5, true);
+    for (int32 $c = 0; $c < 8; $c++) {
+        // the middle of the back first, as a skirt is laid out
+        float32 $turn = $c as float32 * 0.7853982f - 3.1415927f;
+        for (int32 $r = 0; $r < 5; $r++) {
+            $grid->place[] = Vec3(math::sin($turn) * 0.16f, 1.0f - $r as float32 * 0.15f, math::cos($turn) * 0.16f);
+            $grid->joints[] = 0;
+            $grid->weights[] = 255;
+        }
+    }
+    // a bar holds the back where it is, the wind has the front alone
+    SoftCapsule $bar = SoftCapsule(0, 0, 0.1f, 0.1f, Vec3(0.0f), Vec3(0.0f));
+    $bar->a = Vec3(-1.0f, 0.5f, -0.27f);
+    $bar->b = Vec3(1.0f, 0.5f, -0.27f);
+    $grid->limbs = 1;
+    $grid->settle([$bar]);
+    SoftBody $cloth = SoftBody($grid, 1);
+    array<Vec4> $rows = array<Vec4>();
+    for (int32 $j = 0; $j < 41; $j++) {
+        $rows[] = Vec4(1.0f, 0.0f, 0.0f, 0.0f);
+        $rows[] = Vec4(0.0f, 1.0f, 0.0f, 0.0f);
+        $rows[] = Vec4(0.0f, 0.0f, 1.0f, 0.0f);
+    }
+    for (int32 $i = 0; $i < 90; $i++) {
+        $cloth->step($rows, Mat4(), Vec3(0.0f, 0.0f, -14.0f), 0.0167f, true, [$bar]);
+        assert($cloth->at[23]->z > $cloth->at[3]->z);
+        assert($cloth->at[24]->z > $cloth->at[4]->z);
+    }
+}
+
+test air_holds_hair_harder_the_faster_it_goes
+{
+    assert(drag(0.0f) == 1.0f);
+    assert(drag(1.3f) == 1.0f);
+    assert(drag(3.2f) == 2.0f);
+    assert(drag(7.0f) == 3.0f);
+}
