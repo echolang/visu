@@ -1,5 +1,6 @@
 /**
- * Renders each cascade into one layer of a depth array, then the light pass samples it.
+ * Renders each cascade into one layer of a depth array, then the light pass samples it. A cascade
+ * kept from an earlier frame (`SunShadows`) is not drawn: its layer stands as it was.
  * Casters prepare draw lists once, then draw into an already-open encoder per cascade.
  */
 
@@ -8,18 +9,21 @@ namespace visu::graphics;
 public class ShadowMapPass : Pass
 {
     private Texture $map;
+    private SunShadows $shadows;
     private DirectionalLight $sun;
     private ShadowQuality $quality;
     private array<ShadowCaster> $casters;
 
     public constructor(
         Texture $map,
+        SunShadows $shadows,
         DirectionalLight $sun,
         ShadowQuality $quality,
         array<ShadowCaster> $casters
     )
     {
         $this->map = $map;
+        $this->shadows = $shadows;
         $this->sun = $sun;
         $this->quality = $quality;
         $this->casters = $casters;
@@ -33,7 +37,7 @@ public class ShadowMapPass : Pass
     public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
     {
         CameraData $camera = $frame->get<CameraData>();
-        ShadowCascade[5] $cascades = shadowCascades($camera, $this->sun, $this->quality);
+        ShadowCascade[5] $cascades = $this->shadows->cascades($camera, $this->sun, $this->quality);
         TextureRef $ref = $pipeline->importTexture('shadow.map', $this->map);
         $this->casters->clear();
         $frame->set(ShadowMapData($ref, $cascades, $this->quality->debug, $this->casters));
@@ -48,7 +52,12 @@ public class ShadowMapPass : Pass
         usize $casters = $data->casters->count();
         int32 $i = 0;
         while ($i < SHADOW_CASCADES) {
-            ShadowCascade $cascade = $data->cascades[$i];
+            const ShadowCascade& $cascade = $data->cascades[$i];
+            if (!$cascade->drawn) {
+                $i = $i + 1;
+                continue;
+            }
+
             DepthTarget $depth = DepthTarget($map, face: $cascade->index);
             $depth->load = .clear;
             $depth->store = .store;

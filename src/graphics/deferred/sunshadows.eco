@@ -1,9 +1,34 @@
 /**
  * The key light's cascades: the depth array it owns (rebuilt only when the quality's resolution
  * changes) and the cascade pass, added on the frames a key light is up and shadows are on.
+ *
+ * The near cascades are drawn every frame. The far ones (`SHADOW_KEPT_FROM` on) take turns, one a
+ * frame, and stand as they were drawn in between, matrix and all. One is drawn out of turn as soon
+ * as what is kept would show: the view has left it, the light has turned, or a frame went by
+ * without shadows.
  */
 
 namespace visu::graphics;
+
+use visu::geo::Frustum;
+use visu::math::{Vec3, dot, normalize};
+
+/**
+ * The first cascade that is kept between its turns.
+ */
+internal const int32 SHADOW_KEPT_FROM = 2;
+
+/**
+ * How much wider than its slice a kept cascade is fitted. At 1.08 a view that turns 90 degrees a
+ * second stays inside for its two frames, for texels a twelfth larger.
+ */
+internal const float32 SHADOW_KEPT_ROOM = 1.08f;
+
+/**
+ * The cosine of the most the light may turn while a cascade is kept: 0.2 degrees. The estate's
+ * sun at 4x turns a fifth of that between two turns.
+ */
+internal const float32 SHADOW_KEPT_TURN = 0.99999391f;
 
 internal class SunShadows
 {
@@ -11,11 +36,30 @@ internal class SunShadows
     private Texture? $map;
     private array<ShadowCaster> $casters;
 
+    /**
+     * Keep the far cascades between their turns. Off draws all five every frame.
+     */
+    public bool $keep;
+
+    /**
+     * The cascades as last drawn, the light they were drawn for, and the device frame that last
+     * added the pass. `$valid` is false until every layer has been drawn.
+     */
+    private ShadowCascade[5] $held;
+    private Vec3[5] $light;
+    private uint64 $last;
+    private bool $valid;
+    private int32 $turn;
+
     public constructor(Device $device)
     {
         $this->device = $device;
         $this->map = null;
         $this->casters = arr::room<ShadowCaster>(4);
+        $this->keep = true;
+        $this->last = 0;
+        $this->valid = false;
+        $this->turn = 0;
     }
 
     /**
@@ -24,7 +68,51 @@ internal class SunShadows
      */
     public function add(Pipeline $pipeline, const DirectionalLight& $key, ShadowQuality $quality) : void
     {
-        $pipeline->add(ShadowMapPass($this->ensureMap($quality), $key, $quality, $this->casters));
+        $pipeline->add(ShadowMapPass($this->ensureMap($quality), $this, $key, $quality, $this->casters));
+    }
+
+    /**
+     * This frame's cascades: fresh ones for those it draws, the held ones for the rest.
+     */
+    internal function cascades(const CameraData& $view, const DirectionalLight& $sun, const ShadowQuality& $quality) : ShadowCascade[5]
+    {
+        if (!$this->keep) {
+            $this->valid = false;
+            return shadowCascades($view, $sun, $quality);
+        }
+
+        ShadowCascade[5] $out = shadowCascades($view, $sun, $quality, roomyFrom: SHADOW_KEPT_FROM, room: SHADOW_KEPT_ROOM);
+        uint64 $now = $this->device->frameIndex();
+        bool $follows = $this->valid && $now == $this->last + 1;
+        Vec3 $light = normalize($sun->direction);
+        int32 $due = SHADOW_KEPT_FROM + $this->turn;
+        $this->turn = ($this->turn + 1) % (SHADOW_CASCADES - SHADOW_KEPT_FROM);
+        $this->last = $now;
+        $this->valid = true;
+        int32 $i = 0;
+        while ($i < SHADOW_CASCADES) {
+            if ($follows
+                && $i >= SHADOW_KEPT_FROM
+                && $i != $due
+                && dot($this->light[$i], $light) >= SHADOW_KEPT_TURN
+                && shadowCovers($this->held[$i], $out[$i], $view)
+            ) {
+                // the slice is this frame's, the map and its matrix are the ones drawn
+                ShadowCascade $kept = $this->held[$i];
+                $kept->nearViewZ = $out[$i]->nearViewZ;
+                $kept->splitViewZ = $out[$i]->splitViewZ;
+                $kept->frustum = Frustum::nothing();
+                $kept->drawn = false;
+                $out[$i] = $kept;
+            } else {
+                $this->held[$i] = $out[$i];
+                $this->light[$i] = $light;
+            }
+
+            $i = $i + 1;
+        }
+
+        return $out;
     }
 
     public function destroy() : void
@@ -36,6 +124,7 @@ internal class SunShadows
     {
         Texture $have = guard $this->map else {
             Texture $fresh = makeShadowMap($this->device, $quality);
+            $this->valid = false;
             $this->map = $fresh;
             return $fresh;
         }
@@ -47,6 +136,7 @@ internal class SunShadows
 
         // the device buries the old map until no frame in flight samples it
         $have->destroy();
+        $this->valid = false;
         Texture $resized = makeShadowMap($this->device, $quality);
         $this->map = $resized;
         return $resized;

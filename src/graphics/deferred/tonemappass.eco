@@ -64,7 +64,7 @@ public struct ToneMapUniforms
 
     /**
      * Per pass: x axis, y sigma, z radius, w slices of 64 x 32 cells. The resolve: x the share
-     * of `bloom` mixed in.
+     * of `bloom` mixed in. The luma: x `Exposure.glint`.
      */
     public Vec4 $pass;
 }
@@ -678,7 +678,7 @@ internal class ToneMapChain
         Mesh $quad = $gpu->quad;
         int32 $atlas = TONEMAP_GRID_W * TONEMAP_GRID_SLICES;
         // the luma's size follows the scene; `add` sets it
-        $this->luma = ToneStagePass($gpu, $quad, 'deferred.tonemap.luma', 'tonemap_luma', .scene, $gpu->linear, 'tonemap.luma', 1, 1, .luma, 'luma', .r16f);
+        $this->luma = ToneStagePass($gpu, $quad, 'deferred.tonemap.luma', 'tonemap_luma', .scene, $gpu->linear, 'tonemap.luma', 1, 1, .luma, 'luma', .rg16f);
         $this->coarse = ToneStagePass($gpu, $quad, 'deferred.tonemap.coarse', 'tonemap_coarse', .luma, $gpu->point, 'tonemap.coarse', TONEMAP_GRID_W, TONEMAP_GRID_H, .coarse, 'coarse', .rg16f);
         $this->reduce = ToneStagePass($gpu, $quad, 'deferred.tonemap.reduce', 'tonemap_reduce', .coarse, $gpu->point, 'tonemap.stats', TONEMAP_GRID_W / 8, TONEMAP_GRID_H / 8, .stats, 'stats', .rg16f);
         $this->exposure = ExposurePass($gpu, $quad);
@@ -697,12 +697,13 @@ internal class ToneMapChain
      * and the base when `$map.local`, then the resolve into `$output`. Needs `ToneMapData` on
      * the frame already. `$rooms`: the buildings the meter looks the eye up in, null for none.
      */
-    public function add(Pipeline $pipeline, const ToneMap& $map, ExposureHistory? $history, Enclosures? $rooms, TargetRef $output) : void
+    public function add(Pipeline $pipeline, const ToneMap& $map, ExposureHistory? $history, Enclosures? $rooms, TargetRef $output, glint: float32 $glint = 0.0f) : void
     {
         bool $local = $map->local;
         if ($history != null || $local) {
             $this->luma->width = toneLumaSize($output->width);
             $this->luma->height = toneLumaSize($output->height);
+            $this->luma->params = Vec4($glint, 0.0f, 0.0f, 0.0f);
             $pipeline->add($this->luma);
             $pipeline->add($this->coarse);
         }

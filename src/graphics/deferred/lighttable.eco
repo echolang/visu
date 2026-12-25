@@ -50,6 +50,14 @@ public function darkLight() : LightGpu
     return LightGpu(Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f));
 }
 
+/**
+ * Whether `$row` is a lit light that asks for shadow pages.
+ */
+internal function lightCasts(const LightGpu& $row) : bool
+{
+    return $row->source->y > 0.5f && $row->positionRadius->w > 0.0f;
+}
+
 public class LightTable
 {
     private GpuTable<LightGpu> $rows;
@@ -79,6 +87,12 @@ public class LightTable
     public int32 $spots;
 
     /**
+     * Rows holding a lit light that casts. At 0 the shadow atlas does nothing at all: a lamp
+     * that lights up again rewrites its row, which retires whatever pages it had.
+     */
+    public int32 $casting;
+
+    /**
      * The largest radius any casting light has had since the table was cleared: how far a
      * shadow page's casters can be from its light. It only grows, so it is always safe.
      */
@@ -98,6 +112,7 @@ public class LightTable
         $this->changed = array<int32>();
         $this->live = 0;
         $this->spots = 0;
+        $this->casting = 0;
         $this->reach = 0.0f;
     }
 
@@ -181,6 +196,7 @@ public class LightTable
         $this->changed->clear();
         $this->live = 0;
         $this->spots = 0;
+        $this->casting = 0;
         $this->reach = 0.0f;
     }
 
@@ -208,6 +224,12 @@ public class LightTable
         }
         if ($row->spot->w > 0.0f) {
             $this->spots = $this->spots + 1;
+        }
+        if (lightCasts($this->mirror[$slot as usize])) {
+            $this->casting = $this->casting - 1;
+        }
+        if (lightCasts($row)) {
+            $this->casting = $this->casting + 1;
         }
         if ($row->source->y > 0.5f && $row->positionRadius->w > $this->reach) {
             $this->reach = $row->positionRadius->w;

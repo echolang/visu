@@ -5,7 +5,7 @@
 use visu::geo::Transform;
 use visu::graphics::{
     Camera, CameraData, DirectionalLight, LightUniforms, SHADOW_CASCADES, ShadowCascade, ShadowQuality,
-    shadowCascadeFars, shadowCascades, shadowSplitsIncrease,
+    shadowCascadeFars, shadowCascades, shadowCovers, shadowSplitsIncrease,
     LightGpu, ModelMaterialGpu, SceneChunkGpu, SceneMeshletGpu, SceneRunGpu, SceneInstanceGpu, SceneModelGpu, ScenePoseGpu, SceneViewGpu
 };
 use visu::math::{Mat4, Vec3, Vec4, equal, radians};
@@ -176,4 +176,41 @@ test gpu_scene_rows_match_their_glsl_structs
     assert(mem::size<SceneMeshletGpu>() == 64, 'sphere, cone, range and material');
     assert(mem::size<SceneRunGpu>() == 16, 'one uvec4');
     assert(mem::size<LightGpu>() == 80, 'five vec4s');
+}
+
+test a_kept_cascade_covers_its_slice_until_the_view_leaves_it
+{
+    CameraData $view = testView();
+    DirectionalLight $sun = DirectionalLight();
+    $sun->direction = Vec3(0.3f, -1.0f, 0.2f);
+    ShadowQuality $q = ShadowQuality();
+    $q->splits = [50.0f, 200.0f, 500.0f, 2000.0f, 5000.0f];
+    ShadowCascade[5] $held = shadowCascades($view, $sun, $q, roomyFrom: 2, room: 1.08f);
+    int32 $i = 0;
+    while ($i < SHADOW_CASCADES) {
+        assert(shadowCovers($held[$i], $held[$i], $view), 'a cascade covers the slice it was fitted to');
+        $i = $i + 1;
+    }
+
+    // a walk of a metre and a turn of a degree stay inside the room of a far one
+    Camera $lens = Camera(.perspective);
+    $lens->fov = 60.0f;
+    $lens->near = 0.5f;
+    $lens->far = 800.0f;
+    Transform $pose = Transform();
+    $pose->position = Vec3(1.0f, 10.0f, 20.0f);
+    $pose->orientation = visu::math::Quat(angleAxis: radians(1.0f), Vec3(0.0f, 1.0f, 0.0f));
+    CameraData $moved = $lens->data($pose->mix(0.0f), 1280, 720, 1.0f, 1.0f, 0.0f);
+    ShadowCascade[5] $now = shadowCascades($moved, $sun, $q, roomyFrom: 2, room: 1.08f);
+    assert(shadowCovers($held[3], $now[3], $moved), 'a small turn is covered');
+
+    $pose->orientation = visu::math::Quat(angleAxis: radians(60.0f), Vec3(0.0f, 1.0f, 0.0f));
+    CameraData $turned = $lens->data($pose->mix(0.0f), 1280, 720, 1.0f, 1.0f, 0.0f);
+    ShadowCascade[5] $far = shadowCascades($turned, $sun, $q, roomyFrom: 2, room: 1.08f);
+    assert(!shadowCovers($held[3], $far[3], $turned), 'a large one is not');
+}
+
+test the_empty_frustum_holds_nothing
+{
+    assert(!visu::geo::Frustum::nothing()->contains(Vec3(0.0f), 100000.0f));
 }

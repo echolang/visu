@@ -58,6 +58,12 @@ internal struct TaaUniforms
      * x the debug view (`AaDebug.code`).
      */
     public Vec4 $debug;
+
+    /**
+     * Only `taa+upscale` reads it: xy the shaded scene's width and height, zw this frame's jitter in its
+     * pixels, y down.
+     */
+    public Vec4 $source;
 }
 
 /**
@@ -93,15 +99,15 @@ internal class TemporalAa
     {
         $this->history = TemporalHistory($gpu->device, 'deferred.taa', TEXTURE_RENDER_TARGET, $width, $height);
         $this->pass = TaaPass($gpu);
-        $this->uniforms = TaaUniforms(Mat4(), Mat4(), Mat4(), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f));
+        $this->uniforms = TaaUniforms(Mat4(), Mat4(), Mat4(), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f));
     }
 
     /**
-     * Jitter `$camera` for this `$width` x `$height` frame and build the resolve's uniforms from
+     * Jitter `$camera` for a scene of `$wide` x `$high` pixels resolved to `$width` x `$height`, and build the resolve's uniforms from
      * last frame's state, then keep this frame's for the next. Call before any pass uploads the
      * camera.
      */
-    public function begin(CameraData $camera, const AntiAliasing& $aa, int32 $width, int32 $height) : void
+    public function begin(CameraData $camera, const AntiAliasing& $aa, int32 $width, int32 $height, int32 $wide, int32 $high) : void
     {
         TemporalHistory $history = $this->history;
         $history->fit($width, $height);
@@ -112,7 +118,9 @@ internal class TemporalAa
             $previous = $history->prevProjectionView;
             $holds = 1.0f;
         }
-        $camera->jitterBy(taaJitter($history->frame, $aa->taaJitter, $width, $height), $previous);
+        Vec2 $jitter = taaJitter($history->frame, taaPositions($aa->taaJitter, $wide, $width), $wide, $high);
+        $camera->jitterBy($jitter, $previous);
+        $this->pass->upscales = $wide != $width;
 
         float32 $w = $width as float32;
         float32 $h = $height as float32;
@@ -124,7 +132,8 @@ internal class TemporalAa
             Vec4($history->prevEye, 0.0f),
             Vec4(1.0f / $w, 1.0f / $h, $w, $h),
             Vec4($aa->taaHistory, TAA_FEEDBACK_SPREAD, $aa->taaSharpen, TAA_DISOCCLUSION),
-            Vec4($aa->taaDebug->code(), 0.0f, 0.0f, 0.0f)
+            Vec4($aa->taaDebug->code(), 0.0f, 0.0f, 0.0f),
+            Vec4($wide as float32, $high as float32, $jitter->x * 0.5f * $wide as float32, $jitter->y * -0.5f * $high as float32)
         );
         $history->advance($camera);
     }
@@ -155,6 +164,16 @@ internal class TemporalAa
     {
         $this->history->destroy();
     }
+}
+
+/**
+ * Positions the jitter walks through: `$samples` for a scene of the output's size, and as many for each
+ * of the output's pixels when it is only `$wide` of `$width` pixels across.
+ */
+public function taaPositions(int32 $samples, int32 $wide, int32 $width) : int32
+{
+    float32 $grown = $width as float32 / std::math::max($wide, 1) as float32;
+    return std::math::ceil($samples as float32 * $grown * $grown - 0.001f) as int32;
 }
 
 /**

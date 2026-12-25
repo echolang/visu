@@ -41,8 +41,8 @@ layout(location = 8) flat out uint v_seed;
 #endif
 
 #if defined(SKINNED) && !defined(PREPASS) && !defined(PANE)
-// where it is before the joints move it: what a pose does to cloth is measured against that
-layout(location = 9) out vec3 v_rest;
+// how much shorter the pose makes the cloth here, along its u, its v and the two ways between
+layout(location = 9) out vec4 v_push;
 // the same place from the eye: far from the middle of the map a place in the world comes in steps as
 // wide as a fifth of a pixel, and nobody can tell from that how much cloth is pushed together
 layout(location = 10) out vec3 v_from_eye;
@@ -136,7 +136,17 @@ void main()
 
     v_position = world.xyz;
 #if defined(SKINNED) && !defined(PREPASS) && !defined(PANE)
-    v_rest = position;
+    uvec2 change = uvec2(words[at + SCENE_WORD_CHANGE], words[at + SCENE_WORD_CHANGE + 1u]);
+    v_push = vec4(0.0);
+    if ((change.x | change.y) != 0u) {
+        // blended joints shrink everything in a bend, its outside as well, where cloth is tight. So
+        // the step itself keeps its length, and only what the shares do to it tells in from out
+        mat3 placed = mat3(scene_world(pose));
+        float base = uintBitsToFloat(item.head.w);
+        vec3 u = normalize(mat3(model) * tangent.xyz) + skin_change(joints, change.x, position, base, placed);
+        vec3 v = normalize(mat3(model) * cross(tangent.xyz, normal)) * sign(tangent.w) + skin_change(joints, change.y, position, base, placed);
+        v_push = 1.0 - vec4(length(u), length(u + v) * 0.70710678, length(v), length(v - u) * 0.70710678);
+    }
     v_from_eye = world.xyz - u_camera_position.xyz;
 #endif
     // mat3(model), not the inverse transpose: models are placed with uniform scale

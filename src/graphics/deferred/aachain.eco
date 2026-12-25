@@ -35,6 +35,11 @@ internal enum AaImage
     case ldr;
     case edges;
     case weights;
+
+    /**
+     * The anti-aliased frame while it still has to be scaled up.
+     */
+    case small;
 }
 
 /**
@@ -47,6 +52,7 @@ internal class AaData
     public TextureRef $ldr;
     public TextureRef? $edges;
     public TextureRef? $weights;
+    public TextureRef $small;
 
     public constructor(AaUniforms $uniforms, TextureRef $ldr)
     {
@@ -54,6 +60,7 @@ internal class AaData
         $this->ldr = $ldr;
         $this->edges = null;
         $this->weights = null;
+        $this->small = $ldr;
     }
 
     public const function image(AaImage $which) : TextureRef?
@@ -62,6 +69,7 @@ internal class AaData
             AaImage::ldr => $this->ldr,
             AaImage::edges => $this->edges,
             AaImage::weights => $this->weights,
+            AaImage::small => $this->small,
         };
     }
 
@@ -77,6 +85,9 @@ internal class AaData
             AaImage::weights => {
                 $this->weights = $ref;
             },
+            AaImage::small => {
+                $this->small = $ref;
+            },
         };
     }
 }
@@ -87,6 +98,7 @@ internal class AntiAliasChain
     private AaStagePass $smaaEdges;
     private AaStagePass $smaaWeights;
     private AaStagePass $smaaBlend;
+    private AaStagePass $upscale;
 
     public constructor(DeferredGpu $gpu)
     {
@@ -111,19 +123,41 @@ internal class AntiAliasChain
         $this->smaaWeights->into('smaa.weights', 'weights', .weights, clear: false);
         $this->smaaBlend = AaStagePass($gpu, 'deferred.aa.smaa.blend', $blend, .ldr, $gpu->linear);
         $this->smaaBlend->also(.weights, $gpu->linear);
+        array<string> $upscale = ['upscale'];
+        $this->upscale = AaStagePass($gpu, 'deferred.upscale', $upscale, .small, $gpu->linear);
     }
 
     /**
-     * The target the tone-map resolve writes this frame instead of `$output`: `aa.ldr`, the
-     * output's size and format. Leaves the chain's mailbox on the frame.
+     * The target the tone-map resolve writes this frame instead of the output: `aa.ldr`, the
+     * scene's `$width` by `$height`. Leaves the chain's mailbox on the frame.
      */
-    public function input(RenderContext $ctx, const AntiAliasing& $aa, TargetRef $output) : TargetRef
+    public function input(RenderContext $ctx, const AntiAliasing& $aa, int32 $width, int32 $height) : TargetRef
     {
         Pipeline $pipeline = $ctx->pipeline;
-        TargetRef $target = $pipeline->createTarget('aa.ldr', $output->width, $output->height);
+        TargetRef $target = $pipeline->createTarget('aa.ldr', $width, $height);
         TextureRef $color = $pipeline->createColor($target, 'color', TextureOptions());
-        $ctx->frame->set(AaData(aaUniforms($aa, $output->width, $output->height), $color));
+        $ctx->frame->set(AaData(aaUniforms($aa, $width, $height), $color));
         return $target;
+    }
+
+    /**
+     * What the method writes instead of the output while its frame is still to be scaled up.
+     */
+    public function small(RenderContext $ctx) : TargetRef
+    {
+        AaData $data = $ctx->frame->get<AaData>();
+        TargetRef $target = $ctx->pipeline->createTarget('aa.small', ($data->uniforms->metrics->z + 0.5f) as int32, ($data->uniforms->metrics->w + 0.5f) as int32);
+        $data->small = $ctx->pipeline->createColor($target, 'color', TextureOptions());
+        return $target;
+    }
+
+    /**
+     * The frame as `input` and the method left it, brought up to `$output`'s size.
+     */
+    public function stretch(Pipeline $pipeline, TargetRef $output) : void
+    {
+        $this->upscale->output = $output;
+        $pipeline->add($this->upscale);
     }
 
     /**

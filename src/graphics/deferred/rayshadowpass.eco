@@ -20,6 +20,7 @@ internal struct RayShadowTraceParams
     public Vec4 $light;
     public Vec4 $range;
     public Vec4 $size;
+    public Vec4 $skip;
 }
 
 /**
@@ -31,6 +32,7 @@ internal struct RayShadowTemporalParams
     public Vec4 $eye;
     public Vec4 $prevEye;
     public Vec4 $size;
+    public Vec4 $settle;
 }
 
 /**
@@ -109,6 +111,7 @@ public class RayShadowPass : Pass
         $io->reads($gbuffer->position);
         $io->reads($gbuffer->normal);
         $io->reads($gbuffer->id);
+        $io->reads($gbuffer->material);
         PersonShadowData? $maps = $frame->find<PersonShadowData>();
         if ($maps != null) {
             PersonShadowData $found = guard $maps;
@@ -175,6 +178,9 @@ public class RayShadowPass : Pass
         Texture $id = guard $ctx->pool->getTexture($gbuffer->id) else ($e) {
             return .error(.pool($e));
         }
+        Texture $material = guard $ctx->pool->getTexture($gbuffer->material) else ($e) {
+            return .error(.pool($e));
+        }
         TargetRef $rawRef = guard $this->raw else {
             return .ok;
         }
@@ -226,6 +232,11 @@ public class RayShadowPass : Pass
             $range = 0.0f;
         }
 
+        float32 $skip = 0.0f;
+        if ($s->skipAway) {
+            $skip = 1.0f;
+        }
+
         visu::profile::begin('trace');
         $device->transitionTexture($raw, .storage);
         ComputeEncoder $enc = $ctx->beginCompute();
@@ -234,7 +245,8 @@ public class RayShadowPass : Pass
             Vec4($camera->position, $jitter->x),
             Vec4($this->toLight, $tanRadius),
             Vec4($range, $range * $s->fade, $s->normalOffset, $s->offsetPerMetre),
-            Vec4($size->x, $size->y, 2.0f * $tanRadius, $jitter->y)
+            Vec4($size->x, $size->y, 2.0f * $tanRadius, $jitter->y),
+            Vec4($skip, 0.0f, 0.0f, 0.0f)
         ), slot: 0);
         if ($scene->ready()) {
             $scene->bind($enc);
@@ -243,6 +255,7 @@ public class RayShadowPass : Pass
         $enc->bindTexture(1, $normal, $point);
         $enc->bindTexture(2, $id, $point);
         $enc->bindTexture(3, $this->persons->texture(), $point);
+        $enc->bindTexture(4, $material, $point);
         $enc->upload($this->persons->uniforms($camera->position), slot: 1);
         $enc->bindStorageTexture(0, $raw);
         $enc->dispatch($w, $h);
@@ -262,7 +275,8 @@ public class RayShadowPass : Pass
             $this->prevProjectionView,
             Vec4($camera->position, $kept),
             Vec4($this->prevEye, RAY_SHADOW_DEPTH_REJECT),
-            Vec4($size->x, $size->y, $s->historyFrames as float32, $s->clampSigma)
+            Vec4($size->x, $size->y, $s->historyFrames as float32, $s->clampSigma),
+            Vec4($s->settle, 0.0f, 0.0f, 0.0f)
         ), slot: 0);
         $enc->bindTexture(0, $raw, $point);
         $enc->bindTexture(1, $previous, $linear);

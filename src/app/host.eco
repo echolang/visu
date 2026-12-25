@@ -69,6 +69,18 @@ public class Host
      */
     public StepRunner $steps;
     public float32 $uiScale;
+
+    /**
+     * The share of the window's width and height a scene is shaded at, 0.25 to 1. The deferred renderer
+     * brings it back to the window's size; the UI always draws at that.
+     */
+    public float32 $renderScale = 1.0f;
+
+    /**
+     * Frames a second at most, 0 for no limit. A headless run knows none.
+     */
+    public int32 $frameCap = 0;
+    private std::time::instant $paced = std::time::instant::now();
     private DCapture? $script;
     #[if: os != windows && os != ios && !VISU_RELEASE]
     private DebugServer? $debugServer;
@@ -282,10 +294,28 @@ public class Host
             return;
         }
 
-        function<void()> $after = guard $afterPresent else {
-            return;
+        function<void()>? $then = $afterPresent;
+        if ($then != null) {
+            function<void()> $after = guard $then;
+            $after();
         }
-        $after();
+
+        $this->pace();
+    }
+
+    /**
+     * Sleep out what is left of the frame under `frameCap`.
+     */
+    private function pace() : void
+    {
+        if ($this->frameCap > 0 && !$this->config->headless) {
+            float64 $left = 1000.0 / $this->frameCap as float64 - (std::time::instant::now() - $this->paced)->as_nanos() as float64 / 1000000.0;
+            if ($left >= 1.0) {
+                std::thread::sleep($left as int64);
+            }
+        }
+
+        $this->paced = std::time::instant::now();
     }
 
     /**
@@ -367,10 +397,12 @@ public class Host
     {
         SceneTargetData $data = guard $this->sceneTargetData else {
             SceneTargetData $fresh = SceneTargetData($target);
+            $fresh->scale = $this->renderScale;
             $this->sceneTargetData = $fresh;
             $frame->set($fresh);
             return;
         }
+        $data->scale = $this->renderScale;
         $frame->set($data);
     }
 

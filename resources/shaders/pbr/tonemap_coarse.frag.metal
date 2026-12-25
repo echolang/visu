@@ -59,9 +59,9 @@ fragment fs_out fs(constant ToneMapUniforms& _27 [[buffer(2)]], texture2d<float>
     {
         for (int x = lo.x; x < hi.x; x++)
         {
-            float v = u_luma.read(uint2(clamp(int2(x, y), int2(0), luma - int2(1))), 0).x;
-            sum += v;
-            peak = fast::max(peak, v);
+            float2 v = u_luma.read(uint2(clamp(int2(x, y), int2(0), luma - int2(1))), 0).xy;
+            sum += v.x;
+            peak = fast::max(peak, v.y);
             n += 1.0;
         }
     }

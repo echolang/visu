@@ -12,6 +12,7 @@ struct RayShadowTemporalParams
     float4 u_eye;
     float4 u_prev_eye;
     float4 u_size;
+    float4 u_settle;
 };
 
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(8u, 8u, 1u);
@@ -110,6 +111,21 @@ kernel void cs(constant RayShadowTemporalParams& _45 [[buffer(2)]], texture2d<fl
                 }
             }
         }
+    }
+    bool _322 = sigma < 0.001000000047497451305389404296875;
+    bool _333;
+    if (_322)
+    {
+        _333 = abs(mean - m1) <= _45.u_settle.x;
+    }
+    else
+    {
+        _333 = _322;
+    }
+    if (_333)
+    {
+        mean = m1;
+        moment = m1 * m1;
     }
     u_history.write(float4(mean, moment, frames, raw.w), uint2(p));
 }
