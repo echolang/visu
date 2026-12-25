@@ -52,6 +52,7 @@ layout(std430, set = 2, binding = 8) readonly buffer MaterialTable {
 #define MODEL_EYE 4096
 #define PEOPLE_MASK 8192
 #define PEOPLE_MARKS 16384
+#define PEOPLE_STITCHES 32768
 #define MODEL_TABLE_SAMPLER 0u
 
 // true where the material's cutoff drops the fragment at mesh uv `meshUv`

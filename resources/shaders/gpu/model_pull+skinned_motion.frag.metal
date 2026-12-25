@@ -92,9 +92,9 @@ struct fs_in
 static inline __attribute__((always_inline))
 float4 table_sample(thread const uint& tex, thread const uint& samp, thread const float2& uv, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _132 = tex;
-    uint _142 = samp;
-    return u_tableTextures[_132].sample(u_tableSamplers[_142], uv);
+    uint _140 = tex;
+    uint _150 = samp;
+    return u_tableTextures[_140].sample(u_tableSamplers[_150], uv);
 }
 
 static inline __attribute__((always_inline))
@@ -165,6 +165,47 @@ float3 cloth_folds(thread const ModelMaterial& mat, thread const float2& uv, thr
 }
 
 static inline __attribute__((always_inline))
+void cloth_stitches(thread const ModelMaterial& mat, thread const float2& uv, thread const float3& at, thread float3& n, thread float3& albedo, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
+{
+    uint param = mat.maps0.w;
+    uint param_1 = 0u;
+    float2 param_2 = uv;
+    float4 s = table_sample(param, param_1, param_2, u_tableTextures, u_tableSamplers);
+    float3 px = dfdx(at);
+    float3 py = dfdy(at);
+    float away = ((s.x * 2.0) - 1.0) * 0.006000000052154064178466796875;
+    float2 change = float2(dfdx(away), dfdy(away));
+    float2 turn = (s.yz * 2.0) - float2(1.0);
+    float live = smoothstep(0.25, 0.60000002384185791015625, length(turn));
+    if (live <= 0.0)
+    {
+        return;
+    }
+    float side = (away < 0.0) ? (-1.0) : 1.0;
+    float off = abs(away) - (s.w * 0.006000000052154064178466796875);
+    float pixel = fast::max(length(px), length(py));
+    float seen = fast::min(1.0, 0.00063999998383224010467529296875 / pixel);
+    float across = fast::clamp(((0.000319999991916120052337646484375 - abs(off)) / pixel) + 0.5, 0.0, 1.0);
+    float step_ = fract((precise::atan2(turn.y, turn.x) / 6.283185482025146484375) * 4.0);
+    float soft = fast::clamp(pixel / 0.002199999988079071044921875, 0.039999999105930328369140625, 0.5);
+    float along = 1.0 - smoothstep(0.4000000059604644775390625 - soft, 0.4000000059604644775390625 + soft, abs(step_ - 0.5));
+    along = mix(along, 0.800000011920928955078125, smoothstep(0.300000011920928955078125, 0.800000011920928955078125, pixel / 0.002199999988079071044921875));
+    float cover = ((across * along) * seen) * live;
+    float groove = exp((-(off * off)) / 1.6899999764063977636396884918213e-06) * live;
+    uint param_3 = mat.maps0.z;
+    float4 paint = people_paint(param_3);
+    float3 thread0 = mix((albedo * 1.4500000476837158203125) + float3(0.01200000010430812835693359375), paint.xyz, float3(step(0.5, paint.w)));
+    albedo = mix(albedo * (1.0 - (0.2199999988079071044921875 * groove)), thread0, float3(cover));
+    float slope = (((((off / 0.001300000003539025783538818359375) * groove) * 0.5) * seen) * (1.0 - cover)) - ((fast::clamp(off / 0.000319999991916120052337646484375, -1.0, 1.0) * 0.89999997615814208984375) * cover);
+    float3 r1 = cross(py, n);
+    float3 r2 = cross(n, px);
+    float det = dot(px, r1);
+    float3 grad = (((r1 * change.x) + (r2 * change.y)) * side) / float3((abs(det) < 9.9999998245167004418121337039338e-15) ? 9.9999998245167004418121337039338e-15 : det);
+    grad /= float3(fast::max(1.0, length(grad)));
+    n = fast::normalize(n - (grad * slope));
+}
+
+static inline __attribute__((always_inline))
 float people_hash(thread const float2& p)
 {
     float3 q = fract(p.xyx * 0.103100001811981201171875);
@@ -188,32 +229,32 @@ float people_noise(thread const float2& p)
 static inline __attribute__((always_inline))
 PersonPixel people_skin(thread const ModelMaterial& mat, thread const int& flags, thread const float2& uv, thread float3& albedo, thread float3& n, thread const float3& t, thread const float3& b, thread const float& smooth_by, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    float4 _399;
+    float4 _407;
     if ((flags & 8192) != 0)
     {
         uint param = mat.maps1.x;
         uint param_1 = 0u;
         float2 param_2 = uv;
-        _399 = table_sample(param, param_1, param_2, u_tableTextures, u_tableSamplers);
+        _407 = table_sample(param, param_1, param_2, u_tableTextures, u_tableSamplers);
     }
     else
     {
-        _399 = float4(0.0);
+        _407 = float4(0.0);
     }
-    float4 mask = _399;
-    float4 _416;
+    float4 mask = _407;
+    float4 _424;
     if ((flags & 16384) != 0)
     {
         uint param_3 = mat.maps0.z;
         uint param_4 = 0u;
         float2 param_5 = uv;
-        _416 = table_sample(param_3, param_4, param_5, u_tableTextures, u_tableSamplers);
+        _424 = table_sample(param_3, param_4, param_5, u_tableTextures, u_tableSamplers);
     }
     else
     {
-        _416 = float4(0.0, 0.0, 0.0, 0.180000007152557373046875);
+        _424 = float4(0.0, 0.0, 0.0, 0.180000007152557373046875);
     }
-    float4 marks = _416;
+    float4 marks = _424;
     uint param_6 = mat.maps0.w;
     float4 lips = people_paint(param_6);
     uint param_7 = mat.maps1.y;
@@ -284,16 +325,16 @@ PersonPixel people_skin(thread const ModelMaterial& mat, thread const int& flags
 static inline __attribute__((always_inline))
 void people_frame(thread const float3& n, thread float3& a, thread float3& b)
 {
-    float3 _303;
+    float3 _311;
     if (abs(n.y) < 0.949999988079071044921875)
     {
-        _303 = fast::normalize(cross(float3(0.0, 1.0, 0.0), n));
+        _311 = fast::normalize(cross(float3(0.0, 1.0, 0.0), n));
     }
     else
     {
-        _303 = fast::normalize(cross(float3(1.0, 0.0, 0.0), n));
+        _311 = fast::normalize(cross(float3(1.0, 0.0, 0.0), n));
     }
-    a = _303;
+    a = _311;
     b = cross(n, a);
 }
 
@@ -364,9 +405,9 @@ float gbuffer_id_encode(thread const uint& id)
 }
 
 static inline __attribute__((always_inline))
-void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread const uint& id, thread float4& gbuffer_out_position, constant CameraUniforms& _164, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id, thread float4& gbuffer_out_velocity)
+void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread const uint& id, thread float4& gbuffer_out_position, constant CameraUniforms& _172, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id, thread float4& gbuffer_out_velocity)
 {
-    gbuffer_out_position = float4(position - _164.u_camera_position.xyz, 1.0);
+    gbuffer_out_position = float4(position - _172.u_camera_position.xyz, 1.0);
     gbuffer_out_normal = float4(normal, 0.0);
     gbuffer_out_albedo = float4(albedo, 1.0);
     gbuffer_out_material = float4(roughness, metallic, fast::clamp(ao, 0.0, 1.0), 1.0);
@@ -383,10 +424,10 @@ void gbuffer_finish(thread const float& finish, thread float4& gbuffer_out_mater
 }
 
 static inline __attribute__((always_inline))
-void gbuffer_motion(thread const float3& position, thread const float3& previous, constant CameraUniforms& _164, thread float4& gbuffer_out_velocity)
+void gbuffer_motion(thread const float3& position, thread const float3& previous, constant CameraUniforms& _172, thread float4& gbuffer_out_velocity)
 {
-    float4 now = _164.u_prev_projection_view * float4(position, 1.0);
-    float4 was = _164.u_prev_projection_view * float4(previous, 1.0);
+    float4 now = _172.u_prev_projection_view * float4(position, 1.0);
+    float4 was = _172.u_prev_projection_view * float4(previous, 1.0);
     float2 delta = (now.xy / float2(fast::max(now.w, 9.9999999747524270787835121154785e-07))) - (was.xy / float2(fast::max(was.w, 9.9999999747524270787835121154785e-07)));
     gbuffer_out_velocity = float4(delta * float2(0.5, -0.5), 0.0, 0.0);
 }
@@ -399,33 +440,33 @@ float leaf_pack(thread const float& thin, thread const float& open)
     return ((a * 32.0) + b) / 255.0;
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _164 [[buffer(3)]], const device MaterialTable& _1386 [[buffer(14)]], bool gl_FrontFacing [[front_facing]])
+fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _172 [[buffer(3)]], const device MaterialTable& _1605 [[buffer(14)]], bool gl_FrontFacing [[front_facing]])
 {
     fs_out out = {};
-    ModelMaterial _1393;
-    _1393.base_color = _1386.materials[in.v_material].base_color;
-    _1393.factors = _1386.materials[in.v_material].factors;
-    _1393.uv_scale = _1386.materials[in.v_material].uv_scale;
-    _1393.emissive = _1386.materials[in.v_material].emissive;
-    _1393.surface = _1386.materials[in.v_material].surface;
-    _1393.detail = _1386.materials[in.v_material].detail;
-    _1393.maps0 = _1386.materials[in.v_material].maps0;
-    _1393.maps1 = _1386.materials[in.v_material].maps1;
-    ModelMaterial mat = _1393;
+    ModelMaterial _1612;
+    _1612.base_color = _1605.materials[in.v_material].base_color;
+    _1612.factors = _1605.materials[in.v_material].factors;
+    _1612.uv_scale = _1605.materials[in.v_material].uv_scale;
+    _1612.emissive = _1605.materials[in.v_material].emissive;
+    _1612.surface = _1605.materials[in.v_material].surface;
+    _1612.detail = _1605.materials[in.v_material].detail;
+    _1612.maps0 = _1605.materials[in.v_material].maps0;
+    _1612.maps1 = _1605.materials[in.v_material].maps1;
+    ModelMaterial mat = _1612;
     float2 uv = in.v_uv * mat.uv_scale.xy;
     int flags = int(mat.factors.z + 0.5);
     float3 n = fast::normalize(in.v_normal);
-    bool _1415 = !gl_FrontFacing;
-    bool _1422;
-    if (_1415)
+    bool _1634 = !gl_FrontFacing;
+    bool _1641;
+    if (_1634)
     {
-        _1422 = (flags & 2304) == 0;
+        _1641 = (flags & 2304) == 0;
     }
     else
     {
-        _1422 = _1415;
+        _1641 = _1634;
     }
-    if (_1422)
+    if (_1641)
     {
         n = -n;
     }
@@ -450,34 +491,34 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float2 param_5 = uv;
         alpha = table_sample(param_3, param_4, param_5, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
     }
-    bool _1487 = mat.base_color.w > 0.0;
-    bool _1494;
-    if (_1487)
+    bool _1706 = mat.base_color.w > 0.0;
+    bool _1713;
+    if (_1706)
     {
-        _1494 = alpha < mat.base_color.w;
+        _1713 = alpha < mat.base_color.w;
     }
     else
     {
-        _1494 = _1487;
+        _1713 = _1706;
     }
-    if (_1494)
+    if (_1713)
     {
         discard_fragment();
     }
     albedo *= in.v_tint.xyz;
     float smooth_by = 1.0;
     float3 strand = albedo;
-    bool _1509 = (flags & 1536) != 0;
-    bool _1515;
-    if (_1509)
+    bool _1728 = (flags & 1536) != 0;
+    bool _1734;
+    if (_1728)
     {
-        _1515 = (flags & 1) != 0;
+        _1734 = (flags & 1) != 0;
     }
     else
     {
-        _1515 = _1509;
+        _1734 = _1728;
     }
-    if (_1515)
+    if (_1734)
     {
         float3 dye = mat.base_color.xyz;
         if ((flags & 8704) == 8704)
@@ -485,8 +526,8 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
             ModelMaterial param_6 = mat;
             float2 param_7 = uv;
             float3 param_8 = dye;
-            float3 _1534 = cloth_pattern(param_6, param_7, param_8, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
-            dye = _1534;
+            float3 _1753 = cloth_pattern(param_6, param_7, param_8, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
+            dye = _1753;
         }
         albedo *= dye;
     }
@@ -518,107 +559,118 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         n = fast::normalize((n + (t * tilt.x)) + (b * tilt.y));
         albedo *= mix(1.0, fine.z * 2.0, fast::min(mat.detail.y, 1.0));
     }
+    if ((flags & 33280) == 33280)
+    {
+        ModelMaterial param_20 = mat;
+        float2 param_21 = uv;
+        float3 param_22 = in.v_from_eye;
+        float3 param_23 = n;
+        float3 param_24 = albedo;
+        cloth_stitches(param_20, param_21, param_22, param_23, param_24, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
+        n = param_23;
+        albedo = param_24;
+    }
     float roughness = mat.factors.x;
     if ((flags & 4) != 0)
     {
-        uint param_20 = mat.maps0.z;
-        uint param_21 = 0u;
-        float2 param_22 = uv;
-        roughness = table_sample(param_20, param_21, param_22, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
+        uint param_25 = mat.maps0.z;
+        uint param_26 = 0u;
+        float2 param_27 = uv;
+        roughness = table_sample(param_25, param_26, param_27, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
     }
     float metallic = mat.factors.y;
     if ((flags & 8) != 0)
     {
-        uint param_23 = mat.maps0.w;
-        uint param_24 = 0u;
-        float2 param_25 = uv;
-        metallic = table_sample(param_23, param_24, param_25, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
+        uint param_28 = mat.maps0.w;
+        uint param_29 = 0u;
+        float2 param_30 = uv;
+        metallic = table_sample(param_28, param_29, param_30, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
     }
     float ao = 1.0;
     if ((flags & 16) != 0)
     {
-        uint param_26 = mat.maps1.x;
-        uint param_27 = 0u;
-        float2 param_28 = uv;
-        ao = table_sample(param_26, param_27, param_28, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
+        uint param_31 = mat.maps1.x;
+        uint param_32 = 0u;
+        float2 param_33 = uv;
+        ao = table_sample(param_31, param_32, param_33, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
     }
     float3 emissive = float3(0.0);
     bool glows = (flags & 512) == 0;
-    bool _1709;
+    bool _1947;
     if (glows)
     {
-        _1709 = dot(mat.emissive.xyz, float3(1.0)) > 0.0;
+        _1947 = dot(mat.emissive.xyz, float3(1.0)) > 0.0;
     }
     else
     {
-        _1709 = glows;
+        _1947 = glows;
     }
-    if (_1709)
+    if (_1947)
     {
-        uint param_29 = mat.maps1.z;
-        uint param_30 = 0u;
-        float2 param_31 = uv;
-        emissive = mat.emissive.xyz * table_sample(param_29, param_30, param_31, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).xyz;
+        uint param_34 = mat.maps1.z;
+        uint param_35 = 0u;
+        float2 param_36 = uv;
+        emissive = mat.emissive.xyz * table_sample(param_34, param_35, param_36, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).xyz;
     }
     if ((flags & 7168) != 0)
     {
         PersonPixel person;
         if ((flags & 1024) != 0)
         {
-            ModelMaterial param_32 = mat;
-            int param_33 = flags;
-            float2 param_34 = uv;
-            float3 param_35 = albedo;
-            float3 param_36 = n;
-            float3 param_37 = t;
-            float3 param_38 = b;
-            float param_39 = smooth_by;
-            PersonPixel _1753 = people_skin(param_32, param_33, param_34, param_35, param_36, param_37, param_38, param_39, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
-            person = _1753;
+            ModelMaterial param_37 = mat;
+            int param_38 = flags;
+            float2 param_39 = uv;
+            float3 param_40 = albedo;
+            float3 param_41 = n;
+            float3 param_42 = t;
+            float3 param_43 = b;
+            float param_44 = smooth_by;
+            PersonPixel _1991 = people_skin(param_37, param_38, param_39, param_40, param_41, param_42, param_43, param_44, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
+            person = _1991;
         }
         else
         {
             if ((flags & 2048) != 0)
             {
-                ModelMaterial param_40 = mat;
-                float3 param_41 = ((flags & 1) != 0) ? strand : float3(0.1599999964237213134765625, 0.5, 0.5);
-                float3 param_42 = n;
-                float3 param_43 = t;
-                float3 param_44 = b;
-                float param_45 = in.v_uv.y;
-                PersonPixel _1780 = people_hair(param_40, param_41, param_42, param_43, param_44, param_45);
-                person = _1780;
+                ModelMaterial param_45 = mat;
+                float3 param_46 = ((flags & 1) != 0) ? strand : float3(0.1599999964237213134765625, 0.5, 0.5);
+                float3 param_47 = n;
+                float3 param_48 = t;
+                float3 param_49 = b;
+                float param_50 = in.v_uv.y;
+                PersonPixel _2018 = people_hair(param_45, param_46, param_47, param_48, param_49, param_50);
+                person = _2018;
             }
             else
             {
-                ModelMaterial param_46 = mat;
-                float2 param_47 = uv;
-                float3 param_48 = strand;
-                float3 param_49 = n;
-                float3 param_50 = t;
-                float3 param_51 = b;
-                float3 param_52 = _164.u_camera_position.xyz - in.v_position;
-                PersonPixel _1801 = people_eye(param_46, param_47, param_48, param_49, param_50, param_51, param_52, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
-                person = _1801;
+                ModelMaterial param_51 = mat;
+                float2 param_52 = uv;
+                float3 param_53 = strand;
+                float3 param_54 = n;
+                float3 param_55 = t;
+                float3 param_56 = b;
+                float3 param_57 = _172.u_camera_position.xyz - in.v_position;
+                PersonPixel _2039 = people_eye(param_51, param_52, param_53, param_54, param_55, param_56, param_57, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
+                person = _2039;
             }
         }
-        float3 param_53 = in.v_position;
-        float3 param_54 = person.normal;
-        float3 param_55 = person.albedo;
-        float param_56 = person.metallic;
-        float param_57 = person.roughness;
-        float3 param_58 = float3(0.0);
-        float param_59 = person.ao;
-        uint param_60 = person.id;
-        gbuffer_write(param_53, param_54, param_55, param_56, param_57, param_58, param_59, param_60, out.gbuffer_out_position, _164, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
-        float param_61 = person.finish;
-        gbuffer_finish(param_61, out.gbuffer_out_material);
-        float3 param_62 = in.v_position;
-        float3 param_63 = in.v_previous;
-        gbuffer_motion(param_62, param_63, _164, out.gbuffer_out_velocity);
+        float3 param_58 = in.v_position;
+        float3 param_59 = person.normal;
+        float3 param_60 = person.albedo;
+        float param_61 = person.metallic;
+        float param_62 = person.roughness;
+        float3 param_63 = float3(0.0);
+        float param_64 = person.ao;
+        uint param_65 = person.id;
+        gbuffer_write(param_58, param_59, param_60, param_61, param_62, param_63, param_64, param_65, out.gbuffer_out_position, _172, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
+        float param_66 = person.finish;
+        gbuffer_finish(param_66, out.gbuffer_out_material);
+        float3 param_67 = in.v_position;
+        float3 param_68 = in.v_previous;
+        gbuffer_motion(param_67, param_68, _172, out.gbuffer_out_velocity);
         return out;
     }
-    float3 V = fast::normalize(_164.u_camera_position.xyz - in.v_position);
+    float3 V = fast::normalize(_172.u_camera_position.xyz - in.v_position);
     float facing = dot(n, V);
     ao *= mix(0.300000011920928955078125, 1.0, smoothstep(-0.699999988079071044921875, 0.0, facing));
     if (facing < 0.119999997317790985107421875)
@@ -627,31 +679,31 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     }
     uint kind = ((flags & 256) != 0) ? 4u : 1u;
     kind = ((flags & 512) != 0) ? 9u : kind;
-    float3 param_64 = in.v_position;
-    float3 param_65 = n;
-    float3 param_66 = albedo;
-    float param_67 = metallic;
-    float param_68 = roughness;
-    float3 param_69 = emissive;
-    float param_70 = ao;
-    uint param_71 = kind;
-    gbuffer_write(param_64, param_65, param_66, param_67, param_68, param_69, param_70, param_71, out.gbuffer_out_position, _164, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
-    float _1895;
+    float3 param_69 = in.v_position;
+    float3 param_70 = n;
+    float3 param_71 = albedo;
+    float param_72 = metallic;
+    float param_73 = roughness;
+    float3 param_74 = emissive;
+    float param_75 = ao;
+    uint param_76 = kind;
+    gbuffer_write(param_69, param_70, param_71, param_72, param_73, param_74, param_75, param_76, out.gbuffer_out_position, _172, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
+    float _2133;
     if (kind == 4u)
     {
-        float param_72 = mat.detail.w;
-        float param_73 = in.v_tint.w;
-        _1895 = leaf_pack(param_72, param_73);
+        float param_77 = mat.detail.w;
+        float param_78 = in.v_tint.w;
+        _2133 = leaf_pack(param_77, param_78);
     }
     else
     {
-        _1895 = mat.detail.w;
+        _2133 = mat.detail.w;
     }
-    float param_74 = _1895;
-    gbuffer_finish(param_74, out.gbuffer_out_material);
-    float3 param_75 = in.v_position;
-    float3 param_76 = in.v_previous;
-    gbuffer_motion(param_75, param_76, _164, out.gbuffer_out_velocity);
+    float param_79 = _2133;
+    gbuffer_finish(param_79, out.gbuffer_out_material);
+    float3 param_80 = in.v_position;
+    float3 param_81 = in.v_previous;
+    gbuffer_motion(param_80, param_81, _172, out.gbuffer_out_velocity);
     return out;
 }
 

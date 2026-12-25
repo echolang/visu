@@ -53,4 +53,55 @@ vec3 cloth_folds(ModelMaterial mat, vec2 uv, vec3 at, vec3 rest, vec3 n)
     return normalize(n - u * slope.x - (u + v) * slope.y - v * slope.z - (v - u) * slope.w);
 }
 
+// metres the stitch map tells about on either side of a row, stitches in one turn of its phase, half
+// a thread's width, how wide it pulls the cloth in, and about how long a stitch is
+const float STITCH_REACH = 0.006;
+const float STITCH_COUNT = 4.0;
+const float STITCH_THREAD = 0.00032;
+const float STITCH_GROOVE = 0.0013;
+const float STITCH_LONG = 0.0022;
+
+// rows of stitches over the cloth at `at`. The map holds no threads but where they are: red how far
+// off the row's middle, green and blue the turn along it, alpha half the way between the two rows
+// of a double one. So a thread is sharp however near one looks. `thread` in maps0.z, alpha 0 takes the cloth's dye
+void cloth_stitches(ModelMaterial mat, vec2 uv, vec3 at, inout vec3 n, inout vec3 albedo)
+{
+    vec4 s = table_sample(mat.maps0.w, MODEL_TABLE_SAMPLER, uv);
+    vec3 px = dFdx(at);
+    vec3 py = dFdy(at);
+    float away = (s.r * 2.0 - 1.0) * STITCH_REACH;
+    vec2 change = vec2(dFdx(away), dFdy(away));
+    vec2 turn = s.gb * 2.0 - 1.0;
+    float live = smoothstep(0.25, 0.6, length(turn));
+    if (live <= 0.0) {
+        return;
+    }
+
+    float side = away < 0.0 ? -1.0 : 1.0;
+    float off = abs(away) - s.a * STITCH_REACH;
+    float pixel = max(length(px), length(py));
+    float seen = min(1.0, 2.0 * STITCH_THREAD / pixel);
+    float across = clamp((STITCH_THREAD - abs(off)) / pixel + 0.5, 0.0, 1.0);
+    float step_ = fract(atan(turn.y, turn.x) / 6.2831853 * STITCH_COUNT);
+    float soft = clamp(pixel / STITCH_LONG, 0.04, 0.5);
+    float along = 1.0 - smoothstep(0.40 - soft, 0.40 + soft, abs(step_ - 0.5));
+    along = mix(along, 0.8, smoothstep(0.3, 0.8, pixel / STITCH_LONG));
+    float cover = across * along * seen * live;
+    float groove = exp(-(off * off) / (STITCH_GROOVE * STITCH_GROOVE)) * live;
+
+    vec4 paint = people_paint(mat.maps0.z);
+    vec3 thread = mix(albedo * 1.45 + 0.012, paint.rgb, step(0.5, paint.a));
+    albedo = mix(albedo * (1.0 - 0.22 * groove), thread, cover);
+
+    // up the thread's round back, down into the groove it pulls
+    float slope = off / STITCH_GROOVE * groove * 0.5 * seen * (1.0 - cover) - clamp(off / STITCH_THREAD, -1.0, 1.0) * 0.9 * cover;
+    vec3 r1 = cross(py, n);
+    vec3 r2 = cross(n, px);
+    float det = dot(px, r1);
+    vec3 grad = (r1 * change.x + r2 * change.y) * side / (abs(det) < 1e-14 ? 1e-14 : det);
+    // the map is blurred at the end of a row: a slope there is no steeper than the row's own
+    grad /= max(1.0, length(grad));
+    n = normalize(n - grad * slope);
+}
+
 #endif

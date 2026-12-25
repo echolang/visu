@@ -2,17 +2,28 @@
  * A third-person camera behind a moving target: a car, a horse, a boat. An ECS component on a
  * camera entity; `ChaseCameraSystem` drives the one that also has `ActiveCamera`.
  *
- * The boom swings toward the way the target faces (its model +Z), and above `blendFrom` m/s some
- * of the way toward where it is going, so a slide reads as a slide. It lengthens with speed. A
- * drag with the right (or middle) button looks around; let go and after `lookHold` seconds the view
- * eases back behind. The eye stays `clearance` above `ground`.
+ * It hangs on springs, so what the target does is felt. It pulls away under throttle and comes
+ * closer under braking, shows its flank in a turn while the view leads into the corner, rises in
+ * the picture before the camera follows it up a climb, and drops into a landing. On a slope the
+ * boom tilts along, so uphill one looks up at the crest. Speed lengthens the boom and widens the
+ * lens.
+ *
+ * The mouse turns the view all the way round. It stays where it was put while the target stands,
+ * and eases back behind once it moves.
  */
 
 namespace visu::components;
 
 use visu::ecs::Entity;
 use visu::geo::{Heightmap, Transform};
-use visu::math::{Vec3, length, radians};
+use visu::math::{Quat, Vec3, length, radians};
+
+/**
+ * Metres the target may cover in one step before it counts as put somewhere else, and the metres
+ * the springs give at most.
+ */
+private const float32 CHASE_JUMP = 5.0f;
+private const float32 CHASE_GIVE = 1.4f;
 
 public struct ChaseCamera
 {
@@ -22,23 +33,25 @@ public struct ChaseCamera
     public Entity? $target = null;
 
     /**
-     * Metres behind the look-at at a standstill, more per m/s, and at most.
+     * Metres behind the look-at at a standstill, more per m/s, and the range the wheel zooms in.
      */
-    public float32 $distance = 6.5f;
-    public float32 $speedDistance = 0.08f;
-    public float32 $maxDistance = 10.0f;
+    public float32 $distance = 6.0f;
+    public float32 $speedDistance = 0.05f;
+    public float32 $maxDistance = 14.0f;
     public float32 $minDistance = 3.0f;
 
     /**
      * Metres above the target's origin the camera looks at, and degrees it looks down.
      */
-    public float32 $height = 1.4f;
-    public float32 $pitch = 12.0f;
+    public float32 $height = 1.35f;
+    public float32 $pitch = 13.0f;
 
     /**
-     * How fast the boom catches up with the heading and with its length, per second.
+     * How stiffly the boom swings after the heading, per second, and how much of the swing is
+     * damped (1 never passes it).
      */
-    public float32 $ease = 3.5f;
+    public float32 $swing = 4.2f;
+    public float32 $swingDamp = 0.85f;
 
     /**
      * Between `blendFrom` and `blendTo` m/s the boom turns up to `velocityShare` of the way from
@@ -49,12 +62,51 @@ public struct ChaseCamera
     public float32 $velocityShare = 0.5f;
 
     /**
-     * Degrees of look per cursor pixel, seconds a look holds after the drag, and the share of it
-     * given back per second after that.
+     * The springs the camera hangs on, per second, lower is looser: along the ground and up and
+     * down. `give` is how much of a change of speed they feel, 0 for a camera bolted to the target.
      */
-    public float32 $lookSpeed = 0.25f;
-    public float32 $lookHold = 1.0f;
-    public float32 $lookReturn = 2.0f;
+    public float32 $spring = 3.4f;
+    public float32 $springUp = 5.0f;
+    public float32 $damp = 0.8f;
+    public float32 $give = 0.8f;
+
+    /**
+     * 0 to 1: how much of the target's climb the boom tilts along with, and how fast, per second.
+     */
+    public float32 $slopeShare = 0.65f;
+    public float32 $slopeEase = 2.4f;
+
+    /**
+     * Metres the look-at moves into a corner for each radian per second of turn.
+     */
+    public float32 $lead = 1.1f;
+
+    /**
+     * The share of the target's lean the view takes on, and degrees at most.
+     */
+    public float32 $lean = 0.5f;
+    public float32 $leanMost = 3.0f;
+
+    /**
+     * How strongly rough ground shakes the view, 0 for never.
+     */
+    public float32 $shake = 1.0f;
+
+    /**
+     * Degrees of lens at a standstill and at `fovSpeed` m/s. 0 leaves the lens alone.
+     */
+    public float32 $fov = 55.0f;
+    public float32 $fovFast = 68.0f;
+    public float32 $fovSpeed = 28.0f;
+
+    /**
+     * Degrees of look per cursor pixel, seconds a look holds after the last move, how fast it is
+     * given back after that, per second, and the m/s under which it never is.
+     */
+    public float32 $lookSpeed = 0.13f;
+    public float32 $lookHold = 1.5f;
+    public float32 $lookReturn = 2.2f;
+    public float32 $lookKeep = 2.0f;
 
     /**
      * Metres of boom per scroll unit.
@@ -62,26 +114,68 @@ public struct ChaseCamera
     public float32 $zoom = 0.8f;
 
     /**
-     * The ground the eye stays `clearance` above, if any.
+     * The ground the eye stays `clearance` above, if any, and the radius it keeps from walls.
      */
     public Heightmap? $ground = null;
     public float32 $clearance = 0.6f;
+    public float32 $girth = 0.25f;
 
     /**
-     * Where the boom points now (radians about world up, 0 looking along +Z), the look offsets,
-     * the boom's eased length, seconds since the last look, and the target's last position.
+     * Where the boom points now (radians about world up, 0 looking along +Z) and how fast it
+     * turns, the look offsets, the boom's eased length, seconds since the last look.
      */
     public float32 $yaw = 0.0f;
+    public float32 $yawRate = 0.0f;
     public float32 $lookYaw = 0.0f;
     public float32 $lookPitch = 0.0f;
-    public float32 $shown = 6.5f;
+    public float32 $shown = 6.0f;
     public float32 $idle = 0.0f;
+
+    /**
+     * How far the springs hold the camera off the target and how fast that changes, the eased climb
+     * (radians), lean (radians), corner lead (metres), speed (m/s) and roughness (0 to 1).
+     */
+    public Vec3 $lag;
+    public Vec3 $lagRate;
+    public float32 $climb = 0.0f;
+    public float32 $tilted = 0.0f;
+    public float32 $leading = 0.0f;
+    public float32 $speed = 0.0f;
+    public float32 $rough = 0.0f;
+
+    /**
+     * The share of the boom that is free of walls, and seconds something has been in its way.
+     */
+    public float32 $open = 1.0f;
+    public float32 $blocked = 0.0f;
+
+    /**
+     * What the last step worked out: the point looked at and the eye at the end of the whole boom.
+     */
+    public Vec3 $aim;
+    public Vec3 $eye;
+
+    /**
+     * The target as the last step saw it.
+     */
     public Vec3 $last;
-    public bool $seeded = false;
+    public Vec3 $lastVelocity;
+    public float32 $lastHeading = 0.0f;
+    public float32 $clock = 0.0f;
+
+    /**
+     * Steps it has followed its target: one gives a velocity, two a change of it.
+     */
+    public int32 $seen = 0;
 
     init
     {
+        $this->lag = Vec3(0.0f, 0.0f, 0.0f);
+        $this->lagRate = Vec3(0.0f, 0.0f, 0.0f);
+        $this->aim = Vec3(0.0f, 0.0f, 0.0f);
+        $this->eye = Vec3(0.0f, 0.0f, 0.0f);
         $this->last = Vec3(0.0f, 0.0f, 0.0f);
+        $this->lastVelocity = Vec3(0.0f, 0.0f, 0.0f);
     }
 
     /**
@@ -90,7 +184,7 @@ public struct ChaseCamera
     public function follow(Entity $e) : void
     {
         $this->target = $e;
-        $this->seeded = false;
+        $this->rest();
     }
 
     public function release() : void
@@ -109,74 +203,243 @@ public struct ChaseCamera
             $this->yaw = std::math::atan2($look->x, $look->z);
         }
 
+        $this->yawRate = 0.0f;
         $this->lookYaw = 0.0f;
         $this->lookPitch = 0.0f;
         $this->idle = 0.0f;
+        $this->open = 1.0f;
+        $this->blocked = 0.0f;
+        $this->rest();
     }
 
     /**
-     * Step the boom `$dt` seconds after a target at `$at` facing `$heading` (its +Z) moving at
-     * `$velocity`, and put `$transform` at its end looking at the target.
+     * Let the springs hang still, as after the target was put somewhere else.
      */
-    public function place(Transform& $transform, Vec3 $at, Vec3 $heading, Vec3 $velocity, float32 $dt) : void
+    public function rest() : void
     {
-        float32 $k = 1.0f - std::math::exp(-$this->ease * $dt);
-        float32 $want = $this->yaw;
-        if (length(Vec3($heading->x, 0.0f, $heading->z)) > 0.001f) {
-            $want = std::math::atan2($heading->x, $heading->z);
+        $this->seen = 0;
+        $this->lag = Vec3(0.0f, 0.0f, 0.0f);
+        $this->lagRate = Vec3(0.0f, 0.0f, 0.0f);
+        $this->rough = 0.0f;
+    }
+
+    /**
+     * Follow a target now at `$at`, turned `$turn` (it faces its +Z), `$dt` seconds on. Works out
+     * `aim` and `eye`; `place` then puts the camera there.
+     */
+    public function step(Vec3 $at, Quat $turn, float32 $dt) : void
+    {
+        if ($dt <= 0.0f) {
+            return;
         }
 
+        Vec3 $nose = $turn * Vec3(0.0f, 0.0f, 1.0f);
+        if ($this->seen > 0 && length($at - $this->last) > CHASE_JUMP) {
+            $this->rest();
+        }
+
+        Vec3 $velocity = Vec3(0.0f, 0.0f, 0.0f);
+        if ($this->seen > 0) {
+            $velocity = ($at - $this->last) / $dt;
+        }
+
+        Vec3 $kick = Vec3(0.0f, 0.0f, 0.0f);
+        if ($this->seen > 1) {
+            $kick = $velocity - $this->lastVelocity;
+        }
+
+        $this->last = $at;
+        $this->lastVelocity = $velocity;
+        $this->clock = $this->clock + $dt;
         Vec3 $flat = Vec3($velocity->x, 0.0f, $velocity->z);
-        float32 $speed = length($flat);
-        float32 $ahead = $flat->x * $heading->x + $flat->z * $heading->z;
-        if ($speed > $this->blendFrom && $ahead > 0.0f) {
-            float32 $t = std::math::clamp(($speed - $this->blendFrom) / std::math::max($this->blendTo - $this->blendFrom, 0.1f), 0.0f, 1.0f);
-            float32 $moving = std::math::atan2($flat->x, $flat->z);
-            $want = $want + chaseAngle($moving - $want) * $t * $this->velocityShare;
+        $this->speed = $this->speed + (length($flat) - $this->speed) * chaseEase(4.0f, $dt);
+
+        $this->swingTo($nose, $flat, $dt);
+        $this->hang($kick, $dt);
+        $this->giveBack($dt);
+
+        // the slope it stands on, and how far it leans, both seen from behind only
+        float32 $behind = std::math::cos($this->lookYaw);
+        float32 $climbing = std::math::asin(std::math::clamp($nose->y, -1.0f, 1.0f));
+        $this->climb = $this->climb + ($climbing - $this->climb) * chaseEase($this->slopeEase, $dt);
+        Vec3 $side = $turn * Vec3(1.0f, 0.0f, 0.0f);
+        float32 $most = radians($this->leanMost);
+        float32 $over = std::math::clamp(std::math::asin(std::math::clamp($side->y, -1.0f, 1.0f)) * $this->lean, -$most, $most);
+        $this->tilted = $this->tilted + ($over * $behind - $this->tilted) * chaseEase(5.0f, $dt);
+
+        // how hard the ground shakes it: quick to rise, slow to settle
+        float32 $jolt = std::math::clamp(std::math::abs($kick->y) * 1.6f, 0.0f, 1.0f);
+        float32 $pace = 1.5f;
+        if ($jolt > $this->rough) {
+            $pace = 10.0f;
         }
+        $this->rough = $this->rough + ($jolt - $this->rough) * chaseEase($pace, $dt);
 
-        $this->yaw = chaseAngle($this->yaw + chaseAngle($want - $this->yaw) * $k);
+        float32 $long = $this->distance + $this->speedDistance * $this->speed;
+        $this->shown = $this->shown + ($long - $this->shown) * chaseEase(5.0f, $dt);
 
-        // a look holds a moment after the drag, then eases back behind
-        $this->idle = $this->idle + $dt;
-        if ($this->idle > $this->lookHold) {
-            float32 $back = std::math::min($this->lookReturn * $dt, 1.0f);
-            $this->lookYaw = $this->lookYaw * (1.0f - $back);
-            $this->lookPitch = $this->lookPitch * (1.0f - $back);
-        }
+        float32 $way = $this->yaw + $this->lookYaw;
+        float32 $down = radians($this->pitch) - $this->climb * $this->slopeShare * $behind + $this->lookPitch;
+        $down = std::math::clamp($down, -0.35f, 1.4f);
+        Vec3 $left = Vec3(std::math::cos($this->yaw), 0.0f, -std::math::sin($this->yaw));
+        $this->aim = $at + $this->lag + Vec3(0.0f, $this->height, 0.0f) + $left * ($this->leading * std::math::max($behind, 0.0f));
+        float32 $across = std::math::cos($down) * $this->shown;
+        $this->eye = $this->aim + Vec3(-std::math::sin($way) * $across, std::math::sin($down) * $this->shown, -std::math::cos($way) * $across);
+    }
 
-        float32 $length = std::math::clamp($this->distance + $this->speedDistance * $speed, $this->minDistance, $this->maxDistance);
-        $this->shown = $this->shown + ($length - $this->shown) * $k;
-
-        float32 $turn = $this->yaw + $this->lookYaw;
-        float32 $tilt = std::math::clamp(radians($this->pitch) + $this->lookPitch, -0.2f, 1.3f);
-        Vec3 $aim = $at + Vec3(0.0f, $this->height, 0.0f);
-        float32 $across = std::math::cos($tilt) * $this->shown;
-        Vec3 $eye = $aim + Vec3(-std::math::sin($turn) * $across, std::math::sin($tilt) * $this->shown, -std::math::cos($turn) * $across);
-
-        Heightmap? $held = $this->ground;
-        if ($held != null) {
-            Heightmap $map = guard $held;
-            float32? $floor = $map->sample($eye->x, $eye->z);
-            if ($floor != null) {
-                float32 $least = guard $floor;
-                $eye->y = std::math::max($eye->y, $least + $this->clearance);
+    /**
+     * Something stands `$free` metres along the boom, or null for a clear one. A trunk that only
+     * flits past is looked through; what stays in the way draws the camera in, and it eases out
+     * again once the view is clear.
+     */
+    public function clear(float32? $free, float32 $dt) : void
+    {
+        float32 $want = 1.0f;
+        if ($free == null) {
+            $this->blocked = 0.0f;
+        } else {
+            $this->blocked = $this->blocked + $dt;
+            float32 $room = guard $free;
+            if ($this->blocked > 0.1f) {
+                $want = std::math::clamp($room / std::math::max($this->shown, 0.1f), 0.12f, 1.0f);
+            } else {
+                $want = $this->open;
             }
         }
 
-        $transform->position = $eye;
-        $transform->lookAt($aim);
+        float32 $pace = 2.5f;
+        if ($want < $this->open) {
+            $pace = 14.0f;
+        }
+        $this->open = $this->open + ($want - $this->open) * chaseEase($pace, $dt);
     }
 
     /**
-     * Turn the view by a cursor drag of `$dx`, `$dy` pixels.
+     * Put `$transform` where the last step left the camera: at the free end of the boom, over the
+     * ground, looking at the target.
+     */
+    public const function place(Transform& $transform) : void
+    {
+        Vec3 $at = $this->aim + ($this->eye - $this->aim) * $this->open;
+        Heightmap? $held = $this->ground;
+        if ($held != null) {
+            Heightmap $map = guard $held;
+            float32? $floor = $map->sample($at->x, $at->z);
+            if ($floor != null) {
+                float32 $least = guard $floor;
+                $at->y = std::math::max($at->y, $least + $this->clearance);
+            }
+        }
+
+        // two slow waves that never line up, so it reads as ground and not as a hum
+        float32 $by = $this->rough * $this->shake * std::math::clamp($this->speed / 6.0f, 0.0f, 1.0f);
+        float32 $t = $this->clock;
+        float32 $up = std::math::sin($t * 47.0f) * 0.6f + std::math::sin($t * 31.0f + 1.3f) * 0.4f;
+        float32 $over = std::math::sin($t * 37.0f + 0.7f) * 0.6f + std::math::sin($t * 23.0f) * 0.4f;
+        $transform->position = $at + Vec3(0.0f, $up * $by * 0.025f, 0.0f);
+        $transform->lookAt($this->aim);
+        $transform->orientation = $transform->orientation * Quat(angleAxis: $over * $by * 0.006f - $this->tilted, Vec3(0.0f, 0.0f, 1.0f));
+    }
+
+    /**
+     * The lens for the speed it goes at, degrees, or `$now` when the camera leaves it alone.
+     */
+    public const function lens(float32 $now) : float32
+    {
+        if ($this->fov <= 0.0f) {
+            return $now;
+        }
+
+        float32 $t = std::math::clamp($this->speed / std::math::max($this->fovSpeed, 0.1f), 0.0f, 1.0f);
+        return $this->fov + ($this->fovFast - $this->fov) * $t * $t * (3.0f - 2.0f * $t);
+    }
+
+    /**
+     * Turn the view by a cursor move of `$dx`, `$dy` pixels.
      */
     public function look(float32 $dx, float32 $dy) : void
     {
         $this->lookYaw = chaseAngle($this->lookYaw - radians($dx * $this->lookSpeed));
-        $this->lookPitch = std::math::clamp($this->lookPitch + radians($dy * $this->lookSpeed), -0.5f, 1.0f);
+        $this->lookPitch = std::math::clamp($this->lookPitch + radians($dy * $this->lookSpeed), -0.55f, 1.15f);
         $this->idle = 0.0f;
     }
+
+    /**
+     * Swing the boom behind the nose, and part of the way toward where it really goes, so a slide
+     * reads as a slide.
+     */
+    private function swingTo(Vec3 $nose, Vec3 $flat, float32 $dt) : void
+    {
+        float32 $want = $this->yaw;
+        float32 $turned = 0.0f;
+        if (length(Vec3($nose->x, 0.0f, $nose->z)) > 0.05f) {
+            $want = std::math::atan2($nose->x, $nose->z);
+            if ($this->seen > 0) {
+                $turned = chaseAngle($want - $this->lastHeading) / $dt;
+            }
+            $this->lastHeading = $want;
+        }
+
+        $this->seen = std::math::min($this->seen + 1, 2);
+        float32 $fast = length($flat);
+        if ($fast > $this->blendFrom && $flat->x * $nose->x + $flat->z * $nose->z > 0.0f) {
+            float32 $t = std::math::clamp(($fast - $this->blendFrom) / std::math::max($this->blendTo - $this->blendFrom, 0.1f), 0.0f, 1.0f);
+            $want = $want + chaseAngle(std::math::atan2($flat->x, $flat->z) - $want) * $t * $this->velocityShare;
+        }
+
+        float32 $off = chaseAngle($want - $this->yaw);
+        $this->yawRate = $this->yawRate + ($off * $this->swing * $this->swing - 2.0f * $this->swingDamp * $this->swing * $this->yawRate) * $dt;
+        $this->yaw = chaseAngle($this->yaw + $this->yawRate * $dt);
+
+        float32 $into = std::math::clamp($turned * $this->lead, -1.5f, 1.5f) * std::math::clamp($fast / 5.0f, 0.0f, 1.0f);
+        $this->leading = $this->leading + ($into - $this->leading) * chaseEase(3.0f, $dt);
+    }
+
+    /**
+     * The springs: a change of speed leaves the camera behind, and they bring it back.
+     */
+    private function hang(Vec3 $kick, float32 $dt) : void
+    {
+        Vec3 $rate = $this->lagRate - $kick * $this->give;
+        Vec3 $was = $this->lag;
+        float32 $w = $this->spring;
+        float32 $u = $this->springUp;
+        $rate->x = $rate->x - ($was->x * $w * $w + 2.0f * $this->damp * $w * $rate->x) * $dt;
+        $rate->z = $rate->z - ($was->z * $w * $w + 2.0f * $this->damp * $w * $rate->z) * $dt;
+        $rate->y = $rate->y - ($was->y * $u * $u + 2.0f * $this->damp * $u * $rate->y) * $dt;
+        Vec3 $now = $was + $rate * $dt;
+        float32 $far = length($now);
+        if ($far > CHASE_GIVE) {
+            $now = $now * (CHASE_GIVE / $far);
+            $rate = ($now - $was) / $dt;
+        }
+
+        $this->lag = $now;
+        $this->lagRate = $rate;
+    }
+
+    /**
+     * A look holds a moment, then eases back behind, but only while the target moves.
+     */
+    private function giveBack(float32 $dt) : void
+    {
+        $this->idle = $this->idle + $dt;
+        if ($this->idle <= $this->lookHold || $this->speed < $this->lookKeep) {
+            return;
+        }
+
+        float32 $keep = 1.0f - chaseEase($this->lookReturn * std::math::min($this->idle - $this->lookHold, 1.0f), $dt);
+        $this->lookYaw = $this->lookYaw * $keep;
+        $this->lookPitch = $this->lookPitch * $keep;
+    }
+}
+
+/**
+ * The share of a gap closed in `$dt` seconds at `$rate` per second.
+ */
+internal function chaseEase(float32 $rate, float32 $dt) : float32
+{
+    return 1.0f - std::math::exp(-$rate * $dt);
 }
 
 /**

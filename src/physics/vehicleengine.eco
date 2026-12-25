@@ -1,0 +1,112 @@
+/**
+ * What an engine and its gearbox are doing. `stepVehicle` writes it; a HUD, a sound or a gauge
+ * reads it.
+ */
+
+namespace visu::physics;
+
+public struct VehicleEngine
+{
+    /**
+     * 1 the first gear, -1 reverse. It keeps the last one while the vehicle coasts.
+     */
+    public int32 $gear = 1;
+
+    /**
+     * Revolutions per minute, eased as a flywheel would, 0 without a gearbox.
+     */
+    public float32 $rpm = 0.0f;
+
+    /**
+     * 0 to 1: the throttle that reached the wheels, after a shift's dip and the traction help.
+     */
+    public float32 $load = 0.0f;
+
+    /**
+     * Seconds left of a shift, and since the last one began.
+     */
+    public float32 $shifting = 0.0f;
+    public float32 $since = 10.0f;
+}
+
+/**
+ * One step of the gearbox: pick the gear, turn the engine, and answer the newtons it pushes with at
+ * the patches (negative in reverse). `$speed` is the road's along the nose, `$turning` how fast the
+ * driven wheels turn (rad/s), `$against` the newtons a climb and the air hold the vehicle back
+ * with. While it is `$braking` it takes no higher gear, so the engine helps down a hill.
+ */
+public function stepGearbox(
+    const VehicleGearbox& $box,
+    VehicleEngine& $e,
+    float32 $throttle,
+    bool $braking,
+    float32 $speed,
+    float32 $turning,
+    float32 $against,
+    float32 $radius,
+    float32 $dt
+) : float32
+{
+    float32 $ask = std::math::min(std::math::abs($throttle), 1.0f);
+    float32 $r = std::math::max($radius, 0.01f);
+    $e->shifting = std::math::max($e->shifting - $dt, 0.0f);
+    $e->since = std::math::min($e->since + $dt, 10.0f);
+
+    if ($throttle < 0.0f) {
+        $e->gear = -1;
+    } else if ($throttle > 0.0f && $e->gear < 1) {
+        $e->gear = 1;
+    }
+
+    if ($e->gear > 0 && $e->since >= $box->shiftGap) {
+        float32 $road = std::math::max($speed, 0.0f) / $r * VEHICLE_RPM;
+        float32 $now = $road * $box->ratio($e->gear);
+        float32 $up = $box->upRpmEasy + ($box->upRpm - $box->upRpmEasy) * $ask;
+        float32 $down = $box->downRpmEasy + ($box->downRpm - $box->downRpmEasy) * $ask;
+        int32 $next = $e->gear;
+        if ($now > $up && $e->gear < $box->count && !$braking) {
+            // a gear that cannot pull the climb is no gear to shift into
+            float32 $there = $road * $box->ratio($e->gear + 1);
+            if ($ask <= 0.0f || $box->pushAt($e->gear + 1, $there, $r) * $ask > $against) {
+                $next = $e->gear + 1;
+            }
+        } else if ($now < $down && $e->gear > 1) {
+            $next = $e->gear - 1;
+        }
+
+        if ($next != $e->gear) {
+            $e->gear = $next;
+            $e->shifting = $box->shiftSeconds;
+            $e->since = 0.0f;
+        }
+    }
+
+    // the clutch slips until the wheels turn the engine as fast as the throttle asks
+    float32 $pull = $box->idleRpm + ($box->launchRpm - $box->idleRpm) * $ask;
+    float32 $rpm = std::math::max(std::math::abs($turning) * VEHICLE_RPM * $box->ratio($e->gear), $pull);
+    $rpm = std::math::min($rpm, $box->maxRpm);
+    $e->rpm = $e->rpm + ($rpm - $e->rpm) * (1.0f - std::math::exp(-14.0f * $dt));
+
+    $e->load = $ask;
+    if ($e->shifting > 0.0f) {
+        $e->load = $ask * $box->shiftPush;
+    }
+
+    float32 $push = $box->pushAt($e->gear, $rpm, $r) * $e->load;
+    if ($e->gear < 0) {
+        return -$push;
+    }
+
+    return $push;
+}
+
+/**
+ * Newton metres over all the driven wheels an engine holds back with once the throttle is lifted,
+ * turned at `$turning` rad/s by the wheels. None from a standstill: a stopped vehicle rolls free.
+ */
+public function engineHold(const VehicleGearbox& $box, const VehicleEngine& $e, float32 $throttle, float32 $turning) : float32
+{
+    float32 $ratio = $box->ratio($e->gear);
+    float32 $share = std::math::min(std::math::abs($turning) * VEHICLE_RPM * $ratio / std::math::max($box->maxRpm, 1.0f), 1.2f);
+    return $box->drag * $share * $ratio * (1.0f - std::math::min(std::math::abs($throttle), 1.0f));
+}

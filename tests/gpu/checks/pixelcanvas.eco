@@ -1,0 +1,122 @@
+/**
+ * The pixel canvas: display colours come back out of its sRGB texture exactly, boxes, pictures and type
+ * land on whole pixels in the order they were drawn, a clip cuts them, and a picture that stands still
+ * adds no pass.
+ */
+
+use visu::graphics::{Pipeline, Pixels, Texture, TextureDesc};
+use visu::ui::{PixelCanvas, PixelFont, PixelGlyph, PixelMark, PixelRect};
+use visu::vg::Color;
+
+/**
+ * A 4 x 2 picture: red, green, blue, white over four half clear black ones.
+ */
+private function pixelCheckPicture(GpuContext $gpu) : Texture
+{
+    TextureDesc $desc = TextureDesc($format: .rgba8, $width: 4, $height: 2);
+    Texture $texture = Texture($gpu->device, 'pixelcheck.picture', $desc);
+    array<uint8> $px = [
+        255 as uint8, 0 as uint8, 0 as uint8, 255 as uint8, 0 as uint8, 255 as uint8, 0 as uint8, 255 as uint8,
+        0 as uint8, 0 as uint8, 255 as uint8, 255 as uint8, 255 as uint8, 255 as uint8, 255 as uint8, 255 as uint8,
+        0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8,
+        0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8
+    ];
+    $texture->upload(0, $px->data(), 32, 16);
+    $gpu->device->transitionTexture($texture, .shaderRead);
+    return $texture;
+}
+
+private function pixelCheckIs(const Pixels& $p, int32 $x, int32 $y, uint32 $rgb) : bool
+{
+    usize $at = (($y * $p->width + $x) * 4) as usize;
+    uint32 $r = $p->rgba[$at] as uint32;
+    uint32 $g = $p->rgba[$at + 1] as uint32;
+    uint32 $b = $p->rgba[$at + 2] as uint32;
+    uint32 $got = ($r << 16) | ($g << 8) | $b;
+    if ($got != $rgb) {
+        echo "pixel {$x},{$y}: {$got:x}, wanted {$rgb:x}";
+    }
+
+    return $got == $rgb;
+}
+
+public function checkPixelCanvas(GpuContext $gpu) : void
+{
+    PixelCanvas $canvas = guard PixelCanvas::open($gpu->device, 64, 48, 'pixelcheck') else ($e) {
+        die($e->message());
+    }
+    Texture $picture = pixelCheckPicture($gpu);
+    array<PixelGlyph> $glyphs = array<PixelGlyph>();
+    for (int32 $i = 0; $i < 257; $i++) {
+        $glyphs[] = PixelGlyph();
+    }
+
+    // one letter: the white dot of the picture, one in from the left and two down
+    $glyphs[65] = PixelGlyph(3, 0, 1, 1, 1, 2, 3);
+    $glyphs[63] = PixelGlyph(0, 0, 0, 0, 0, 0, 5);
+    PixelFont $font = PixelFont($picture, 9, $glyphs);
+
+    $canvas->begin();
+    $canvas->fill(0, 0, 64, 48, Color(rgb: 0x3A6EA5));
+    $canvas->fill(10, 10, 20, 10, Color(rgb: 0xD4D0C8));
+    $canvas->bevel(10, 10, 20, 10, Color(rgb: 0xFFFFFF), Color(rgb: 0x404040));
+    $canvas->picture($picture, PixelRect(0, 0, 4, 2), 12, 12);
+    int32 $end = $canvas->text($font, 'AzA', 40, 20, Color(rgb: 0x800000));
+    $canvas->clip(0, 40, 5, 5);
+    $canvas->fill(0, 38, 64, 10, Color(rgb: 0x00FF00));
+    $canvas->unclip();
+    $canvas->picture($picture, PixelRect(2, 0, 1, 1), 50, 30, Color(1.0f, 1.0f, 1.0f), 4, 4);
+    assert($end == 51, 'pixel: two letters and a missing one');
+
+    $gpu->runFrame(function(Pipeline $p) : void {
+        $canvas->submit($p);
+    });
+    Pixels $got = guard $canvas->texture->capture() else ($e) {
+        die($e->message());
+    }
+    assert(pixelCheckIs($got, 0, 0, 0x3A6EA5), 'pixel: a display colour comes back');
+    assert(pixelCheckIs($got, 9, 15, 0x3A6EA5) && pixelCheckIs($got, 11, 18, 0xD4D0C8), 'pixel: a box ends on its pixel');
+    assert(pixelCheckIs($got, 10, 10, 0xFFFFFF) && pixelCheckIs($got, 29, 19, 0x404040), 'pixel: lit from the upper left');
+    assert(pixelCheckIs($got, 12, 12, 0xFF0000) && pixelCheckIs($got, 14, 12, 0x0000FF), 'pixel: a picture dot for dot');
+    assert(pixelCheckIs($got, 12, 13, 0xD4D0C8), 'pixel: clear dots show what is under them');
+    assert(pixelCheckIs($got, 41, 22, 0x800000) && pixelCheckIs($got, 49, 22, 0x800000), 'pixel: type in its colour');
+    assert(pixelCheckIs($got, 40, 22, 0x3A6EA5) && pixelCheckIs($got, 42, 22, 0x3A6EA5), 'pixel: and nothing beside it');
+    assert(pixelCheckIs($got, 4, 40, 0x00FF00) && pixelCheckIs($got, 5, 40, 0x3A6EA5) && pixelCheckIs($got, 4, 39, 0x3A6EA5), 'pixel: a clip');
+    assert(pixelCheckIs($got, 50, 30, 0x0000FF) && pixelCheckIs($got, 53, 33, 0x0000FF) && pixelCheckIs($got, 54, 33, 0x3A6EA5), 'pixel: a dot made large');
+
+    // what was drawn after a mark goes, what was there before stays
+    $canvas->begin();
+    $canvas->fill(0, 0, 64, 48, Color(rgb: 0x3A6EA5));
+    PixelMark $mark = $canvas->mark();
+    $canvas->picture($picture, PixelRect(0, 0, 4, 2), 5, 5);
+    $canvas->back($mark);
+    $canvas->picture($picture, PixelRect(0, 0, 4, 2), 12, 12);
+    $gpu->runFrame(function(Pipeline $p) : void {
+        $canvas->submit($p);
+    });
+    Pixels $moved = guard $canvas->texture->capture() else ($e) {
+        die($e->message());
+    }
+    assert(pixelCheckIs($moved, 5, 5, 0x3A6EA5) && pixelCheckIs($moved, 12, 12, 0xFF0000), 'pixel: back to a mark');
+
+    // nothing begun: nothing drawn, the picture stays
+    $gpu->runFrame(function(Pipeline $p) : void {
+        $canvas->submit($p);
+    });
+    Pixels $still = guard $canvas->texture->capture() else ($e) {
+        die($e->message());
+    }
+    assert(pixelCheckIs($still, 12, 12, 0xFF0000), 'pixel: it stands still');
+    $canvas->destroy();
+    $picture->destroy();
+}
+
+#[if: os != darwin]
+#[group: "glfw"]
+test gpu_pixel_canvas
+{
+    GpuContext $gpu = gpuHidden('pixelcanvas');
+    checkPixelCanvas($gpu);
+    $gpu->end();
+}
+#[end]

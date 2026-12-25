@@ -256,6 +256,12 @@ void main()
 #endif
     }
 
+#ifdef SKINNED
+    if ((flags & (MODEL_CLOTH | PEOPLE_STITCHES)) == (MODEL_CLOTH | PEOPLE_STITCHES)) {
+        cloth_stitches(mat, uv, v_from_eye, n, albedo);
+    }
+#endif
+
     float roughness = mat.factors.x;
     if ((flags & MODEL_MAP_ROUGHNESS) != 0) {
         roughness = table_sample(mat.maps0.z, MODEL_TABLE_SAMPLER, uv).r;

@@ -1,49 +1,230 @@
 /**
- * The chase camera's boom: it settles behind the target's heading, lengthens with speed, and a
- * look eases back.
+ * The chase camera: it settles behind the target, gives with what the target does, tilts along a
+ * climb, turns by the mouse and stays out of walls.
  */
 
 use visu::components::ChaseCamera;
 use visu::geo::Transform;
-use visu::math::{Quat, Vec3, length};
+use visu::math::{Quat, Vec3, degrees, length};
+
+internal const float32 CHASE_STEP = 0.016666668f;
+
+/**
+ * A camera and the straight line its target drives, `heading` radians about up, nose `climb`
+ * radians up.
+ */
+internal class ChaseRig
+{
+    public ChaseCamera $c;
+    public Transform $t;
+    public Vec3 $at;
+    public float32 $heading = 0.0f;
+    public float32 $climb = 0.0f;
+    public float32 $speed = 0.0f;
+
+    public constructor()
+    {
+        $this->c = ChaseCamera();
+        $this->t = Transform();
+        $this->at = Vec3(0.0f, 0.0f, 0.0f);
+    }
+
+    public function turn() : Quat
+    {
+        return Quat(angleAxis: $this->heading, Vec3(0.0f, 1.0f, 0.0f)) * Quat(angleAxis: -$this->climb, Vec3(1.0f, 0.0f, 0.0f));
+    }
+
+    public function run(int32 $steps) : void
+    {
+        for (int32 $i = 0; $i < $steps; $i++) {
+            $this->at = $this->at + $this->turn() * Vec3(0.0f, 0.0f, $this->speed * CHASE_STEP);
+            $this->c->step($this->at, $this->turn(), CHASE_STEP);
+            $this->c->clear(null, CHASE_STEP);
+            $this->c->place($this->t);
+        }
+    }
+
+    /**
+     * Metres the target sits ahead of the eye along its heading.
+     */
+    public function gap() : float32
+    {
+        Vec3 $to = $this->at - $this->t->position;
+        return $to->x * std::math::sin($this->heading) + $to->z * std::math::cos($this->heading);
+    }
+
+    /**
+     * Metres the target stands over where the camera looks.
+     */
+    public function risen() : float32
+    {
+        return $this->at->y + $this->c->height - $this->c->aim->y;
+    }
+}
 
 test chase_settles_behind_the_heading
 {
-    ChaseCamera $c = ChaseCamera();
-    Transform $t = Transform();
-    for (int32 $i = 0; $i < 300; $i++) {
-        $c->place($t, Vec3(0.0f, 0.0f, 0.0f), Vec3(1.0f, 0.0f, 0.0f), Vec3(0.0f, 0.0f, 0.0f), 1.0f / 60.0f);
-    }
+    ChaseRig $rig = ChaseRig();
+    $rig->heading = 1.5707964f;
+    $rig->run(400);
 
     // facing +X, the eye sits behind on -X, above, looking at the target
-    assert($t->position->x < -5.0f);
-    assert(std::math::abs($t->position->z) < 0.05f);
-    assert($t->position->y > 1.4f);
-    Vec3 $look = $t->forward();
-    assert($look->x > 0.9f);
+    assert($rig->t->position->x < -5.0f);
+    assert(std::math::abs($rig->t->position->z) < 0.05f);
+    assert($rig->t->position->y > 1.4f);
+    assert($rig->t->forward()->x > 0.9f);
 
-    // faster is farther
-    float32 $still = length($t->position);
-    for (int32 $i = 0; $i < 300; $i++) {
-        $c->place($t, Vec3(0.0f, 0.0f, 0.0f), Vec3(1.0f, 0.0f, 0.0f), Vec3(20.0f, 0.0f, 0.0f), 1.0f / 60.0f);
-    }
-    assert(length($t->position) > $still + 1.0f);
+    // faster is farther, through a wider lens
+    float32 $still = $rig->gap();
+    float32 $lens = $rig->c->lens(45.0f);
+    $rig->speed = 20.0f;
+    $rig->run(500);
+    assert($rig->gap() > $still + 0.7f);
+    assert($rig->c->lens(45.0f) > $lens + 6.0f);
 }
 
-test chase_look_eases_back_and_snaps_from_a_camera
+test chase_lets_the_target_pull_away_and_comes_closer_under_braking
+{
+    ChaseRig $rig = ChaseRig();
+    $rig->speed = 10.0f;
+    $rig->run(500);
+    float32 $steady = $rig->gap();
+
+    float32 $far = $steady;
+    for (int32 $i = 0; $i < 60; $i++) {
+        $rig->speed = $rig->speed + 5.0f * CHASE_STEP;
+        $rig->run(1);
+        $far = std::math::max($far, $rig->gap());
+    }
+    assert($far > $steady + 0.25f);
+
+    $rig->speed = 10.0f;
+    $rig->run(500);
+    float32 $near = $steady;
+    for (int32 $i = 0; $i < 60; $i++) {
+        $rig->speed = $rig->speed - 8.0f * CHASE_STEP;
+        $rig->run(1);
+        $near = std::math::min($near, $rig->gap());
+    }
+    assert($near < $steady - 0.3f);
+}
+
+test chase_climbs_after_the_target_and_tilts_up
+{
+    ChaseRig $rig = ChaseRig();
+    $rig->speed = 8.0f;
+    $rig->run(300);
+    float32 $level = $rig->t->forward()->y;
+
+    // onto a 20 degree climb: first the target rises in the picture, then the camera looks up
+    $rig->climb = 0.35f;
+    float32 $most = 0.0f;
+    for (int32 $i = 0; $i < 40; $i++) {
+        $rig->run(1);
+        $most = std::math::max($most, $rig->risen());
+    }
+    assert($most > 0.12f);
+    $rig->run(400);
+    assert(std::math::abs($rig->risen()) < 0.03f);
+    assert($rig->t->forward()->y > $level + 0.15f);
+}
+
+test chase_springs_settle_without_swinging_on
+{
+    // a landing: falling at 5 m/s, then standing
+    ChaseRig $rig = ChaseRig();
+    $rig->run(60);
+    for (int32 $i = 0; $i < 30; $i++) {
+        $rig->at->y = $rig->at->y - 5.0f * CHASE_STEP;
+        $rig->run(1);
+    }
+    $rig->run(1);
+    int32 $crossings = 0;
+    float32 $last = $rig->risen();
+    float32 $most = 0.0f;
+    for (int32 $i = 0; $i < 180; $i++) {
+        $rig->run(1);
+        float32 $now = $rig->risen();
+        $most = std::math::max($most, std::math::abs($now));
+        if ($now * $last < 0.0f && std::math::abs($now) > 0.01f) {
+            $crossings = $crossings + 1;
+        }
+        $last = $now;
+    }
+    assert($most > 0.1f && $most < 1.4f);
+    assert($crossings <= 1);
+    assert(std::math::abs($last) < 0.01f);
+}
+
+test chase_look_holds_when_parked_and_returns_when_rolling
+{
+    ChaseRig $rig = ChaseRig();
+    $rig->run(60);
+    // all the way round to the nose
+    $rig->c->look(180.0f / $rig->c->lookSpeed, 0.0f);
+    $rig->run(600);
+    assert(std::math::abs(degrees($rig->c->lookYaw)) > 170.0f);
+    assert($rig->t->position->z > 5.0f);
+
+    $rig->speed = 8.0f;
+    $rig->run(600);
+    assert(std::math::abs($rig->c->lookYaw) < 0.02f);
+    assert($rig->gap() > 5.0f);
+}
+
+test chase_draws_in_before_a_wall_and_looks_through_a_trunk
+{
+    ChaseRig $rig = ChaseRig();
+    $rig->run(200);
+    float32 $whole = length($rig->t->position - $rig->c->aim);
+
+    // a trunk that flits past
+    for (int32 $i = 0; $i < 4; $i++) {
+        $rig->c->clear(2.0f, CHASE_STEP);
+    }
+    $rig->c->place($rig->t);
+    assert(std::math::abs(length($rig->t->position - $rig->c->aim) - $whole) < 0.1f);
+
+    // a wall that stays
+    for (int32 $i = 0; $i < 60; $i++) {
+        $rig->c->clear(2.0f, CHASE_STEP);
+    }
+    $rig->c->place($rig->t);
+    assert(std::math::abs(length($rig->t->position - $rig->c->aim) - 2.0f) < 0.15f);
+}
+
+test chase_snaps_from_another_camera
 {
     ChaseCamera $c = ChaseCamera();
-    Transform $t = Transform();
-    $c->look(200.0f, 0.0f);
-    assert(std::math::abs($c->lookYaw) > 0.5f);
-    for (int32 $i = 0; $i < 600; $i++) {
-        $c->place($t, Vec3(0.0f, 0.0f, 0.0f), Vec3(0.0f, 0.0f, 1.0f), Vec3(0.0f, 0.0f, 0.0f), 1.0f / 60.0f);
-    }
-    assert(std::math::abs($c->lookYaw) < 0.01f);
-
     Transform $rts = Transform();
     $rts->position = Vec3(0.0f, 30.0f, 0.0f);
     $rts->lookAt(Vec3(-10.0f, 0.0f, 0.0f));
     $c->snapFrom($rts);
     assert(std::math::abs($c->yaw + std::math::PI_F32 * 0.5f) < 0.01f);
+}
+
+test chase_does_not_fling_itself_after_a_teleport
+{
+    ChaseRig $rig = ChaseRig();
+    $rig->speed = 10.0f;
+    $rig->run(300);
+    $rig->at = Vec3(500.0f, 30.0f, -200.0f);
+    $rig->run(1);
+    assert(length($rig->c->lag) < 0.01f);
+    assert(length($rig->t->position - $rig->at) < 9.0f);
+}
+
+test chase_leans_with_the_target
+{
+    // its left side up: the view tips the same way, so its left comes up too
+    ChaseCamera $c = ChaseCamera();
+    Transform $t = Transform();
+    for (int32 $i = 0; $i < 200; $i++) {
+        $c->step(Vec3(0.0f, 0.0f, 0.0f), Quat(angleAxis: 0.08f, Vec3(0.0f, 0.0f, 1.0f)), CHASE_STEP);
+        $c->clear(null, CHASE_STEP);
+        $c->place($t);
+    }
+    Vec3 $left = $t->orientation * Vec3(-1.0f, 0.0f, 0.0f);
+    assert($left->x > 0.9f);
+    assert($left->y > 0.02f && $left->y < 0.06f);
 }

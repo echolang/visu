@@ -1,7 +1,8 @@
 /**
  * Drives the `ChaseCamera` that also has `ActiveCamera`. Bind it after whatever moves the target
  * (after `PhysicsSystem` for a body), so the boom reads this update's pose; the render then
- * interpolates the camera and the target together.
+ * interpolates the camera and the target together. Given a `PhysicsWorld` the boom is one sphere
+ * sweep an update, and shortens in front of a wall.
  */
 
 namespace visu::system;
@@ -10,8 +11,10 @@ use visu::components::{ActiveCamera, ChaseCamera};
 use visu::ecs::{Entities, Entity, Schedule, System};
 use visu::geo::Transform;
 use visu::graphics::RenderContext;
-use visu::math::{Vec2, Vec3};
+use visu::graphics::Camera;
+use visu::math::Vec2;
 use visu::os::input::InputHub;
+use visu::physics::{ColliderShape, PhysicsHit, PhysicsLayer, PhysicsWorld};
 
 public class ChaseCameraSystem : System
 {
@@ -22,8 +25,17 @@ public class ChaseCameraSystem : System
      */
     public float32 $dt;
 
-    public constructor(InputHub $input, float32 $dt = 0.016666668f)
+    /**
+     * What the boom does not go through, and the world to ask. Without a world it goes through
+     * everything but the ground.
+     */
+    public PhysicsLayer $solid;
+    private PhysicsWorld? $world;
+
+    public constructor(InputHub $input, float32 $dt = 0.016666668f, world: PhysicsWorld? $world = null)
     {
+        $this->solid = PhysicsLayer::world();
+        $this->world = $world;
         $this->input = $input;
         $this->dt = $dt;
     }
@@ -62,16 +74,14 @@ public class ChaseCameraSystem : System
 
         visu::profile::begin('chase');
         InputHub $input = $this->input;
-        if ($input->unclaimed()) {
-            bool $right = $input->down(button: .right) && !$input->hasBeenPressed(button: .right);
-            bool $middle = $input->down(button: .middle) && !$input->hasBeenPressed(button: .middle);
-            if ($right || $middle) {
-                Vec2 $delta = $input->mouseDelta();
-                if ($delta->x != 0.0f || $delta->y != 0.0f) {
-                    $chase->look($delta->x, $delta->y);
-                }
+        if ($this->looking()) {
+            Vec2 $delta = $input->mouseDelta();
+            if ($delta->x != 0.0f || $delta->y != 0.0f) {
+                $chase->look($delta->x, $delta->y);
             }
+        }
 
+        if ($input->unclaimed()) {
             Vec2 $wheel = $input->mouseScroll();
             if ($wheel->y != 0.0f) {
                 $chase->distance = std::math::clamp($chase->distance - $wheel->y * $chase->zoom, $chase->minDistance, $chase->maxDistance);
@@ -79,18 +89,47 @@ public class ChaseCameraSystem : System
         }
 
         Transform& $t = $entities->get<Transform>($target);
-        Vec3 $at = $t->worldPosition($entities);
-        Vec3 $heading = $t->worldOrientation($entities) * Vec3(0.0f, 0.0f, 1.0f);
-        Vec3 $velocity = Vec3(0.0f, 0.0f, 0.0f);
-        if ($chase->seeded && $this->dt > 0.0f) {
-            $velocity = ($at - $chase->last) / $this->dt;
+        $chase->step($t->worldPosition($entities), $t->worldOrientation($entities), $this->dt);
+        $chase->clear($this->room($chase), $this->dt);
+        $chase->place($entities->get<Transform>($active));
+        if ($entities->has<Camera>($active)) {
+            Camera& $lens = $entities->get<Camera>($active);
+            $lens->fov = $chase->lens($lens->fov);
         }
-        $chase->last = $at;
-        $chase->seeded = true;
-
-        Transform& $camera = $entities->get<Transform>($active);
-        $chase->place($camera, $at, $heading, $velocity, $this->dt);
         visu::profile::end();
+    }
+
+    /**
+     * Metres from what it looks at to the first thing in the boom's way, null for none.
+     */
+    private function room(const ChaseCamera& $chase) : float32?
+    {
+        PhysicsWorld $world = guard $this->world else {
+            return null;
+        }
+        PhysicsHit $hit = guard $world->sweep(ColliderShape::sphere($chase->girth), from: $chase->aim, to: $chase->eye, mask: $this->solid, facing: true) else {
+            return null;
+        }
+        return $hit->distance;
+    }
+
+    /**
+     * Whether the mouse turns the view: always while it is captured, else with a button held. The
+     * press poll carries the jump from wherever the pointer was, so it does not count.
+     */
+    private const function looking() : bool
+    {
+        InputHub $input = $this->input;
+        if (!$input->unclaimed()) {
+            return false;
+        }
+
+        if ($input->captured()) {
+            return true;
+        }
+
+        return ($input->down(button: .right) && !$input->hasBeenPressed(button: .right))
+            || ($input->down(button: .middle) && !$input->hasBeenPressed(button: .middle));
     }
 
     public function render(Entities $entities, RenderContext $ctx) : void
