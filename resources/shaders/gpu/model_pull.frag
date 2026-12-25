@@ -80,6 +80,11 @@ void main()
 layout(location = 6) in vec3 v_previous;
 #endif
 
+#if defined(SKINNED) && !defined(PREPASS)
+layout(location = 9) in vec3 v_rest;
+layout(location = 10) in vec3 v_from_eye;
+#endif
+
 #if !defined(SKINNED) && !defined(PREPASS)
 #include "visu/surface.glsl"
 layout(location = 7) in vec3 v_surface;
@@ -144,6 +149,9 @@ void main()
 #ifndef SKINNED
 #include "visu/camera.glsl"
 #include "visu/grain.glsl"
+#else
+#include "visu/people_surface.glsl"
+#include "visu/cloth.glsl"
 #endif
 
 void main()
@@ -157,9 +165,9 @@ void main()
 #endif
     int flags = int(mat.factors.z + 0.5);
 
-    // a leaf card's normal is its crown's, the same whichever side of the card shows
+    // a leaf card's normal is its crown's and a hair card's its head's, the same whichever side shows
     vec3 n = normalize(v_normal);
-    if (!gl_FrontFacing && (flags & MODEL_LEAF) == 0) {
+    if (!gl_FrontFacing && (flags & (MODEL_LEAF | MODEL_HAIR)) == 0) {
         n = -n;
     }
 
@@ -196,6 +204,17 @@ void main()
     }
 
     albedo *= v_tint.rgb;
+#ifdef SKINNED
+    float smooth_by = 1.0;
+    vec3 strand = albedo;
+    if ((flags & (MODEL_CLOTH | MODEL_SKIN)) != 0 && (flags & MODEL_MAP_ALBEDO) != 0) {
+        vec3 dye = mat.base_color.rgb;
+        if ((flags & (MODEL_CLOTH | PEOPLE_MASK)) == (MODEL_CLOTH | PEOPLE_MASK)) {
+            dye = cloth_pattern(mat, uv, dye);
+        }
+        albedo *= dye;
+    }
+#endif
 #ifndef SKINNED
     if (mat.surface.y > 0.0) {
         albedo *= 1.0 + mat.surface.y * surface_breakup(v_surface * mat.surface.z);
@@ -204,8 +223,17 @@ void main()
 
     if ((flags & MODEL_MAP_NORMAL) != 0) {
         vec3 tn = table_sample(mat.maps0.y, MODEL_TABLE_SAMPLER, uv).rgb * 2.0 - 1.0;
+#ifdef SKINNED
+        smooth_by = length(tn);
+#endif
         n = normalize(mat3(t, b, n) * tn);
     }
+
+#ifdef SKINNED
+    if ((flags & (MODEL_CLOTH | PEOPLE_MARKS)) == (MODEL_CLOTH | PEOPLE_MARKS)) {
+        n = cloth_folds(mat, uv, v_from_eye, v_rest, n);
+    }
+#endif
 
     // the close-up layer: rg a tangent-space normal, b cavity around 0.5. Its mips fade it to
     // nothing with distance
@@ -244,11 +272,53 @@ void main()
     }
 
     vec3 emissive = vec3(0.0);
-    if (dot(mat.emissive.rgb, vec3(1.0)) > 0.0) {
+#ifdef SKINNED
+    // a cloth's emissive is its pattern's second colour
+    bool glows = (flags & MODEL_CLOTH) == 0;
+#else
+    const bool glows = true;
+#endif
+    if (glows && dot(mat.emissive.rgb, vec3(1.0)) > 0.0) {
         emissive = mat.emissive.rgb * table_sample(mat.maps1.z, MODEL_TABLE_SAMPLER, uv).rgb;
     }
 
+#ifdef SKINNED
+    if ((flags & (MODEL_SKIN | MODEL_HAIR | MODEL_EYE)) != 0) {
+        PersonPixel person;
+        if ((flags & MODEL_SKIN) != 0) {
+            person = people_skin(mat, flags, uv, albedo, n, t, b, smooth_by);
+        } else if ((flags & MODEL_HAIR) != 0) {
+            person = people_hair(mat, (flags & MODEL_MAP_ALBEDO) != 0 ? strand : vec3(0.16, 0.5, 0.5), n, t, b, v_uv.y);
+        } else {
+            person = people_eye(mat, uv, strand, n, t, b, u_camera_position.xyz - v_position);
+        }
+
+        gbuffer_write(v_position, person.normal, person.albedo, person.metallic, person.roughness, vec3(0.0), person.ao, person.id);
+        gbuffer_finish(person.finish);
+#ifdef VISU_GBUFFER_MOTION
+        gbuffer_motion(v_position, v_previous);
+#endif
+        return;
+    }
+#endif
+
+#ifdef SKINNED
+    // cloth a bent joint folds up is seen where its smooth normal looks away, and the sheen is white
+    // there: such a normal comes back to the eye, and what is folded that far in is dark
+    {
+        vec3 V = normalize(u_camera_position.xyz - v_position);
+        float facing = dot(n, V);
+        ao *= mix(0.3, 1.0, smoothstep(-0.7, 0.0, facing));
+        if (facing < 0.12) {
+            n = normalize(n + V * (0.12 - facing));
+        }
+    }
+#endif
+
     uint kind = (flags & MODEL_LEAF) != 0 ? GBUFFER_ID_FOLIAGE : GBUFFER_ID_OPAQUE;
+#ifdef SKINNED
+    kind = (flags & MODEL_CLOTH) != 0 ? GBUFFER_ID_CLOTH : kind;
+#endif
     gbuffer_write(v_position, n, albedo, metallic, roughness, emissive, ao, kind);
     gbuffer_finish(kind == GBUFFER_ID_FOLIAGE ? leaf_pack(mat.detail.w, v_tint.a) : mat.detail.w);
 #ifdef VISU_GBUFFER_MOTION

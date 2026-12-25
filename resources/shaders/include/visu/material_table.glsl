@@ -45,6 +45,13 @@ layout(std430, set = 2, binding = 8) readonly buffer MaterialTable {
 #define MODEL_DUSK_EMISSION 128
 // thin leaves, lit from behind as well (Material.leaf)
 #define MODEL_LEAF 256
+// a person's surface (Material.people): a colour over its map, then skin, hair and eye
+#define MODEL_CLOTH 512
+#define MODEL_SKIN 1024
+#define MODEL_HAIR 2048
+#define MODEL_EYE 4096
+#define PEOPLE_MASK 8192
+#define PEOPLE_MARKS 16384
 #define MODEL_TABLE_SAMPLER 0u
 
 // true where the material's cutoff drops the fragment at mesh uv `meshUv`

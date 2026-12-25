@@ -91,6 +91,14 @@ fragment fs_out fs(fs_in in [[stage_in]], constant GroundGlowUniforms& _91 [[buf
     float open = (occlusion.x * mix(1.0, occlusion.y, _91.u_map.w)) * (1.0 - normal.w);
     float3 arrives = (ground.xyz * (faces * mix(0.3499999940395355224609375, 1.0, ground.w))) + (float3(0.039999999105930328369140625, 0.0419999994337558746337890625, 0.01400000043213367462158203125) * ((1.0 - faces) * covered));
     float3 albedo = gbuffer_albedo.sample(gbuffer_albedoSmplr, in.v_uv).xyz * (1.0 - gbuffer_material.sample(gbuffer_materialSmplr, in.v_uv).y);
+    if (id == 7u)
+    {
+        albedo *= albedo;
+    }
+    if ((((id == 6u) || (id == 7u)) || (id == 8u)) || (id == 9u))
+    {
+        arrives *= _91.u_light.w;
+    }
     out.fragment_color = float4(((albedo * arrives) * _91.u_light.xyz) * open, 1.0);
     return out;
 }

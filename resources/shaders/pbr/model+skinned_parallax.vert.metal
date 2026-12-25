@@ -8,7 +8,7 @@ using namespace metal;
 
 struct SkinPalette
 {
-    float4 u_skin_rows[3072];
+    float4 u_skin_rows[1];
 };
 
 struct CameraUniforms
@@ -51,24 +51,24 @@ struct vs_in
 };
 
 static inline __attribute__((always_inline))
-float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, thread const float& base, constant SkinPalette& _39)
+float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, thread const float& base, const device SkinPalette& _38)
 {
     uint b = uint(base + 0.5);
     uint4 at = uint4(b) + (joints * uint4(3u));
-    float4 r0 = (((_39.u_skin_rows[at.x] * weights.x) + (_39.u_skin_rows[at.y] * weights.y)) + (_39.u_skin_rows[at.z] * weights.z)) + (_39.u_skin_rows[at.w] * weights.w);
-    float4 r1 = (((_39.u_skin_rows[at.x + 1u] * weights.x) + (_39.u_skin_rows[at.y + 1u] * weights.y)) + (_39.u_skin_rows[at.z + 1u] * weights.z)) + (_39.u_skin_rows[at.w + 1u] * weights.w);
-    float4 r2 = (((_39.u_skin_rows[at.x + 2u] * weights.x) + (_39.u_skin_rows[at.y + 2u] * weights.y)) + (_39.u_skin_rows[at.z + 2u] * weights.z)) + (_39.u_skin_rows[at.w + 2u] * weights.w);
+    float4 r0 = (((_38.u_skin_rows[at.x] * weights.x) + (_38.u_skin_rows[at.y] * weights.y)) + (_38.u_skin_rows[at.z] * weights.z)) + (_38.u_skin_rows[at.w] * weights.w);
+    float4 r1 = (((_38.u_skin_rows[at.x + 1u] * weights.x) + (_38.u_skin_rows[at.y + 1u] * weights.y)) + (_38.u_skin_rows[at.z + 1u] * weights.z)) + (_38.u_skin_rows[at.w + 1u] * weights.w);
+    float4 r2 = (((_38.u_skin_rows[at.x + 2u] * weights.x) + (_38.u_skin_rows[at.y + 2u] * weights.y)) + (_38.u_skin_rows[at.z + 2u] * weights.z)) + (_38.u_skin_rows[at.w + 2u] * weights.w);
     return float4x4(float4(float4(r0.x, r1.x, r2.x, 0.0)), float4(float4(r0.y, r1.y, r2.y, 0.0)), float4(float4(r0.z, r1.z, r2.z, 0.0)), float4(float4(r0.w, r1.w, r2.w, 1.0)));
 }
 
-vertex vs_out vs(vs_in in [[stage_in]], constant CameraUniforms& _310 [[buffer(3)]], constant SkinPalette& _39 [[buffer(4)]])
+vertex vs_out vs(vs_in in [[stage_in]], constant CameraUniforms& _309 [[buffer(3)]], const device SkinPalette& _38 [[buffer(15)]])
 {
     vs_out out = {};
     float4x4 model = float4x4(float4(in.a_model0), float4(in.a_model1), float4(in.a_model2), float4(in.a_model3));
     uint4 param = in.a_joints;
     float4 param_1 = in.a_weights;
     float param_2 = in.a_skin.x;
-    model = model * skin_matrix(param, param_1, param_2, _39);
+    model = model * skin_matrix(param, param_1, param_2, _38);
     float4 world = model * float4(in.a_position, 1.0);
     float3x3 rotation = float3x3(model[0].xyz, model[1].xyz, model[2].xyz);
     out.v_position = world.xyz;
@@ -76,7 +76,7 @@ vertex vs_out vs(vs_in in [[stage_in]], constant CameraUniforms& _310 [[buffer(3
     out.v_tangent = float4(fast::normalize(rotation * in.a_tangent.xyz), in.a_tangent.w);
     out.v_uv = in.a_uv;
     out.v_tint = in.a_tint;
-    out.gl_Position = _310.u_projection_view * world;
+    out.gl_Position = _309.u_projection_view * world;
     return out;
 }
 

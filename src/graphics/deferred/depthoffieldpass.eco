@@ -1,0 +1,76 @@
+/**
+ * Blurs the lit frame by depth (dof.frag), before the tone map so lights stay bright in the blur.
+ * dcapture: `pool:dof.attachment.color_output`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+internal struct DepthOfFieldUniforms
+{
+    public Vec4 $lens;
+
+    public constructor(Vec4 $lens)
+    {
+        $this->lens = $lens;
+    }
+}
+
+internal class DepthOfFieldPass : Pass
+{
+    private DeferredGpu $gpu;
+    private const DepthOfField $lens;
+    private TextureRef $source;
+    private TargetRef $target;
+
+    /**
+     * `$target` holds the blurred frame when it has run.
+     */
+    public constructor(DeferredGpu $gpu, const DepthOfField& $lens, TextureRef $source, TargetRef $target)
+    {
+        $this->gpu = $gpu;
+        $this->lens = $lens;
+        $this->source = $source;
+        $this->target = $target;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.dof';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        $io->reads($this->source);
+        $io->reads($frame->get<GBufferData>()->position);
+        $io->writes($this->target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        ShaderProgram $program = guard $this->gpu->shaders->program('dof') else ($e) {
+            return .error(.shader($e));
+        }
+        RenderEncoder $enc = guard $ctx->beginRender($this->target, overwrite: true) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        $this->gpu->camera->bind($enc);
+        float32 $lines = ($this->target->height as float32) / 1440.0f;
+        $enc->upload(DepthOfFieldUniforms(Vec4($this->lens->focus, $this->lens->strength, $this->lens->widest * $lines, $this->lens->margin)), slot: 0);
+        guard $this->bindInputs($ctx, $enc) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+
+    private function bindInputs(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    {
+        try bindPooled($ctx, $enc, 0, $this->source, $this->gpu->linear);
+        return bindPooled($ctx, $enc, 1, $ctx->frame->get<GBufferData>()->position, $this->gpu->point);
+    }
+}

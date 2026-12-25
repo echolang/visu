@@ -145,6 +145,11 @@ public class DeferredRenderer
     public RayShadows $rayShadows;
 
     /**
+     * Fine shadow maps of the people near the eye.
+     */
+    public PersonShadows $personShadows;
+
+    /**
      * The share of the ambient light that reaches the inside of buildings.
      */
     public Enclosures $enclosures;
@@ -163,6 +168,16 @@ public class DeferredRenderer
      * The key light and the lamps through the leaves of crowns.
      */
     public LeafLight $leaves;
+
+    /**
+     * What the lens has in focus. Off by default.
+     */
+    public DepthOfField $lens;
+
+    /**
+     * How skin, hair and eyes are lit.
+     */
+    public PeopleLight $people;
 
     /**
      * What the grass, the trees and the leaves of the scene move in. Calm until an app sets it.
@@ -281,6 +296,7 @@ public class DeferredRenderer
         $this->scene = GpuScene($device, $settings->scene);
         $this->rays = RayTracing($device, $this->scene, pinned: $settings->rayScene);
         $this->rays->debugHits = $settings->rayDebug;
+        $this->personShadows = PersonShadows($device);
         $this->rayShadows = RayShadows($device, $this->rays, pinned: $settings->rayShadows);
         $this->rays->request($this->rayShadows->enabled);
         $this->enclosures = Enclosures($device, $settings->enclosures, $settings->bounce, rooms: $settings->roomReflections);
@@ -288,6 +304,8 @@ public class DeferredRenderer
         $this->skyShade = SkyShade($device);
         $this->groundGlow = GroundGlow($device, $settings->groundGlow);
         $this->leaves = LeafLight($settings->leaves);
+        $this->people = PeopleLight();
+        $this->lens = DepthOfField();
         $this->wind = Wind($settings->wind);
         $this->scene->wind = $this->wind;
         $this->groundMarks = GroundMarks();
@@ -564,6 +582,16 @@ public class DeferredRenderer
         }
 
         $this->prepareDrawers($ctx, $gbuffer, $scene);
+        $this->scene->people->clear();
+        if ($keyed) {
+            $this->personShadows->lay($this->scene, $key->direction);
+        }
+
+        // drawn before the geometry: the cull that found their triangles ran already
+        if ($this->scene->people->count() > 0) {
+            $pipeline->add(PersonShadowPass($this->scene, $this->personShadows));
+        }
+
         $pipeline->add(GeometryPass($gbuffer, $this->geometry, $gpu->camera, $this->splitGeometry));
         if ($scene && $this->enclosures->rooms->camera != null) {
             $pipeline->add(RoomCapturePass($gpu, $this->scene, $this->enclosures->rooms));
@@ -577,7 +605,7 @@ public class DeferredRenderer
 
         // the key light's traced shadow: after the G-buffer and the ray scene, before the light
         if ($keyed && $this->rayShadows->enabled) {
-            $this->rayShadows->add($ctx, $gpu, $key, moonKeyed($this->sun, $this->moon));
+            $this->rayShadows->add($ctx, $gpu, $this->personShadows, $key, moonKeyed($this->sun, $this->moon));
         } else {
             $this->rayShadows->idle();
         }
@@ -649,6 +677,8 @@ public class DeferredRenderer
     private function prepareDrawers(RenderContext $ctx, GBufferData $gbuffer, bool $scene) : void
     {
         $this->geometry->reset();
+        $this->people->begin();
+        $this->personShadows->begin();
         SceneViews $views = $this->views;
         $views->gbuffer = $gbuffer;
         $views->shadows = $ctx->frame->find<ShadowMapData>();
@@ -766,6 +796,15 @@ public class DeferredRenderer
         $lighting->leafCrown = $this->leaves->crown;
         $lighting->occludeSpecular = $this->ssao != null && $this->ssaoMethod == SsaoMethod::horizon;
         $pipeline->add($lighting);
+        if ($this->people->active() && lightingOf($env) == Lighting::ibl) {
+            if ($ctx->frame->find<ShadowMapData>() != null) {
+                $pipeline->add(PeopleShadowPass($gpu, $this->personShadows, keyLight($this->sun, $this->moon)->direction));
+            }
+
+            $pipeline->add(PeoplePass($lighting));
+            $pipeline->add(PeopleScatterPass($gpu, $this->people));
+        }
+
         if ($this->renderSkybox && $env != null) {
             Environment $environment = guard $env;
             if ($environment->isProbe()) {
@@ -807,6 +846,13 @@ public class DeferredRenderer
 
         AntiAliasStage $aa = guard $this->aa;
         $present = $aa->resolve($ctx, $this->antiAliasing, $present);
+        if ($this->lens->enabled) {
+            TargetRef $soft = $pipeline->createTarget('dof', $output->width, $output->height);
+            TextureRef $blurred = $pipeline->createColor($soft, 'output', TextureOptions($format: .rgba16f));
+            $pipeline->add(DepthOfFieldPass($gpu, $this->lens, $present, $soft));
+            $present = $blurred;
+        }
+
         $this->screenReflections->keep($pipeline, $gpu, $present, $ctx->frame->get<CameraData>(), $output->width, $output->height, seen: $this->enclosures->seen && $this->enclosures->glows);
         TargetRef $resolved = $aa->target($ctx, $this->antiAliasing, $output);
         $this->post->addToneMap($ctx, $gpu, $this->toneMap, $this->exposure, $this->bloom, $this->grade, $this->sun, $this->moon, $this->sky, $resolved, $present, $this->enclosures);
@@ -918,6 +964,7 @@ public class DeferredRenderer
     public function destroy() : void
     {
         $this->rayShadows->destroy();
+        $this->personShadows->destroy();
         $this->enclosures->destroy();
         $this->screenReflections->destroy();
         $this->rays->destroy();

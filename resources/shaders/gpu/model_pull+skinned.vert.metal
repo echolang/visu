@@ -15,7 +15,20 @@ struct ScenePose
 
 struct SkinPalette
 {
-    float4 u_skin_rows[3072];
+    float4 u_skin_rows[1];
+};
+
+struct CameraUniforms
+{
+    float4x4 u_projection;
+    float4x4 u_view;
+    float4x4 u_projection_view;
+    float4x4 u_inverse_projection;
+    float4x4 u_inverse_projection_view;
+    float4 u_camera_position;
+    float4 u_resolution;
+    float4x4 u_prev_projection_view;
+    float4 u_jitter;
 };
 
 struct Words
@@ -59,19 +72,6 @@ struct Poses
     ScenePose_1 poses[1];
 };
 
-struct CameraUniforms
-{
-    float4x4 u_projection;
-    float4x4 u_view;
-    float4x4 u_projection_view;
-    float4x4 u_inverse_projection;
-    float4x4 u_inverse_projection_view;
-    float4 u_camera_position;
-    float4 u_resolution;
-    float4x4 u_prev_projection_view;
-    float4 u_jitter;
-};
-
 struct vs_out
 {
     float3 v_position [[user(locn0)]];
@@ -80,13 +80,15 @@ struct vs_out
     float2 v_uv [[user(locn3)]];
     float4 v_tint [[user(locn4)]];
     uint v_material [[user(locn5)]];
+    float3 v_rest [[user(locn9)]];
+    float3 v_from_eye [[user(locn10)]];
     float4 gl_Position [[position]];
 };
 
 static inline __attribute__((always_inline))
-float3 word3(thread const uint& at, const device Words& _269)
+float3 word3(thread const uint& at, const device Words& _339)
 {
-    return float3(as_type<float>(_269.words[at]), as_type<float>(_269.words[at + 1u]), as_type<float>(_269.words[at + 2u]));
+    return float3(as_type<float>(_339.words[at]), as_type<float>(_339.words[at + 1u]), as_type<float>(_339.words[at + 2u]));
 }
 
 static inline __attribute__((always_inline))
@@ -96,57 +98,82 @@ float4x4 scene_world(thread const ScenePose& p)
 }
 
 static inline __attribute__((always_inline))
-float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, thread const float& base, constant SkinPalette& _50)
+float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, thread const float& base, const device SkinPalette& _56)
 {
     uint b = uint(base + 0.5);
     uint4 at = uint4(b) + (joints * uint4(3u));
-    float4 r0 = (((_50.u_skin_rows[at.x] * weights.x) + (_50.u_skin_rows[at.y] * weights.y)) + (_50.u_skin_rows[at.z] * weights.z)) + (_50.u_skin_rows[at.w] * weights.w);
-    float4 r1 = (((_50.u_skin_rows[at.x + 1u] * weights.x) + (_50.u_skin_rows[at.y + 1u] * weights.y)) + (_50.u_skin_rows[at.z + 1u] * weights.z)) + (_50.u_skin_rows[at.w + 1u] * weights.w);
-    float4 r2 = (((_50.u_skin_rows[at.x + 2u] * weights.x) + (_50.u_skin_rows[at.y + 2u] * weights.y)) + (_50.u_skin_rows[at.z + 2u] * weights.z)) + (_50.u_skin_rows[at.w + 2u] * weights.w);
+    float4 r0 = (((_56.u_skin_rows[at.x] * weights.x) + (_56.u_skin_rows[at.y] * weights.y)) + (_56.u_skin_rows[at.z] * weights.z)) + (_56.u_skin_rows[at.w] * weights.w);
+    float4 r1 = (((_56.u_skin_rows[at.x + 1u] * weights.x) + (_56.u_skin_rows[at.y + 1u] * weights.y)) + (_56.u_skin_rows[at.z + 1u] * weights.z)) + (_56.u_skin_rows[at.w + 1u] * weights.w);
+    float4 r2 = (((_56.u_skin_rows[at.x + 2u] * weights.x) + (_56.u_skin_rows[at.y + 2u] * weights.y)) + (_56.u_skin_rows[at.z + 2u] * weights.z)) + (_56.u_skin_rows[at.w + 2u] * weights.w);
     return float4x4(float4(float4(r0.x, r1.x, r2.x, 0.0)), float4(float4(r0.y, r1.y, r2.y, 0.0)), float4(float4(r0.z, r1.z, r2.z, 0.0)), float4(float4(r0.w, r1.w, r2.w, 1.0)));
 }
 
-vertex vs_out vs(const device Words& _269 [[buffer(6)]], const device Detail& _312 [[buffer(7)]], constant CameraUniforms& _490 [[buffer(3)]], constant SkinPalette& _50 [[buffer(4)]], const device Poses& _368 [[buffer(10)]], const device DrawItems& _300 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
+static inline __attribute__((always_inline))
+float3 layer_lift(thread const float3& world, thread const float3& normal, thread const float& along, constant CameraUniforms& _233)
+{
+    float layers = abs(along) - 1.0;
+    if (layers <= 0.0)
+    {
+        return world;
+    }
+    float3 to_eye = _233.u_camera_position.xyz - world;
+    float away = length(to_eye);
+    float3 way = to_eye / float3(fast::max(away, 9.9999997473787516355514526367188e-05));
+    float open = smoothstep(-0.25, 0.0500000007450580596923828125, dot(normal, way));
+    float step_ = fast::min(0.00200000009499490261077880859375 + (0.00120000005699694156646728515625 * fast::max(away - 1.0, 0.0)), 0.01400000043213367462158203125);
+    return world + (way * fast::min((layers * step_) * open, away * 0.100000001490116119384765625));
+}
+
+vertex vs_out vs(const device Words& _339 [[buffer(6)]], constant CameraUniforms& _233 [[buffer(3)]], const device Detail& _382 [[buffer(7)]], const device Poses& _437 [[buffer(10)]], const device DrawItems& _370 [[buffer(11)]], const device SkinPalette& _56 [[buffer(15)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint index = uint(int(gl_VertexIndex));
-    uint _303 = index >> 6u;
-    SceneDrawItem _307;
-    _307.head = _300.drawItems[_303].head;
-    _307.extra = _300.drawItems[_303].extra;
-    _307.wind = _300.drawItems[_303].wind;
-    SceneDrawItem item = _307;
-    uint at = _312.detail[item.head.x + (index & 63u)];
+    uint _373 = index >> 6u;
+    SceneDrawItem _377;
+    _377.head = _370.drawItems[_373].head;
+    _377.extra = _370.drawItems[_373].extra;
+    _377.wind = _370.drawItems[_373].wind;
+    SceneDrawItem item = _377;
+    uint at = _382.detail[item.head.x + (index & 63u)];
     uint param = at;
-    float3 position = word3(param, _269);
-    float2 uv = float2(as_type<float>(_269.words[at + 3u]), as_type<float>(_269.words[(at + 3u) + 1u]));
+    float3 position = word3(param, _339);
+    float2 uv = float2(as_type<float>(_339.words[at + 3u]), as_type<float>(_339.words[(at + 3u) + 1u]));
     uint param_1 = at + 5u;
-    float3 normal = word3(param_1, _269);
+    float3 normal = word3(param_1, _339);
     uint param_2 = at + 8u;
-    float4 tangent = float4(word3(param_2, _269), as_type<float>(_269.words[(at + 8u) + 3u]));
-    ScenePose _374;
-    _374.r0 = _368.poses[item.head.y].r0;
-    _374.r1 = _368.poses[item.head.y].r1;
-    _374.r2 = _368.poses[item.head.y].r2;
-    ScenePose pose = _374;
+    float4 tangent = float4(word3(param_2, _339), as_type<float>(_339.words[(at + 8u) + 3u]));
+    ScenePose _443;
+    _443.r0 = _437.poses[item.head.y].r0;
+    _443.r1 = _437.poses[item.head.y].r1;
+    _443.r2 = _437.poses[item.head.y].r2;
+    ScenePose pose = _443;
     ScenePose param_3 = pose;
     float4x4 model = scene_world(param_3);
-    uint j = _269.words[at + 12u];
+    uint j = _339.words[at + 12u];
     uint4 joints = uint4(j & 255u, (j >> 8u) & 255u, (j >> 16u) & 255u, j >> 24u);
-    float4 weights = unpack_unorm4x8_to_float(_269.words[at + 13u]);
+    float4 weights = unpack_unorm4x8_to_float(_339.words[at + 13u]);
     uint4 param_4 = joints;
     float4 param_5 = weights;
     float param_6 = as_type<float>(item.head.w);
-    model = model * skin_matrix(param_4, param_5, param_6, _50);
+    model = model * skin_matrix(param_4, param_5, param_6, _56);
     float4 world = model * float4(position, 1.0);
     float3x3 rotation = float3x3(model[0].xyz, model[1].xyz, model[2].xyz);
     out.v_position = world.xyz;
+    out.v_rest = position;
+    out.v_from_eye = world.xyz - _233.u_camera_position.xyz;
     out.v_normal = fast::normalize(rotation * normal);
     out.v_tangent = float4(fast::normalize(rotation * tangent.xyz), sign(tangent.w));
     out.v_uv = uv;
-    out.v_tint = float4(float2(as_type<half2>(item.extra.x)), float2(as_type<half2>(item.extra.y)).x, abs(tangent.w));
+    out.v_tint = float4(float2(as_type<half2>(item.extra.x)), float2(as_type<half2>(item.extra.y)).x, 1.0);
     out.v_material = item.head.z & 65535u;
-    out.gl_Position = _490.u_projection_view * world;
+    float3 param_7 = world.xyz;
+    float3 param_8 = out.v_normal;
+    float param_9 = tangent.w;
+    float3 _567 = layer_lift(param_7, param_8, param_9, _233);
+    world.x = _567.x;
+    world.y = _567.y;
+    world.z = _567.z;
+    out.gl_Position = _233.u_projection_view * world;
     float fresh = float(((item.head.z >> 16u) >> 8u) & 1u);
     out.gl_Position.z -= ((out.gl_Position.z * fresh) * 2.3999999143597960937768220901489e-07);
     return out;

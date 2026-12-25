@@ -11,7 +11,7 @@ layout(location = 0) out vec4 fragment_color;
 layout(std140, set = 0, binding = 0) uniform GroundGlowUniforms {
     // xy the map's low corner, z one over its side in metres, w 1 inside a frame that knows its rooms
     vec4 u_map;
-    // rgb what the key light puts on flat ground over pi, times the strength
+    // rgb what the key light puts on flat ground over pi, times the strength; a the share of that a person takes
     vec4 u_light;
 };
 
@@ -60,6 +60,12 @@ void main()
     float open = occlusion.r * mix(1.0, occlusion.g, u_map.w) * (1.0 - normal.a);
     vec3 arrives = ground.rgb * (faces * mix(COVERED, 1.0, ground.a)) + CROWN_LIGHT * ((1.0 - faces) * covered);
     vec3 albedo = texture(gbuffer_albedo, v_uv).rgb * (1.0 - texture(gbuffer_material, v_uv).g);
+    if (id == GBUFFER_ID_HAIR) {
+        albedo *= albedo;
+    }
+    if (id == GBUFFER_ID_SKIN || id == GBUFFER_ID_HAIR || id == GBUFFER_ID_EYE || id == GBUFFER_ID_CLOTH) {
+        arrives *= u_light.a;
+    }
     // additive blending weighs by alpha
     fragment_color = vec4(albedo * arrives * u_light.rgb * open, 1.0);
 }

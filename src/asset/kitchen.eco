@@ -18,6 +18,11 @@ public class Kitchen
      */
     private map<string, bool> $seen;
 
+    /**
+     * What the directory being refreshed was made from, or null for a whole cook.
+     */
+    private Larder? $larder = null;
+
     public constructor()
     {
         $this->cookers = array<Cooker>();
@@ -58,6 +63,34 @@ public class Kitchen
             return .error($e);
         }
         return .ok($items);
+    }
+
+    /**
+     * Bring `$outRoot` up to date with `$sourceRoot`: only what changed is cooked. `$salt` is
+     * whatever else the cooked files hang on; a new one, or `$whole`, cooks everything. Answers how
+     * many sources were cooked, then how many were left alone.
+     */
+    public function refresh(
+        const string& $sourceRoot,
+        const string& $outRoot,
+        const string& $salt = '',
+        whole: bool $whole = false
+    ) : result<fixed_array<int32, 2>, AssetError>
+    {
+        array<PackItem> $none = array<PackItem>();
+        $this->seen->clear();
+        Larder $larder = Larder($outRoot, $salt, $whole);
+        $this->larder = $larder;
+        status<AssetError> $walked = $this->walk(slashDir($sourceRoot), '', json::object(), $none);
+        $this->larder = null;
+        guard $walked else ($e) {
+            return .error($e);
+        }
+        guard $larder->close() else ($e) {
+            return .error($e);
+        }
+        fixed_array<int32, 2> $counts = [$larder->cooked, $larder->kept];
+        return .ok($counts);
     }
 
     /**
@@ -158,13 +191,49 @@ public class Kitchen
             }
 
             $src->meta = $meta;
+            string $stamp = '';
+            Larder? $larder = $this->larder;
+            if ($larder != null) {
+                Larder $held = guard $larder;
+                array<string> $beside = array<string>();
+                // a .gltf names its buffers itself
+                bool $loose = $lower->ends('.gltf');
+                foreach ($files as const &$other) {
+                    if (stripExt(dirBase($other)) == $stem || ($loose && $other->ends('.bin'))) {
+                        $beside[] = $other;
+                    }
+                }
+                $stamp = $held->stamp($src, $c->kind(), $beside);
+                array<string>? $ids = $held->take($stamp);
+                if ($ids != null) {
+                    array<string> $kept = guard $ids;
+                    foreach ($kept as const &$id) {
+                        guard $this->claim($id, $path) else ($e) {
+                            return .error($e);
+                        }
+                    }
+                    continue;
+                }
+            }
+
             array<PackItem> $cooked = guard $c->cook($src) else ($e) {
                 return .error($e);
             }
-            foreach ($cooked as $item) {
+            foreach ($cooked as const &$item) {
                 guard $this->claim($item->id, $path) else ($e) {
                     return .error($e);
                 }
+            }
+
+            if ($larder != null) {
+                Larder $held = guard $larder;
+                guard $held->put($stamp, $cooked) else ($e) {
+                    return .error($e);
+                }
+                continue;
+            }
+
+            foreach ($cooked as $item) {
                 $items[] = $item;
             }
         }

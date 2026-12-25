@@ -50,13 +50,23 @@ vec3 pbr_sheen_tint(in PBRSurface s)
 }
 
 /**
+ * How much of a light falls on cloth: the fibres that stand up from it reach into the light a
+ * little past where the weave turns away, so wool has no hard line there.
+ */
+float pbr_cloth_facing(in PBRSurface s, vec3 L)
+{
+    float x = dot(s.N, L);
+    return 0.5 * (x + sqrt(x * x + 0.09 * s.sheen));
+}
+
+/**
  * Light the upright fibres of cloth scatter toward a grazing eye: the Charlie distribution at a
  * fixed sheen roughness of 0.5 with Neubelt's visibility. Added over the base lobe, for the one
  * key light only: a cloth's rim under a lamp is not worth a term in the light loop.
  */
 vec3 pbr_sheen(in PBRSurface s, vec3 L, vec3 radiance)
 {
-    float NdotL = clamp(dot(s.N, L), 0.0, 1.0);
+    float NdotL = min(pbr_cloth_facing(s, L), 1.0);
     float NdotV = clamp(dot(s.N, s.V), 0.0, 1.0);
     float NdotH = clamp(dot(s.N, normalize(s.V + L)), 0.0, 1.0);
     // (2 + 1 / r) sin^(1 / r) / (2 PI) with r = 0.5

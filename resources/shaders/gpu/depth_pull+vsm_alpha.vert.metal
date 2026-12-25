@@ -15,7 +15,7 @@ struct ScenePose
 
 struct SkinPalette
 {
-    float4 u_skin_rows[3072];
+    float4 u_skin_rows[1];
 };
 
 struct Items
@@ -134,18 +134,18 @@ struct vs_out
 static inline __attribute__((always_inline))
 ScenePose scene_lean(thread ScenePose& p, thread const float2& lean)
 {
-    float4 _315 = p.r1;
-    float4 _319 = p.r0;
-    float3 _321 = _319.xyz + (_315.xyz * lean.x);
-    p.r0.x = _321.x;
-    p.r0.y = _321.y;
-    p.r0.z = _321.z;
-    float4 _331 = p.r1;
-    float4 _335 = p.r2;
-    float3 _337 = _335.xyz + (_331.xyz * lean.y);
-    p.r2.x = _337.x;
-    p.r2.y = _337.y;
-    p.r2.z = _337.z;
+    float4 _314 = p.r1;
+    float4 _318 = p.r0;
+    float3 _320 = _318.xyz + (_314.xyz * lean.x);
+    p.r0.x = _320.x;
+    p.r0.y = _320.y;
+    p.r0.z = _320.z;
+    float4 _330 = p.r1;
+    float4 _334 = p.r2;
+    float3 _336 = _334.xyz + (_330.xyz * lean.y);
+    p.r2.x = _336.x;
+    p.r2.y = _336.y;
+    p.r2.z = _336.z;
     return p;
 }
 
@@ -156,13 +156,13 @@ float4x4 scene_world(thread const ScenePose& p)
 }
 
 static inline __attribute__((always_inline))
-float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, thread const float& base, constant SkinPalette& _96)
+float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, thread const float& base, const device SkinPalette& _95)
 {
     uint b = uint(base + 0.5);
     uint4 at = uint4(b) + (joints * uint4(3u));
-    float4 r0 = (((_96.u_skin_rows[at.x] * weights.x) + (_96.u_skin_rows[at.y] * weights.y)) + (_96.u_skin_rows[at.z] * weights.z)) + (_96.u_skin_rows[at.w] * weights.w);
-    float4 r1 = (((_96.u_skin_rows[at.x + 1u] * weights.x) + (_96.u_skin_rows[at.y + 1u] * weights.y)) + (_96.u_skin_rows[at.z + 1u] * weights.z)) + (_96.u_skin_rows[at.w + 1u] * weights.w);
-    float4 r2 = (((_96.u_skin_rows[at.x + 2u] * weights.x) + (_96.u_skin_rows[at.y + 2u] * weights.y)) + (_96.u_skin_rows[at.z + 2u] * weights.z)) + (_96.u_skin_rows[at.w + 2u] * weights.w);
+    float4 r0 = (((_95.u_skin_rows[at.x] * weights.x) + (_95.u_skin_rows[at.y] * weights.y)) + (_95.u_skin_rows[at.z] * weights.z)) + (_95.u_skin_rows[at.w] * weights.w);
+    float4 r1 = (((_95.u_skin_rows[at.x + 1u] * weights.x) + (_95.u_skin_rows[at.y + 1u] * weights.y)) + (_95.u_skin_rows[at.z + 1u] * weights.z)) + (_95.u_skin_rows[at.w + 1u] * weights.w);
+    float4 r2 = (((_95.u_skin_rows[at.x + 2u] * weights.x) + (_95.u_skin_rows[at.y + 2u] * weights.y)) + (_95.u_skin_rows[at.z + 2u] * weights.z)) + (_95.u_skin_rows[at.w + 2u] * weights.w);
     return float4x4(float4(float4(r0.x, r1.x, r2.x, 0.0)), float4(float4(r0.y, r1.y, r2.y, 0.0)), float4(float4(r0.z, r1.z, r2.z, 0.0)), float4(float4(r0.w, r1.w, r2.w, 1.0)));
 }
 
@@ -326,18 +326,18 @@ float2 vsm_clip_zw(thread const float& z, thread const float& radius)
     return float2((a * z) - (a * 0.0500000007450580596923828125), z);
 }
 
-vertex vs_out vs(const device Words& _669 [[buffer(6)]], const device Detail& _644 [[buffer(7)]], constant SkinPalette& _96 [[buffer(4)]], const device Meshlets& _593 [[buffer(8)]], const device Instances& _633 [[buffer(9)]], const device Poses& _705 [[buffer(10)]], const device Items& _576 [[buffer(11)]], const device LightTableBuffer& _784 [[buffer(12)]], const device Dirty& _774 [[buffer(13)]], uint gl_VertexIndex [[vertex_id]])
+vertex vs_out vs(const device Words& _668 [[buffer(6)]], const device Detail& _643 [[buffer(7)]], const device Meshlets& _592 [[buffer(8)]], const device Instances& _632 [[buffer(9)]], const device Poses& _704 [[buffer(10)]], const device Items& _575 [[buffer(11)]], const device LightTableBuffer& _783 [[buffer(12)]], const device Dirty& _773 [[buffer(13)]], const device SkinPalette& _95 [[buffer(15)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint vertex0 = uint(int(gl_VertexIndex));
-    uint4 item = _576.items[vertex0 / 192u];
+    uint4 item = _575.items[vertex0 / 192u];
     uint corner = vertex0 % 192u;
-    SceneMeshlet _599;
-    _599.sphere = _593.meshlets[item.x].sphere;
-    _599.cone = _593.meshlets[item.x].cone;
-    _599.range = _593.meshlets[item.x].range;
-    _599.material = _593.meshlets[item.x].material;
-    SceneMeshlet c = _599;
+    SceneMeshlet _598;
+    _598.sphere = _592.meshlets[item.x].sphere;
+    _598.cone = _592.meshlets[item.x].cone;
+    _598.range = _592.meshlets[item.x].range;
+    _598.material = _592.meshlets[item.x].material;
+    SceneMeshlet c = _598;
     if ((corner / 3u) >= c.range.z)
     {
         out.v_uv = float2(0.0);
@@ -353,38 +353,38 @@ vertex vs_out vs(const device Words& _669 [[buffer(6)]], const device Detail& _6
         out.gl_ClipDistance_3 = out.gl_ClipDistance[3];
         return out;
     }
-    SceneInstance _639;
-    _639.lo = _633.instances[item.y].lo;
-    _639.hi = _633.instances[item.y].hi;
-    _639.meta = _633.instances[item.y].meta;
-    _639.extra = _633.instances[item.y].extra;
-    SceneInstance inst = _639;
-    uint at = _644.detail[c.range.x + ((_644.detail[c.range.y + (corner / 3u)] >> (8u * (corner % 3u))) & 255u)];
-    float3 position = float3(as_type<float>(_669.words[at]), as_type<float>(_669.words[at + 1u]), as_type<float>(_669.words[at + 2u]));
-    out.v_uv = float2(as_type<float>(_669.words[at + 3u]), as_type<float>(_669.words[(at + 3u) + 1u]));
+    SceneInstance _638;
+    _638.lo = _632.instances[item.y].lo;
+    _638.hi = _632.instances[item.y].hi;
+    _638.meta = _632.instances[item.y].meta;
+    _638.extra = _632.instances[item.y].extra;
+    SceneInstance inst = _638;
+    uint at = _643.detail[c.range.x + ((_643.detail[c.range.y + (corner / 3u)] >> (8u * (corner % 3u))) & 255u)];
+    float3 position = float3(as_type<float>(_668.words[at]), as_type<float>(_668.words[at + 1u]), as_type<float>(_668.words[at + 2u]));
+    out.v_uv = float2(as_type<float>(_668.words[at + 3u]), as_type<float>(_668.words[(at + 3u) + 1u]));
     out.v_material = c.material.y;
-    ScenePose _715;
-    _715.r0 = _705.poses[inst.meta.z].r0;
-    _715.r1 = _705.poses[inst.meta.z].r1;
-    _715.r2 = _705.poses[inst.meta.z].r2;
-    ScenePose param = _715;
+    ScenePose _714;
+    _714.r0 = _704.poses[inst.meta.z].r0;
+    _714.r1 = _704.poses[inst.meta.z].r1;
+    _714.r2 = _704.poses[inst.meta.z].r2;
+    ScenePose param = _714;
     float2 param_1 = float2(as_type<half2>(item.w));
-    ScenePose _717 = scene_lean(param, param_1);
-    ScenePose param_2 = _717;
+    ScenePose _716 = scene_lean(param, param_1);
+    ScenePose param_2 = _716;
     float4x4 model = scene_world(param_2);
     if ((c.range.w & 1u) != 0u)
     {
-        uint j = _669.words[at + 12u];
+        uint j = _668.words[at + 12u];
         uint4 joints = uint4(j & 255u, (j >> 8u) & 255u, (j >> 16u) & 255u, j >> 24u);
-        float4 weights = unpack_unorm4x8_to_float(_669.words[at + 13u]);
+        float4 weights = unpack_unorm4x8_to_float(_668.words[at + 13u]);
         uint4 param_3 = joints;
         float4 param_4 = weights;
         float param_5 = inst.hi.w;
-        model = model * skin_matrix(param_3, param_4, param_5, _96);
+        model = model * skin_matrix(param_3, param_4, param_5, _95);
     }
     float4 world = model * float4(position, 1.0);
-    uint4 page = _774.dirty[item.z];
-    float4 pr = _784.lights[page.y].position_radius;
+    uint4 page = _773.dirty[item.z];
+    float4 pr = _783.lights[page.y].position_radius;
     uint param_6 = page.z;
     uint param_7;
     uint param_8;

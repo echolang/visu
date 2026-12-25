@@ -1,0 +1,69 @@
+/**
+ * Lights the pixels of people once more with the light pass's people programs: skin's diffuse light
+ * goes to a texture of its own, everything else to the other. `PeopleScatterPass` puts the two
+ * together over the lit scene. dcapture: `pool:people.attachment.color_rest`, `color_skin`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+internal class PeopleData
+{
+    public const TargetRef $target;
+    public const TextureRef $rest;
+    public const TextureRef $skin;
+
+    public constructor(TargetRef $target, TextureRef $rest, TextureRef $skin)
+    {
+        $this->target = $target;
+        $this->rest = $rest;
+        $this->skin = $skin;
+    }
+}
+
+internal class PeoplePass : Pass
+{
+    private LightPass $light;
+
+    public constructor(LightPass $light)
+    {
+        $this->light = $light;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.people';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        $this->light->reads($frame, $io);
+        PeopleShadowData? $shade = $frame->find<PeopleShadowData>();
+        if ($shade != null) {
+            PeopleShadowData $found = guard $shade;
+            $io->reads($found->seen);
+        }
+
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        TargetRef $target = $pipeline->createTarget('people', $gbuffer->target->width, $gbuffer->target->height);
+        TextureRef $rest = $pipeline->createColor($target, 'rest', TextureOptions($format: .rgba16f));
+        TextureRef $skin = $pipeline->createColor($target, 'skin', TextureOptions($format: .rgba16f));
+        $frame->set(PeopleData($target, $rest, $skin));
+        $io->writes($target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        return $this->light->shade(
+            $ctx,
+            $ctx->frame->get<PeopleData>()->target,
+            $ctx->frame->get<GBufferData>(),
+            $ctx->frame->get<CameraData>(),
+            $this->light->fog,
+            $this->light->fogLighting,
+            Vec4(0.0f, 0.0f, 0.0f, 0.0f),
+            people: true
+        );
+    }
+}

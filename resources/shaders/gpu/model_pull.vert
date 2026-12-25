@@ -40,6 +40,14 @@ layout(location = 7) out vec3 v_surface;
 layout(location = 8) flat out uint v_seed;
 #endif
 
+#if defined(SKINNED) && !defined(PREPASS) && !defined(PANE)
+// where it is before the joints move it: what a pose does to cloth is measured against that
+layout(location = 9) out vec3 v_rest;
+// the same place from the eye: far from the middle of the map a place in the world comes in steps as
+// wide as a fifth of a pixel, and nobody can tell from that how much cloth is pushed together
+layout(location = 10) out vec3 v_from_eye;
+#endif
+
 #include "visu/camera.glsl"
 #ifndef SKINNED
 #include "visu/surface.glsl"
@@ -47,6 +55,7 @@ layout(location = 8) flat out uint v_seed;
 #endif
 #ifdef SKINNED
 #include "visu/skin.glsl"
+#include "visu/layer.glsl"
 #endif
 #include "visu/scene_lod.glsl"
 
@@ -126,12 +135,21 @@ void main()
     mat3 rotation = mat3(model);
 
     v_position = world.xyz;
+#if defined(SKINNED) && !defined(PREPASS) && !defined(PANE)
+    v_rest = position;
+    v_from_eye = world.xyz - u_camera_position.xyz;
+#endif
     // mat3(model), not the inverse transpose: models are placed with uniform scale
     v_normal = normalize(rotation * normal);
     // a leaf's tangent says in its length how open it lies in its crown (LeafDepth), beside its sign
     v_tangent = vec4(normalize(rotation * tangent.xyz), sign(tangent.w));
     v_uv = uv;
+#ifdef SKINNED
+    // a skin's says how many layers it lies over the bare one (visu/layer.glsl)
+    v_tint = vec4(unpackHalf2x16(item.extra.x), unpackHalf2x16(item.extra.y).x, 1.0);
+#else
     v_tint = vec4(unpackHalf2x16(item.extra.x), unpackHalf2x16(item.extra.y).x, abs(tangent.w));
+#endif
 #ifdef PREPASS
     // with the fade over it, which only this pass acts on
     v_material = item.head.z;
@@ -151,6 +169,9 @@ void main()
 #endif
 #endif
 
+#ifdef SKINNED
+    world.xyz = layer_lift(world.xyz, v_normal, tangent.w);
+#endif
     gl_Position = u_projection_view * world;
     // where both levels of a fade have the same surface, the depth says which of them a pixel took
     float fresh = float((item.head.z >> SCENE_FADE_MATERIAL_SHIFT >> 8u) & 1u);

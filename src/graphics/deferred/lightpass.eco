@@ -78,6 +78,24 @@ public class LightPass : Pass
 
     public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
     {
+        $this->reads($frame, $io);
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        TargetRef $target = $pipeline->createTarget(
+            'lightpass',
+            $gbuffer->target->width,
+            $gbuffer->target->height
+        );
+        // linear radiance: the tone-map pass at the end of the frame is the one display encode
+        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .rgba16f));
+        $frame->set(LightPassData($target, $output));
+        $io->writes($target);
+    }
+
+    /**
+     * Everything `shade` binds for the main view.
+     */
+    internal function reads(Frame $frame, IoSink $io) : void
+    {
         GBufferData $gbuffer = $frame->get<GBufferData>();
         readGBuffer($io, $gbuffer);
         readSsao($io, $frame);
@@ -113,16 +131,6 @@ public class LightPass : Pass
             RayShadowData $found = guard $traced;
             $io->reads($found->visibility);
         }
-
-        TargetRef $target = $pipeline->createTarget(
-            'lightpass',
-            $gbuffer->target->width,
-            $gbuffer->target->height
-        );
-        // linear radiance: the tone-map pass at the end of the frame is the one display encode
-        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .rgba16f));
-        $frame->set(LightPassData($target, $output));
-        $io->writes($target);
     }
 
     public function execute(RenderContext $ctx) : status<PipelineError>
@@ -139,6 +147,7 @@ public class LightPass : Pass
      * shafts and the key light's traced shadow where the frame has them. A `mirror` has none of
      * those: it uploads `$camera` at slot 1 and picks the sun cascade from the receiver's place
      * in each map. `$cull` is the view's cull of the light table; the main view's when null.
+     * `people` shades only skin, hair and eyes, into the two textures of `PeopleData`.
      */
     public function shade(
         RenderContext $ctx,
@@ -149,16 +158,17 @@ public class LightPass : Pass
         FogLighting $fogLighting,
         Vec4 $clear,
         mirror: bool $mirror = false,
-        cull: LightCull? $cull = null
+        cull: LightCull? $cull = null,
+        people: bool $people = false
     ) : status<PipelineError>
     {
         $ctx->pipeline->requestClear($target, ClearPassOptions(color: $clear));
         Lighting $mode = lightingOf($this->environment);
         RayShadowData? $rayShadow = null;
-        if (!$mirror) {
+        if (!$mirror && !$people) {
             $rayShadow = $ctx->frame->find<RayShadowData>();
         }
-        ShaderProgram $program = guard lightProgram($this->gpu, $mode, frameSpots($ctx->frame->find<LightClusterData>()), $rayShadow != null) else ($e) {
+        ShaderProgram $program = guard lightProgram($this->gpu, $mode, frameSpots($ctx->frame->find<LightClusterData>()), $rayShadow != null, $people) else ($e) {
             return .error(.shader($e));
         }
 
@@ -235,7 +245,7 @@ public class LightPass : Pass
             $enc->endRender();
             return .error($e);
         }
-        guard bindShadowOrDummy($ctx, $enc, $this->gpu) else ($e) {
+        guard $this->bindKeyShadow($ctx, $enc, $people) else ($e) {
             $enc->endRender();
             return .error($e);
         }
@@ -249,6 +259,22 @@ public class LightPass : Pass
         $mesh->draw($enc);
         $enc->endRender();
         return .ok;
+    }
+
+    /**
+     * The cascades, or for people what `PeopleShadowPass` found; white without a key light.
+     */
+    private function bindKeyShadow(RenderContext $ctx, RenderEncoder $enc, bool $people) : status<PipelineError>
+    {
+        if (!$people) {
+            return bindShadowOrDummy($ctx, $enc, $this->gpu);
+        }
+
+        PeopleShadowData $found = guard $ctx->frame->find<PeopleShadowData>() else {
+            $enc->bindTexture(11, $this->gpu->white, $this->gpu->point);
+            return .ok;
+        }
+        return bindPooled($ctx, $enc, 11, $found->seen, $this->gpu->point);
     }
 
     /**

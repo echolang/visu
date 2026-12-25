@@ -1,0 +1,142 @@
+/**
+ * What a cooked directory was made from, so a cook makes again only what changed: `cooked.list`
+ * beside the catalog, one line a source, its stamp, its path and the catalog lines it cooked to.
+ */
+
+namespace visu::asset;
+
+use std::fs;
+
+/**
+ * Goes up with every cooker that writes something else out of the same source.
+ */
+private const int32 LARDER_VERSION = 1;
+
+internal class Larder
+{
+    private string $root;
+
+    /**
+     * What else a cooked file hangs on, the cookers' own age for one.
+     */
+    private string $salt;
+    private map<string, string> $was;
+    private string $list = '';
+    private string $catalog = '';
+    public int32 $kept = 0;
+    public int32 $cooked = 0;
+
+    /**
+     * `$fresh` forgets what was there.
+     */
+    public constructor(const string& $root, const string& $salt, bool $fresh = false)
+    {
+        $this->root = visu::app::slashDir($root);
+        $this->salt = $salt;
+        $this->was = map<string, string>();
+        if ($fresh) {
+            return;
+        }
+
+        string $text = guard fs::readfile("{$this->root}cooked.list") else {
+            return;
+        }
+        foreach (str::lines($text) as $row) {
+            string $line = string($row);
+            array<string> $parts = columns($line);
+            if ($parts->count() > 1) {
+                $this->was["{$parts[0]}\t{$parts[1]}"] = $line;
+            }
+        }
+    }
+
+    /**
+     * The stamp of `$src`, cooked by a `$kind`: its own file, those of its name beside it (`$beside`)
+     * and what its sheets say.
+     */
+    public const function stamp(const Source& $src, const string& $kind, const array<string>& $beside) : string
+    {
+        int32 $version = LARDER_VERSION;
+        string $sheet = json::dump($src->meta);
+        string $all = "{$version} {$this->salt} {$kind} {$src->id} {$sheet}";
+        foreach ($beside as const &$path) {
+            fs::fileinfo $info = guard fs::info($path) else {
+                continue;
+            }
+            int64 $when = $info->modified->unix_nanos();
+            $all->append(" {$path} {$info->size} {$when}");
+        }
+        uint64 $hash = blobHash($all);
+        return "{$hash}\t{$src->path}";
+    }
+
+    /**
+     * Take over what `$stamp` cooked to last time: its ids, or null when it has to be cooked.
+     */
+    public function take(const string& $stamp) : array<string>?
+    {
+        if (!$this->was->has($stamp)) {
+            return null;
+        }
+
+        string $line = $this->was[$stamp];
+        array<string> $parts = columns($line);
+        array<string> $ids = array<string>();
+        string $rows = '';
+        usize $n = $parts->count();
+        for (usize $i = 2; $i < $n; $i++) {
+            array<string> $row = split4($parts[$i]);
+            if ($row->count() != 4 || !(fs::exists("{$this->root}{$row[2]}")->or(false))) {
+                return null;
+            }
+            $ids[] = $row[0];
+            $rows->append("{$parts[$i]}\n");
+        }
+        $this->catalog->append($rows);
+        $this->list->append("{$line}\n");
+        $this->kept = $this->kept + 1;
+        return $ids;
+    }
+
+    /**
+     * Write what `$stamp` cooked to now.
+     */
+    public function put(const string& $stamp, const array<PackItem>& $items) : status<AssetError>
+    {
+        string $line = $stamp;
+        foreach ($items as const &$item) {
+            string $row = guard writeItem($this->root, $item) else ($e) {
+                return .error($e);
+            }
+            $line->append("\t{$row}");
+            $this->catalog->append("{$row}\n");
+        }
+        $this->list->append("{$line}\n");
+        $this->cooked = $this->cooked + 1;
+        return .ok;
+    }
+
+    public function close() : status<AssetError>
+    {
+        foreach (['catalog.vcat', 'cooked.list'] as const &$name) {
+            string $path = "{$this->root}{$name}";
+            string $text = $this->list;
+            if ($name == 'catalog.vcat') {
+                $text = $this->catalog;
+            }
+            guard fs::writefile($path, $text) else ($e) {
+                return .error(.io($path, $e->message()));
+            }
+        }
+        return .ok;
+    }
+}
+
+private function columns(const string& $line) : array<string>
+{
+    array<string> $out = array<string>();
+    foreach (str::split($line, "\t") as $part) {
+        $out[] = string($part);
+    }
+    return $out;
+}
