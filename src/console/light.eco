@@ -1,185 +1,67 @@
 /**
- * Console grammar for point lights. `add` and `clear` own debug lamps, rows in the same light
- * table as the entities. `shadow` sets whether those debug lamps cast; `vsm` reads the shadow
- * atlas back; `movingbias` sets how much coarser a moving light's pages are.
+ * `light`: lamps set from the console, rows in the same light table as the entities, and what the
+ * shadow atlas holds.
  */
 
 namespace visu::console;
 
 use visu::graphics::PointLamp;
 use visu::math::Vec3;
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
 use visu::system::PointLightSystem;
 
-internal const LIGHT_USAGE = 'usage: light [add <x> <y> <z> [r g b] [radius] [intensity]|clear|shadow on|off|vsm|movingbias <levels>]';
-
-public class LightConsole : ConsoleCommandHandler
+public class LightConsole : VerbSource
 {
-    public PointLightSystem $lights;
+    private PointLightSystem $lights;
 
     public constructor(PointLightSystem $lights)
     {
         $this->lights = $lights;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('light', $this, 'add <x> <y> <z> [r g b] [radius] [intensity]|clear|shadow on|off|vsm|movingbias <levels>');
-        array<string> $names = array<string>();
-        $names[] = 'light';
-        return $names;
-    }
+        PointLightSystem $l = $this->lights;
+        Verb $v = $set->verb('light', 'Lamps, and test lamps set from here', .light);
+        $v->action('add', 'Set a test lamp', [Arg::number('x'), Arg::number('y'), Arg::number('z'), Arg::number('r')->maybe(), Arg::number('g')->maybe(), Arg::number('b')->maybe(), Arg::number('radius')->maybe(), Arg::number('intensity')->maybe()], function(Args $a, DebugConsole $c) : void {
+            if ($a->has('r') && !$a->has('b')) {
+                $c->writeError('light add: a colour is three numbers');
+                return;
+            }
 
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if (!$cmd->isAction('light')) {
-            return;
-        }
+            PointLamp $lamp = PointLamp(
+                Vec3($a->number('x'), $a->number('y'), $a->number('z')),
+                $a->number('radius', 7.0f),
+                Vec3($a->number('r', 1.0f), $a->number('g', 1.0f), $a->number('b', 1.0f)),
+                $a->number('intensity', 8.0f),
+                0.05f,
+                true
+            );
+            if (!$l->debugAdd($lamp)) {
+                $c->writeError('light add: the list is full');
+                return;
+            }
 
-        usize $n = $cmd->parts->count();
-        if ($n == 1) {
-            $console->writeLine(lightStatus($this->lights));
-            return;
-        }
-
-        string $verb = $cmd->parts[1];
-        if ($verb == 'clear') {
-            $this->lights->debugClear();
-            $console->writeLine('light: cleared');
-            return;
-        }
-
-        if ($verb == 'vsm') {
-            string $line = $this->lights->atlas->stats();
+            $c->writeLine("light: added {$l->debugCount}");
+        });
+        $v->action('clear', 'Take the test lamps back', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $l->debugClear();
+            $c->writeLine('light: cleared');
+        });
+        $v->toggle('shadow', 'Test lamps cast shadows', () => $l->debugShadow, function(bool $x) : void {
+            $l->debugSetShadow($x);
+        });
+        $v->number('movingbias', "How many levels coarser a moving lamp's shadow pages are", Span(0.0f, 5.0f), () => $l->atlas->movingBias, function(float32 $x) : void {
+            $l->atlas->movingBias = $x;
+        })->atLeast(0.0f);
+        $v->action('vsm', 'What the shadow atlas holds, stalls a frame', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            string $line = $l->atlas->stats();
             visu::app::info($line);
-            $console->writeLine($line);
-            return;
-        }
-
-        if ($verb == 'movingbias') {
-            if ($n != 3) {
-                $console->writeLine(LIGHT_USAGE);
-                return;
-            }
-
-            float64 $levels = guard str::float($cmd->parts[2]) else {
-                $console->writeLine(LIGHT_USAGE);
-                return;
-            }
-            $this->lights->atlas->movingBias = std::math::max($levels as float32, 0.0f);
-            $console->writeLine("light: a moving light asks for pages {$this->lights->atlas->movingBias} levels coarser");
-            return;
-        }
-
-        if ($verb == 'shadow') {
-            if ($n != 3) {
-                $console->writeLine(LIGHT_USAGE);
-                return;
-            }
-
-            string $mode = $cmd->parts[2];
-            if ($mode != 'on' && $mode != 'off') {
-                $console->writeLine(LIGHT_USAGE);
-                return;
-            }
-
-            $this->lights->debugSetShadow($mode == 'on');
-            $console->writeLine(lightStatus($this->lights));
-            return;
-        }
-
-        if ($verb == 'add') {
-            PointLamp? $lamp = lightParseAdd($cmd);
-            if ($lamp == null) {
-                $console->writeLine(LIGHT_USAGE);
-                return;
-            }
-
-            PointLamp $held = guard $lamp;
-            if (!$this->lights->debugAdd($held)) {
-                $console->writeLine('light: debug list is full');
-                return;
-            }
-
-            $console->writeLine("light: added {$this->lights->debugCount}");
-            return;
-        }
-
-        $console->writeLine(LIGHT_USAGE);
+            $c->writeLine($line);
+        });
+        $v->facts(function(DebugConsole $c) : void {
+            int32 $lamps = $l->lampCount();
+            $c->writeLine("  {$lamps} lamps, {$l->debugCount} of them from here");
+        });
     }
-}
-
-internal function lightStatus(PointLightSystem $lights) : string
-{
-    string $shadow = 'off';
-    if ($lights->debugShadow) {
-        $shadow = 'on';
-    }
-    int32 $lamps = $lights->lampCount();
-    return "light: {$lamps} lamps ({$lights->debugCount} from the console, their shadows {$shadow})";
-}
-
-internal function lightParseAdd(const ConsoleCommandSignal& $cmd) : PointLamp?
-{
-    usize $n = $cmd->parts->count();
-    if ($n < 5) {
-        return null;
-    }
-
-    float64 $x = guard str::float($cmd->parts[2]) else {
-        return null;
-    }
-    float64 $y = guard str::float($cmd->parts[3]) else {
-        return null;
-    }
-    float64 $z = guard str::float($cmd->parts[4]) else {
-        return null;
-    }
-    float32 $r = 1.0f;
-    float32 $g = 1.0f;
-    float32 $b = 1.0f;
-    float32 $radius = 7.0f;
-    float32 $intensity = 8.0f;
-    if ($n >= 8) {
-        float64 $pr = guard str::float($cmd->parts[5]) else {
-            return null;
-        }
-        float64 $pg = guard str::float($cmd->parts[6]) else {
-            return null;
-        }
-        float64 $pb = guard str::float($cmd->parts[7]) else {
-            return null;
-        }
-        $r = $pr as float32;
-        $g = $pg as float32;
-        $b = $pb as float32;
-    }
-
-    if ($n >= 9) {
-        float64 $rad = guard str::float($cmd->parts[8]) else {
-            return null;
-        }
-        $radius = $rad as float32;
-    }
-
-    if ($n >= 10) {
-        float64 $power = guard str::float($cmd->parts[9]) else {
-            return null;
-        }
-        $intensity = $power as float32;
-    }
-
-    if ($n != 5 && $n != 8 && $n != 9 && $n != 10) {
-        return null;
-    }
-
-    return PointLamp(
-        Vec3($x as float32, $y as float32, $z as float32),
-        $radius,
-        Vec3($r, $g, $b),
-        $intensity,
-        0.05f,
-        true
-    );
 }

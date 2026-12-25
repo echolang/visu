@@ -1,23 +1,18 @@
 /**
- * Console verbs `view` (which deferred buffer the renderer blits) and `ssao`
- * (on/off, quality, strength). Holds the renderer; does not draw. Shadows are `ShadowConsole`.
+ * `buffer` (which buffer of the deferred renderer is shown) and `ssao`. Shadows are `ShadowConsole`.
  */
 
 namespace visu::console;
 
 use visu::graphics::{DeferredRenderer, DeferredView, SsaoLevel, SsaoMethod, SsaoQuality};
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{DebugConsole, Span, Verb, VerbSet, VerbSource};
 
-internal const VIEW_USAGE = 'usage: view [scene|albedo|normal|roughness|metallic|ao|emissive|position|ssao|id]';
-internal const SSAO_USAGE = 'usage: ssao [on|off|toggle|quality <low|medium|high|ultra>|strength <x>|method hemisphere|horizon]';
-
-public class DeferredViewConsole : ConsoleCommandHandler
+public class DeferredViewConsole : VerbSource
 {
-    public DeferredRenderer $renderer;
+    private DeferredRenderer $renderer;
 
     /**
-     * Last quality while SSAO is off, so `ssao on` restores radius and sample count.
+     * The settings while SSAO is off, so `ssao on` brings them back.
      */
     private SsaoQuality? $held;
 
@@ -27,258 +22,75 @@ public class DeferredViewConsole : ConsoleCommandHandler
         $this->held = null;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('view', $this, 'scene|albedo|normal|roughness|metallic|ao|emissive|position|ssao|id');
-        $registry->add('ssao', $this, 'on|off|toggle|quality <low|medium|high|ultra>|strength <x>|method hemisphere|horizon');
-        array<string> $names = array<string>();
-        $names[] = 'view';
-        $names[] = 'ssao';
-        return $names;
+        DeferredRenderer $r = $this->renderer;
+        DeferredViewConsole $me = $this;
+        $set->moved('view', to: 'buffer');
+        Verb $v = $set->verb('buffer', 'Show one buffer of the renderer instead of the picture', .render);
+        $v->choice('show', 'Which one, scene is the picture', ['scene', 'albedo', 'normal', 'roughness', 'metallic', 'ao', 'emissive', 'position', 'ssao', 'id'], () => $r->view->label(), function(string $x) : void {
+            DeferredView $view = guard DeferredView::parse($x) else {
+                return;
+            }
+            $r->view = $view;
+        })->leading();
+        $v->facts(function(DebugConsole $c) : void {
+            if ($r->view->needsSsao() && $r->ssao == null) {
+                $c->writeLine('  ssao is off');
+            }
+        });
+        Verb $ssao = $set->verb('ssao', 'Ambient occlusion found on the screen', .render);
+        $ssao->enabled(() => $r->ssao != null, function(bool $x) : void {
+            $me->show($x);
+        });
+        $ssao->choice('quality', 'Cost tier', ['low', 'medium', 'high', 'ultra'], () => $me->quality()->level->label(), function(string $x) : void {
+            SsaoLevel $level = guard SsaoLevel::parse($x) else {
+                return;
+            }
+            $me->quality()->apply($level);
+        });
+        $ssao->number('strength', 'How dark it gets', Span(0.0f, 8.0f), () => $me->quality()->strength, function(float32 $x) : void {
+            $me->quality()->strength = $x;
+        });
+        $ssao->number('radius', 'How far it looks', Span(0.1f, 8.0f, curve: 2.0f), () => $me->quality()->radius, function(float32 $x) : void {
+            $me->quality()->radius = $x;
+        })->atLeast(0.001f)->in('m');
+        $ssao->choice('method', 'How it is found', ['hemisphere', 'horizon'], () => $r->ssaoMethod->label(), function(string $x) : void {
+            $r->ssaoMethod = SsaoMethod::parse($x) ?? $r->ssaoMethod;
+        });
+        $ssao->toggle('direct', 'Occlusion dims the sun and the lamps too, not ambient light alone', () => $r->occludeDirect, function(bool $x) : void {
+            $r->occludeDirect = $x;
+        });
+        $set->moved('occlusion', to: 'ssao direct');
     }
 
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if ($cmd->isAction('ssao')) {
-            $this->onSsaoCommand($cmd, $console);
-            return;
-        }
-
-        if (!$cmd->isAction('view')) {
-            return;
-        }
-
-        $this->onViewCommand($cmd, $console);
-    }
-
-    private function onViewCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if ($cmd->parts->count() < 2) {
-            string $name = $this->renderer->view->label();
-            $console->writeLine("view: {$name}");
-            return;
-        }
-
-        string $part = $cmd->parts[1];
-        DeferredView $view = guard DeferredView::parse($part) else {
-            $console->writeLine(VIEW_USAGE);
-            return;
-        }
-        $this->renderer->view = $view;
-        string $name = $view->label();
-        if ($view->needsSsao() && $this->renderer->ssao == null) {
-            $console->writeLine("view: {$name} (ssao is off)");
-            return;
-        }
-
-        $console->writeLine("view: {$name}");
-    }
-
-    private function onSsaoCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        SsaoConsoleAction $action = parseSsaoConsole($cmd);
-        match ($action) {
-            SsaoConsoleAction::usage => {
-                $console->writeLine(SSAO_USAGE);
-            },
-            SsaoConsoleAction::status => {
-                $console->writeLine($this->ssaoStatus());
-            },
-            SsaoConsoleAction::enable($on) => {
-                $this->setSsao($on, $console);
-            },
-            SsaoConsoleAction::toggle => {
-                $this->toggleSsao($console);
-            },
-            SsaoConsoleAction::strength($value) => {
-                $this->setStrength($value, $console);
-            },
-            SsaoConsoleAction::quality($level) => {
-                $this->setQuality($level, $console);
-            },
-            SsaoConsoleAction::method($method) => {
-                $this->renderer->ssaoMethod = $method;
-                $console->writeLine($this->ssaoStatus());
-            },
-        };
-    }
-
-    private function setSsao(bool $on, DebugConsole $console) : void
+    private function show(bool $on) : void
     {
         if ($on) {
-            $this->enableSsao();
-        } else {
-            $this->disableSsao();
-        }
+            if ($this->renderer->ssao == null) {
+                $this->renderer->ssao = $this->quality();
+            }
 
-        $console->writeLine($this->ssaoStatus());
-    }
-
-    private function toggleSsao(DebugConsole $console) : void
-    {
-        if ($this->renderer->ssao != null) {
-            $this->disableSsao();
-        } else {
-            $this->enableSsao();
-        }
-
-        $console->writeLine($this->ssaoStatus());
-    }
-
-    private function enableSsao() : void
-    {
-        if ($this->renderer->ssao != null) {
             return;
         }
 
-        $this->renderer->ssao = $this->held ?? SsaoQuality::ultra();
-    }
-
-    private function disableSsao() : void
-    {
-        SsaoQuality? $current = $this->renderer->ssao;
-        if ($current != null) {
-            SsaoQuality $quality = guard $current;
-            $this->held = $quality;
-            $this->renderer->ssao = null;
-        }
-    }
-
-    private function setStrength(float32 $value, DebugConsole $console) : void
-    {
-        SsaoQuality $quality = $this->current();
-        $quality->strength = $value;
-        $console->writeLine($this->ssaoStatus());
-    }
-
-    private function setQuality(SsaoLevel $level, DebugConsole $console) : void
-    {
-        $this->current()->apply($level);
-        $console->writeLine($this->ssaoStatus());
+        $this->held = $this->quality();
+        $this->renderer->ssao = null;
     }
 
     /**
-     * Live settings when SSAO is on, otherwise the stashed ones (ultra if nothing was held).
+     * The live settings, or the ones kept while it is off.
      */
-    private function current() : SsaoQuality
+    private function quality() : SsaoQuality
     {
-        SsaoQuality? $ssao = $this->renderer->ssao;
-        if ($ssao != null) {
-            SsaoQuality $live = guard $ssao;
-            return $live;
+        SsaoQuality? $live = $this->renderer->ssao;
+        if ($live != null) {
+            SsaoQuality $running = guard $live;
+            return $running;
         }
 
-        SsaoQuality $held = $this->held ?? SsaoQuality::ultra();
-        $this->held = $held;
-        return $held;
+        SsaoQuality $kept = $this->held ?? SsaoQuality::ultra();
+        $this->held = $kept;
+        return $kept;
     }
-
-    private function ssaoStatus() : string
-    {
-        string $state = 'off';
-        if ($this->renderer->ssao != null) {
-            $state = 'on';
-        }
-
-        SsaoQuality? $ssao = $this->renderer->ssao;
-        if ($ssao == null) {
-            $ssao = $this->held;
-        }
-
-        if ($ssao == null) {
-            return "ssao: {$state}";
-        }
-
-        SsaoQuality $quality = guard $ssao;
-        string $level = $quality->level->label();
-        string $method = $this->renderer->ssaoMethod->label();
-        return "ssao: {$state}, quality {$level}, strength {$quality->strength}, radius {$quality->radius}, method {$method}";
-    }
-}
-
-internal enum SsaoConsoleAction
-{
-    case status;
-    case enable(bool $on);
-    case toggle;
-    case strength(float32 $value);
-    case quality(SsaoLevel $level);
-    case method(SsaoMethod $method);
-    case usage;
-}
-
-/**
- * `ssao` alone is status; `ssao on|off|toggle` flips the renderer field;
- * `ssao quality` is the cost preset; `ssao strength` is the occlusion exponent.
- */
-internal function parseSsaoConsole(const ConsoleCommandSignal& $cmd) : SsaoConsoleAction
-{
-    if (!$cmd->isAction('ssao')) {
-        return .usage;
-    }
-
-    usize $n = $cmd->parts->count();
-    if ($n == 1) {
-        return .status;
-    }
-
-    string $verb = $cmd->parts[1];
-    if ($verb == 'on') {
-        if ($n != 2) {
-            return .usage;
-        }
-
-        return .enable(true);
-    }
-
-    if ($verb == 'off') {
-        if ($n != 2) {
-            return .usage;
-        }
-
-        return .enable(false);
-    }
-
-    if ($verb == 'toggle') {
-        if ($n != 2) {
-            return .usage;
-        }
-
-        return .toggle;
-    }
-
-    if ($verb == 'strength') {
-        if ($n != 3) {
-            return .usage;
-        }
-
-        float64 $value = guard str::float($cmd->parts[2]) else {
-            return .usage;
-        }
-        return .strength($value as float32);
-    }
-
-    if ($verb == 'method') {
-        if ($n != 3) {
-            return .usage;
-        }
-
-        SsaoMethod $method = guard SsaoMethod::parse($cmd->parts[2]) else {
-            return .usage;
-        }
-        return .method($method);
-    }
-
-    if ($verb == 'quality') {
-        if ($n != 3) {
-            return .usage;
-        }
-
-        SsaoLevel $level = guard SsaoLevel::parse($cmd->parts[2]) else {
-            return .usage;
-        }
-        return .quality($level);
-    }
-
-    return .usage;
 }

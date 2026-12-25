@@ -9,7 +9,7 @@
 namespace visu::ecs;
 
 use visu::graphics::RenderContext;
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
+use visu::runtime::{DebugConsole, VerbSet, VerbSource};
 
 public interface System
 {
@@ -49,13 +49,13 @@ public class Systems
      */
     private int64 $passes;
 
-    private array<ConsoleCommandHandler> $handlers;
+    private array<VerbSource> $sources;
+    private VerbSet? $verbs;
     private DebugConsole? $console;
 
     /**
      * Verb names this list added to the console registry, so unregister removes only those.
      */
-    private array<string> $installed;
 
     public constructor()
     {
@@ -66,9 +66,9 @@ public class Systems
         $this->begun = false;
         $this->begins = array<function<void(Entities)>>();
         $this->passes = 0;
-        $this->handlers = array<ConsoleCommandHandler>();
+        $this->sources = array<VerbSource>();
+        $this->verbs = null;
         $this->console = null;
-        $this->installed = array<string>();
     }
 
     public function bind(System $system) : void
@@ -98,9 +98,9 @@ public class Systems
      * Scene-scoped debug-console verbs. Installed in register(), dropped in unregister().
      * Process-scoped verbs (flag, dump, metrics) register on Host, not here.
      */
-    public function bindConsole(ConsoleCommandHandler $handler) : void
+    public function bindConsole(VerbSource $source) : void
     {
-        $this->handlers[] = $handler;
+        $this->sources[] = $source;
         if ($this->console != null) {
             $this->installConsole();
         }
@@ -220,23 +220,20 @@ public class Systems
             return;
         }
         $this->removeConsole();
-        ConsoleCommandRegistry $registry = $console->registry;
-        foreach ($this->handlers as $handler) {
-            array<string> $added = $handler->registerConsoleCommands($registry);
-            foreach ($added as $name) {
-                $this->installed[] = $name;
-            }
+        VerbSet $verbs = VerbSet($console->verbs);
+        foreach ($this->sources as $source) {
+            $source->declare($verbs);
         }
+        $this->verbs = $verbs;
     }
 
     private function removeConsole() : void
     {
-        DebugConsole $console = guard $this->console else {
-            return;
+        VerbSet? $verbs = $this->verbs;
+        if ($verbs != null) {
+            VerbSet $mine = guard $verbs;
+            $mine->clear();
+            $this->verbs = null;
         }
-        foreach ($this->installed as $name) {
-            $console->registry->remove($name);
-        }
-        $this->installed = array<string>();
     }
 }

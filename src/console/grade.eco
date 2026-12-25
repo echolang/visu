@@ -1,171 +1,81 @@
 /**
- * Console grammar and handler for the colour grade (`DeferredRenderer.grade`): its switch, its
- * strength and its knobs. Which looks are mixed is the app's to say.
+ * `grade`: colour grading after the curve, the renderer's `ColorGrade`. A game that weighs looks of
+ * its own extends it.
  */
 
 namespace visu::console;
 
-use visu::graphics::{ColorGrade, DeferredRenderer, GRADE_LOOKS, Texture};
+use visu::graphics::{DeferredRenderer, GRADE_LOOKS, Texture};
 use visu::math::Vec3;
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
 
-internal const GRADE_USAGE = 'usage: grade [on|off|reset|strength <0..1>|temperature|tint <-1..1>|contrast|saturation <0..3>|lift|gamma|gain|shadows|highlights <r> <g> <b>]';
-
-/**
- * Write the words after `grade` onto `$to`; false when they are none it knows. Pure, so the
- * grammar is testable without a renderer.
- */
-internal function applyGrade(const array<string>& $parts, ColorGrade& $to) : bool
+public class GradeConsole : VerbSource
 {
-    usize $n = $parts->count();
-    if ($n == 1) {
-        return true;
-    }
-
-    string $verb = $parts[1];
-    if ($n == 2) {
-        if ($verb == 'reset') {
-            $to->resetKnobs();
-            return true;
-        }
-
-        bool $on = guard consoleSwitch($verb) else {
-            return false;
-        }
-        $to->enabled = $on;
-        return true;
-    }
-
-    if ($n == 5) {
-        return applyGradeWheel($parts, $to);
-    }
-
-    if ($n != 3) {
-        return false;
-    }
-
-    float64 $raw = guard str::float($parts[2]) else {
-        return false;
-    }
-    float32 $x = $raw as float32;
-    if ($verb == 'strength' && $x >= 0.0f && $x <= 1.0f) {
-        $to->strength = $x;
-        return true;
-    }
-
-    if ($verb == 'temperature' && $x >= -1.0f && $x <= 1.0f) {
-        $to->temperature = $x;
-        return true;
-    }
-
-    if ($verb == 'tint' && $x >= -1.0f && $x <= 1.0f) {
-        $to->tint = $x;
-        return true;
-    }
-
-    if ($verb == 'contrast' && $x >= 0.0f && $x <= 3.0f) {
-        $to->contrast = $x;
-        return true;
-    }
-
-    if ($verb == 'saturation' && $x >= 0.0f && $x <= 3.0f) {
-        $to->saturation = $x;
-        return true;
-    }
-
-    return false;
-}
-
-/**
- * The knobs that take a colour. `gamma` divides, so it stays off zero.
- */
-private function applyGradeWheel(const array<string>& $parts, ColorGrade& $to) : bool
-{
-    Vec3 $c = guard consoleVec3($parts[2], $parts[3], $parts[4]) else {
-        return false;
-    }
-    float32 $least = std::math::min(std::math::min($c->x, $c->y), $c->z);
-    if ($least < -1.0f || std::math::max(std::math::max($c->x, $c->y), $c->z) > 4.0f) {
-        return false;
-    }
-
-    string $verb = $parts[1];
-    if ($verb == 'lift') {
-        $to->lift = $c;
-    } else if ($verb == 'gamma') {
-        if ($least < 0.1f) {
-            return false;
-        }
-
-        $to->gamma = $c;
-    } else if ($verb == 'gain') {
-        $to->gain = $c;
-    } else if ($verb == 'shadows') {
-        $to->shadows = $c;
-    } else if ($verb == 'highlights') {
-        $to->highlights = $c;
-    } else {
-        return false;
-    }
-
-    return true;
-}
-
-public class GradeConsole : ConsoleCommandHandler
-{
-    public DeferredRenderer $renderer;
+    private DeferredRenderer $renderer;
 
     public constructor(DeferredRenderer $renderer)
     {
         $this->renderer = $renderer;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('grade', $this, 'on|off|reset|strength|temperature|tint|contrast|saturation|lift|gamma|gain|shadows|highlights');
-        array<string> $names = array<string>();
-        $names[] = 'grade';
-        return $names;
+        DeferredRenderer $r = $this->renderer;
+        Verb $v = $set->verb('grade', 'Colour grading', .look);
+        $v->enabled(() => $r->grade->enabled, function(bool $x) : void {
+            $r->grade->enabled = $x;
+        });
+        $v->number('strength', 'How much of the looks is taken', Span(0.0f, 1.0f), () => $r->grade->strength, function(float32 $x) : void {
+            $r->grade->strength = $x;
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->number('temperature', 'Cold to warm', Span(-1.0f, 1.0f), () => $r->grade->temperature, function(float32 $x) : void {
+            $r->grade->temperature = $x;
+        })->atLeast(-1.0f)->atMost(1.0f);
+        $v->number('tint', 'Green to magenta', Span(-1.0f, 1.0f), () => $r->grade->tint, function(float32 $x) : void {
+            $r->grade->tint = $x;
+        })->atLeast(-1.0f)->atMost(1.0f);
+        $v->number('contrast', '1 leaves it', Span(0.0f, 3.0f), () => $r->grade->contrast, function(float32 $x) : void {
+            $r->grade->contrast = $x;
+        })->atLeast(0.0f)->atMost(3.0f);
+        $v->number('saturation', '1 leaves it, 0 is grey', Span(0.0f, 3.0f), () => $r->grade->saturation, function(float32 $x) : void {
+            $r->grade->saturation = $x;
+        })->atLeast(0.0f)->atMost(3.0f);
+        $v->vector('lift', 'Added to the darks, r g b', Span(-0.5f, 0.5f), function() : Vec3 {
+            return $r->grade->lift;
+        }, function(Vec3 $x) : void {
+            $r->grade->lift = $x;
+        })->atLeast(-1.0f)->atMost(4.0f);
+        $v->vector('gamma', 'Bends the middle, r g b', Span(0.1f, 2.0f), function() : Vec3 {
+            return $r->grade->gamma;
+        }, function(Vec3 $x) : void {
+            $r->grade->gamma = $x;
+        })->atLeast(0.1f)->atMost(4.0f);
+        $v->vector('gain', 'Scales the lights, r g b', Span(-1.0f, 2.0f), function() : Vec3 {
+            return $r->grade->gain;
+        }, function(Vec3 $x) : void {
+            $r->grade->gain = $x;
+        })->atLeast(-1.0f)->atMost(4.0f);
+        $v->vector('shadows', 'Tints the darks, r g b', Span(-1.0f, 2.0f), function() : Vec3 {
+            return $r->grade->shadows;
+        }, function(Vec3 $x) : void {
+            $r->grade->shadows = $x;
+        })->atLeast(-1.0f)->atMost(4.0f);
+        $v->vector('highlights', 'Tints the lights, r g b', Span(-1.0f, 2.0f), function() : Vec3 {
+            return $r->grade->highlights;
+        }, function(Vec3 $x) : void {
+            $r->grade->highlights = $x;
+        })->atLeast(-1.0f)->atMost(4.0f);
+        $v->action('reset', 'The knobs back, the looks stay', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $r->grade->resetKnobs();
+        });
+        $v->facts(function(DebugConsole $c) : void {
+            for (int32 $i = 0; $i < GRADE_LOOKS; $i++) {
+                Texture $table = guard $r->grade->looks[$i]->table else {
+                    continue;
+                }
+                float32 $weight = $r->grade->looks[$i]->weight;
+                $c->writeLine("  look {$table->desc->label} {$weight:.2f}");
+            }
+        });
     }
-
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if (!$cmd->isAction('grade')) {
-            return;
-        }
-
-        ColorGrade $grade = $this->renderer->grade;
-        if (!applyGrade($cmd->parts, $grade)) {
-            $console->writeLine(GRADE_USAGE);
-            return;
-        }
-
-        $this->renderer->grade = $grade;
-        $console->writeLine(gradeStatus($grade));
-    }
-}
-
-internal function gradeStatus(const ColorGrade& $g) : string
-{
-    string $state = 'off';
-    if ($g->enabled) {
-        $state = 'on';
-    }
-
-    string $looks = '';
-    for (int32 $i = 0; $i < GRADE_LOOKS; $i++) {
-        if ($g->looks[$i]->table == null) {
-            continue;
-        }
-
-        Texture $table = guard $g->looks[$i]->table;
-        float32 $weight = $g->looks[$i]->weight;
-        $looks->append(" {$table->desc->label} {$weight:.2f}");
-    }
-    if ($looks->empty()) {
-        $looks = ' none';
-    }
-
-    return "grade: {$state}, strength {$g->strength:.2f}, looks{$looks}, temperature {$g->temperature:.2f}, tint {$g->tint:.2f}, contrast {$g->contrast:.2f}, saturation {$g->saturation:.2f}";
 }

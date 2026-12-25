@@ -1,0 +1,369 @@
+/**
+ * What could come next in a console line. Pure, like the grammar it follows. A word fits by its
+ * start, then by any part of it, then by the help beside it, so `mist` finds the fog.
+ */
+
+namespace visu::runtime;
+
+/**
+ * No list is longer: past that one types another letter, and only these are made into text.
+ */
+internal const int32 SUGGEST_LIMIT = 200;
+
+/**
+ * A verb, or a member of one, that fits what is typed.
+ */
+private struct VerbHit
+{
+    public Verb $verb;
+    public Knob? $knob;
+    public VerbAction? $action;
+    public int32 $rank;
+}
+
+/**
+ * Best first. Empty for an empty line and where only a number or free text can stand.
+ */
+public function suggest(const string& $line, usize $caret, VerbTable $table) : array<Suggestion>
+{
+    array<Suggestion> $out = array<Suggestion>();
+    string $typed = $line->sub(0, $caret);
+    array<ConsoleWord> $words = consoleWords($typed);
+    if ($words->empty()) {
+        return $out;
+    }
+
+    // a space after the last word opens the next one
+    string $stem = '';
+    usize $from = $caret;
+    usize $done = $words->count();
+    ConsoleWord $last = $words[$done - 1];
+    if ($last->to == $caret && $typed->byte($caret - 1) != 32) {
+        $stem = $last->text;
+        $from = $last->from;
+        $done = $done - 1;
+    }
+
+    if ($done == 0) {
+        suggestVerbs($out, $stem, $from, $table);
+        return $out;
+    }
+
+    Verb $verb = guard $table->find($words[0]->text) else {
+        return $out;
+    }
+    if ($done == 1) {
+        // a local: echoc reports a compiler bug on the literal here
+        string $whole = '';
+        suggestMembers($out, $verb, $whole, $stem, $from);
+        suggestLeading($out, $verb, $stem, $from);
+        $out->sort(key: (const Suggestion& $s) : int32 => $s->rank);
+        return $out;
+    }
+
+    // `parallax ` may still become `parallax fade`
+    if ($done == 2) {
+        suggestMembers($out, $verb, "{$words[1]->text} ", $stem, $from);
+    }
+
+    string $name = $words[1]->text;
+    usize $at = 2;
+    if ($done > 2) {
+        string $two = "{$words[1]->text} {$words[2]->text}";
+        if ($verb->member($two) != null) {
+            $name = $two;
+            $at = 3;
+        }
+    }
+
+    Knob? $knob = $verb->knob($name);
+    if ($knob != null) {
+        Knob $found = guard $knob;
+        if ($done == $at) {
+            suggestValues($out, $found, $stem, $from);
+        }
+
+        $out->sort(key: (const Suggestion& $s) : int32 => $s->rank);
+        return $out;
+    }
+
+    VerbAction? $action = $verb->named($name);
+    if ($action == null || $name->empty()) {
+        $action = $verb->named('');
+        $at = 1;
+    }
+
+    if ($action != null) {
+        VerbAction $found = guard $action;
+        array<string> $before = array<string>();
+        for (usize $i = $at; $i < $done; $i = $i + 1) {
+            $before[] = $words[$i]->text;
+        }
+
+        suggestArgs($out, $found, $before, $stem, $from);
+    }
+
+    $out->sort(key: (const Suggestion& $s) : int32 => $s->rank);
+    return $out;
+}
+
+/**
+ * The verb or member the caret stands in, with all it takes: `player goto <x> <z> [height]`.
+ * Empty while the verb itself is being typed.
+ */
+public function signatureAt(const string& $line, usize $caret, VerbTable $table) : string
+{
+    array<ConsoleWord> $words = consoleWords($line->sub(0, $caret));
+    if ($words->empty()) {
+        return '';
+    }
+
+    Verb $verb = guard $table->find($words[0]->text) else {
+        return '';
+    }
+    string $name = '';
+    if ($words->count() > 1) {
+        $name = $words[1]->text;
+    }
+
+    if ($words->count() > 2) {
+        string $two = "{$words[1]->text} {$words[2]->text}";
+        if ($verb->member($two) != null) {
+            $name = $two;
+        }
+    }
+
+    Knob? $knob = $verb->knob($name);
+    if ($knob != null) {
+        Knob $found = guard $knob;
+        string $now = knobText($found, $found->value());
+        string $range = $found->range();
+        string $unit = '';
+        if (!$found->unit->empty()) {
+            $unit = " {$found->unit}";
+        }
+
+        return "{$verb->name} {$found->name} <{$range}{$unit}>, now {$now}";
+    }
+
+    VerbAction? $action = $verb->named($name);
+    if ($action == null) {
+        return "{$verb->name}: {$verb->help}";
+    }
+
+    VerbAction $found = guard $action;
+    string $signature = $found->signature();
+    if ($signature->empty()) {
+        return "{$verb->name}: {$verb->help}";
+    }
+
+    return "{$verb->name} {$signature}: {$found->help}";
+}
+
+/**
+ * 0 when `$name` starts with `$stem`, 1 when a later part of it does, 2 when the help holds it,
+ * null when nothing does.
+ */
+internal function fit(const string& $name, const string& $help, const string& $stem) : int32?
+{
+    if ($stem->empty() || $name->starts($stem)) {
+        return 0;
+    }
+
+    string $low = str::lower($stem);
+    if (str::lower($name)->contains($low)) {
+        return 1;
+    }
+
+    // one or two letters are in every help line
+    if ($stem->size() > 2 && str::lower($help)->contains($low)) {
+        return 2;
+    }
+
+    return null;
+}
+
+/**
+ * `fit` over text that is lower case already.
+ */
+private function fitLow(const string& $name, const string& $lowName, const string& $lowHelp, const string& $stem, const string& $low) : int32?
+{
+    if ($stem->empty() || $name->starts($stem)) {
+        return 0;
+    }
+
+    if ($lowName->contains($low)) {
+        return 1;
+    }
+
+    if ($stem->size() > 2 && $lowHelp->contains($low)) {
+        return 2;
+    }
+
+    return null;
+}
+
+/**
+ * Sorted, and at most `SUGGEST_LIMIT`: values are read and text is made for those alone.
+ */
+private function suggestVerbs(array<Suggestion>& $out, const string& $stem, usize $from, VerbTable $table) : void
+{
+    string $low = str::lower($stem);
+    array<VerbHit> $hits = array<VerbHit>();
+    foreach ($table->all() as $verb) {
+        int32? $verbFit = fitLow($verb->name, $verb->lowName, $verb->lowHelp, $stem, $low);
+        if ($verbFit != null) {
+            int32 $rank = guard $verbFit;
+            $hits[] = VerbHit($verb, null, null, $rank * 2);
+        }
+
+        if ($stem->size() < 3) {
+            continue;
+        }
+
+        foreach ($verb->knobs as $knob) {
+            int32 $rank = guard fitLow($knob->name, $knob->lowName, $knob->lowHelp, $stem, $low) else {
+                continue;
+            }
+            $hits[] = VerbHit($verb, $knob, null, $rank * 2 + 1);
+        }
+
+        foreach ($verb->actions as $action) {
+            if ($action->name->empty()) {
+                continue;
+            }
+
+            int32 $rank = guard fitLow($action->name, $action->lowName, $action->lowHelp, $stem, $low) else {
+                continue;
+            }
+            $hits[] = VerbHit($verb, null, $action, $rank * 2 + 1);
+        }
+    }
+
+    $hits->sort(key: (const VerbHit& $hit) : int32 => $hit->rank);
+    usize $n = std::math::min($hits->count(), SUGGEST_LIMIT as usize);
+    for (usize $i = 0; $i < $n; $i = $i + 1) {
+        $out[] = suggestionOf($hits[$i], $from);
+    }
+}
+
+private function suggestionOf(const VerbHit& $hit, usize $from) : Suggestion
+{
+    string $verb = $hit->verb->name;
+    if ($hit->knob != null) {
+        Knob $knob = guard $hit->knob;
+        return Suggestion("{$verb} {$knob->name}", knobText($knob, $knob->value()), $knob->help, "{$verb} {$knob->name} ", $from, $hit->rank);
+    }
+
+    if ($hit->action != null) {
+        VerbAction $action = guard $hit->action;
+        return Suggestion("{$verb} {$action->name}", '', $action->help, "{$verb} {$action->name} ", $from, $hit->rank);
+    }
+
+    return Suggestion($verb, $hit->verb->group->label(), $hit->verb->help, "{$verb} ", $from, $hit->rank);
+}
+
+/**
+ * Members whose name starts with `$before`, the words of it that are typed already.
+ */
+private function suggestMembers(array<Suggestion>& $out, const Verb& $verb, const string& $before, const string& $stem, usize $from) : void
+{
+    foreach ($verb->knobs as $knob) {
+        if (!$knob->name->starts($before)) {
+            continue;
+        }
+
+        string $rest = $knob->name->sub($before->size(), $knob->name->size() - $before->size());
+        int32 $rank = guard fit($rest, $knob->help, $stem) else {
+            continue;
+        }
+        string $now = knobText($knob, $knob->value());
+        string $range = $knob->range();
+        string $shown = "{$now}  ({$range})";
+        if ($knob->kind == KnobKind::toggle) {
+            $shown = $now;
+        }
+
+        $out[] = Suggestion($knob->name, $shown, $knob->help, "{$rest} ", $from, $rank);
+    }
+
+    foreach ($verb->actions as $action) {
+        if ($action->name->empty() || !$action->name->starts($before)) {
+            continue;
+        }
+
+        string $rest = $action->name->sub($before->size(), $action->name->size() - $before->size());
+        int32 $rank = guard fit($rest, $action->help, $stem) else {
+            continue;
+        }
+        $out[] = Suggestion($action->name, '', $action->help, "{$rest} ", $from, $rank);
+    }
+}
+
+/**
+ * What may follow the verb without a name: `on`, `taa`, a bare action's first word.
+ */
+private function suggestLeading(array<Suggestion>& $out, const Verb& $verb, const string& $stem, usize $from) : void
+{
+    Knob? $leader = $verb->leader();
+    if ($leader != null) {
+        Knob $knob = guard $leader;
+        suggestValues($out, $knob, $stem, $from);
+    }
+
+    VerbAction? $bare = $verb->named('');
+    if ($bare != null) {
+        VerbAction $action = guard $bare;
+        suggestArgs($out, $action, array<string>(), $stem, $from);
+    }
+}
+
+private function suggestValues(array<Suggestion>& $out, const Knob& $knob, const string& $stem, usize $from) : void
+{
+    if ($knob->kind == KnobKind::toggle) {
+        suggestWords($out, ['on', 'off', 'toggle'], $knob->name, $stem, $from);
+        return;
+    }
+
+    if ($knob->kind == KnobKind::choice) {
+        suggestWords($out, $knob->words, $knob->name, $stem, $from);
+    }
+}
+
+/**
+ * Words for the argument after `$before`; a repeating last argument takes all that follow it.
+ */
+private function suggestArgs(array<Suggestion>& $out, const VerbAction& $action, const array<string>& $before, const string& $stem, usize $from) : void
+{
+    usize $n = $action->args->count();
+    if ($n == 0) {
+        return;
+    }
+
+    usize $i = $before->count();
+    if ($i >= $n) {
+        if (!$action->args[$n - 1]->repeats) {
+            return;
+        }
+
+        $i = $n - 1;
+    }
+
+    Arg $arg = $action->args[$i];
+    suggestWords($out, $arg->offers($before), $arg->name, $stem, $from);
+}
+
+private function suggestWords(array<Suggestion>& $out, const array<string>& $words, const string& $what, const string& $stem, usize $from) : void
+{
+    foreach ($words as const &$word) {
+        if (($out->count() as int32) >= SUGGEST_LIMIT) {
+            return;
+        }
+
+        int32 $rank = guard fit($word, '', $stem) else {
+            continue;
+        }
+        string $typed = quoted($word);
+        $out[] = Suggestion($word, '', $what, "{$typed} ", $from, $rank);
+    }
+}

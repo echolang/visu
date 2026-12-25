@@ -1,40 +1,44 @@
 /**
- * The words after `clouds` and what they write.
+ * `clouds` against a renderer without a GPU.
  */
 
-use visu::console::editClouds;
-use visu::graphics::Clouds;
-
-function cloudsWords(Clouds& $clouds, const string& $line) : bool
-{
-    str::parts $split = str::split($line, ' ');
-    return editClouds($clouds, $split->owned());
-}
+use visu::console::CloudsConsole;
+use visu::graphics::{Clouds, DeferredRenderer, Device};
+use visu::os::{Window, WindowHints};
+use visu::os::input::InputHub;
+use visu::runtime::DebugConsole;
+use visu::signal::Dispatcher;
 
 test clouds_words_reach_the_settings
 {
-    Clouds $c = Clouds();
-    assert(cloudsWords($c, 'clouds on') && $c->enabled);
-    assert(cloudsWords($c, 'clouds coverage 0.7') && $c->coverage == 0.7f);
-    assert(cloudsWords($c, 'clouds base 900') && $c->base == 900.0f);
-    assert(cloudsWords($c, 'clouds wind -4 2.5') && $c->wind->x == -4.0f && $c->wind->y == 2.5f);
-    assert(cloudsWords($c, 'clouds start 500 -20') && $c->start->x == 500.0f && $c->start->y == -20.0f);
-    assert(cloudsWords($c, 'clouds steps 24') && $c->steps == 24);
-    assert(cloudsWords($c, 'clouds shade 0.5') && $c->shade == 0.5f);
-    assert(cloudsWords($c, 'clouds off') && !$c->enabled);
+    DeferredRenderer $r = DeferredRenderer(Device());
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = DebugConsole($d, InputHub(Window('verbs', 64, 64, WindowHints()), $d));
+    $c->declare(CloudsConsole($r));
+    $c->submit('clouds on');
+    $c->submit('clouds coverage 0.7');
+    $c->submit('clouds base 900');
+    $c->submit('clouds wind -4 2.5');
+    $c->submit('clouds steps 24');
+    assert($r->clouds->enabled, 'on');
+    assert($r->clouds->coverage == 0.7f, 'coverage');
+    assert($r->clouds->base == 900.0f, 'base');
+    assert($r->clouds->wind->x == -4.0f && $r->clouds->wind->y == 2.5f, 'wind');
+    assert($r->clouds->steps == 24, 'steps');
 }
 
 test clouds_refuse_nonsense_and_write_nothing
 {
-    Clouds $c = Clouds();
-    assert(!cloudsWords($c, 'clouds coverage 2'), 'more than the whole sky');
-    assert(!cloudsWords($c, 'clouds coverage -1'));
-    assert(!cloudsWords($c, 'clouds steps 0'));
-    assert(!cloudsWords($c, 'clouds steps 9999'));
-    assert(!cloudsWords($c, 'clouds resolution 0'));
-    assert(!cloudsWords($c, 'clouds wind 3'));
-    assert(!cloudsWords($c, 'clouds fluffy 1'));
-    assert(!cloudsWords($c, 'clouds on now'));
-    assert(cloudsWords($c, 'clouds'), 'a look is fine');
-    assert($c == Clouds());
+    DeferredRenderer $r = DeferredRenderer(Device());
+    Clouds $before = $r->clouds;
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = DebugConsole($d, InputHub(Window('verbs', 64, 64, WindowHints()), $d));
+    $c->declare(CloudsConsole($r));
+    array<string> $bad = ['coverage 2', 'coverage -1', 'steps 0', 'steps 9999', 'resolution 0', 'wind 3', 'fluffy 1', 'on now'];
+    foreach ($bad as const &$line) {
+        array<string> $said = $c->run("clouds {$line}");
+        assert($said[0]->starts('! '), 'refused');
+    }
+
+    assert($r->clouds == $before, 'untouched');
 }

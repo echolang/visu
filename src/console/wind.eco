@@ -1,83 +1,33 @@
 /**
- * Console grammar and handler for the scene's wind (`DeferredRenderer.wind`).
+ * `wind`: the one wind grass, trees and shrubs lean in, the renderer's `Wind`.
  */
 
 namespace visu::console;
 
-use visu::graphics::{DeferredRenderer, WIND_MOST, Wind};
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::graphics::{DeferredRenderer, WIND_MOST};
+use visu::runtime::{Span, Verb, VerbSet, VerbSource};
 
-internal const WIND_USAGE = 'usage: wind [on|off|strength <0..4>|heading <deg>]';
-
-public class WindConsole : ConsoleCommandHandler
+public class WindConsole : VerbSource
 {
-    public DeferredRenderer $renderer;
+    private DeferredRenderer $renderer;
 
     public constructor(DeferredRenderer $renderer)
     {
         $this->renderer = $renderer;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('wind', $this, 'on|off|strength <0..4>|heading <deg>');
-        array<string> $names = array<string>();
-        $names[] = 'wind';
-        return $names;
+        DeferredRenderer $r = $this->renderer;
+        Verb $v = $set->verb('wind', 'The wind in grass and trees', .world);
+        $v->enabled(() => $r->wind->enabled, function(bool $x) : void {
+            $r->wind->enabled = $x;
+        });
+        $v->number('strength', '0 calm, 1 a fresh summer wind', Span(0.0f, WIND_MOST), () => $r->wind->strength, function(float32 $x) : void {
+            $r->wind->strength = $x;
+        })->atLeast(0.0f)->atMost(WIND_MOST);
+        $v->number('heading', 'Where it blows toward, from +x toward +z', Span(0.0f, 360.0f), () => $r->wind->heading, function(float32 $x) : void {
+            $r->wind->heading = $x;
+        })->in('deg');
     }
-
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if (!$cmd->isAction('wind')) {
-            return;
-        }
-
-        Wind $wind = $this->renderer->wind;
-        if (!applyWind($cmd->parts, $wind)) {
-            $console->writeLine(WIND_USAGE);
-            return;
-        }
-
-        string $state = 'off';
-        if ($wind->enabled) {
-            $state = 'on';
-        }
-
-        $console->writeLine("wind: {$state}, strength {$wind->strength} toward {$wind->heading:.0f} deg");
-    }
-}
-
-/**
- * Do what the words say to `$wind`; false when they say nothing it knows.
- */
-internal function applyWind(const array<string>& $parts, Wind $wind) : bool
-{
-    usize $n = $parts->count();
-    if ($n == 1) {
-        return true;
-    }
-
-    if ($n == 2 && ($parts[1] == 'on' || $parts[1] == 'off')) {
-        $wind->enabled = $parts[1] == 'on';
-        return true;
-    }
-
-    if ($n != 3) {
-        return false;
-    }
-
-    float64 $x = guard str::float($parts[2]) else {
-        return false;
-    }
-    if ($parts[1] == 'strength' && $x >= 0.0 && $x <= (WIND_MOST as float64)) {
-        $wind->strength = $x as float32;
-        return true;
-    }
-    if ($parts[1] == 'heading') {
-        $wind->heading = $x as float32;
-        return true;
-    }
-
-    return false;
 }

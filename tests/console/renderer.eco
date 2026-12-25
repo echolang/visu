@@ -1,0 +1,142 @@
+/**
+ * The renderer's verbs, all of them on one console, against a renderer without a GPU.
+ */
+
+use visu::console::{AerialConsole, AntiAliasConsole, BloomConsole, CloudsConsole, DeferredViewConsole, EnclosureConsole, ExposureConsole, GlassConsole, GodRaysConsole, GradeConsole, GroundGlowConsole, LeavesConsole, MoonlightConsole, RayConsole, ReflectionsConsole, ShadowConsole, SkyShadeConsole, ToneMapConsole, WindConsole};
+use visu::graphics::{AaMethod, DeferredRenderer, DeferredView, Device, ShadowQuality, SsaoLevel, SsaoQuality};
+use visu::os::{Window, WindowHints};
+use visu::os::input::InputHub;
+use visu::runtime::{DebugConsole, Verb, knobText};
+use visu::signal::Dispatcher;
+
+internal function rendererVerbs(DeferredRenderer $r) : DebugConsole
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = DebugConsole($d, InputHub(Window('verbs', 64, 64, WindowHints()), $d));
+    $c->declare(AerialConsole($r));
+    $c->declare(AntiAliasConsole($r));
+    $c->declare(BloomConsole($r));
+    $c->declare(CloudsConsole($r));
+    $c->declare(DeferredViewConsole($r));
+    $c->declare(EnclosureConsole($r));
+    $c->declare(ExposureConsole($r));
+    $c->declare(GlassConsole($r));
+    $c->declare(GodRaysConsole($r));
+    $c->declare(GradeConsole($r));
+    $c->declare(GroundGlowConsole($r));
+    $c->declare(LeavesConsole($r));
+    $c->declare(MoonlightConsole($r));
+    $c->declare(RayConsole($r));
+    $c->declare(ReflectionsConsole($r));
+    $c->declare(ShadowConsole($r));
+    $c->declare(SkyShadeConsole($r));
+    $c->declare(ToneMapConsole($r));
+    $c->declare(WindConsole($r));
+    return $c;
+}
+
+test every_value_takes_back_what_it_reads
+{
+    DebugConsole $c = rendererVerbs(DeferredRenderer(Device()));
+    foreach ($c->verbs->names() as const &$name) {
+        Verb $verb = guard $c->verbs->find($name);
+        assert(!$verb->help->empty(), 'a verb says what it is');
+        foreach ($verb->knobs as $knob) {
+            assert(!$knob->help->empty(), 'a value says what it is');
+            $before = $knob->value();
+            string $word = knobText($knob, $before);
+            array<string> $said = $c->run("{$name} {$knob->name} {$word}");
+            if (!$said->empty() && $said[0]->starts('! ')) {
+                die("{$name} {$knob->name} {$word}: {$said[0]}");
+            }
+
+            assert(knobText($knob, $knob->value()) == $word, 'the same after');
+        }
+    }
+}
+
+test words_reach_the_renderer
+{
+    DeferredRenderer $r = DeferredRenderer(Device());
+    DebugConsole $c = rendererVerbs($r);
+    array<string> $lines = [
+        'aa smaa', 'aerial scale 4', 'bloom on', 'bloom spread 0.5', 'enclosure bounce off', 'glass rough 0.5',
+        'godrays scale quarter', 'godrays steps 20', 'godrays moonwide 2', 'grade gain 1.1 1 0.9', 'grade temperature 0.2',
+        'groundglow strength 2', 'leaves crown 9', 'moon disc 1', 'ray range 300', 'reflections on', 'reflections screen off',
+        'skyshade strength 2', 'wind strength 1.5', 'wind heading -90', 'ssao direct on', 'buffer albedo',
+    ];
+    foreach ($lines as const &$line) {
+        array<string> $said = $c->run($line);
+        if (!$said->empty() && $said[0]->starts('! ')) {
+            die("{$line}: {$said[0]}");
+        }
+    }
+
+    assert($r->antiAliasing->method == AaMethod::smaa && $r->aerial->scale == 4.0f);
+    assert($r->bloom->enabled && $r->bloom->spread == 0.5f && !$r->enclosures->bounce);
+    assert($r->glazing->roughness == 0.5f && $r->godRays->scale == 0.25f && $r->godRays->steps == 20);
+    assert($r->godRays->moonWideWeight == 2.0f && $r->grade->gain->z == 0.9f);
+    assert($r->groundGlow->strength == 2.0f && $r->leaves->crown == 9.0f && $r->rays->range == 300.0f);
+    assert($r->moon->discRadius > 0.0174f && $r->moon->discRadius < 0.0175f, 'degrees outside, radians inside');
+    assert($r->enclosures->rooms->enabled && !$r->screenReflections->enabled && $r->skyShade->strength == 2.0f);
+    assert($r->wind->strength == 1.5f && $r->wind->heading == -90.0f && $r->occludeDirect);
+    assert($r->view == DeferredView::albedo);
+
+    $c->submit('grade reset');
+    assert($r->grade->temperature == 0.0f, 'the knobs back');
+    $c->submit('glass rough off');
+    assert($r->glazing->roughness < 0.0f, 'to the material');
+}
+
+test nonsense_is_refused
+{
+    DebugConsole $c = rendererVerbs(DeferredRenderer(Device()));
+    array<string> $lines = [
+        'aa blurry', 'aa jitter 0', 'bloom intensity 2', 'bloom loud', 'buffer nope', 'glass rough 2', 'glass shiny',
+        'godrays steps 0', 'godrays steps 999', 'godrays g 1', 'godrays scatter -1', 'godrays history 0.99', 'godrays on off',
+        'grade strength 2', 'grade gamma 0 1 1', 'leaves crown -1', 'reflections water on', 'wind strength 9', 'wind blow',
+        'ssao quality', 'ssao quality best', 'shadows splits 100 50 20 10 5', 'shadows splits 0.05 1 2 3 4', 'shadows splits 1 2',
+    ];
+    foreach ($lines as const &$line) {
+        array<string> $said = $c->run($line);
+        if ($said->empty() || (!$said[0]->starts('! ') && $line != 'ssao quality')) {
+            die("{$line} was taken");
+        }
+    }
+}
+
+test old_names_say_where_they_went
+{
+    DebugConsole $c = rendererVerbs(DeferredRenderer(Device()));
+    assert($c->run('view albedo')[0]->contains('buffer'));
+    assert($c->run('moonlight stars 1')[0]->contains('moon'));
+    assert($c->run('occlusion all')[0]->contains('ssao direct'));
+}
+
+test ssao_keeps_its_settings_while_it_is_off
+{
+    DeferredRenderer $r = DeferredRenderer(Device());
+    DebugConsole $c = rendererVerbs($r);
+    $c->submit('ssao radius 2.5');
+    $c->submit('ssao off');
+    assert($r->ssao == null, 'off');
+    $c->submit('ssao quality low');
+    assert($r->ssao == null, 'a value leaves it off');
+    $c->submit('ssao on');
+    SsaoQuality $q = guard $r->ssao;
+    assert($q->radius == 2.5f && $q->level == SsaoLevel::low, 'and is there when it is back');
+}
+
+test shadows_keep_their_settings_while_they_are_off
+{
+    DeferredRenderer $r = DeferredRenderer(Device());
+    DebugConsole $c = rendererVerbs($r);
+    $c->submit('shadows debug on');
+    $c->submit('shadows splits 20 80 250 1000 4000');
+    assert($r->shadows == null, 'neither turns them on');
+    $c->submit('shadows on');
+    ShadowQuality $q = guard $r->shadows;
+    assert($q->debug && $q->splits->count() == 5 && $q->maxLength == 4000.0f);
+    $c->submit('shadows splits 100 50 20 10 5');
+    assert($q->splits[0] == 20.0f, 'a refused list changes nothing');
+}

@@ -1,19 +1,16 @@
 /**
- * The `chase` verb: how the camera behind a vehicle hangs, live. It reaches every `ChaseCamera`
- * there is, so a value can be tried while driving.
+ * `chase`: how the camera behind a vehicle hangs, live. It reaches every `ChaseCamera` there is, so
+ * a value can be tried while driving.
  */
 
 namespace visu::console;
 
 use visu::components::ChaseCamera;
 use visu::ecs::Entities;
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::math::{degrees, radians};
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
 
-internal const CHASE_USAGE = '<knob> <value>|look <yaw> <pitch>';
-internal const CHASE_KNOBS = 'distance speed.distance height pitch swing swing.damp velocity spring spring.up damp give slope slope.ease lead lean lean.max shake fov fov.fast fov.speed look.speed look.hold look.return';
-
-public class ChaseConsole : ConsoleCommandHandler
+public class ChaseConsole : VerbSource
 {
     private Entities $entities;
 
@@ -22,132 +19,277 @@ public class ChaseConsole : ConsoleCommandHandler
         $this->entities = $entities;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('chase', $this, CHASE_USAGE);
-        array<string> $names = array<string>();
-        $names[] = 'chase';
-        return $names;
-    }
-
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        usize $n = $cmd->parts->count();
-        if ($n == 1) {
-            $this->status($console);
-            return;
-        }
-
-        if ($n == 4 && $cmd->parts[1] == 'look') {
-            float32 $yaw = guard consoleFloat($cmd, 2) else {
-                $this->usage($console);
-                return;
+        Entities $w = $this->entities;
+        Verb $v = $set->verb('chase', 'The camera behind the car', .vehicles);
+        $v->number('distance', 'How far behind', Span(2.0f, 20.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->distance;
             }
-            float32 $pitch = guard consoleFloat($cmd, 3) else {
-                $this->usage($console);
-                return;
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->distance = $x;
             }
-            foreach ($this->entities->view<ChaseCamera>() as $id => &$chase) {
-                $chase->lookYaw = visu::math::radians($yaw);
-                $chase->lookPitch = visu::math::radians($pitch);
-                $chase->idle = 0.0f;
+        })->in('m');
+        $v->number('speed.distance', 'Farther back per m/s', Span(0.0f, 0.3f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->speedDistance;
             }
-            $console->writeLine("chase: looks {$yaw} {$pitch} deg off");
-            return;
-        }
 
-        if ($n != 3) {
-            $this->usage($console);
-            return;
-        }
-
-        float32 $value = guard consoleFloat($cmd, 2) else {
-            $this->usage($console);
-            return;
-        }
-        foreach ($this->entities->view<ChaseCamera>() as $id => &$chase) {
-            ChaseCamera& $held = $chase;
-            if (!tuneChase($held, $cmd->parts[1], $value)) {
-                $this->usage($console);
-                return;
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->speedDistance = $x;
             }
-        }
-        $console->writeLine("chase {$cmd->parts[1]} {$value}");
-    }
+        });
+        $v->number('height', 'What it looks at, over the car', Span(0.0f, 4.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->height;
+            }
 
-    private function usage(DebugConsole $console) : void
-    {
-        string $usage = CHASE_USAGE;
-        string $knobs = CHASE_KNOBS;
-        $console->writeLine("usage: chase {$usage}");
-        $console->writeLine("knobs: {$knobs}");
-    }
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->height = $x;
+            }
+        })->in('m');
+        $v->number('pitch', 'How far it looks down', Span(0.0f, 60.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->pitch;
+            }
 
-    private function status(DebugConsole $console) : void
-    {
-        foreach ($this->entities->view<ChaseCamera>() as $id => &$chase) {
-            float32 $climb = visu::math::degrees($chase->climb);
-            float32 $lens = $chase->lens(0.0f);
-            $console->writeLine("chase: {$chase->shown:.2f} m, open {$chase->open:.2f}, lens {$lens:.1f} deg, climb {$climb:.1f} deg, rough {$chase->rough:.2f}");
-            $console->writeLine("  lag {$chase->lag->x:.2f} {$chase->lag->y:.2f} {$chase->lag->z:.2f}, lead {$chase->leading:.2f}, distance {$chase->distance} spring {$chase->spring}/{$chase->springUp} give {$chase->give} swing {$chase->swing} slope {$chase->slopeShare} shake {$chase->shake}");
-        }
-    }
-}
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->pitch = $x;
+            }
+        })->in('deg');
+        $v->number('swing', 'How fast it comes round', Span(0.0f, 15.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->swing;
+            }
 
-/**
- * Set `$knob` on `$c`; false for a knob it does not have.
- */
-internal function tuneChase(ChaseCamera& $c, const string& $knob, float32 $value) : bool
-{
-    if ($knob == 'distance') {
-        $c->distance = $value;
-    } else if ($knob == 'speed.distance') {
-        $c->speedDistance = $value;
-    } else if ($knob == 'height') {
-        $c->height = $value;
-    } else if ($knob == 'pitch') {
-        $c->pitch = $value;
-    } else if ($knob == 'swing') {
-        $c->swing = $value;
-    } else if ($knob == 'swing.damp') {
-        $c->swingDamp = $value;
-    } else if ($knob == 'velocity') {
-        $c->velocityShare = $value;
-    } else if ($knob == 'spring') {
-        $c->spring = $value;
-    } else if ($knob == 'spring.up') {
-        $c->springUp = $value;
-    } else if ($knob == 'damp') {
-        $c->damp = $value;
-    } else if ($knob == 'give') {
-        $c->give = $value;
-    } else if ($knob == 'slope') {
-        $c->slopeShare = $value;
-    } else if ($knob == 'slope.ease') {
-        $c->slopeEase = $value;
-    } else if ($knob == 'lead') {
-        $c->lead = $value;
-    } else if ($knob == 'lean') {
-        $c->lean = $value;
-    } else if ($knob == 'lean.max') {
-        $c->leanMost = $value;
-    } else if ($knob == 'shake') {
-        $c->shake = $value;
-    } else if ($knob == 'fov') {
-        $c->fov = $value;
-    } else if ($knob == 'fov.fast') {
-        $c->fovFast = $value;
-    } else if ($knob == 'fov.speed') {
-        $c->fovSpeed = $value;
-    } else if ($knob == 'look.speed') {
-        $c->lookSpeed = $value;
-    } else if ($knob == 'look.hold') {
-        $c->lookHold = $value;
-    } else if ($knob == 'look.return') {
-        $c->lookReturn = $value;
-    } else {
-        return false;
-    }
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->swing = $x;
+            }
+        });
+        $v->number('swing.damp', '1 comes round without overshoot', Span(0.0f, 2.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->swingDamp;
+            }
 
-    return true;
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->swingDamp = $x;
+            }
+        });
+        $v->number('velocity', 'Follows where the car goes, not where it points', Span(0.0f, 1.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->velocityShare;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->velocityShare = $x;
+            }
+        });
+        $v->number('spring', 'How stiff it hangs', Span(0.0f, 15.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->spring;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->spring = $x;
+            }
+        });
+        $v->number('spring.up', 'The same up and down', Span(0.0f, 15.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->springUp;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->springUp = $x;
+            }
+        });
+        $v->number('damp', '1 hangs without swinging', Span(0.0f, 2.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->damp;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->damp = $x;
+            }
+        });
+        $v->number('give', 'How far it may lag', Span(0.0f, 4.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->give;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->give = $x;
+            }
+        })->in('m');
+        $v->number('slope', 'How much it tilts with a slope', Span(0.0f, 1.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->slopeShare;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->slopeShare = $x;
+            }
+        });
+        $v->number('slope.ease', 'How fast it does', Span(0.0f, 10.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->slopeEase;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->slopeEase = $x;
+            }
+        });
+        $v->number('lead', 'Looks into a bend', Span(0.0f, 4.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->lead;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->lead = $x;
+            }
+        });
+        $v->number('lean', 'Leans with the car', Span(0.0f, 2.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->lean;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->lean = $x;
+            }
+        });
+        $v->number('lean.max', 'At most this far', Span(0.0f, 20.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->leanMost;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->leanMost = $x;
+            }
+        })->in('deg');
+        $v->number('shake', 'Shaken by rough ground', Span(0.0f, 4.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->shake;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->shake = $x;
+            }
+        });
+        $v->number('fov', 'Lens standing', Span(20.0f, 110.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->fov;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->fov = $x;
+            }
+        })->in('deg');
+        $v->number('fov.fast', 'Lens at speed', Span(20.0f, 110.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->fovFast;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->fovFast = $x;
+            }
+        })->in('deg');
+        $v->number('fov.speed', 'The speed that counts as fast', Span(1.0f, 80.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->fovSpeed;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->fovSpeed = $x;
+            }
+        })->in('m/s');
+        $v->number('look.speed', 'Mouse', Span(0.01f, 1.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->lookSpeed;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->lookSpeed = $x;
+            }
+        });
+        $v->number('look.hold', 'Waits this long before it looks ahead again', Span(0.0f, 10.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->lookHold;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->lookHold = $x;
+            }
+        })->in('s');
+        $v->number('look.return', 'How fast it does', Span(0.0f, 10.0f), function() : float32 {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                return $cam->lookReturn;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->lookReturn = $x;
+            }
+        });
+        $v->action('look', 'Look off to the side', [Arg::number('yaw'), Arg::number('pitch')], function(Args $a, DebugConsole $c) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                $cam->lookYaw = radians($a->number('yaw'));
+                $cam->lookPitch = radians($a->number('pitch'));
+                $cam->idle = 0.0f;
+            }
+        });
+        $v->facts(function(DebugConsole $c) : void {
+            foreach ($w->view<ChaseCamera>() as $id => &$cam) {
+                float32 $climb = degrees($cam->climb);
+                float32 $lens = $cam->lens(0.0f);
+                $c->writeLine("  {$cam->shown:.2f} m, open {$cam->open:.2f}, lens {$lens:.1f} deg, climb {$climb:.1f} deg, rough {$cam->rough:.2f}");
+                $c->writeLine("  lag {$cam->lag->x:.2f} {$cam->lag->y:.2f} {$cam->lag->z:.2f}, lead {$cam->leading:.2f}");
+            }
+        });
+    }
 }

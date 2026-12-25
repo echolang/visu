@@ -1,93 +1,39 @@
 /**
- * Console grammar for planar mirrors. `off` keeps the water shading and drops the mirror pass.
- * `radius` of 0 uses each surface's own radius.
+ * `mirror`: what still water reflects, drawn a second time. Reflections on everything else are
+ * `reflections`.
  */
 
 namespace visu::console;
 
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{DebugConsole, Span, Verb, VerbSet, VerbSource};
 use visu::system::WaterSurfaceSystem;
 
-internal const REFLECT_USAGE = 'usage: reflect [on|off|scale <0.25-1>|radius <m>]';
-
-public class ReflectConsole : ConsoleCommandHandler
+public class ReflectConsole : VerbSource
 {
-    public WaterSurfaceSystem $water;
+    private WaterSurfaceSystem $water;
 
     public constructor(WaterSurfaceSystem $water)
     {
         $this->water = $water;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('reflect', $this, 'on|off|scale <0.25-1>|radius <m>');
-        array<string> $names = array<string>();
-        $names[] = 'reflect';
-        return $names;
-    }
-
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if (!$cmd->isAction('reflect')) {
-            return;
-        }
-
-        usize $n = $cmd->parts->count();
-        if ($n == 1) {
-            $console->writeLine($this->status());
-            return;
-        }
-
-        string $verb = $cmd->parts[1];
-        if ($verb == 'on') {
-            $this->water->setEnabled(true);
-            $console->writeLine($this->status());
-            return;
-        }
-
-        if ($verb == 'off') {
-            $this->water->setEnabled(false);
-            $console->writeLine($this->status());
-            return;
-        }
-
-        if ($n != 3) {
-            $console->writeLine(REFLECT_USAGE);
-            return;
-        }
-
-        float64 $raw = guard str::float($cmd->parts[2]) else {
-            $console->writeLine(REFLECT_USAGE);
-            return;
-        }
-        float32 $value = $raw as float32;
-        if ($verb == 'scale') {
-            $this->water->setScale($value);
-            $console->writeLine($this->status());
-            return;
-        }
-
-        if ($verb == 'radius') {
-            $this->water->setRadius($value);
-            $console->writeLine($this->status());
-            return;
-        }
-
-        $console->writeLine(REFLECT_USAGE);
-    }
-
-    private function status() : string
-    {
-        string $mode = 'off';
-        if ($this->water->enabled()) {
-            $mode = 'on';
-        }
-
-        float32 $scale = $this->water->scale();
-        float32 $radius = $this->water->radiusOverride();
-        int32 $count = $this->water->surfaceCount();
-        return "reflect: {$mode}, scale {$scale}, radius {$radius}, surfaces {$count}";
+        WaterSurfaceSystem $w = $this->water;
+        $set->moved('reflect', to: 'mirror');
+        Verb $v = $set->verb('mirror', 'The picture water reflects', .render);
+        $v->enabled(() => $w->enabled(), function(bool $x) : void {
+            $w->setEnabled($x);
+        });
+        $v->number('scale', 'Size against the screen', Span(0.25f, 1.0f), () => $w->scale(), function(float32 $x) : void {
+            $w->setScale($x);
+        })->atLeast(0.25f)->atMost(1.0f)->settling();
+        $v->number('radius', 'How far it looks, 0 as the settings say', Span(0.0f, 1000.0f, curve: 2.0f), () => $w->radiusOverride(), function(float32 $x) : void {
+            $w->setRadius($x);
+        })->atLeast(0.0f)->in('m');
+        $v->facts(function(DebugConsole $c) : void {
+            int32 $n = $w->surfaceCount();
+            $c->writeLine("  surfaces {$n}");
+        });
     }
 }

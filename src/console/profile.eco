@@ -1,7 +1,7 @@
 /**
- * Console verb for the scope profiler: print the tree of the last complete frame, cap its depth,
- * dump it as JSON now or through the dcapture queue, reset the rolling stats, report GPU support.
- * The Host registers this directly on the console registry so scene loads do not drop the name.
+ * `profile`: print the scope tree of the last complete frame, dump it as JSON now or through the
+ * dcapture queue, reset the rolling stats, report GPU support. Host declares it, so scene loads do
+ * not drop it.
  */
 
 namespace visu::console;
@@ -9,82 +9,10 @@ namespace visu::console;
 use visu::dcapture::DumpQueue;
 use visu::graphics::{GpuProfiler, GpuProfilerMode};
 use visu::instrument::{PassTiming, formatPassWindow, rowsFromStats};
-use visu::profile::{FrameProfile, Profiler, PROFILE_DISABLED_NOTE, writeProfile};
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::profile::{FrameProfile, PROFILE_DISABLED_NOTE, Profiler, writeProfile};
+use visu::runtime::{Arg, Args, DebugConsole, Verb, VerbSet, VerbSource};
 
-internal const PROFILE_USAGE = 'usage: profile [depth <n>|dump [path]|reset|gpu [lightweight|detailed]]';
-internal const PROFILE_DEFAULT_DEPTH = 2;
-
-internal enum ProfileAction
-{
-    case usage;
-    case tree(int32 $depth);
-    case dump(string $path);
-    case dumpQueued;
-    case reset;
-    case gpu;
-    case gpuMode(GpuProfilerMode $mode);
-}
-
-/**
- * `profile` prints the tree two levels deep; `profile depth <n>`; `profile dump` queues a JSON dump of
- * this frame next to dcapture's images; `profile dump <path>` writes the last complete frame now;
- * `profile reset`; `profile gpu`.
- */
-internal function parseProfileConsole(const ConsoleCommandSignal& $cmd) : ProfileAction
-{
-    if (!$cmd->isAction('profile')) {
-        return .usage;
-    }
-
-    if ($cmd->parts->count() < 2) {
-        return .tree(PROFILE_DEFAULT_DEPTH);
-    }
-
-    string $arg = $cmd->parts[1];
-
-    if ($arg == 'depth') {
-        int32 $n = guard consoleInt($cmd, 2) else {
-            return .usage;
-        }
-        return .tree($n);
-    }
-
-    if ($arg == 'dump') {
-        if ($cmd->parts->count() >= 3) {
-            return .dump($cmd->parts[2]);
-        }
-
-        return .dumpQueued;
-    }
-
-    if ($arg == 'reset') {
-        return .reset;
-    }
-
-    if ($arg == 'gpu') {
-        if ($cmd->parts->count() < 3) {
-            return .gpu;
-        }
-
-        string $mode = $cmd->parts[2];
-
-        if ($mode == 'detailed') {
-            return .gpuMode(.detailed);
-        }
-
-        if ($mode == 'lightweight' || $mode == 'light') {
-            return .gpuMode(.lightweight);
-        }
-
-        return .usage;
-    }
-
-    return .usage;
-}
-
-public class ProfileConsole : ConsoleCommandHandler
+public class ProfileConsole : VerbSource
 {
     private Profiler $profiler;
     private DumpQueue $dumps;
@@ -95,47 +23,52 @@ public class ProfileConsole : ConsoleCommandHandler
         $this->dumps = $dumps;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('profile', $this, '[depth <n>|dump [path]|reset|gpu [lightweight|detailed]]');
-        array<string> $names = array<string>();
-        $names[] = 'profile';
-        return $names;
+        ProfileConsole $me = $this;
+        Verb $v = $set->verb('profile', 'Where the frame time goes, as a tree', .system);
+        $v->bare(array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $me->writeTree($c, 2);
+        });
+        $v->action('depth', 'The tree this many levels deep', [Arg::whole('levels')], function(Args $a, DebugConsole $c) : void {
+            $me->writeTree($c, $a->whole('levels') as int32);
+        });
+        $v->action('dump', 'Write it as JSON: to a path now, or beside the images after this frame', [Arg::text('path')->maybe()], function(Args $a, DebugConsole $c) : void {
+            $me->dump($c, $a->text('path'));
+        });
+        $v->action('reset', 'Start the averages again', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $me->profiler->reset();
+            $c->writeLine('profile: stats reset');
+        });
+        $v->action('gpu', 'GPU timing: what there is, or how fine', [Arg::choice('mode', ['lightweight', 'detailed'])->maybe()], function(Args $a, DebugConsole $c) : void {
+            if (!$a->has('mode')) {
+                $me->writeGpu($c);
+                return;
+            }
+
+            GpuProfilerMode $mode = .lightweight;
+            if ($a->text('mode') == 'detailed') {
+                $mode = .detailed;
+            }
+
+            $me->setGpuMode($c, $mode);
+        });
     }
 
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
+    private function dump(DebugConsole $console, const string& $path) : void
     {
-        ProfileAction $action = parseProfileConsole($cmd);
-        match ($action) {
-            ProfileAction::usage => {
-                $console->writeLine(PROFILE_USAGE);
-            },
-            ProfileAction::tree($depth) => {
-                $this->writeTree($console, $depth);
-            },
-            ProfileAction::dump($path) => {
-                $this->writeDump($console, $path);
-            },
-            ProfileAction::dumpQueued => {
-                if (!visu::profile::enabled()) {
-                    $console->writeLine(PROFILE_DISABLED_NOTE);
-                    return;
-                }
+        if (!$path->empty()) {
+            $this->writeDump($console, $path);
+            return;
+        }
 
-                $this->dumps->queueProfile('console');
-                $console->writeLine('profile: dump queued for this frame, see manifest.json');
-            },
-            ProfileAction::reset => {
-                $this->profiler->reset();
-                $console->writeLine('profile: stats reset');
-            },
-            ProfileAction::gpu => {
-                $this->writeGpu($console);
-            },
-            ProfileAction::gpuMode($mode) => {
-                $this->setGpuMode($console, $mode);
-            },
-        };
+        if (!visu::profile::enabled()) {
+            $console->writeError(PROFILE_DISABLED_NOTE);
+            return;
+        }
+
+        $this->dumps->queueProfile('console');
+        $console->writeLine('profile: dump queued for this frame, see manifest.json');
     }
 
     private function writeTree(DebugConsole $console, int32 $depth) : void

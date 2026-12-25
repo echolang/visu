@@ -131,8 +131,24 @@ public class Ui
     private int32 $outlineFlags = -1;
     private bool $dead;
 
-    public constructor(Device $device, InputHub? $input = null)
+    /**
+     * The name it claims the input under. Two `Ui` on one hub need two.
+     */
+    private string $claimName;
+
+    /**
+     * Another `Ui` lies over the pointer: hover nothing, press nothing, type nothing.
+     */
+    private bool $blocked = false;
+
+    /**
+     * Tab walks the fields. Off for panels over a game that has its own use for the key.
+     */
+    public bool $tabs = true;
+
+    public constructor(Device $device, InputHub? $input = null, claim: string $claim = UI_CLAIM)
     {
+        $this->claimName = $claim;
         $this->device = $device;
         $this->input = $input;
         $this->theme = Theme();
@@ -229,6 +245,31 @@ public class Ui
     }
 
     /**
+     * Take the pointer and the keys away from the next frame on, or give them back: something is
+     * drawn over this `Ui` and the pointer is on it. A drag under way lets go.
+     */
+    public function block(bool $on) : void
+    {
+        $this->blocked = $on;
+    }
+
+    /**
+     * The pointer is on a panel or a widget, or drags one. Of the last frame.
+     */
+    public const function hovered() : bool
+    {
+        return $this->hoverAny || $this->dragging;
+    }
+
+    /**
+     * A text field has the keyboard.
+     */
+    public const function typing() : bool
+    {
+        return $this->focusId != (0 as uint64);
+    }
+
+    /**
      * Test hook: inject mouse before widget calls.
      */
     public function seed(Vec2 $mouse, bool $pressed, bool $released, bool $down = false) : void
@@ -320,6 +361,16 @@ public class Ui
             $this->io->key = null;
         } else if ($uiScale != 1.0f) {
             $this->io->pointer = scalePointer($this->io->pointer, $uiScale);
+        }
+
+        if ($this->blocked) {
+            $this->io->pointer = Vec2(-1.0f, -1.0f);
+            $this->io->leftPressed = false;
+            $this->io->leftDown = false;
+            $this->io->hovering = false;
+            $this->io->chars->clear();
+            $this->io->scroll = Vec2(0.0f);
+            $this->io->key = null;
         }
 
         $this->io->consumed = false;
@@ -989,6 +1040,27 @@ public class Ui
     }
 
     /**
+     * A title to take a panel by. True while it is held; the caller moves the panel.
+     */
+    public function handle(const string& $title, id: const string& $id) : bool
+    {
+        return uiHandle($this, $title, $id);
+    }
+
+    public const function pointer() : Vec2
+    {
+        return $this->io->pointer;
+    }
+
+    /**
+     * The left button is down, over whatever.
+     */
+    public const function held() : bool
+    {
+        return $this->io->leftDown;
+    }
+
+    /**
      * Two values from 0 to 1 dragged over one field, `$x` to the right and `$y` up. True while they
      * change.
      */
@@ -1035,10 +1107,11 @@ public class Ui
         string $label,
         float32& $value,
         id: string $id = '',
-        decimals: int32 $decimals = 2
+        decimals: int32 $decimals = 2,
+        width: float32 $width = 0.0f
     ) : bool
     {
-        return uiNumberField($this, $label, $value, $id, $decimals);
+        return uiNumberField($this, $label, $value, $id, $decimals, $width);
     }
 
     /**
@@ -1528,9 +1601,9 @@ public class Ui
             $want = .all;
         }
 
-        if (!$in->holds(UI_CLAIM)) {
+        if (!$in->holds($this->claimName)) {
             // someone else (the console) holds it; retry next frame once they let go
-            guard $in->claim(UI_CLAIM, scope: $want) else {
+            guard $in->claim($this->claimName, scope: $want) else {
                 $this->holdsClaim = false;
                 return;
             }
@@ -1544,7 +1617,7 @@ public class Ui
         }
 
         if ($held != $want) {
-            guard $in->rescope(UI_CLAIM, $want) else {
+            guard $in->rescope($this->claimName, $want) else {
                 return;
             }
         }
@@ -1560,7 +1633,7 @@ public class Ui
 
         if ($maybe != null) {
             InputHub $in = guard $maybe;
-            guard $in->release(UI_CLAIM) else {
+            guard $in->release($this->claimName) else {
                 $this->holdsClaim = false;
                 return;
             }

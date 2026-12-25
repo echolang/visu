@@ -1,81 +1,30 @@
 /**
- * Console grammar and handler for how glass is shaded (`DeferredRenderer.glazing`).
+ * `glass`: one roughness for every pane, over what their materials say.
  */
 
 namespace visu::console;
 
-use visu::graphics::{DeferredRenderer, Glazing};
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::graphics::DeferredRenderer;
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
 
-internal const GLASS_USAGE = 'usage: glass [rough <0..1>|rough off]';
-
-/**
- * Write the words after `glass` onto `$to`; false when they are none it knows. Pure, so the
- * grammar is testable without a renderer.
- */
-internal function applyGlass(const array<string>& $parts, Glazing& $to) : bool
+public class GlassConsole : VerbSource
 {
-    usize $n = $parts->count();
-    if ($n == 1) {
-        return true;
-    }
-
-    if ($n != 3 || $parts[1] != 'rough') {
-        return false;
-    }
-
-    if ($parts[2] == 'off') {
-        $to->roughness = -1.0f;
-        return true;
-    }
-
-    float64 $x = guard str::float($parts[2]) else {
-        return false;
-    }
-    if ($x < 0.0 || $x > 1.0) {
-        return false;
-    }
-
-    $to->roughness = $x as float32;
-    return true;
-}
-
-public class GlassConsole : ConsoleCommandHandler
-{
-    public DeferredRenderer $renderer;
+    private DeferredRenderer $renderer;
 
     public constructor(DeferredRenderer $renderer)
     {
         $this->renderer = $renderer;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('glass', $this, 'rough <x>|rough off');
-        array<string> $names = array<string>();
-        $names[] = 'glass';
-        return $names;
-    }
-
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if (!$cmd->isAction('glass')) {
-            return;
-        }
-
-        Glazing $glazing = $this->renderer->glazing;
-        if (!applyGlass($cmd->parts, $glazing)) {
-            $console->writeLine(GLASS_USAGE);
-            return;
-        }
-
-        $this->renderer->glazing = $glazing;
-        string $rough = 'by material';
-        if ($glazing->roughness >= 0.0f) {
-            $rough = "{$glazing->roughness:.2f}";
-        }
-
-        $console->writeLine("glass: roughness {$rough}");
+        DeferredRenderer $r = $this->renderer;
+        Verb $v = $set->verb('glass', 'Window panes', .look);
+        $v->number('rough', 'One roughness for all panes, -1 leaves it to the material', Span(-1.0f, 1.0f), () => $r->glazing->roughness, function(float32 $x) : void {
+            $r->glazing->roughness = $x;
+        })->atLeast(-1.0f)->atMost(1.0f);
+        $v->action('rough off', 'Each pane by its own material', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $r->glazing->roughness = -1.0f;
+        });
     }
 }
