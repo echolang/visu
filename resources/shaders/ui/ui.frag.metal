@@ -27,9 +27,41 @@ struct fs_in
 };
 
 static inline __attribute__((always_inline))
+float sdArc(thread const float2& p, thread const float& r, thread const float& h, thread const float& a, thread const float2& mid, thread const float& rounded)
+{
+    float2 q = float2(abs((p.x * mid.y) - (p.y * mid.x)), dot(p, mid));
+    float2 edge = float2(sin(a), cos(a));
+    float past = (q.x * edge.y) - (q.y * edge.x);
+    float band = abs(length(q) - r) - h;
+    if (rounded > 0.5)
+    {
+        float _103;
+        if (past > 0.0)
+        {
+            _103 = length(q - (edge * r)) - h;
+        }
+        else
+        {
+            _103 = band;
+        }
+        return _103;
+    }
+    float _121;
+    if (a > 3.141499996185302734375)
+    {
+        _121 = band;
+    }
+    else
+    {
+        _121 = fast::max(band, past);
+    }
+    return _121;
+}
+
+static inline __attribute__((always_inline))
 float sdRoundBox(thread const float2& p, thread const float2& b, thread const float& r)
 {
-    float2 q = (abs(p) - b) + float2(r, r);
+    float2 q = (abs(p) - b) + float2(r);
     return (fast::min(fast::max(q.x, q.y), 0.0) + length(fast::max(q, float2(0.0)))) - r;
 }
 
@@ -38,67 +70,81 @@ fragment fs_out fs(fs_in in [[stage_in]], texture2d<float> uTex [[texture(0)]], 
     fs_out out = {};
     float4 color = in.vColor;
     float cover = 1.0;
-    if (in.vShape.w > 4.5)
+    if (in.vShape.w > 5.5)
     {
-        float2 half_texel = float2(0.5) / float2(int2(uTex.get_width(), uTex.get_height()));
-        float2 inside = fast::clamp(fract(in.vUv) * in.vRegion.zw, half_texel, in.vRegion.zw - half_texel);
-        float4 tex = uTex.sample(uTexSmplr, (in.vRegion.xy + inside), level(0.0));
-        color = (in.vColor * float4(tex.xyz, 1.0)) * tex.w;
+        float2 param = in.vUv;
+        float param_1 = in.vShape.x;
+        float param_2 = in.vShape.y;
+        float param_3 = in.vShape.z;
+        float2 param_4 = in.vRegion.xy;
+        float param_5 = in.vRegion.z;
+        float d = sdArc(param, param_1, param_2, param_3, param_4, param_5);
+        cover = fast::clamp(0.5 - (d / fast::max(fwidth(d), 9.9999997473787516355514526367188e-05)), 0.0, 1.0);
     }
     else
     {
-        if (in.vShape.w > 3.5)
+        if (in.vShape.w > 4.5)
         {
-            float4 tex_1 = uTex.sample(uTexSmplr, in.vUv);
-            color = (in.vColor * float4(tex_1.xyz, 1.0)) * tex_1.w;
+            float2 half_texel = float2(0.5) / float2(int2(uTex.get_width(), uTex.get_height()));
+            float2 inside = fast::clamp(fract(in.vUv) * in.vRegion.zw, half_texel, in.vRegion.zw - half_texel);
+            float4 tex = uTex.sample(uTexSmplr, (in.vRegion.xy + inside), level(0.0));
+            color = (in.vColor * float4(tex.xyz, 1.0)) * tex.w;
         }
         else
         {
-            if (in.vShape.w > 2.5)
+            if (in.vShape.w > 3.5)
             {
-                float2 param = in.vUv;
-                float2 param_1 = in.vShape.xy;
-                float param_2 = in.vShape.z;
-                float d = abs(sdRoundBox(param, param_1, param_2)) - 1.0;
-                cover = fast::clamp(0.5 - (d / fast::max(fwidth(d), 9.9999997473787516355514526367188e-05)), 0.0, 1.0);
+                float4 tex_1 = uTex.sample(uTexSmplr, in.vUv);
+                color = (in.vColor * float4(tex_1.xyz, 1.0)) * tex_1.w;
             }
             else
             {
-                if (in.vShape.w > 1.5)
+                if (in.vShape.w > 2.5)
                 {
-                    color = in.vColor * uTex.sample(uTexSmplr, in.vUv).x;
+                    float2 param_6 = in.vUv;
+                    float2 param_7 = in.vShape.xy;
+                    float param_8 = in.vShape.z;
+                    float d_1 = abs(sdRoundBox(param_6, param_7, param_8)) - 1.0;
+                    cover = fast::clamp(0.5 - (d_1 / fast::max(fwidth(d_1), 9.9999997473787516355514526367188e-05)), 0.0, 1.0);
                 }
                 else
                 {
-                    if (in.vShape.w > 0.5)
+                    if (in.vShape.w > 1.5)
                     {
-                        float2 param_3 = in.vUv;
-                        float2 param_4 = in.vShape.xy;
-                        float param_5 = in.vShape.z;
-                        float d_1 = sdRoundBox(param_3, param_4, param_5);
-                        cover = fast::clamp(0.5 - (d_1 / fast::max(fwidth(d_1), 9.9999997473787516355514526367188e-05)), 0.0, 1.0);
+                        color = in.vColor * uTex.sample(uTexSmplr, in.vUv).x;
+                    }
+                    else
+                    {
+                        if (in.vShape.w > 0.5)
+                        {
+                            float2 param_9 = in.vUv;
+                            float2 param_10 = in.vShape.xy;
+                            float param_11 = in.vShape.z;
+                            float d_2 = sdRoundBox(param_9, param_10, param_11);
+                            cover = fast::clamp(0.5 - (d_2 / fast::max(fwidth(d_2), 9.9999997473787516355514526367188e-05)), 0.0, 1.0);
+                        }
                     }
                 }
             }
         }
     }
-    bool _200 = in.vClip.z > 0.5;
-    bool _207;
-    if (!_200)
+    bool _319 = in.vClip.z > 0.5;
+    bool _326;
+    if (!_319)
     {
-        _207 = in.vClip.w > 0.5;
+        _326 = in.vClip.w > 0.5;
     }
     else
     {
-        _207 = _200;
+        _326 = _319;
     }
-    if (_207)
+    if (_326)
     {
         float2 p = in.vPos - in.vClip.xy;
-        float2 param_6 = p;
-        float2 param_7 = in.vClip.zw;
-        float param_8 = 0.0;
-        float cd = sdRoundBox(param_6, param_7, param_8);
+        float2 param_12 = p;
+        float2 param_13 = in.vClip.zw;
+        float param_14 = 0.0;
+        float cd = sdRoundBox(param_12, param_13, param_14);
         color *= fast::clamp(0.5 - (cd / fast::max(fwidth(cd), 9.9999997473787516355514526367188e-05)), 0.0, 1.0);
     }
     out.FragColor = color * cover;

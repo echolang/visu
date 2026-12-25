@@ -22,11 +22,28 @@ float sdRoundBox(vec2 p, vec2 b, float r)
     return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
 }
 
+// distance to an arc about the origin: r its radius, h half its width, a half its sweep, mid the
+// way its middle points. Cut square at the ends, or rounded past them
+float sdArc(vec2 p, float r, float h, float a, vec2 mid, float rounded)
+{
+    vec2 q = vec2(abs(p.x * mid.y - p.y * mid.x), dot(p, mid));
+    vec2 edge = vec2(sin(a), cos(a));
+    float past = q.x * edge.y - q.y * edge.x;
+    float band = abs(length(q) - r) - h;
+    if (rounded > 0.5) {
+        return past > 0.0 ? length(q - edge * r) - h : band;
+    }
+    return a > 3.1415 ? band : max(band, past);
+}
+
 void main()
 {
     vec4 color = vColor;
     float cover = 1.0;
-    if (vShape.w > 4.5) {
+    if (vShape.w > 5.5) {
+        float d = sdArc(vUv, vShape.x, vShape.y, vShape.z, vRegion.xy, vRegion.z);
+        cover = clamp(0.5 - d / max(fwidth(d), 0.0001), 0.0, 1.0);
+    } else if (vShape.w > 4.5) {
         // tiled: vUv counts tiles, vRegion is the source rect (u, v, w, h) to wrap inside;
         // half a texel in so linear filtering never reaches past the rect, lod 0 so the wrap
         // seam cannot pick a coarser mip

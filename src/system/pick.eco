@@ -145,8 +145,19 @@ public class PickSystem : System
 
     /**
      * The pickable on `$layers` whose box `$ray` enters first, nearer than `$limit`.
+     *
+     * A box the ray starts in is hit at once, whichever way the ray goes. An eye that stands in
+     * the crown of a tree does not want that: with `$within` over 0 such a box counts only where
+     * the ray passes its upright middle that near, metres, and only as far off as that, so what
+     * stands before the middle is hit first.
      */
-    public function ray(Entities $entities, const Ray& $ray, float32 $limit, uint32 $layers) : PickHit?
+    public function ray(
+        Entities $entities,
+        const Ray& $ray,
+        float32 $limit,
+        uint32 $layers,
+        float32 $within = 0.0f
+    ) : PickHit?
     {
         visu::profile::begin('pick/ray');
         $this->found->clear();
@@ -163,6 +174,13 @@ public class PickSystem : System
             float32 $d = guard $p->box->hitDistance($ray) else {
                 continue;
             }
+            if ($within > 0.0f && $p->box->contains($ray->origin)) {
+                float32 $middle = guard middleDistance($p->box, $ray, $limit, $within) else {
+                    continue;
+                }
+                $d = $middle;
+            }
+
             if ($d < $near) {
                 $near = $d;
                 $best = PickHit($e, $d, $p->tag);
@@ -312,4 +330,34 @@ public class PickSystem : System
         $this->free[] = $slot;
         $this->leaves->erase($e);
     }
+}
+
+/**
+ * How far along `$ray` it is nearest the upright line through the middle of `$box`, no farther
+ * than just short of `$limit`. Null when that is behind it, or more than `$within` metres off the
+ * line on the ground.
+ */
+internal function middleDistance(const AABB& $box, const Ray& $ray, float32 $limit, float32 $within) : float32?
+{
+    Vec3 $middle = $box->center();
+    float32 $x = $middle->x - $ray->origin->x;
+    float32 $z = $middle->z - $ray->origin->z;
+    float32 $flat = $ray->direction->x * $ray->direction->x + $ray->direction->z * $ray->direction->z;
+    float32 $t = 0.0f;
+    if ($flat > 0.000001f) {
+        $t = ($x * $ray->direction->x + $z * $ray->direction->z) / $flat;
+    }
+
+    if ($t < 0.0f) {
+        return null;
+    }
+
+    $t = std::math::min($t, $limit * 0.999f);
+    float32 $dx = $x - $ray->direction->x * $t;
+    float32 $dz = $z - $ray->direction->z * $t;
+    if ($dx * $dx + $dz * $dz > $within * $within) {
+        return null;
+    }
+
+    return $t;
 }

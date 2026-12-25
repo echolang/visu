@@ -69,6 +69,11 @@ public class Ui
     internal int32 $disabledDepth;
     internal array<NineSlice> $skins;
     internal array<ProgressRun> $bars;
+    internal array<ArcRun> $arcs;
+    /**
+     * Opacity of the open `beginFade` scopes, innermost last, each already times the ones round it.
+     */
+    internal array<float32> $fades;
     internal array<FieldRun> $fields;
     internal array<uint64> $focusables;
     internal uint64 $focusId;
@@ -158,6 +163,8 @@ public class Ui
         $this->disabledDepth = 0;
         $this->skins = array<NineSlice>();
         $this->bars = array<ProgressRun>();
+        $this->arcs = arr::room<ArcRun>(128);
+        $this->fades = arr::room<float32>(8);
         $this->fields = array<FieldRun>();
         $this->focusables = array<uint64>();
         $this->focusId = 0 as uint64;
@@ -339,6 +346,8 @@ public class Ui
         $this->disabledDepth = 0;
         $this->skins->clear();
         $this->bars->clear();
+        $this->arcs->clear();
+        $this->fades->clear();
         $this->fields->clear();
         $this->focusables->clear();
         $this->clip = Vec4(0.0f);
@@ -1105,6 +1114,55 @@ public class Ui
     }
 
     /**
+     * Open a round layout of `$size` points whose children sit in its middle: a dial, a radial
+     * bar, a cooldown. Its arcs come first, one `arc` call each, then what it holds, then `end`.
+     */
+    public function beginRing(float32 $size) : void
+    {
+        uiBeginRing($this, $size);
+    }
+
+    /**
+     * An arc of the ring just opened, from `$from` to `$to` in parts of a turn, 0 at the top and
+     * clockwise, `$width` points wide with its outer edge `$inset` points inside the ring's. The
+     * ends are cut square, so an arc covers exactly what it says; `$round` rounds them past it.
+     * A later arc lies over an earlier one.
+     */
+    public function arc(
+        float32 $from,
+        float32 $to,
+        Color $color,
+        width: float32 $width = 4.0f,
+        inset: float32 $inset = 0.0f,
+        round: bool $round = false
+    ) : void
+    {
+        uiArc($this, ArcRun($from, $to, $color, $width, $inset, $round));
+    }
+
+    /**
+     * What is pushed until `endFade` draws at `$alpha` of its opacity: a toast on its way out.
+     * Nests. A faded widget still clicks.
+     */
+    public function beginFade(float32 $alpha) : void
+    {
+        float32 $by = std::math::clamp($alpha, 0.0f, 1.0f);
+        usize $n = $this->fades->count();
+        if ($n > 0) {
+            $by = $by * $this->fades[$n - 1];
+        }
+
+        $this->fades[] = $by;
+    }
+
+    public function endFade() : void
+    {
+        usize $n = $this->fades->count();
+        assert($n > 0, 'ui endFade without beginFade');
+        $this->fades->truncate($n - 1);
+    }
+
+    /**
      * Dot-ring spinner. Phase comes from `seconds()`, no per-node state.
      */
     public function spinner(id: string $id = '') : void
@@ -1134,6 +1192,11 @@ public class Ui
     {
         if ($this->disabledDepth > 0) {
             $n->dim = true;
+        }
+
+        usize $faded = $this->fades->count();
+        if ($faded > 0) {
+            $n->fade = $this->fades[$faded - 1];
         }
 
         return appendNode($this->nodes, $this->peekParent(), $n);
