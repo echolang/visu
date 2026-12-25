@@ -18,7 +18,8 @@ layout(std140, set = 0, binding = 1) uniform CameraUniforms {
     vec4 u_resolution;
     // last frame's unjittered projection-view (this frame's without a history), for reprojection
     mat4 u_prev_projection_view;
-    // the projection's sub-pixel shift in NDC in xy (zero without TAA); zw unused
+    // the projection's sub-pixel shift in NDC in xy (zero without TAA); z the render scale less one:
+    // a texture read with its derivatives times 1 + z is as sharp as at the output's size
     vec4 u_jitter;
 };
 

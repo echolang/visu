@@ -128,6 +128,11 @@ public class DeferredRenderer
     public bool $splitGeometry;
 
     /**
+     * What `scene.minpixels` said before any quality was applied, negative until then.
+     */
+    private float32 $flaggedPixels = -1.0f;
+
+    /**
      * What the GPU-driven depth views draw: model LOD tables, placed statics and this frame's
      * movers, filled by `ModelSystem`. The shadow cascades draw its models from it.
      */
@@ -230,7 +235,7 @@ public class DeferredRenderer
      * What drawers blend over the lit scene, built at `load` and refilled every frame.
      */
     private TransparentPass? $transparent;
-    private SunShadows $sunShadows;
+    public SunShadows $sunShadows;
     private GeometryFillers $geometry;
 
     /**
@@ -372,6 +377,11 @@ public class DeferredRenderer
         $this->grade->enabled = $q->colorGrading;
         $this->enclosures->rooms->enabled = $q->roomReflections;
         $this->screenReflections->enabled = $q->screenReflections;
+        if ($this->flaggedPixels < 0.0f) {
+            $this->flaggedPixels = $this->scene->minPixels;
+        }
+
+        $this->scene->minPixels = std::math::max($this->flaggedPixels, $q->minPixels);
         AntiAliasing $aa = $this->antiAliasing;
         $aa->method = $q->antiAliasing;
         $aa->quality = $q->antiAliasingQuality;
@@ -559,8 +569,11 @@ public class DeferredRenderer
         bool $scene = $this->view->isScene();
         // before the G-buffer pass, so every upload of the camera this frame carries the jitter
         AntiAliasStage $aa = guard $this->aa;
-        $aa->begin($ctx, $this->antiAliasing, $output, $scene);
-        $pipeline->add(GBufferPass($gpu->camera, $output->width, $output->height, velocity: $aa->temporal));
+        float32 $scale = $ctx->frame->find<SceneTargetData>()?->scale ?? 1.0f;
+        int32 $wide = renderPixels($output->width, $scale);
+        int32 $high = renderPixels($output->height, $scale);
+        $aa->begin($ctx, $this->antiAliasing, $output, $wide, $high, $scene);
+        $pipeline->add(GBufferPass($gpu->camera, $wide, $high, velocity: $aa->temporal));
         GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
         $gbuffer->depthRead = $aa->temporal;
         DirectionalLight $key = keyLight($this->sun, $this->moon);
@@ -631,7 +644,7 @@ public class DeferredRenderer
         if ($scene) {
             $this->enclosures->light($key, $ctx->frame->find<LightClusterData>()?->table);
             $this->enclosures->solve($pipeline);
-            $this->screenReflections->begin($output->width, $output->height);
+            $this->screenReflections->begin($aa->width, $aa->height);
             $this->enclosures->shade($pipeline, $gpu, $ctx->frame->get<CameraData>(), metered: $this->exposure->auto && $this->exposure->room > 0.0f, $this->screenReflections, temporal: $aa->temporal);
         }
 
@@ -846,14 +859,15 @@ public class DeferredRenderer
 
         AntiAliasStage $aa = guard $this->aa;
         $present = $aa->resolve($ctx, $this->antiAliasing, $present);
+        // before the lens: a reflection is not out of focus because the camera is
+        $this->screenReflections->keep($pipeline, $gpu, $present, $ctx->frame->get<CameraData>(), $aa->width, $aa->height, seen: $this->enclosures->seen && $this->enclosures->glows);
         if ($this->lens->enabled) {
-            TargetRef $soft = $pipeline->createTarget('dof', $output->width, $output->height);
+            TargetRef $soft = $pipeline->createTarget('dof', $aa->width, $aa->height);
             TextureRef $blurred = $pipeline->createColor($soft, 'output', TextureOptions($format: .rgba16f));
             $pipeline->add(DepthOfFieldPass($gpu, $this->lens, $present, $soft));
             $present = $blurred;
         }
 
-        $this->screenReflections->keep($pipeline, $gpu, $present, $ctx->frame->get<CameraData>(), $output->width, $output->height, seen: $this->enclosures->seen && $this->enclosures->glows);
         TargetRef $resolved = $aa->target($ctx, $this->antiAliasing, $output);
         $this->post->addToneMap($ctx, $gpu, $this->toneMap, $this->exposure, $this->bloom, $this->grade, $this->sun, $this->moon, $this->sky, $resolved, $present, $this->enclosures);
         $aa->finish($ctx, $this->antiAliasing, $output);

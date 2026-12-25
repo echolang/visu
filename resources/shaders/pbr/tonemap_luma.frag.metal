@@ -30,15 +30,32 @@ fragment fs_out fs(constant ToneMapUniforms& _17 [[buffer(2)]], texture2d<float>
     float2 scene = _17.u_tm_size.zw;
     float2 origin = floor(gl_FragCoord.xy) * 8.0;
     float sum = 0.0;
+    float steady = 0.0;
+    float weights = 0.0;
     for (int y = 0; y < 4; y++)
     {
         for (int x = 0; x < 4; x++)
         {
             float2 at = fast::clamp(origin + float2((float(x) * 2.0) + 1.0, (float(y) * 2.0) + 1.0), float2(1.0), scene - float2(1.0));
-            sum += dot(fast::max(u_scene.sample(u_sceneSmplr, (at / scene)).xyz, float3(0.0)), float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+            float l = dot(fast::max(u_scene.sample(u_sceneSmplr, (at / scene)).xyz, float3(0.0)), float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+            float w = 1.0 / (1.0 + (l / fast::max(_17.u_tm_pass.x, 0.001000000047497451305389404296875)));
+            sum += l;
+            steady += (l * w);
+            weights += w;
         }
     }
-    out.frag_luma = float4(log2(fast::max(sum / 16.0, 9.9999999747524270787835121154785e-07)), 0.0, 0.0, 1.0);
+    float mean = sum / 16.0;
+    float _130;
+    if (_17.u_tm_pass.x > 0.0)
+    {
+        _130 = steady / weights;
+    }
+    else
+    {
+        _130 = mean;
+    }
+    float meter = _130;
+    out.frag_luma = float4(log2(fast::max(mean, 9.9999999747524270787835121154785e-07)), log2(fast::max(meter, 9.9999999747524270787835121154785e-07)), 0.0, 1.0);
     return out;
 }
 

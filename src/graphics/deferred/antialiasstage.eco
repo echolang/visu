@@ -3,7 +3,8 @@
  * G-buffer (TAA jitters the camera there), `resolve` between the lit scene and the tone map,
  * `target` for what the tone map writes and `finish` into the output. Each call is a no-op for a
  * method that has no work there, so the renderer never asks which one it is. A new method is a
- * case here and an `AaMethod`, not a branch in the frame.
+ * case here and an `AaMethod`, not a branch in the frame. A scene shaded below the output's size
+ * comes back up here too: TAA rebuilds it from its history, anything else is scaled up last.
  */
 
 namespace visu::graphics;
@@ -27,6 +28,17 @@ internal class AntiAliasStage
      */
     public bool $temporal;
 
+    /**
+     * The size of the lit scene once resolved: what the lens, the bloom and the tone map work at.
+     */
+    public int32 $width = 0;
+    public int32 $height = 0;
+
+    /**
+     * The scene is smaller than the output and no history brings it up.
+     */
+    private bool $stretches = false;
+
     public constructor(DeferredGpu $gpu)
     {
         $this->gpu = $gpu;
@@ -39,9 +51,12 @@ internal class AntiAliasStage
      * Ready the method for this frame, before any pass uploads the camera. Another method than
      * TAA frees its history; a frame that shades no scene keeps it and forgets its content.
      */
-    public function begin(RenderContext $ctx, const AntiAliasing& $aa, TargetRef $output, bool $scene) : void
+    public function begin(RenderContext $ctx, const AntiAliasing& $aa, TargetRef $output, int32 $wide, int32 $high, bool $scene) : void
     {
         $this->temporal = false;
+        $this->width = $wide;
+        $this->height = $high;
+        $this->stretches = $scene && $wide != $output->width;
         if ($aa->method != AaMethod::taa) {
             $this->dropTaa();
             return;
@@ -59,8 +74,11 @@ internal class AntiAliasStage
 
         CameraData $camera = guard $found;
         TemporalAa $taa = guard $this->taa;
-        $taa->begin($camera, $aa, $output->width, $output->height);
+        $taa->begin($camera, $aa, $output->width, $output->height, $wide, $high);
         $this->temporal = true;
+        $this->width = $output->width;
+        $this->height = $output->height;
+        $this->stretches = false;
     }
 
     /**
@@ -81,11 +99,11 @@ internal class AntiAliasStage
      */
     public function target(RenderContext $ctx, const AntiAliasing& $aa, TargetRef $output) : TargetRef
     {
-        if (!$aa->method->post()) {
+        if (!$aa->method->post() && !$this->stretches) {
             return $output;
         }
 
-        return $this->chain->input($ctx, $aa, $output);
+        return $this->chain->input($ctx, $aa, $this->width, $this->height);
     }
 
     /**
@@ -93,9 +111,19 @@ internal class AntiAliasStage
      */
     public function finish(RenderContext $ctx, const AntiAliasing& $aa, TargetRef $output) : void
     {
-        if ($aa->method->post()) {
-            $this->chain->add($ctx->pipeline, $aa, $output);
+        if (!$this->stretches) {
+            if ($aa->method->post()) {
+                $this->chain->add($ctx->pipeline, $aa, $output);
+            }
+
+            return;
         }
+
+        if ($aa->method->post()) {
+            $this->chain->add($ctx->pipeline, $aa, $this->chain->small($ctx));
+        }
+
+        $this->chain->stretch($ctx->pipeline, $output);
     }
 
     public function destroy() : void

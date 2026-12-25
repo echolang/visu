@@ -25,6 +25,8 @@ layout(std140, set = 0, binding = 0) uniform RayShadowTraceParams {
     // xy the image size, z the sun cone's width per metre (the alpha test's footprint), w this
     // frame's second noise offset
     vec4 u_size;
+    // x 1 when a surface turned away from the light traces no ray
+    vec4 u_skip;
 };
 
 layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
@@ -35,7 +37,14 @@ layout(set = 1, binding = 2) uniform sampler2D gbuffer_id;
 #define PERSON_SHADOW_UNIFORM_SLOT 1
 #define PERSON_SHADOW_MAP_SLOT 3
 #include "visu/gbuffer_id.glsl"
+#include "visu/finish.glsl"
 #include "visu/person_shadow.glsl"
+
+layout(set = 1, binding = 4) uniform sampler2D gbuffer_material;
+
+// how far past the terminator (the cosine) a surface has to face away to go without its ray: the
+// spatial passes read neighbours of nearly the same normal, which may still be lit
+const float TURNED_AWAY = -0.15;
 
 layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_raw;
 
@@ -62,6 +71,15 @@ void main()
     vec3 world = position.xyz + u_eye.xyz;
     vec3 n = normalize(texelFetch(gbuffer_normal, p, 0).xyz);
     vec3 toLight = u_light.xyz;
+    uint id = gbuffer_id_decode(texelFetch(gbuffer_id, p, 0).r);
+    // the light pass gives these no key light whatever the ray says. leaves, grass, people and
+    // cloth let some through or round, and keep their ray
+    if (u_skip.x > 0.5 && (id == GBUFFER_ID_OPAQUE || id == GBUFFER_ID_TERRAIN) && dot(n, toLight) < TURNED_AWAY
+        && finish_decode(texelFetch(gbuffer_material, p, 0).a).y <= 0.0) {
+        imageStore(u_raw, p, vec4(0.0, 0.0, weight, dist));
+        return;
+    }
+
     // a card lit from behind leaves from the side the light reaches
     if (dot(n, toLight) < 0.0) {
         n = -n;
@@ -87,7 +105,6 @@ void main()
     }
 
     // on people themselves people_shadow.frag reads the maps, unblurred
-    uint id = gbuffer_id_decode(texelFetch(gbuffer_id, p, 0).r);
     if (hit < 0.0 && u_person_head.x > 0.0 && (id < GBUFFER_ID_SKIN || id > GBUFFER_ID_CLOTH)) {
         hit = person_hit(position.xyz, n, vec2(cos(phi), sin(phi)) * sqrt(u1));
     }

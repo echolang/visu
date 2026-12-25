@@ -20,5 +20,9 @@ layout(std140, set = 0, binding = 0) uniform TaaUniforms {
     vec4 u_taa_params;
     // x the debug view: 0 the frame, 1 the motion, 2 the history kept or dropped
     vec4 u_taa_debug;
+#ifdef TAA_UPSCALE
+    // xy the shaded scene's width and height, zw this frame's jitter in its pixels, y down
+    vec4 u_taa_source;
+#endif
 };
 #endif

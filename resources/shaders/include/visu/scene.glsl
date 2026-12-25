@@ -19,12 +19,14 @@
 #define SCENE_MESHLET_LEAF 2u
 #define SCENE_BUCKET_NONE 0xFFFFFFFFu
 
-// arena vertex words: position 0, uv 3, normal 5, tangent 8, joints 12, weights 13
+// arena vertex words: position 0, uv 3, normal 5, tangent 8, joints 12, weights 13,
+// how the weights change along the cloth 14
 #define SCENE_WORD_UV 3u
 #define SCENE_WORD_NORMAL 5u
 #define SCENE_WORD_TANGENT 8u
 #define SCENE_WORD_JOINTS 12u
 #define SCENE_WORD_WEIGHTS 13u
+#define SCENE_WORD_CHANGE 14u
 
 #define SCENE_INSTANCE_LIVE 1u
 #define SCENE_INSTANCE_CASTS 2u

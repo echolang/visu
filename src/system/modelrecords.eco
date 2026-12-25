@@ -9,7 +9,7 @@ namespace visu::system;
 use visu::ecs::Entity;
 use visu::geo::AABB;
 use visu::graphics::Model;
-use visu::math::{Mat4, Vec4};
+use visu::math::{Mat4, Vec3, Vec4};
 
 /**
  * One model's assembler handles, lod-major: level `l` is `$handles[$lodStart[l] .. $lodStart[l + 1])`.
@@ -105,11 +105,36 @@ internal struct MoverTrack
     public AABB $drawn;
     public AABB $swept;
     public bool $moved;
+
+    /**
+     * Whether `$now` lies `$metres` or more off where it was last drawn, along any side of the box.
+     */
+    public const function strayed(const AABB& $now, float32 $metres) : bool
+    {
+        Vec3 $low = $now->min - $this->drawn->min;
+        Vec3 $high = $now->max - $this->drawn->max;
+        float32 $most = std::math::max(std::math::abs($low->x), std::math::abs($high->x));
+        $most = std::math::max($most, std::math::max(std::math::abs($low->y), std::math::abs($high->y)));
+        $most = std::math::max($most, std::math::max(std::math::abs($low->z), std::math::abs($high->z)));
+        return $most >= $metres;
+    }
+}
+
+test a_breath_is_no_stray_but_a_step_is
+{
+    AABB $stood = AABB(Vec3(0.0f, 0.0f, 0.0f), Vec3(0.5f, 1.8f, 0.4f));
+    MoverTrack $track = MoverTrack($stood, $stood, false);
+    AABB $breath = AABB(Vec3(0.0f, 0.0f, -0.002f), Vec3(0.5f, 1.803f, 0.4f));
+    AABB $step = AABB(Vec3(0.02f, 0.0f, 0.0f), Vec3(0.52f, 1.8f, 0.4f));
+    assert(!$track->strayed($breath, 0.01f));
+    assert($track->strayed($step, 0.01f));
+    assert($track->strayed($stood, 0.0f), 'nothing waits at 0');
 }
 
 /**
  * Metres from the eye within which a moving caster redraws its point-light shadows every
- * frame; past it, every `MOVER_SHADOW_EVERY` frames, over everything it swept meanwhile.
+ * frame it strays (`GpuScene.still`); else, every `MOVER_SHADOW_EVERY` frames, over everything it
+ * swept meanwhile.
  */
 public const float32 MOVER_SHADOW_NEAR = 20.0f;
 public const int32 MOVER_SHADOW_EVERY = 4;

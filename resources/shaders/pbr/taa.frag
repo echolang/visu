@@ -1,6 +1,7 @@
 #version 450
 
 #pragma visu variant bilinear TAA_BILINEAR=1
+#pragma visu variant upscale TAA_UPSCALE=1
 
 // TAA's resolve over the lit HDR scene. The frame was rasterised with a sub-pixel jitter; this
 // pass blends it with last frame's resolve, reprojected, so the history converges on the
@@ -16,6 +17,10 @@
 //   - it is clipped to the variance box of the current 3x3 in YCoCg, after a reversible
 //     compression so a bright texel cannot pull the box (Karis);
 //   - the blend weight falls from `history` by `spread` as history and current disagree.
+// With `upscale` the scene has fewer pixels than the history. The jitter puts its samples on another
+// spot of the output's grid every frame, so a pixel takes the samples round it by how near they fell,
+// and a frame counts for as much as its nearest sample hit the pixel.
+//
 // Alpha carries the pixel's distance from the eye for the next frame's disocclusion test.
 
 layout(location = 0) in vec2 v_uv;
@@ -31,6 +36,14 @@ layout(set = 1, binding = 3) uniform sampler2D u_velocity;
 
 // distances past this (the sky, the far plane) are stored as it
 const float TAA_FAR = 60000.0;
+
+#ifdef TAA_UPSCALE
+// how fast a sample loses weight with its distance, in pixels squared, and how much of a frame's usual
+// weight one keeps whose nearest sample missed the pixel or hit its middle
+const float UPSCALE_FALLOFF = 2.29;
+const float UPSCALE_MISS = 0.2;
+const float UPSCALE_HIT = 1.4;
+#endif
 
 vec3 taa_compress(vec3 c)
 {
@@ -124,9 +137,20 @@ vec3 taa_clip(vec3 lo, vec3 hi, vec3 q)
 
 void main()
 {
+#ifdef TAA_UPSCALE
+    vec2 uv = gl_FragCoord.xy * u_taa_metrics.xy;
+    vec2 source = u_taa_source.xy;
+    // where this pixel's middle fell on the scene's grid
+    vec2 spot = uv * source + u_taa_source.zw;
+    ivec2 size = ivec2(source + 0.5);
+    ivec2 px = clamp(ivec2(floor(spot)), ivec2(0), size - ivec2(1));
+    vec3 gathered = vec3(0.0);
+    float gatheredWeight = 0.0;
+#else
     ivec2 size = ivec2(u_taa_metrics.zw + 0.5);
     ivec2 px = clamp(ivec2(gl_FragCoord.xy), ivec2(0), size - ivec2(1));
     vec2 uv = (vec2(px) + 0.5) * u_taa_metrics.xy;
+#endif
 
     // the 3x3: moments for the variance box, the cross for sharpening, the nearest depth
     vec3 centre = taa_fetch(px, size);
@@ -148,6 +172,12 @@ void main()
             if (x == 0 || y == 0) {
                 cross += c;
             }
+#ifdef TAA_UPSCALE
+            vec2 off = vec2(px + ivec2(x, y)) + 0.5 - spot;
+            float near = exp(-UPSCALE_FALLOFF * dot(off, off));
+            gathered += c * near;
+            gatheredWeight += near;
+#endif
             float d = texelFetch(u_depth, at, 0).r;
             if (d < nearest) {
                 nearest = d;
@@ -155,12 +185,20 @@ void main()
             }
         }
     }
+#ifdef TAA_UPSCALE
+    vec3 current = gathered / gatheredWeight;
+    vec2 miss = (vec2(px) + 0.5 - spot) * u_taa_metrics.zw / source;
+    float hit = exp(-UPSCALE_FALLOFF * dot(miss, miss));
+    float depth = texelFetch(u_depth, px, 0).r;
+    vec4 here = taa_world((vec2(px) + 0.5) / source, depth);
+#else
     // the cross held the centre once: four neighbours plus it
     vec3 neighbours = (cross - centre) * 0.25;
     vec3 current = clamp(centre + (centre - neighbours) * u_taa_params.z, lo, hi);
 
     float depth = texelFetch(u_depth, px, 0).r;
     vec4 here = taa_world(uv, depth);
+#endif
     float distance = here.w > 0.5 ? min(length(here.xyz - u_taa_eye.xyz), TAA_FAR) : TAA_FAR;
 
     vec3 result = current;
@@ -168,7 +206,11 @@ void main()
     vec2 debugObject = vec2(0.0);
     float debugKept = 0.0;
     if (u_taa_eye.w > 0.5) {
+#ifdef TAA_UPSCALE
+        vec4 follow = taa_world((vec2(nearestPx) + 0.5) / source, nearest);
+#else
         vec4 follow = taa_world((vec2(nearestPx) + 0.5) * u_taa_metrics.xy, nearest);
+#endif
         vec2 object = texelFetch(u_velocity, nearestPx, 0).rg;
         vec2 motion = taa_project(u_taa_projection_view, follow) - taa_project(u_taa_prev_projection_view, follow) + object;
         vec2 previous = uv - motion;
@@ -190,6 +232,9 @@ void main()
             float diff = abs(current.x - history.x) / max(max(current.x, history.x), 0.2);
             float trust = 1.0 - diff;
             float weight = u_taa_params.x - u_taa_params.y * (1.0 - trust * trust);
+#ifdef TAA_UPSCALE
+            weight = 1.0 - (1.0 - weight) * mix(UPSCALE_MISS, UPSCALE_HIT, hit);
+#endif
             result = mix(current, history, clamp(weight, 0.0, 0.98));
             debugKept = trust;
         }

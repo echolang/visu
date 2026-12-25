@@ -143,6 +143,7 @@ struct RayShadowTraceParams
     float4 u_light;
     float4 u_range;
     float4 u_size;
+    float4 u_skip;
 };
 
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(8u, 8u, 1u);
@@ -154,23 +155,40 @@ struct spvDescriptorSetBuffer3
 };
 
 static inline __attribute__((always_inline))
+uint gbuffer_id_decode(thread const float& t)
+{
+    return uint((t * 255.0) + 0.5);
+}
+
+static inline __attribute__((always_inline))
+float2 finish_decode(thread const float& a)
+{
+    float code = floor((a * 255.0) + 0.5);
+    if (code >= 128.0)
+    {
+        return float2((255.0 - code) / 127.0, 0.0);
+    }
+    return float2(0.0, (127.0 - code) / 127.0);
+}
+
+static inline __attribute__((always_inline))
 float interleaved_gradient_noise(thread const float2& p)
 {
     return fract(52.98291778564453125 * fract(dot(p, float2(0.067110560834407806396484375, 0.005837149918079376220703125))));
 }
 
 static inline __attribute__((always_inline))
-float ray_height_cell(const device RayHeight& _265)
+float ray_height_cell(const device RayHeight& _269)
 {
-    float2 cells = fast::max(float2(_265.rayHeight.dims.xy) - float2(1.0), float2(1.0));
-    return fast::max(((device float*)&_265.rayHeight.map)[0u] / cells.x, ((device float*)&_265.rayHeight.map)[1u] / cells.y);
+    float2 cells = fast::max(float2(_269.rayHeight.dims.xy) - float2(1.0), float2(1.0));
+    return fast::max(((device float*)&_269.rayHeight.map)[0u] / cells.x, ((device float*)&_269.rayHeight.map)[1u] / cells.y);
 }
 
 static inline __attribute__((always_inline))
-float2 ray_height_space(thread const float2& xz, const device RayHeight& _265)
+float2 ray_height_space(thread const float2& xz, const device RayHeight& _269)
 {
-    float2 scale = float2(_265.rayHeight.dims.xy) / _265.rayHeight.map.xy;
-    return (((xz - _265.rayHeight.origin.xz) + _265.rayHeight.map.zw) * scale) - float2(0.5);
+    float2 scale = float2(_269.rayHeight.dims.xy) / _269.rayHeight.map.xy;
+    return (((xz - _269.rayHeight.origin.xz) + _269.rayHeight.map.zw) * scale) - float2(0.5);
 }
 
 static inline __attribute__((always_inline))
@@ -180,41 +198,41 @@ float ray_height_eps(thread const float& span, thread const float2& d)
 }
 
 static inline __attribute__((always_inline))
-uint2 ray_height_size(thread const uint& level0, const device RayHeight& _265)
+uint2 ray_height_size(thread const uint& level0, const device RayHeight& _269)
 {
-    uint s = ((device uint*)&_265.rayHeight.sizes[level0 >> uint(2)])[level0 & 3u];
+    uint s = ((device uint*)&_269.rayHeight.sizes[level0 >> uint(2)])[level0 & 3u];
     return uint2(s & 65535u, s >> uint(16));
 }
 
 static inline __attribute__((always_inline))
-uint ray_height_offset(thread const uint& level0, const device RayHeight& _265)
+uint ray_height_offset(thread const uint& level0, const device RayHeight& _269)
 {
-    return ((device uint*)&_265.rayHeight.offsets[level0 >> uint(2)])[level0 & 3u];
+    return ((device uint*)&_269.rayHeight.offsets[level0 >> uint(2)])[level0 & 3u];
 }
 
 static inline __attribute__((always_inline))
-float ray_height_node(thread const uint& level0, thread const uint2& n, const device RayHeight& _265)
+float ray_height_node(thread const uint& level0, thread const uint2& n, const device RayHeight& _269)
 {
     uint param = level0;
     uint param_1 = level0;
-    return _265.rayHeightNodes[(ray_height_offset(param, _265) + (n.y * ray_height_size(param_1, _265).x)) + n.x];
+    return _269.rayHeightNodes[(ray_height_offset(param, _269) + (n.y * ray_height_size(param_1, _269).x)) + n.x];
 }
 
 static inline __attribute__((always_inline))
 float4 table_fetch(thread const uint& tex, thread const int2& p, thread const int& lod, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _179 = tex;
-    return u_tableTextures[_179].read(uint2(p), lod);
+    uint _183 = tex;
+    return u_tableTextures[_183].read(uint2(p), lod);
 }
 
 static inline __attribute__((always_inline))
-float ray_height_sample(thread const int2& p, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers, const device RayHeight& _265)
+float ray_height_sample(thread const int2& p, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers, const device RayHeight& _269)
 {
-    int2 last = int2(_265.rayHeight.dims.xy) - int2(1);
-    uint param = ((device uint*)&_265.rayHeight.dims)[3u];
+    int2 last = int2(_269.rayHeight.dims.xy) - int2(1);
+    uint param = ((device uint*)&_269.rayHeight.dims)[3u];
     int2 param_1 = clamp(p, int2(0), last);
     int param_2 = 0;
-    return table_fetch(param, param_1, param_2, u_tableTextures, u_tableSamplers).x + ((device float*)&_265.rayHeight.origin)[1u];
+    return table_fetch(param, param_1, param_2, u_tableTextures, u_tableSamplers).x + ((device float*)&_269.rayHeight.origin)[1u];
 }
 
 static inline __attribute__((always_inline))
@@ -225,7 +243,7 @@ float ray_height_patch(thread const float4& h, thread float2& f)
 }
 
 static inline __attribute__((always_inline))
-float ray_height_cells(thread const float2& o, thread const float2& d, thread const float2& inv, thread const float& oy, thread const float& dy, thread const float& ta, thread const float& tb, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers, const device RayHeight& _265)
+float ray_height_cells(thread const float2& o, thread const float2& d, thread const float2& inv, thread const float& oy, thread const float& dy, thread const float& ta, thread const float& tb, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers, const device RayHeight& _269)
 {
     float t = ta;
     float param = 1.0;
@@ -242,26 +260,26 @@ float ray_height_cells(thread const float2& o, thread const float2& d, thread co
         int2 param_3 = ci + int2(1, 0);
         int2 param_4 = ci + int2(0, 1);
         int2 param_5 = ci + int2(1);
-        float4 h = float4(ray_height_sample(param_2, u_tableTextures, u_tableSamplers, _265), ray_height_sample(param_3, u_tableTextures, u_tableSamplers, _265), ray_height_sample(param_4, u_tableTextures, u_tableSamplers, _265), ray_height_sample(param_5, u_tableTextures, u_tableSamplers, _265));
+        float4 h = float4(ray_height_sample(param_2, u_tableTextures, u_tableSamplers, _269), ray_height_sample(param_3, u_tableTextures, u_tableSamplers, _269), ray_height_sample(param_4, u_tableTextures, u_tableSamplers, _269), ray_height_sample(param_5, u_tableTextures, u_tableSamplers, _269));
         float tm = (t + tc) * 0.5;
         float4 param_6 = h;
         float2 param_7 = p - c;
-        float _510 = ray_height_patch(param_6, param_7);
-        if ((oy + (dy * t)) < _510)
+        float _514 = ray_height_patch(param_6, param_7);
+        if ((oy + (dy * t)) < _514)
         {
             return t;
         }
         float4 param_8 = h;
         float2 param_9 = (o + (d * tm)) - c;
-        float _531 = ray_height_patch(param_8, param_9);
-        if ((oy + (dy * tm)) < _531)
+        float _535 = ray_height_patch(param_8, param_9);
+        if ((oy + (dy * tm)) < _535)
         {
             return tm;
         }
         float4 param_10 = h;
         float2 param_11 = (o + (d * tc)) - c;
-        float _552 = ray_height_patch(param_10, param_11);
-        if ((oy + (dy * tc)) < _552)
+        float _556 = ray_height_patch(param_10, param_11);
+        if ((oy + (dy * tc)) < _556)
         {
             return tc;
         }
@@ -271,43 +289,43 @@ float ray_height_cells(thread const float2& o, thread const float2& d, thread co
 }
 
 static inline __attribute__((always_inline))
-float ray_height_hit(thread const float3& origin, thread const float3& dir, thread const float& tmin, thread const float& tmax, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers, const device RayHeight& _265)
+float ray_height_hit(thread const float3& origin, thread const float3& dir, thread const float& tmin, thread const float& tmax, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers, const device RayHeight& _269)
 {
-    uint levels = ((device uint*)&_265.rayHeight.dims)[2u];
+    uint levels = ((device uint*)&_269.rayHeight.dims)[2u];
     if (levels == 0u)
     {
         return -1.0;
     }
     float2 param = origin.xz;
-    float2 o = ray_height_space(param, _265);
-    float2 d = dir.xz * (float2(_265.rayHeight.dims.xy) / _265.rayHeight.map.xy);
-    float _598;
+    float2 o = ray_height_space(param, _269);
+    float2 d = dir.xz * (float2(_269.rayHeight.dims.xy) / _269.rayHeight.map.xy);
+    float _602;
     if (abs(d.x) > 9.9999999600419720025001879548654e-13)
     {
-        _598 = 1.0 / d.x;
+        _602 = 1.0 / d.x;
     }
     else
     {
-        _598 = 1000000015047466219876688855040.0;
+        _602 = 1000000015047466219876688855040.0;
     }
-    float _611;
+    float _615;
     if (abs(d.y) > 9.9999999600419720025001879548654e-13)
     {
-        _611 = 1.0 / d.y;
+        _615 = 1.0 / d.y;
     }
     else
     {
-        _611 = 1000000015047466219876688855040.0;
+        _615 = 1000000015047466219876688855040.0;
     }
-    float2 inv = float2(_598, _611);
-    float2 hi = float2(_265.rayHeight.dims.xy) - float2(1.0);
+    float2 inv = float2(_602, _615);
+    float2 hi = float2(_269.rayHeight.dims.xy) - float2(1.0);
     float2 t0 = (float2(0.0) - o) * inv;
     float2 t1 = (hi - o) * inv;
     float2 tn = fast::min(t0, t1);
     float2 tf = fast::max(t0, t1);
     float ta = fast::max(tmin, fast::max(tn.x, tn.y));
     float tb = fast::min(tmax, fast::min(tf.x, tf.y));
-    float top = ((device float*)&_265.rayHeight.origin)[3u];
+    float top = ((device float*)&_269.rayHeight.origin)[3u];
     if (dir.y > 0.0)
     {
         tb = fast::min(tb, (top - origin.y) / dir.y);
@@ -342,24 +360,24 @@ float ray_height_hit(thread const float3& origin, thread const float3& dir, thre
         float y0 = origin.y + (dir.y * t);
         float y1 = origin.y + (dir.y * exit);
         uint param_3 = level0;
-        uint2 n = uint2(fast::clamp(cell, float2(0.0), float2(ray_height_size(param_3, _265)) - float2(1.0)));
+        uint2 n = uint2(fast::clamp(cell, float2(0.0), float2(ray_height_size(param_3, _269)) - float2(1.0)));
         uint param_4 = level0;
         uint2 param_5 = n;
-        if (fast::min(y0, y1) > ray_height_node(param_4, param_5, _265))
+        if (fast::min(y0, y1) > ray_height_node(param_4, param_5, _269))
         {
             float next = fast::max(exit, t + eps);
             float2 after = o + (d * (next + eps));
-            bool _829 = (level0 + 1u) < levels;
-            bool _845;
-            if (_829)
+            bool _833 = (level0 + 1u) < levels;
+            bool _849;
+            if (_833)
             {
-                _845 = any(floor(after / float2(span * 2.0)) != floor(cell * 0.5));
+                _849 = any(floor(after / float2(span * 2.0)) != floor(cell * 0.5));
             }
             else
             {
-                _845 = _829;
+                _849 = _833;
             }
-            if (_845)
+            if (_849)
             {
                 level0++;
             }
@@ -378,7 +396,7 @@ float ray_height_hit(thread const float3& origin, thread const float3& dir, thre
         float param_10 = dir.y;
         float param_11 = t;
         float param_12 = exit;
-        float hit = ray_height_cells(param_6, param_7, param_8, param_9, param_10, param_11, param_12, u_tableTextures, u_tableSamplers, _265);
+        float hit = ray_height_cells(param_6, param_7, param_8, param_9, param_10, param_11, param_12, u_tableTextures, u_tableSamplers, _269);
         if (hit >= 0.0)
         {
             return hit;
@@ -395,9 +413,9 @@ float ray_height_hit(thread const float3& origin, thread const float3& dir, thre
 }
 
 static inline __attribute__((always_inline))
-float2 ray_word_uv(thread const uint& word, const device RayWords& _913)
+float2 ray_word_uv(thread const uint& word, const device RayWords& _917)
 {
-    return float2(as_type<float>(_913.rayWords[word + 3u]), as_type<float>(_913.rayWords[(word + 3u) + 1u]));
+    return float2(as_type<float>(_917.rayWords[word + 3u]), as_type<float>(_917.rayWords[(word + 3u) + 1u]));
 }
 
 static inline __attribute__((always_inline))
@@ -409,9 +427,9 @@ float ray_alpha_lod(thread const float& t, thread float& g_raySpread)
 static inline __attribute__((always_inline))
 float4 table_sample_lod(thread const uint& tex, thread const uint& samp, thread const float2& uv, thread const float& lod, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _157 = tex;
-    uint _167 = samp;
-    return u_tableTextures[_157].sample(u_tableSamplers[_167], uv, level(lod));
+    uint _161 = tex;
+    uint _171 = samp;
+    return u_tableTextures[_161].sample(u_tableSamplers[_171], uv, level(lod));
 }
 
 static inline __attribute__((always_inline))
@@ -444,15 +462,15 @@ bool table_alpha_cutout_lod(thread const ModelMaterial& mat, thread const float2
 }
 
 static inline __attribute__((always_inline))
-bool ray_candidate_blocks(thread const raytracing::intersection_query<raytracing::instancing, raytracing::triangle_data>& q, thread float& g_raySpread, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers, const device RayWords& _913, const device RayGeometries& _941, const device RayBottoms& _946, const device RayIndices& _996, const device MaterialTable& _1054)
+bool ray_candidate_blocks(thread const raytracing::intersection_query<raytracing::instancing, raytracing::triangle_data>& q, thread float& g_raySpread, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers, const device RayWords& _917, const device RayGeometries& _945, const device RayBottoms& _950, const device RayIndices& _1000, const device MaterialTable& _1058)
 {
-    int _929 = q.get_candidate_user_instance_id();
-    uint bottom = uint(_929);
-    int _932 = q.get_candidate_geometry_id();
-    uint geometry = uint(_932);
-    RayGeometry _955;
-    _955.meta = _941.rayGeometries[((device uint*)&_946.rayBottoms[bottom].meta)[2u] + geometry].meta;
-    RayGeometry g = _955;
+    int _933 = q.get_candidate_user_instance_id();
+    uint bottom = uint(_933);
+    int _936 = q.get_candidate_geometry_id();
+    uint geometry = uint(_936);
+    RayGeometry _959;
+    _959.meta = _945.rayGeometries[((device uint*)&_950.rayBottoms[bottom].meta)[2u] + geometry].meta;
+    RayGeometry g = _959;
     uint flags = g.meta.w;
     if ((flags & 131072u) != 0u)
     {
@@ -462,60 +480,60 @@ bool ray_candidate_blocks(thread const raytracing::intersection_query<raytracing
     {
         return true;
     }
-    int _975 = q.get_candidate_primitive_id();
-    uint prim = uint(_975);
-    float2 _978 = q.get_candidate_triangle_barycentric_coord();
-    float2 b = _978;
+    int _979 = q.get_candidate_primitive_id();
+    uint prim = uint(_979);
+    float2 _982 = q.get_candidate_triangle_barycentric_coord();
+    float2 b = _982;
     uint stride = flags & 65535u;
     uint first = g.meta.y + (prim * 3u);
     uint base = g.meta.z;
-    uint param = base + (_996.rayIndices[first] * stride);
-    float2 uv0 = ray_word_uv(param, _913);
-    uint param_1 = base + (_996.rayIndices[first + 1u] * stride);
-    float2 uv1 = ray_word_uv(param_1, _913);
-    uint param_2 = base + (_996.rayIndices[first + 2u] * stride);
-    float2 uv2 = ray_word_uv(param_2, _913);
+    uint param = base + (_1000.rayIndices[first] * stride);
+    float2 uv0 = ray_word_uv(param, _917);
+    uint param_1 = base + (_1000.rayIndices[first + 1u] * stride);
+    float2 uv1 = ray_word_uv(param_1, _917);
+    uint param_2 = base + (_1000.rayIndices[first + 2u] * stride);
+    float2 uv2 = ray_word_uv(param_2, _917);
     float2 uv = ((uv0 * ((1.0 - b.x) - b.y)) + (uv1 * b.x)) + (uv2 * b.y);
-    float _1047 = q.get_candidate_triangle_distance();
-    float param_3 = _1047;
+    float _1051 = q.get_candidate_triangle_distance();
+    float param_3 = _1051;
     float lod = ray_alpha_lod(param_3, g_raySpread);
-    ModelMaterial _1061;
-    _1061.base_color = _1054.materials[g.meta.x].base_color;
-    _1061.factors = _1054.materials[g.meta.x].factors;
-    _1061.uv_scale = _1054.materials[g.meta.x].uv_scale;
-    _1061.emissive = _1054.materials[g.meta.x].emissive;
-    _1061.surface = _1054.materials[g.meta.x].surface;
-    _1061.detail = _1054.materials[g.meta.x].detail;
-    _1061.maps0 = _1054.materials[g.meta.x].maps0;
-    _1061.maps1 = _1054.materials[g.meta.x].maps1;
-    ModelMaterial param_4 = _1061;
+    ModelMaterial _1065;
+    _1065.base_color = _1058.materials[g.meta.x].base_color;
+    _1065.factors = _1058.materials[g.meta.x].factors;
+    _1065.uv_scale = _1058.materials[g.meta.x].uv_scale;
+    _1065.emissive = _1058.materials[g.meta.x].emissive;
+    _1065.surface = _1058.materials[g.meta.x].surface;
+    _1065.detail = _1058.materials[g.meta.x].detail;
+    _1065.maps0 = _1058.materials[g.meta.x].maps0;
+    _1065.maps1 = _1058.materials[g.meta.x].maps1;
+    ModelMaterial param_4 = _1065;
     float2 param_5 = uv;
     float param_6 = lod;
     return !table_alpha_cutout_lod(param_4, param_5, param_6, u_tableTextures, u_tableSamplers);
 }
 
 static inline __attribute__((always_inline))
-float ray_hit_distance(thread const float3& origin, thread const float3& dir, thread const float& tmin, thread const float& tmax, thread const uint& mask, thread const float& spread, thread float& g_raySpread, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers, const device RayWords& _913, const device RayGeometries& _941, const device RayBottoms& _946, const device RayIndices& _996, const device MaterialTable& _1054, thread raytracing::intersection_query<raytracing::instancing, raytracing::triangle_data>& q, const raytracing::acceleration_structure<raytracing::instancing> u_rayScene)
+float ray_hit_distance(thread const float3& origin, thread const float3& dir, thread const float& tmin, thread const float& tmax, thread const uint& mask, thread const float& spread, thread float& g_raySpread, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers, const device RayWords& _917, const device RayGeometries& _945, const device RayBottoms& _950, const device RayIndices& _1000, const device MaterialTable& _1058, thread raytracing::intersection_query<raytracing::instancing, raytracing::triangle_data>& q, const raytracing::acceleration_structure<raytracing::instancing> u_rayScene)
 {
     g_raySpread = spread;
     q.reset(ray(origin, dir, tmin, tmax), u_rayScene, mask, spvMakeIntersectionParams(0u));
     for (;;)
     {
-        bool _1086 = q.next();
-        if (_1086)
+        bool _1090 = q.next();
+        if (_1090)
         {
-            uint _1087 = uint(q.get_candidate_intersection_type()) - 1;
-            bool _1088 = _1087 == 0u;
-            bool _1092;
-            if (_1088)
+            uint _1091 = uint(q.get_candidate_intersection_type()) - 1;
+            bool _1092 = _1091 == 0u;
+            bool _1096;
+            if (_1092)
             {
-                _1092 = ray_candidate_blocks(q, g_raySpread, u_tableTextures, u_tableSamplers, _913, _941, _946, _996, _1054);
+                _1096 = ray_candidate_blocks(q, g_raySpread, u_tableTextures, u_tableSamplers, _917, _945, _950, _1000, _1058);
             }
             else
             {
-                _1092 = _1088;
+                _1096 = _1092;
             }
-            if (_1092)
+            if (_1096)
             {
                 q.commit_triangle_intersection();
             }
@@ -526,60 +544,54 @@ float ray_hit_distance(thread const float3& origin, thread const float3& dir, th
             break;
         }
     }
-    uint _1095 = uint(q.get_committed_intersection_type());
-    if (_1095 == 1u)
+    uint _1099 = uint(q.get_committed_intersection_type());
+    if (_1099 == 1u)
     {
-        float _1099 = q.get_committed_distance();
-        return _1099;
+        float _1103 = q.get_committed_distance();
+        return _1103;
     }
     return -1.0;
 }
 
 static inline __attribute__((always_inline))
-uint gbuffer_id_decode(thread const float& t)
+float person_texel(thread const int& i, constant PersonShadowUniforms& _1155)
 {
-    return uint((t * 255.0) + 0.5);
+    PersonTile _1244;
+    _1244.centre = _1155.u_person[i].centre;
+    _1244.across = _1155.u_person[i].across;
+    _1244.up = _1155.u_person[i].up;
+    _1244.along = _1155.u_person[i].along;
+    _1244.rect = _1155.u_person[i].rect;
+    PersonTile t = _1244;
+    return fast::max(1.0 / (t.across.w * t.rect.z), 1.0 / (t.up.w * t.rect.w)) / _1155.u_person_head.y;
 }
 
 static inline __attribute__((always_inline))
-float person_texel(thread const int& i, constant PersonShadowUniforms& _1129)
+float3 person_off(thread const int& i, thread const float3& normal, constant PersonShadowUniforms& _1155)
 {
-    PersonTile _1218;
-    _1218.centre = _1129.u_person[i].centre;
-    _1218.across = _1129.u_person[i].across;
-    _1218.up = _1129.u_person[i].up;
-    _1218.along = _1129.u_person[i].along;
-    _1218.rect = _1129.u_person[i].rect;
-    PersonTile t = _1218;
-    return fast::max(1.0 / (t.across.w * t.rect.z), 1.0 / (t.up.w * t.rect.w)) / _1129.u_person_head.y;
-}
-
-static inline __attribute__((always_inline))
-float3 person_off(thread const int& i, thread const float3& normal, constant PersonShadowUniforms& _1129)
-{
-    float facing = fast::clamp(-dot(normal, _1129.u_person[i].along.xyz), 0.0, 1.0);
+    float facing = fast::clamp(-dot(normal, _1155.u_person[i].along.xyz), 0.0, 1.0);
     int param = i;
-    return normal * (person_texel(param, _1129) * (0.5 + (2.0 * sqrt(1.0 - (facing * facing)))));
+    return normal * (person_texel(param, _1155) * (0.5 + (2.0 * sqrt(1.0 - (facing * facing)))));
 }
 
 static inline __attribute__((always_inline))
-float person_gap(thread const int& i, thread const float3& at, thread const float2& shift, constant PersonShadowUniforms& _1129, texture2d_array<float> person_shadow_map, sampler person_shadow_mapSmplr)
+float person_gap(thread const int& i, thread const float3& at, thread const float2& shift, constant PersonShadowUniforms& _1155, texture2d_array<float> person_shadow_map, sampler person_shadow_mapSmplr)
 {
-    PersonTile _1134;
-    _1134.centre = _1129.u_person[i].centre;
-    _1134.across = _1129.u_person[i].across;
-    _1134.up = _1129.u_person[i].up;
-    _1134.along = _1129.u_person[i].along;
-    _1134.rect = _1129.u_person[i].rect;
-    PersonTile t = _1134;
+    PersonTile _1160;
+    _1160.centre = _1155.u_person[i].centre;
+    _1160.across = _1155.u_person[i].across;
+    _1160.up = _1155.u_person[i].up;
+    _1160.along = _1155.u_person[i].along;
+    _1160.rect = _1155.u_person[i].rect;
+    PersonTile t = _1160;
     float2 q = (float2(dot(t.across.xyz, at), dot(t.up.xyz, at)) + shift) * float2(t.across.w, t.up.w);
     if (any(abs(q) > float2(0.99500000476837158203125)))
     {
         return -1.0;
     }
     float2 uv = t.rect.xy + (float2(q.x, -q.y) * t.rect.zw);
-    float3 _1191 = float3(uv, (i == 0) ? 0.0 : 1.0);
-    float depth = person_shadow_map.sample(person_shadow_mapSmplr, _1191.xy, uint(rint(_1191.z)), level(0.0)).x;
+    float3 _1217 = float3(uv, (i == 0) ? 0.0 : 1.0);
+    float depth = person_shadow_map.sample(person_shadow_mapSmplr, _1217.xy, uint(rint(_1217.z)), level(0.0)).x;
     if (depth >= 1.0)
     {
         return -1.0;
@@ -588,30 +600,30 @@ float person_gap(thread const int& i, thread const float3& at, thread const floa
 }
 
 static inline __attribute__((always_inline))
-float person_hit(thread const float3& relative, thread const float3& normal, thread const float2& disk, constant PersonShadowUniforms& _1129, texture2d_array<float> person_shadow_map, sampler person_shadow_mapSmplr)
+float person_hit(thread const float3& relative, thread const float3& normal, thread const float2& disk, constant PersonShadowUniforms& _1155, texture2d_array<float> person_shadow_map, sampler person_shadow_mapSmplr)
 {
     float hit = -1.0;
-    int count = int(_1129.u_person_head.x);
+    int count = int(_1155.u_person_head.x);
     for (int i = 0; i < count; i++)
     {
         int param = i;
         float3 param_1 = normal;
-        float3 at = (relative - _1129.u_person[i].centre.xyz) + person_off(param, param_1, _1129);
+        float3 at = (relative - _1155.u_person[i].centre.xyz) + person_off(param, param_1, _1155);
         int param_2 = i;
         float3 param_3 = at;
-        float2 param_4 = disk * (_1129.u_person_head.z * fast::max(dot(_1129.u_person[i].along.xyz, at), 0.0));
-        float gap = person_gap(param_2, param_3, param_4, _1129, person_shadow_map, person_shadow_mapSmplr);
-        bool _1311 = gap > 0.0040000001899898052215576171875;
-        bool _1320;
-        if (_1311)
+        float2 param_4 = disk * (_1155.u_person_head.z * fast::max(dot(_1155.u_person[i].along.xyz, at), 0.0));
+        float gap = person_gap(param_2, param_3, param_4, _1155, person_shadow_map, person_shadow_mapSmplr);
+        bool _1337 = gap > 0.0040000001899898052215576171875;
+        bool _1346;
+        if (_1337)
         {
-            _1320 = (hit < 0.0) || (gap < hit);
+            _1346 = (hit < 0.0) || (gap < hit);
         }
         else
         {
-            _1320 = _1311;
+            _1346 = _1337;
         }
-        if (_1320)
+        if (_1346)
         {
             hit = gap;
         }
@@ -619,22 +631,22 @@ float person_hit(thread const float3& relative, thread const float3& normal, thr
     return hit;
 }
 
-kernel void cs(constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant RayShadowTraceParams& _1340 [[buffer(2)]], constant PersonShadowUniforms& _1129 [[buffer(3)]], const device RayBottoms& _946 [[buffer(10)]], const device RayGeometries& _941 [[buffer(11)]], const device RayIndices& _996 [[buffer(12)]], const device RayWords& _913 [[buffer(13)]], const device MaterialTable& _1054 [[buffer(14)]], const device RayHeight& _265 [[buffer(17)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d<float> gbuffer_normal [[texture(1)]], texture2d<float> gbuffer_id [[texture(2)]], texture2d_array<float> person_shadow_map [[texture(3)]], texture2d<float, access::write> u_raw [[texture(16)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler gbuffer_normalSmplr [[sampler(1)]], sampler gbuffer_idSmplr [[sampler(2)]], sampler person_shadow_mapSmplr [[sampler(3)]], raytracing::acceleration_structure<raytracing::instancing> u_rayScene [[buffer(19)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant RayShadowTraceParams& _1366 [[buffer(2)]], constant PersonShadowUniforms& _1155 [[buffer(3)]], const device RayBottoms& _950 [[buffer(10)]], const device RayGeometries& _945 [[buffer(11)]], const device RayIndices& _1000 [[buffer(12)]], const device RayWords& _917 [[buffer(13)]], const device MaterialTable& _1058 [[buffer(14)]], const device RayHeight& _269 [[buffer(17)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d<float> gbuffer_normal [[texture(1)]], texture2d<float> gbuffer_id [[texture(2)]], texture2d_array<float> person_shadow_map [[texture(3)]], texture2d<float> gbuffer_material [[texture(4)]], texture2d<float, access::write> u_raw [[texture(16)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler gbuffer_normalSmplr [[sampler(1)]], sampler gbuffer_idSmplr [[sampler(2)]], sampler person_shadow_mapSmplr [[sampler(3)]], sampler gbuffer_materialSmplr [[sampler(4)]], raytracing::acceleration_structure<raytracing::instancing> u_rayScene [[buffer(19)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     float g_raySpread = 0.0;
     int2 p = int2(gl_GlobalInvocationID.xy);
-    bool _1344 = p.x >= int(_1340.u_size.x);
+    bool _1370 = p.x >= int(_1366.u_size.x);
     raytracing::intersection_query<raytracing::instancing, raytracing::triangle_data> q;
-    bool _1354;
-    if (!_1344)
+    bool _1380;
+    if (!_1370)
     {
-        _1354 = p.y >= int(_1340.u_size.y);
+        _1380 = p.y >= int(_1366.u_size.y);
     }
     else
     {
-        _1354 = _1344;
+        _1380 = _1370;
     }
-    if (_1354)
+    if (_1380)
     {
         return;
     }
@@ -645,84 +657,118 @@ kernel void cs(constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]
         return;
     }
     float dist = length(position.xyz);
-    float weight = 1.0 - smoothstep(_1340.u_range.x - _1340.u_range.y, _1340.u_range.x, dist);
+    float weight = 1.0 - smoothstep(_1366.u_range.x - _1366.u_range.y, _1366.u_range.x, dist);
     if (weight <= 0.0)
     {
         u_raw.write(float4(1.0, 0.0, 0.0, dist), uint2(p));
         return;
     }
-    float3 world = position.xyz + _1340.u_eye.xyz;
+    float3 world = position.xyz + _1366.u_eye.xyz;
     float3 n = fast::normalize(gbuffer_normal.read(uint2(p), 0).xyz);
-    float3 toLight = _1340.u_light.xyz;
+    float3 toLight = _1366.u_light.xyz;
+    float param = gbuffer_id.read(uint2(p), 0).x;
+    uint id = gbuffer_id_decode(param);
+    bool _1457 = _1366.u_skip.x > 0.5;
+    bool _1465;
+    if (_1457)
+    {
+        _1465 = (id == 1u) || (id == 2u);
+    }
+    else
+    {
+        _1465 = _1457;
+    }
+    bool _1473;
+    if (_1465)
+    {
+        _1473 = dot(n, toLight) < (-0.1500000059604644775390625);
+    }
+    else
+    {
+        _1473 = _1465;
+    }
+    bool _1486;
+    if (_1473)
+    {
+        float param_1 = gbuffer_material.read(uint2(p), 0).w;
+        _1486 = finish_decode(param_1).y <= 0.0;
+    }
+    else
+    {
+        _1486 = _1473;
+    }
+    if (_1486)
+    {
+        u_raw.write(float4(0.0, 0.0, weight, dist), uint2(p));
+        return;
+    }
     if (dot(n, toLight) < 0.0)
     {
         n = -n;
     }
-    float2 param = float2(p);
-    float u1 = fract(interleaved_gradient_noise(param) + _1340.u_eye.w);
-    float2 param_1 = float2(p.yx) + float2(17.0, 59.0);
-    float u2 = fract(interleaved_gradient_noise(param_1) + _1340.u_size.w);
-    float r = sqrt(u1) * _1340.u_light.w;
+    float2 param_2 = float2(p);
+    float u1 = fract(interleaved_gradient_noise(param_2) + _1366.u_eye.w);
+    float2 param_3 = float2(p.yx) + float2(17.0, 59.0);
+    float u2 = fract(interleaved_gradient_noise(param_3) + _1366.u_size.w);
+    float r = sqrt(u1) * _1366.u_light.w;
     float phi = 6.283185482025146484375 * u2;
     float3 side = (abs(toLight.y) < 0.9900000095367431640625) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
     float3 t = fast::normalize(cross(side, toLight));
     float3 b = cross(toLight, t);
     float3 dir = fast::normalize(toLight + (((t * cos(phi)) + (b * sin(phi))) * r));
-    float3 origin = world + (n * (_1340.u_range.z + (dist * _1340.u_range.w)));
-    float _1510;
-    if (((device uint*)&_265.rayHeight.dims)[2u] > 0u)
+    float3 origin = world + (n * (_1366.u_range.z + (dist * _1366.u_range.w)));
+    float _1585;
+    if (((device uint*)&_269.rayHeight.dims)[2u] > 0u)
     {
-        float3 param_2 = origin;
-        float3 param_3 = dir;
-        float param_4 = 1.5 * ray_height_cell(_265);
-        float param_5 = 4000.0;
-        _1510 = ray_height_hit(param_2, param_3, param_4, param_5, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers, _265);
+        float3 param_4 = origin;
+        float3 param_5 = dir;
+        float param_6 = 1.5 * ray_height_cell(_269);
+        float param_7 = 4000.0;
+        _1585 = ray_height_hit(param_4, param_5, param_6, param_7, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers, _269);
     }
     else
     {
-        _1510 = -1.0;
+        _1585 = -1.0;
     }
-    float hit = _1510;
+    float hit = _1585;
     float far = (hit >= 0.0) ? hit : 4000.0;
-    float3 param_6 = origin;
-    float3 param_7 = dir;
-    float param_8 = 0.001000000047497451305389404296875;
-    float param_9 = far;
-    uint param_10 = 255u;
-    float param_11 = _1340.u_size.z;
-    float _1544 = ray_hit_distance(param_6, param_7, param_8, param_9, param_10, param_11, g_raySpread, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers, _913, _941, _946, _996, _1054, q, u_rayScene);
-    float blocker = _1544;
+    float3 param_8 = origin;
+    float3 param_9 = dir;
+    float param_10 = 0.001000000047497451305389404296875;
+    float param_11 = far;
+    uint param_12 = 255u;
+    float param_13 = _1366.u_size.z;
+    float _1619 = ray_hit_distance(param_8, param_9, param_10, param_11, param_12, param_13, g_raySpread, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers, _917, _945, _950, _1000, _1058, q, u_rayScene);
+    float blocker = _1619;
     if (blocker >= 0.0)
     {
         hit = blocker;
     }
-    float param_12 = gbuffer_id.read(uint2(p), 0).x;
-    uint id = gbuffer_id_decode(param_12);
-    bool _1560 = hit < 0.0;
-    bool _1566;
-    if (_1560)
+    bool _1626 = hit < 0.0;
+    bool _1632;
+    if (_1626)
     {
-        _1566 = _1129.u_person_head.x > 0.0;
+        _1632 = _1155.u_person_head.x > 0.0;
     }
     else
     {
-        _1566 = _1560;
+        _1632 = _1626;
     }
-    bool _1576;
-    if (_1566)
+    bool _1642;
+    if (_1632)
     {
-        _1576 = (id < 6u) || (id > 9u);
+        _1642 = (id < 6u) || (id > 9u);
     }
     else
     {
-        _1576 = _1566;
+        _1642 = _1632;
     }
-    if (_1576)
+    if (_1642)
     {
-        float3 param_13 = position.xyz;
-        float3 param_14 = n;
-        float2 param_15 = float2(cos(phi), sin(phi)) * sqrt(u1);
-        hit = person_hit(param_13, param_14, param_15, _1129, person_shadow_map, person_shadow_mapSmplr);
+        float3 param_14 = position.xyz;
+        float3 param_15 = n;
+        float2 param_16 = float2(cos(phi), sin(phi)) * sqrt(u1);
+        hit = person_hit(param_14, param_15, param_16, _1155, person_shadow_map, person_shadow_mapSmplr);
     }
     u_raw.write(float4((hit >= 0.0) ? 0.0 : 1.0, fast::max(hit, 0.0), weight, dist), uint2(p));
 }

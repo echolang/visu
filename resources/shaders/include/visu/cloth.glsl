@@ -27,10 +27,12 @@ void cloth_axes(vec3 px, vec3 py, vec2 cx, vec2 cy, out vec3 along_u, out vec3 a
     along_v = py * cx.x - px * cy.x;
 }
 
-// `n` with the folds of the cloth at `at`, which lies at `rest` when nobody moves: what a pose pushes
-// together along a line folds across it. How far is read off the triangle, now against at rest
-vec3 cloth_folds(ModelMaterial mat, vec2 uv, vec3 at, vec3 rest, vec3 n)
+// `n` with the folds of the cloth at `at`: what a pose pushes together along a line folds across it.
+// `push` is by how much, along u, v and the two ways between. It is measured at the vertices
+// (skin_change), so a fold deepens smoothly. Off a triangle it would jump at every edge
+vec3 cloth_folds(ModelMaterial mat, vec2 uv, vec3 at, vec4 push, vec3 n)
 {
+    vec4 deep = smoothstep(vec4(FOLD_FROM.x), vec4(FOLD_FROM.y), push) * mat.factors.w;
     vec2 c = uv * mat.uv_scale.z;
     vec2 cx = dFdx(c);
     vec2 cy = dFdy(c);
@@ -41,13 +43,8 @@ vec3 cloth_folds(ModelMaterial mat, vec2 uv, vec3 at, vec3 rest, vec3 n)
 
     vec3 u;
     vec3 v;
-    vec3 rest_u;
-    vec3 rest_v;
     cloth_axes(dFdx(at), dFdy(at), cx, cy, u, v);
-    cloth_axes(dFdx(rest), dFdy(rest), cx, cy, rest_u, rest_v);
     vec4 now = vec4(length(u), length(u + v), length(v), length(v - u));
-    vec4 before = vec4(length(rest_u), length(rest_u + rest_v), length(rest_v), length(rest_v - rest_u));
-    vec4 deep = smoothstep(vec4(FOLD_FROM.x), vec4(FOLD_FROM.y), 1.0 - now / max(before, vec4(1e-12))) * mat.factors.w;
     vec4 slope = (table_sample(mat.maps1.y, MODEL_TABLE_SAMPLER, c / FOLD_METRES) * 2.0 - 1.0) * deep;
     slope *= sign(area) / max(now, vec4(1e-12));
     return normalize(n - u * slope.x - (u + v) * slope.y - v * slope.z - (v - u) * slope.w);

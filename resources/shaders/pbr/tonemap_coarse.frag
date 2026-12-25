@@ -23,9 +23,9 @@ void main()
     float n = 0.0;
     for (int y = lo.y; y < hi.y; ++y) {
         for (int x = lo.x; x < hi.x; ++x) {
-            float v = texelFetch(u_luma, clamp(ivec2(x, y), ivec2(0), luma - ivec2(1)), 0).r;
-            sum += v;
-            peak = max(peak, v);
+            vec2 v = texelFetch(u_luma, clamp(ivec2(x, y), ivec2(0), luma - ivec2(1)), 0).rg;
+            sum += v.r;
+            peak = max(peak, v.g);
             n += 1.0;
         }
     }

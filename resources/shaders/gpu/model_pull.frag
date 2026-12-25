@@ -81,7 +81,7 @@ layout(location = 6) in vec3 v_previous;
 #endif
 
 #if defined(SKINNED) && !defined(PREPASS)
-layout(location = 9) in vec3 v_rest;
+layout(location = 9) in vec4 v_push;
 layout(location = 10) in vec3 v_from_eye;
 #endif
 
@@ -231,7 +231,7 @@ void main()
 
 #ifdef SKINNED
     if ((flags & (MODEL_CLOTH | PEOPLE_MARKS)) == (MODEL_CLOTH | PEOPLE_MARKS)) {
-        n = cloth_folds(mat, uv, v_from_eye, v_rest, n);
+        n = cloth_folds(mat, uv, v_from_eye, v_push, n);
     }
 #endif
 
