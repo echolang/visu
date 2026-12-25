@@ -4,8 +4,8 @@
 
 use visu::os::{Window, WindowHints};
 use visu::os::input::{InputHub, MOD_CONTROL};
-use visu::runtime::DebugConsole;
-use visu::signal::{CharSignal, ConsoleCommandSignal, Dispatcher, Flow, KeySignal};
+use visu::runtime::{DebugConsole, VerbSet, VerbSource};
+use visu::signal::{CharSignal, ConsoleCommandSignal, Dispatcher, Flow, KeySignal, ScrollSignal};
 
 class ConsoleCaught
 {
@@ -265,7 +265,7 @@ test console_tab_completes_unique
     $d->dispatch(CharSignal(101));
     $d->dispatch(CharSignal(108));
     $d->dispatch(KeySignal(.tab, 0, .press, 0));
-    assert($c->line() == 'help', 'unique help');
+    assert($c->line() == 'help ', 'unique help, ready for the next word');
 }
 
 test console_unknown_guesses
@@ -309,4 +309,143 @@ test console_run_leaves_typed_line_and_history
     assert(!$lines->empty(), 'help wrote lines');
     assert($c->line() == 'ti', 'the typed line survives a remote run');
     assert($c->caret() == 2, 'the caret too');
+}
+
+test console_values_print_as_a_table_and_say_what_they_were
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = consolePair($d);
+    Mist $m = Mist();
+    $c->declare(MistVerbs($m));
+    array<string> $lines = $c->run('fog');
+    assert($lines[1]->starts('  density'), 'a row a value');
+    assert($lines[1]->contains('0.00005'), 'with its value');
+    assert($c->run('fog density 0.25')[0] == 'fog density 0.25, was 0.00005', 'the write says both');
+    assert($c->run('changed')[0] == 'fog density 0.25  // was 0.00005', 'changed can be pasted');
+    assert($c->run('fog preset heavy')->empty(), 'an action prints what it wants');
+    assert($m->density == 0.5f, 'it ran');
+    $c->run('reset fog');
+    assert($m->density == 0.00005f, 'reset goes behind the action too');
+    assert($c->run('changed')[0] == 'changed: nothing', 'clean');
+}
+
+test console_help_groups_explains_and_searches
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = consolePair($d);
+    $c->declare(MistVerbs(Mist()));
+    array<string> $all = $c->run('help');
+    assert($all[0] == 'look', 'groups first');
+    assert($all[1] == '  fog      The haze near the ground', 'one line a verb, as wide as the longest name');
+    assert($c->run('help fog')->count() > 8, 'every member');
+    assert($c->run('help scatters')[0] == '  fog tint  What it scatters', 'search');
+    assert($c->run('help qqqq')[0] == "! help: nothing about 'qqqq'", 'nothing found');
+}
+
+test console_arrows_pick_from_the_list_and_tab_takes
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = consolePair($d);
+    $c->declare(MistVerbs(Mist()));
+    $c->submit('fog');
+    consoleToggle($d);
+    $c->paste('fog curve ');
+    $c->paste('');
+    assert($c->line() == 'fog curve', 'pasted without its trailing space');
+    $d->dispatch(CharSignal(32));
+    $d->dispatch(KeySignal(.up, 0, .press, 0));
+    $d->dispatch(KeySignal(.up, 0, .press, 0));
+    $d->dispatch(KeySignal(.tab, 0, .press, 0));
+    assert($c->line() == 'fog curve filmic ', 'the second offer');
+    $c->submit('');
+    $d->dispatch(KeySignal(.up, 0, .press, 0));
+    assert($c->line() == 'fog', 'an empty line walks the history');
+}
+
+test console_paste_enters_every_full_line
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = consolePair($d);
+    Mist $m = Mist();
+    $c->declare(MistVerbs($m));
+    consoleToggle($d);
+    $c->paste("fog density 0.5  // was 0.1\nfog steps 20\nfog cur");
+    assert($m->density == 0.5f, 'first');
+    assert($m->steps == 20, 'second');
+    assert($c->line() == 'fog cur', 'the rest waits');
+}
+
+test console_shift_enter_pins_a_panel
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = consolePair($d);
+    $c->declare(MistVerbs(Mist()));
+    consoleToggle($d);
+    $c->paste('fog density');
+    $d->dispatch(KeySignal(.enter, 0, .press, visu::os::input::MOD_SHIFT));
+    assert($c->board->pins->count() == 1, 'pinned');
+    assert($c->run('tweak help')[0] == '! tweak: help has no values to tune', 'refused');
+    assert($c->run('tweak close')[0] == 'tweak: 1 closed', 'closed');
+}
+
+test console_wheel_scrolls_and_new_lines_leave_it_there
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = consolePair($d);
+    for (int32 $i = 0; $i < 50; $i = $i + 1) {
+        $c->writeLine("line {$i}");
+    }
+    $d->dispatch(ScrollSignal(0.0, 1.0));
+    assert($c->log->scrolled() == 0, 'closed, the wheel is the game\'s');
+    consoleToggle($d);
+    $d->dispatch(ScrollSignal(0.0, 1.0));
+    assert($c->log->scrolled() == 3, 'three rows a notch');
+    $c->writeLine('new');
+    assert($c->log->scrolled() == 4, 'the same rows stay in sight');
+    $c->submit('changed');
+    assert($c->log->scrolled() == 0, 'a command goes to the end');
+}
+
+test console_filter_narrows_the_log_until_escape
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = consolePair($d);
+    $c->writeLine('Alpha one');
+    $c->writeLine('beta two');
+    consoleToggle($d);
+    $d->dispatch(KeySignal(.f, 0, .press, MOD_CONTROL));
+    $d->dispatch(CharSignal(97));
+    $d->dispatch(CharSignal(108));
+    assert($c->log->rowCount() == 1, 'whatever the case');
+    assert($c->line() == '', 'the command line is left alone');
+    $d->dispatch(KeySignal(.escape, 0, .press, 0));
+    assert($c->enabled(), 'escape leaves the filter first');
+    assert($c->log->rowCount() == 2, 'all again');
+}
+
+test console_log_forgets_the_oldest
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = consolePair($d);
+    for (int32 $i = 0; $i < 2300; $i = $i + 1) {
+        $c->writeLine("{$i}");
+    }
+    array<string> $h = $c->history();
+    assert($h->count() <= 2000, 'capped');
+    assert($h[$h->count() - 1] == '2299', 'the newest stays');
+}
+
+class MistVerbs : VerbSource
+{
+    private Mist $mist;
+
+    public constructor(Mist $mist)
+    {
+        $this->mist = $mist;
+    }
+
+    public function declare(VerbSet $set) : void
+    {
+        mistVerb($set, $this->mist);
+    }
 }

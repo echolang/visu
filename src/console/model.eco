@@ -1,118 +1,45 @@
 /**
- * Console grammar, handler, and overlay ramps for `ModelSystem`. The system draws; this type owns
- * the `model` verb.
+ * `model` and `wireframe`, and the colours of the overlays `ModelSystem` draws. An app with a terrain
+ * puts it on `wireframe` too.
  */
 
 namespace visu::console;
 
 use visu::math::Vec4;
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{DebugConsole, Span, Verb, VerbSet, VerbSource};
 use visu::system::ModelSystem;
 
-internal enum ModelConsoleAction
+public class ModelConsole : VerbSource
 {
-    case status;
-    case usage;
-    case lod(float32 $bias);
-    case wire(bool $on);
-    case wireToggle;
-    case bounds(bool $on);
-    case boundsToggle;
-    case octree(bool $on);
-    case octreeToggle;
-}
+    private ModelSystem $models;
 
-/**
- * `model` alone is status; `model lod <bias>`; `model wire [on|off]`.
- */
-internal function parseModelConsole(const ConsoleCommandSignal& $cmd) : ModelConsoleAction
-{
-    if (!$cmd->isAction('model')) {
-        return .usage;
+    public constructor(ModelSystem $models)
+    {
+        $this->models = $models;
     }
 
-    if ($cmd->parts->count() == 1) {
-        return .status;
-    }
-
-    string $arg = $cmd->parts[1];
-    if ($arg == 'lod') {
-        if ($cmd->parts->count() < 3) {
-            return .usage;
-        }
-
-        float64? $parsed = str::float($cmd->parts[2]);
-        float64 $bias = guard $parsed else {
-            return .usage;
-        }
-        return .lod($bias as float32);
-    }
-
-    if ($arg == 'wire') {
-        return consoleFlag($cmd, .wireToggle, function(bool $on) : ModelConsoleAction {
-            return .wire($on);
+    public function declare(VerbSet $set) : void
+    {
+        ModelSystem $m = $this->models;
+        Verb $v = $set->verb('model', 'Models: levels, boxes, counts', .render);
+        $v->number('lod', 'Levels switch this much farther out', Span(0.1f, 8.0f, curve: 2.0f), () => $m->lodBias, function(float32 $x) : void {
+            $m->setLodBias($x);
+        })->atLeast(0.001f);
+        $v->toggle('bounds', 'Boxes, green full detail through magenta the last level', () => $m->showBounds, function(bool $x) : void {
+            $m->setBounds($x);
         });
-    }
-
-    if ($arg == 'bounds') {
-        return consoleFlag($cmd, .boundsToggle, function(bool $on) : ModelConsoleAction {
-            return .bounds($on);
+        $v->toggle('octree', 'Cells of the octree', () => $m->showOctree, function(bool $x) : void {
+            $m->setOctree($x);
         });
-    }
-
-    if ($arg == 'octree') {
-        return consoleFlag($cmd, .octreeToggle, function(bool $on) : ModelConsoleAction {
-            return .octree($on);
+        $v->facts(function(DebugConsole $c) : void {
+            $m->printStatus($c);
         });
+        Verb $wireframe = $set->verb('wireframe', 'Draw edges instead of faces', .render);
+        $wireframe->toggle('models', 'Models', () => $m->wireframe, function(bool $x) : void {
+            $m->setWireframe($x);
+        });
+        $set->moved('model wire', to: 'wireframe models');
     }
-
-    return .usage;
-}
-
-internal function consoleFlag(
-    const ConsoleCommandSignal& $cmd,
-    ModelConsoleAction $toggle,
-    function<ModelConsoleAction(bool)> $set
-) : ModelConsoleAction
-{
-    if ($cmd->parts->count() < 3) {
-        return $toggle;
-    }
-
-    bool? $on = consoleSwitch($cmd->parts[2]);
-    bool $setOn = guard $on else {
-        return .usage;
-    }
-    return $set($setOn);
-}
-
-/**
- * The integer argument at `$index`, or null when it is missing or not a number.
- */
-internal function consoleInt(const ConsoleCommandSignal& $cmd, usize $index) : int32?
-{
-    if ($cmd->parts->count() <= $index) {
-        return null;
-    }
-
-    int64 $n = guard str::int($cmd->parts[$index]) else {
-        return null;
-    }
-    return $n as int32;
-}
-
-internal function consoleSwitch(const string& $word) : bool?
-{
-    if ($word == 'on') {
-        return true;
-    }
-
-    if ($word == 'off') {
-        return false;
-    }
-
-    return null;
 }
 
 /**
@@ -154,60 +81,4 @@ public function octreeColor(int32 $depth) : Vec4
     }
 
     return Vec4(0.04f + 0.10f * $t, 0.12f + 0.26f * $t, 0.40f + 0.60f * $t, 1.0f);
-}
-
-public class ModelConsole : ConsoleCommandHandler
-{
-    private ModelSystem $models;
-
-    public constructor(ModelSystem $models)
-    {
-        $this->models = $models;
-    }
-
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
-    {
-        $registry->add('model', $this, 'lod <bias>|wire [on|off]|bounds [on|off]|octree [on|off]');
-        array<string> $names = array<string>();
-        $names[] = 'model';
-        return $names;
-    }
-
-    /**
-     * `model` prints the last frame's counts; `model lod <bias>`, `model wire`, `model bounds` and
-     * `model octree` tune what is drawn.
-     */
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        ModelConsoleAction $action = parseModelConsole($cmd);
-        match ($action) {
-            ModelConsoleAction::status => {
-                $this->models->printStatus($console);
-            },
-            ModelConsoleAction::usage => {
-                $console->writeLine('usage: model [lod <bias>|wire [on|off]|bounds [on|off]|octree [on|off]]');
-            },
-            ModelConsoleAction::lod($bias) => {
-                $this->models->setLodBias($console, $bias);
-            },
-            ModelConsoleAction::wire($on) => {
-                $this->models->setWireframe($console, $on);
-            },
-            ModelConsoleAction::wireToggle => {
-                $this->models->setWireframe($console, !$this->models->wireframe);
-            },
-            ModelConsoleAction::bounds($on) => {
-                $this->models->setBounds($console, $on);
-            },
-            ModelConsoleAction::boundsToggle => {
-                $this->models->setBounds($console, !$this->models->showBounds);
-            },
-            ModelConsoleAction::octree($on) => {
-                $this->models->setOctree($console, $on);
-            },
-            ModelConsoleAction::octreeToggle => {
-                $this->models->setOctree($console, !$this->models->showOctree);
-            },
-        };
-    }
 }

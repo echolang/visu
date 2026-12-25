@@ -1,83 +1,33 @@
 /**
- * Console grammar and handler for the light through leaves (`DeferredRenderer.leaves`).
+ * `leaves`: sunlight through leaves, the renderer's `LeafLight`.
  */
 
 namespace visu::console;
 
-use visu::graphics::{DeferredRenderer, LeafLight};
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::graphics::DeferredRenderer;
+use visu::runtime::{Span, Verb, VerbSet, VerbSource};
 
-internal const LEAVES_USAGE = 'usage: leaves [on|off|strength <x>|crown <m>]';
-
-public class LeavesConsole : ConsoleCommandHandler
+public class LeavesConsole : VerbSource
 {
-    public DeferredRenderer $renderer;
+    private DeferredRenderer $renderer;
 
     public constructor(DeferredRenderer $renderer)
     {
         $this->renderer = $renderer;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('leaves', $this, 'on|off|strength <x>|crown <m>');
-        array<string> $names = array<string>();
-        $names[] = 'leaves';
-        return $names;
+        DeferredRenderer $r = $this->renderer;
+        Verb $v = $set->verb('leaves', 'Sunlight through leaves', .light);
+        $v->enabled(() => $r->leaves->enabled, function(bool $x) : void {
+            $r->leaves->enabled = $x;
+        });
+        $v->number('strength', 'How much goes through, over what each material says', Span(0.0f, 4.0f), () => $r->leaves->strength, function(float32 $x) : void {
+            $r->leaves->strength = $x;
+        })->atLeast(0.0f)->atMost(4.0f);
+        $v->number('crown', 'Within this toward the light a shadow is the own crown and only dims', Span(0.0f, 50.0f, curve: 2.0f), () => $r->leaves->crown, function(float32 $x) : void {
+            $r->leaves->crown = $x;
+        })->atLeast(0.0f)->atMost(50.0f)->in('m');
     }
-
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if (!$cmd->isAction('leaves')) {
-            return;
-        }
-
-        LeafLight $leaves = $this->renderer->leaves;
-        if (!applyLeaves($cmd->parts, $leaves)) {
-            $console->writeLine(LEAVES_USAGE);
-            return;
-        }
-
-        string $state = 'off';
-        if ($leaves->active()) {
-            $state = 'on';
-        }
-
-        $console->writeLine("leaves: {$state}, strength {$leaves->strength}, crown {$leaves->crown} m");
-    }
-}
-
-/**
- * Do what the words say to `$leaves`; false when they say nothing it knows.
- */
-internal function applyLeaves(const array<string>& $parts, LeafLight $leaves) : bool
-{
-    usize $n = $parts->count();
-    if ($n == 1) {
-        return true;
-    }
-
-    if ($n == 2 && ($parts[1] == 'on' || $parts[1] == 'off')) {
-        $leaves->enabled = $parts[1] == 'on';
-        return true;
-    }
-
-    if ($n != 3) {
-        return false;
-    }
-
-    float64 $x = guard str::float($parts[2]) else {
-        return false;
-    }
-    if ($parts[1] == 'strength' && $x >= 0.0 && $x <= 4.0) {
-        $leaves->strength = $x as float32;
-        return true;
-    }
-    if ($parts[1] == 'crown' && $x >= 0.0 && $x <= 50.0) {
-        $leaves->crown = $x as float32;
-        return true;
-    }
-
-    return false;
 }

@@ -1,0 +1,278 @@
+/**
+ * The verbs about the console itself: `help`, `clear`, `tweak`, `reset` and `changed`.
+ */
+
+namespace visu::runtime;
+
+public class ConsoleVerbs : VerbSource
+{
+    private VerbTable $table;
+    private TweakBoard $board;
+
+    public constructor(VerbTable $table, TweakBoard $board)
+    {
+        $this->table = $table;
+        $this->board = $board;
+    }
+
+    public function declare(VerbSet $set) : void
+    {
+        VerbTable $table = $this->table;
+        TweakBoard $board = $this->board;
+
+        $names = function() : array<string> {
+            return $table->names();
+        };
+        $knobs = function(array<string> $before) : array<string> {
+            return knobNames($table, $before);
+        };
+
+        $set->verb('help', 'List the commands, explain one, or search them', .system)
+            ->bare([Arg::live('command', $names)->maybe()], function(Args $a, DebugConsole $console) : void {
+                printHelp($table, $a->text('command'), $console);
+            });
+
+        $set->verb('clear', 'Empty the log', .system)
+            ->bare(array<Arg>(), function(Args $a, DebugConsole $console) : void {
+                $console->clearHistory();
+                $console->writeLine('cleared');
+            });
+
+        Verb $tweak = $set->verb('tweak', 'Pin a panel with sliders for a command\'s values', .system);
+        $tweak->bare(
+            [Arg::live('command', $names)->maybe(), Arg::following('value', $knobs)->maybe()->repeating()],
+            function(Args $a, DebugConsole $console) : void {
+                pinTweak($table, $board, $a->text('command'), str::join($a->all('value'), ' '), $console);
+            }
+        );
+        $tweak->action('close', 'Take a panel down, or all of them', [Arg::live('command', $names)->maybe()], function(Args $a, DebugConsole $console) : void {
+            int32 $gone = $board->close($a->text('command'));
+            $console->writeLine("tweak: {$gone} closed");
+        });
+
+        $set->verb('reset', 'Put a command\'s values back to what they were before the console touched them', .system)
+            ->bare([Arg::live('command', $names), Arg::following('value', $knobs)->maybe()->repeating()], function(Args $a, DebugConsole $console) : void {
+                resetKnobs($table, $a->text('command'), str::join($a->all('value'), ' '), $console);
+            });
+
+        $set->verb('changed', 'Every value the console or a panel changed, as lines to paste', .system)
+            ->bare(array<Arg>(), function(Args $a, DebugConsole $console) : void {
+                printChanged($table, $console);
+            });
+    }
+}
+
+private function knobNames(VerbTable $table, const array<string>& $before) : array<string>
+{
+    array<string> $out = array<string>();
+    if ($before->count() != 1) {
+        return $out;
+    }
+
+    Verb $verb = guard $table->find($before[0]) else {
+        return $out;
+    }
+    foreach ($verb->knobs as $knob) {
+        $out[] = $knob->name;
+    }
+
+    return $out;
+}
+
+/**
+ * `help` gives each command a line of its own up to this many, past it names alone.
+ */
+internal const usize HELP_LINES = 200;
+internal const usize HELP_WIDE = 110;
+
+/**
+ * Every name under its group, as many a line as fit.
+ */
+private function printNames(const array<Verb>& $verbs, DebugConsole $console) : void
+{
+    foreach (verbGroups() as $group) {
+        int32 $count = 0;
+        array<string> $lines = array<string>();
+        string $line = ' ';
+        foreach ($verbs as $verb) {
+            if ($verb->group != $group) {
+                continue;
+            }
+
+            if ($line->size() + $verb->name->size() > HELP_WIDE) {
+                $lines[] = $line;
+                $line = ' ';
+            }
+
+            $line->append(' ');
+            $line->append($verb->name);
+            $count = $count + 1;
+        }
+
+        if ($count == 0) {
+            continue;
+        }
+
+        $lines[] = $line;
+        $console->writeNote("{$group->label()}, {$count}");
+        foreach ($lines as const &$each) {
+            $console->writeLine($each);
+        }
+    }
+
+    $console->writeNote('help <command> explains one, help <word> searches');
+}
+
+private function printHelp(VerbTable $table, const string& $about, DebugConsole $console) : void
+{
+    if ($about->empty()) {
+        array<Verb> $verbs = $table->all();
+        if ($verbs->count() > HELP_LINES) {
+            printNames($verbs, $console);
+            return;
+        }
+
+        usize $widest = 0;
+        foreach ($verbs as $verb) {
+            $widest = std::math::max($widest, $verb->name->size());
+        }
+
+        foreach (verbGroups() as $group) {
+            array<array<string>> $rows = array<array<string>>();
+            foreach ($verbs as $verb) {
+                if ($verb->group == $group) {
+                    array<string> $row = [$verb->name, $verb->help];
+                    $rows[] = $row;
+                }
+            }
+
+            if ($rows->empty()) {
+                continue;
+            }
+
+            $console->writeNote($group->label());
+            foreach (tableText($rows, first: $widest) as const &$line) {
+                $console->writeLine($line);
+            }
+        }
+
+        $console->writeNote('help <command> explains one, help <word> searches');
+        return;
+    }
+
+    Verb? $found = $table->find($about);
+    if ($found != null) {
+        Verb $verb = guard $found;
+        $console->writeNote("{$verb->name}: {$verb->help}");
+        foreach (helpRows($verb) as const &$line) {
+            $console->writeLine($line);
+        }
+
+        return;
+    }
+
+    array<Suggestion> $hits = suggest($about, $about->size(), $table);
+    if ($hits->empty()) {
+        $console->writeError("help: nothing about '{$about}'");
+        return;
+    }
+
+    array<array<string>> $rows = array<array<string>>();
+    foreach ($hits as const &$hit) {
+        array<string> $row = [$hit->label, $hit->help];
+        $rows[] = $row;
+    }
+
+    foreach (tableText($rows) as const &$line) {
+        $console->writeLine($line);
+    }
+
+    if (($hits->count() as int32) >= SUGGEST_LIMIT) {
+        $console->writeNote('there are more, a longer word finds fewer');
+    }
+}
+
+private function pinTweak(VerbTable $table, TweakBoard $board, const string& $name, const string& $member, DebugConsole $console) : void
+{
+    if ($name->empty()) {
+        if ($board->pins->empty()) {
+            $console->writeLine('tweak: nothing pinned');
+        }
+
+        foreach ($board->pins as $pin) {
+            $console->writeLine("tweak {$pin->verb}");
+        }
+
+        return;
+    }
+
+    Verb $verb = guard $table->find($name) else {
+        $console->writeError("tweak: no command '{$name}'");
+        return;
+    }
+    if ($verb->knobs->empty()) {
+        $console->writeError("tweak: {$name} has no values to tune");
+        return;
+    }
+
+    if (!$member->empty() && $verb->knob($member) == null) {
+        $console->writeError("tweak: {$name} has no value '{$member}'");
+        return;
+    }
+
+    $board->pin($name, $member);
+    $console->writeLine("tweak: {$name} pinned, 'tweak close {$name}' takes it down");
+}
+
+private function resetKnobs(VerbTable $table, const string& $name, const string& $member, DebugConsole $console) : void
+{
+    Verb $verb = guard $table->find($name) else {
+        $console->writeError("reset: no command '{$name}'");
+        return;
+    }
+    if (!$member->empty() && $verb->knob($member) == null) {
+        $console->writeError("reset: {$name} has no value '{$member}'");
+        return;
+    }
+
+    int32 $count = 0;
+    foreach ($verb->knobs as $knob) {
+        if (!$member->empty() && $knob->name != $member) {
+            continue;
+        }
+
+        if ($knob->reset()) {
+            string $now = knobText($knob, $knob->value());
+            $console->writeLine("{$name} {$knob->name} {$now}");
+            $count = $count + 1;
+        }
+    }
+
+    if ($count == 0) {
+        $console->writeLine("reset: nothing of {$name} was changed");
+    }
+}
+
+private function printChanged(VerbTable $table, DebugConsole $console) : void
+{
+    int32 $count = 0;
+    foreach ($table->all() as $verb) {
+        foreach ($verb->knobs as $knob) {
+            if (!$knob->changed()) {
+                continue;
+            }
+
+            KnobValue $was = guard $knob->was else {
+                continue;
+            }
+            string $now = knobText($knob, $knob->value());
+            string $before = knobText($knob, $was);
+            $console->writeLine("{$verb->name} {$knob->name} {$now}  // was {$before}");
+            $count = $count + 1;
+        }
+    }
+
+    if ($count == 0) {
+        $console->writeLine('changed: nothing');
+    }
+}

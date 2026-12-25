@@ -10,7 +10,7 @@ namespace visu::debugserver;
 use visu::app::{Flags, FlagValue, flags};
 use visu::dcapture::{DumpQueue, DumpRecord, DumpSink, StepRunner};
 use std::time;
-use visu::runtime::{DebugConsole, clockPinned};
+use visu::runtime::{DebugConsole, Verb, clockPinned, knobText};
 
 internal const int64 DEBUG_DEADLINE_SECONDS = 120;
 
@@ -319,11 +319,11 @@ public class DebugExecutor : DumpSink
             return DebugReply(.noConsole, error: 'no debug console in this app');
         }
         json::Value $list = json::arr();
-        foreach ($console->registry->names() as $name) {
-            json::Value $row = json::object();
-            $row['name'] = $name;
-            $row['usage'] = $console->registry->usage($name);
-            $list[] = $row;
+        foreach ($console->verbs->names() as const &$name) {
+            Verb $verb = guard $console->verbs->find($name) else {
+                continue;
+            }
+            $list[] = verbJson($verb);
         }
 
         json::Value $o = json::object();
@@ -346,4 +346,37 @@ public class DebugExecutor : DumpSink
         $o['flags'] = $values;
         return DebugReply(json: json::dump($o));
     }
+}
+
+/**
+ * A verb with its members: values with what they are now, actions with what they take.
+ */
+private function verbJson(Verb $verb) : json::Value
+{
+    json::Value $members = json::arr();
+    foreach ($verb->knobs as $knob) {
+        json::Value $row = json::object();
+        $row['name'] = $knob->name;
+        $row['help'] = $knob->help;
+        $row['takes'] = $knob->range();
+        $row['value'] = knobText($knob, $knob->value());
+        $row['unit'] = $knob->unit;
+        $row['changed'] = $knob->changed();
+        $members[] = $row;
+    }
+
+    foreach ($verb->actions as $action) {
+        json::Value $row = json::object();
+        $row['name'] = $action->name;
+        $row['help'] = $action->help;
+        $row['takes'] = $action->signature();
+        $members[] = $row;
+    }
+
+    json::Value $o = json::object();
+    $o['name'] = $verb->name;
+    $o['group'] = $verb->group->label();
+    $o['help'] = $verb->help;
+    $o['members'] = $members;
+    return $o;
 }

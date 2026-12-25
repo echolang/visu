@@ -1,6 +1,6 @@
 /**
- * The `physics` verb: world status, the debug overlay, gravity, dropping test bodies onto
- * whatever is below, a stress pile for profiling the step, and a straight-down ray.
+ * `physics`: the world's state, the debug overlay, gravity, dropping test bodies onto whatever is
+ * below, a stress pile for profiling the step, and a straight-down ray.
  */
 
 namespace visu::console;
@@ -9,183 +9,10 @@ use visu::components::{Collider, RigidBody};
 use visu::ecs::{Entities, Entity};
 use visu::geo::{Ray, Transform};
 use visu::math::Vec3;
-use visu::physics::{ColliderShape, PhysicsHit, PhysicsLayer, PhysicsPile, PhysicsWorld, pileLayers, pileSide, stackPile};
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::physics::{ColliderShape, PhysicsHit, PhysicsPile, PhysicsWorld, pileLayers, pileSide, stackPile};
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
 
-/**
- * Metres above the ground a dropped body starts, and the height a console ray starts from.
- */
-internal const float32 PHYSICS_DROP_HEIGHT = 5.0f;
-internal const float32 PHYSICS_RAY_TOP = 10000.0f;
-
-/**
- * A stress pile holds at most this many bodies.
- */
-internal const int32 PHYSICS_STRESS_MAX = 4096;
-
-internal enum PhysicsConsoleAction
-{
-    case status;
-    case usage;
-    case debug(bool $on, bool $aabb, bool $contacts);
-    case debugVehicles(bool $on);
-    case gravity(Vec3 $g);
-    case sleep(float32 $seconds);
-    case drop(bool $sphere, float32 $size, float32 $x, float32 $z);
-    case stress(int32 $count, bool $sphere, float32 $size, float32 $x, float32 $z, string $model);
-    case clear;
-    case ray(float32 $x, float32 $z);
-}
-
-internal function parsePhysicsConsole(const ConsoleCommandSignal& $cmd) : PhysicsConsoleAction
-{
-    if (!$cmd->isAction('physics')) {
-        return .usage;
-    }
-
-    usize $n = $cmd->parts->count();
-    if ($n == 1) {
-        return .status;
-    }
-
-    string $arg = $cmd->parts[1];
-    if ($arg == 'debug') {
-        if ($n < 3) {
-            return .debug(true, false, false);
-        }
-
-        string $word = $cmd->parts[2];
-        if ($word == 'aabb') {
-            return .debug(true, true, false);
-        }
-
-        if ($word == 'contacts') {
-            return .debug(true, false, true);
-        }
-
-        if ($word == 'vehicles') {
-            if ($n < 4) {
-                return .debugVehicles(true);
-            }
-
-            bool $show = guard consoleSwitch($cmd->parts[3]) else {
-                return .usage;
-            }
-            return .debugVehicles($show);
-        }
-
-        bool $on = guard consoleSwitch($word) else {
-            return .usage;
-        }
-        return .debug($on, false, false);
-    }
-
-    if ($arg == 'gravity' && $n == 5) {
-        float32 $x = guard consoleFloat($cmd, 2) else {
-            return .usage;
-        }
-        float32 $y = guard consoleFloat($cmd, 3) else {
-            return .usage;
-        }
-        float32 $z = guard consoleFloat($cmd, 4) else {
-            return .usage;
-        }
-        return .gravity(Vec3($x, $y, $z));
-    }
-
-    if ($arg == 'sleep' && $n == 3) {
-        float32 $seconds = guard consoleFloat($cmd, 2) else {
-            return .usage;
-        }
-        if ($seconds < 0.0f) {
-            return .usage;
-        }
-        return .sleep($seconds);
-    }
-
-    if ($arg == 'drop' && $n == 6) {
-        string $kind = $cmd->parts[2];
-        if ($kind != 'box' && $kind != 'sphere') {
-            return .usage;
-        }
-
-        float32 $size = guard consoleFloat($cmd, 3) else {
-            return .usage;
-        }
-        float32 $x = guard consoleFloat($cmd, 4) else {
-            return .usage;
-        }
-        float32 $z = guard consoleFloat($cmd, 5) else {
-            return .usage;
-        }
-        if ($size <= 0.0f) {
-            return .usage;
-        }
-        return .drop($kind == 'sphere', $size, $x, $z);
-    }
-
-    if ($arg == 'stress' && ($n == 7 || $n == 8)) {
-        int64 $count = guard str::int($cmd->parts[2]) else {
-            return .usage;
-        }
-        string $kind = $cmd->parts[3];
-        if ($kind != 'box' && $kind != 'sphere') {
-            return .usage;
-        }
-
-        float32 $size = guard consoleFloat($cmd, 4) else {
-            return .usage;
-        }
-        float32 $x = guard consoleFloat($cmd, 5) else {
-            return .usage;
-        }
-        float32 $z = guard consoleFloat($cmd, 6) else {
-            return .usage;
-        }
-        if ($count < 1 || $count > PHYSICS_STRESS_MAX as int64 || $size <= 0.0f) {
-            return .usage;
-        }
-        string $model = '';
-        if ($n == 8) {
-            $model = $cmd->parts[7];
-        }
-        return .stress($count as int32, $kind == 'sphere', $size, $x, $z, $model);
-    }
-
-    if ($arg == 'clear' && $n == 2) {
-        return .clear;
-    }
-
-    if ($arg == 'ray' && $n == 4) {
-        float32 $x = guard consoleFloat($cmd, 2) else {
-            return .usage;
-        }
-        float32 $z = guard consoleFloat($cmd, 3) else {
-            return .usage;
-        }
-        return .ray($x, $z);
-    }
-
-    return .usage;
-}
-
-/**
- * The float argument at `$index`, or null when it is missing or not a number.
- */
-internal function consoleFloat(const ConsoleCommandSignal& $cmd, usize $index) : float32?
-{
-    if ($cmd->parts->count() <= $index) {
-        return null;
-    }
-
-    float64 $v = guard str::float($cmd->parts[$index]) else {
-        return null;
-    }
-    return $v as float32;
-}
-
-public class PhysicsConsole : ConsoleCommandHandler
+public class PhysicsConsole : VerbSource
 {
     private PhysicsWorld $world;
     private Entities $entities;
@@ -202,56 +29,45 @@ public class PhysicsConsole : ConsoleCommandHandler
         $this->dropped = array<Entity>();
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('physics', $this, PHYSICS_USAGE);
-        array<string> $names = array<string>();
-        $names[] = 'physics';
-        return $names;
-    }
-
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        PhysicsConsoleAction $action = parsePhysicsConsole($cmd);
-        match ($action) {
-            PhysicsConsoleAction::status => {
-                $this->status($console);
-            },
-            PhysicsConsoleAction::usage => {
-                $console->writeLine('usage: physics [debug [on|off|aabb|contacts|vehicles [on|off]]|gravity <x> <y> <z>|sleep <seconds>|drop box|sphere <size> <x> <z>|stress <count> box|sphere <size> <x> <z> [model]|clear|ray <x> <z>]');
-            },
-            PhysicsConsoleAction::debug($on, $aabb, $contacts) => {
-                $this->world->showDebug($on, aabb: $aabb, contacts: $contacts);
-                $console->writeLine("physics debug {$on}");
-            },
-            PhysicsConsoleAction::debugVehicles($on) => {
-                $this->world->debugVehicles = $on;
-                if ($on && !$this->world->debugging) {
-                    $this->world->showDebug(true);
-                }
-                $console->writeLine("physics debug vehicles {$on}");
-            },
-            PhysicsConsoleAction::gravity($g) => {
-                $this->world->setGravity($g);
-                $console->writeLine("physics gravity {$g->x} {$g->y} {$g->z}");
-            },
-            PhysicsConsoleAction::sleep($seconds) => {
-                $this->world->setSleepSeconds($seconds);
-                $console->writeLine("physics sleep {$seconds} s");
-            },
-            PhysicsConsoleAction::drop($sphere, $size, $x, $z) => {
-                $this->drop($console, $sphere, $size, $x, $z);
-            },
-            PhysicsConsoleAction::stress($count, $sphere, $size, $x, $z, $model) => {
-                $this->stress($console, $count, $sphere, $size, $x, $z, $model);
-            },
-            PhysicsConsoleAction::clear => {
-                $this->clear($console);
-            },
-            PhysicsConsoleAction::ray($x, $z) => {
-                $this->ray($console, $x, $z);
-            },
-        };
+        PhysicsWorld $w = $this->world;
+        PhysicsConsole $me = $this;
+        Verb $v = $set->verb('physics', 'Bodies: what moves, gravity, tests', .world);
+        $v->action('debug', 'Draw the shapes, with their boxes or contacts', [Arg::choice('what', ['on', 'off', 'aabb', 'contacts'])->maybe()], function(Args $a, DebugConsole $c) : void {
+            string $what = $a->text('what', 'on');
+            $w->showDebug($what != 'off', aabb: $what == 'aabb', contacts: $what == 'contacts');
+            $c->writeLine("physics debug {$what}");
+        });
+        $v->toggle('debug vehicles', 'Draw springs, wheels and tyre forces', () => $w->debugVehicles, function(bool $x) : void {
+            $w->debugVehicles = $x;
+            if ($x && !$w->debugging) {
+                $w->showDebug(true);
+            }
+        });
+        $v->vector('gravity', 'x y z', Span(-20.0f, 20.0f), function() : Vec3 {
+            return $w->gravity();
+        }, function(Vec3 $x) : void {
+            $w->setGravity($x);
+        })->in('m/s2');
+        $v->number('sleep', 'A body at rest sleeps after this', Span(0.0f, 10.0f), () => $w->sleepSeconds(), function(float32 $x) : void {
+            $w->setSleepSeconds($x);
+        })->atLeast(0.0f)->in('s');
+        $v->action('drop', 'Drop a body', [Arg::choice('shape', ['box', 'sphere']), Arg::number('size')->atLeast(0.001f), Arg::number('x'), Arg::number('z')], function(Args $a, DebugConsole $c) : void {
+            $me->drop($c, $a->text('shape') == 'sphere', $a->number('size'), $a->number('x'), $a->number('z'));
+        });
+        $v->action('stress', 'Drop a pile, for profiling', [Arg::whole('count')->atLeast(1.0f)->atMost(4096.0f), Arg::choice('shape', ['box', 'sphere']), Arg::number('size')->atLeast(0.001f), Arg::number('x'), Arg::number('z'), Arg::text('model')->maybe()], function(Args $a, DebugConsole $c) : void {
+            $me->stress($c, $a->whole('count') as int32, $a->text('shape') == 'sphere', $a->number('size'), $a->number('x'), $a->number('z'), $a->text('model'));
+        });
+        $v->action('clear', 'Take back what drop and stress made', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $me->clear($c);
+        });
+        $v->action('ray', 'What a ray straight down meets', [Arg::number('x'), Arg::number('z')], function(Args $a, DebugConsole $c) : void {
+            $me->ray($c, $a->number('x'), $a->number('z'));
+        });
+        $v->facts(function(DebugConsole $c) : void {
+            $me->status($c);
+        });
     }
 
     private function status(DebugConsole $console) : void
@@ -352,4 +168,8 @@ public class PhysicsConsole : ConsoleCommandHandler
     }
 }
 
-internal const PHYSICS_USAGE = 'debug [on|off|aabb|contacts|vehicles [on|off]]|gravity <x> <y> <z>|sleep <seconds>|drop box|sphere <size> <x> <z>|stress <count> box|sphere <size> <x> <z> [model]|clear|ray <x> <z>';
+/**
+ * Metres above the ground a dropped body starts, and the height a console ray starts from.
+ */
+internal const float32 PHYSICS_DROP_HEIGHT = 5.0f;
+internal const float32 PHYSICS_RAY_TOP = 10000.0f;

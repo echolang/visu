@@ -1,0 +1,234 @@
+/**
+ * How the console prints values and tables. Pure text, so what a verb prints is testable.
+ */
+
+namespace visu::runtime;
+
+/**
+ * Six digits that count, no trailing zeros and never an exponent: `0.00005`, `1500`, `1.216`.
+ */
+public function numberText(float32 $x) : string
+{
+    if ($x != $x) {
+        return 'nan';
+    }
+
+    if ($x == 0.0f) {
+        return '0';
+    }
+
+    float64 $rest = $x as float64;
+    string $out = '';
+    if ($rest < 0.0) {
+        $out = '-';
+        $rest = 0.0 - $rest;
+    }
+
+    if ($rest >= 1000000000000.0) {
+        return "{$x}";
+    }
+
+    int32 $decimals = 5;
+    float64 $probe = $rest;
+    while ($probe >= 10.0 && $decimals > 0) {
+        $probe = $probe / 10.0;
+        $decimals = $decimals - 1;
+    }
+
+    while ($probe < 1.0 && $decimals < 12) {
+        $probe = $probe * 10.0;
+        $decimals = $decimals + 1;
+    }
+
+    int64 $scale = 1;
+    for (int32 $i = 0; $i < $decimals; $i = $i + 1) {
+        $scale = $scale * 10;
+    }
+
+    int64 $all = std::math::round($rest * ($scale as float64)) as int64;
+    if ($all == 0) {
+        return '0';
+    }
+
+    while ($decimals > 0 && $all % 10 == 0) {
+        $all = $all / 10;
+        $scale = $scale / 10;
+        $decimals = $decimals - 1;
+    }
+
+    int64 $whole = $all / $scale;
+    $out->append("{$whole}");
+    if ($decimals == 0) {
+        return $out;
+    }
+
+    int64 $part = $all % $scale;
+    string $digits = "{$part}";
+    $out->append('.');
+    int32 $zeros = $decimals - ($digits->size() as int32);
+    while ($zeros > 0) {
+        $out->append('0');
+        $zeros = $zeros - 1;
+    }
+    $out->append($digits);
+    return $out;
+}
+
+/**
+ * A knob's value the way it is typed, so a printed line can be pasted back.
+ */
+public function knobText(const Knob& $knob, const KnobValue& $value) : string
+{
+    if ($knob->kind == KnobKind::toggle) {
+        if ($value->on()) {
+            return 'on';
+        }
+
+        return 'off';
+    }
+
+    if ($knob->kind == KnobKind::choice) {
+        return quoted($value->word);
+    }
+
+    string $out = numberText($value->number->x);
+    for (int32 $i = 1; $i < $knob->size; $i = $i + 1) {
+        $out->append(' ');
+        $out->append(numberText($value->at($i)));
+    }
+
+    return $out;
+}
+
+/**
+ * `$text` filled with spaces to `$width` columns. A longer one stays whole.
+ */
+internal function padded(const string& $text, usize $width) : string
+{
+    string $out = $text;
+    usize $have = $text->count();
+    while ($have < $width) {
+        $out->append(' ');
+        $have = $have + 1;
+    }
+
+    return $out;
+}
+
+/**
+ * Rows of columns, each as wide as its widest cell; the last one is not filled. `$first` is the
+ * least the first one takes, so several tables line up.
+ */
+public function tableText(const array<array<string>>& $rows, first: usize $first = 0) : array<string>
+{
+    array<usize> $widths = [$first];
+    foreach ($rows as const &$row) {
+        for (usize $i = 0; $i < $row->count(); $i = $i + 1) {
+            usize $wide = $row[$i]->count();
+            if ($i >= $widths->count()) {
+                $widths[] = $wide;
+            } else if ($wide > $widths[$i]) {
+                $widths[$i] = $wide;
+            }
+        }
+    }
+
+    array<string> $out = array<string>();
+    foreach ($rows as const &$row) {
+        string $line = ' ';
+        for (usize $i = 0; $i < $row->count(); $i = $i + 1) {
+            $line->append(' ');
+            if ($i + 1 == $row->count()) {
+                $line->append($row[$i]);
+            } else {
+                $line->append(padded($row[$i], $widths[$i] + 1));
+            }
+        }
+
+        usize $end = $line->size();
+        while ($end > 0 && $line->byte($end - 1) == 32) {
+            $end = $end - 1;
+        }
+
+        $out[] = $line->sub(0, $end);
+    }
+
+    return $out;
+}
+
+/**
+ * The verb's values: name, value (`*` when it moved since the console first touched it), help.
+ */
+public function valueRows(Verb $verb) : array<string>
+{
+    array<array<string>> $rows = array<array<string>>();
+    foreach ($verb->knobs as $knob) {
+        KnobValue $value = $knob->value();
+        string $shown = knobText($knob, $value);
+        if (!$knob->unit->empty()) {
+            $shown->append(' ');
+            $shown->append($knob->unit);
+        }
+
+        if ($knob->changed()) {
+            $shown->append(' *');
+        }
+
+        array<string> $row = [$knob->name, $shown, $knob->help];
+        $rows[] = $row;
+    }
+
+    return tableText($rows);
+}
+
+/**
+ * All that a verb takes: values with what may be typed, then actions with their arguments.
+ */
+public function helpRows(Verb $verb) : array<string>
+{
+    array<array<string>> $rows = array<array<string>>();
+    foreach ($verb->knobs as $knob) {
+        string $range = $knob->range();
+        if (!$knob->unit->empty()) {
+            $range->append(' ');
+            $range->append($knob->unit);
+        }
+
+        string $help = $knob->help;
+        if ($knob->leads) {
+            string $verbName = $verb->name;
+            $help->append(" (also straight after {$verbName})");
+        }
+
+        array<string> $row = [$knob->name, $range, $help];
+        $rows[] = $row;
+    }
+
+    foreach ($verb->actions as $action) {
+        string $name = $action->name;
+        string $signature = '';
+        foreach ($action->args as $arg) {
+            if (!$signature->empty()) {
+                $signature->append(' ');
+            }
+
+            $signature->append($arg->label());
+        }
+
+        if ($name->empty()) {
+            $name = '-';
+        }
+
+        array<string> $row = [$name, $signature, $action->help];
+        $rows[] = $row;
+        foreach ($action->args as $arg) {
+            if ($arg->kind == ArgKind::choice) {
+                string $words = str::join($arg->words, '|');
+                array<string> $more = ['', '', "{$arg->name}: {$words}"];
+                $rows[] = $more;
+            }
+        }
+    }
+
+    return tableText($rows);
+}

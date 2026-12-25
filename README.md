@@ -254,6 +254,50 @@ Read it three ways:
 
 `--define VISU_RELEASE` compiles every measuring body to nothing: no tree, no timestamps, no sample buffers. Call sites stay as they are; the graph tab reads `profiling compiled out (VISU_RELEASE)`.
 
+## Debug console
+
+The key left of 1 (or Ctrl+B) opens it. What one can look at or change while the program runs is
+declared once, in a `VerbSource`:
+
+```echo
+public class FogConsole : VerbSource
+{
+    // ...
+    public function declare(VerbSet $set) : void
+    {
+        DeferredRenderer $r = $this->renderer;
+        Verb $v = $set->verb('fog', 'Height fog, the haze near the ground', .look);
+        $v->enabled(() => $r->fog->enabled, function(bool $on) : void {
+            $r->fog->enabled = $on;
+        });
+        $v->number('density', 'Thickness per metre', Span(0.0f, 0.02f, curve: 3.0f), () => $r->fog->density, function(float32 $x) : void {
+            $r->fog->density = $x;
+        })->atLeast(0.0f);
+        $v->action('preset', 'Load a stock fog', [Arg::choice('name', ['clear', 'heavy'])], function(Args $a, DebugConsole $c) : void {
+            // $a->text('name') is one of the two
+        });
+    }
+}
+```
+
+Bind it with `Systems.bindConsole` (gone with the scene) or `$console->declare` (for the process).
+The rest follows from the declaration:
+
+- **Typing.** Suggestions for every word, live names included (`Arg::live`). Up and Down pick, Tab
+  takes. A wrong word is answered with what would have been right.
+- **Reading.** A bare verb prints its values as a table, `*` marks what changed. `help` lists the
+  verbs by group, `help <verb>` one of them, `help <word>` searches. The wheel and Page Up scroll,
+  Ctrl+F filters, Ctrl+C copies the last answer, Ctrl+V pastes (Cmd on a Mac).
+- **Tuning.** `tweak <verb> [value]`, or Shift+Enter on a typed verb, pins a panel with sliders that
+  stays when the console closes. `reset <verb> [value]` takes changes back, `changed` prints them
+  as lines to paste.
+- **Elsewhere.** dcapture's `console` steps and the debug server run the same lines. `writeError`
+  makes a dcapture run record the line as failed. `--flag devui.scene=true` draws console and
+  panels into `scene`, headless too, so a dump shows them.
+
+`$set->extend('fog')` adds to a verb somebody else declares, in either order; `$set->moved(old, to:
+new)` tells whoever types a name that went where it is now.
+
 ## ECS
 
 Entities are 64-bit ids (`Entity`: a 32-bit index and a 32-bit version; `fold()` gives a 32-bit hash). Components are structs packed in a `View<T>` (an EnTT sparse set whose index side is paged in blocks of 4096, so a view only pays for the pages its entities fall in). `view<T>()` is both the query and the packed list:

@@ -1,93 +1,47 @@
 /**
- * Console grammar and handler for the renderer's ray tracing: the switch, the reach round the eye
- * when no feature sets one, the camera-ray debug view, and the scene's numbers (a readback stall,
- * debug only).
+ * `ray`: the ray scene and the shadows traced in it.
  */
 
 namespace visu::console;
 
 use visu::graphics::DeferredRenderer;
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
 
-internal const RAY_USAGE = 'usage: ray [on|off|range <m>|debug hits on|off|settle <0..1>|skip on|off]';
-
-public class RayConsole : ConsoleCommandHandler
+public class RayConsole : VerbSource
 {
-    public DeferredRenderer $renderer;
+    private DeferredRenderer $renderer;
 
     public constructor(DeferredRenderer $renderer)
     {
         $this->renderer = $renderer;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('ray', $this, 'on|off|range <m>|debug hits on|off|settle <0..1>|skip on|off');
-        array<string> $names = array<string>();
-        $names[] = 'ray';
-        return $names;
-    }
-
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if (!$cmd->isAction('ray')) {
-            return;
-        }
-
-        usize $n = $cmd->parts->count();
-        if ($n == 1) {
-            $console->writeLine($this->renderer->rays->stats());
-            return;
-        }
-
-        string $verb = $cmd->parts[1];
-        if ($n == 2 && ($verb == 'on' || $verb == 'off')) {
-            $this->renderer->rays->pin($verb == 'on');
-            $console->writeLine($this->renderer->rays->stats());
-            return;
-        }
-
-        if ($n == 3 && $verb == 'range') {
-            float32 $m = guard consoleFloat($cmd, 2) else {
-                $console->writeLine(RAY_USAGE);
-                return;
-            }
-            $this->renderer->rays->range = $m;
-            $console->writeLine("ray: range {$m} m");
-            return;
-        }
-
-        if ($n == 3 && $verb == 'settle') {
-            float32 $near = guard consoleFloat($cmd, 2) else {
-                $console->writeLine(RAY_USAGE);
-                return;
-            }
-            $this->renderer->rayShadows->settle = $near;
-            $console->writeLine("ray: settle {$near}");
-            return;
-        }
-
-        if ($n == 3 && $verb == 'skip') {
-            bool $skip = guard consoleSwitch($cmd->parts[2]) else {
-                $console->writeLine(RAY_USAGE);
-                return;
-            }
-            $this->renderer->rayShadows->skipAway = $skip;
-            $console->writeLine("ray: skip {$cmd->parts[2]}");
-            return;
-        }
-
-        if ($n == 4 && $verb == 'debug' && $cmd->parts[2] == 'hits') {
-            bool $show = guard consoleSwitch($cmd->parts[3]) else {
-                $console->writeLine(RAY_USAGE);
-                return;
-            }
-            $this->renderer->rays->debugHits = $show;
-            $console->writeLine("ray: debug hits {$cmd->parts[3]}");
-            return;
-        }
-
-        $console->writeLine(RAY_USAGE);
+        DeferredRenderer $r = $this->renderer;
+        Verb $v = $set->verb('ray', 'Ray traced shadows', .render);
+        $v->action('on', 'Keep the ray scene even when nothing asks for it', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $r->rays->pin(true);
+            $c->writeLine($r->rays->stats());
+        });
+        $v->action('off', 'Keep it only while something traces', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $r->rays->pin(false);
+            $c->writeLine($r->rays->stats());
+        });
+        $v->number('range', 'How far a ray looks', Span(1.0f, 2000.0f, curve: 2.0f), () => $r->rays->range, function(float32 $x) : void {
+            $r->rays->range = $x;
+        })->atLeast(0.0f)->in('m');
+        $v->number('settle', 'How soon a shadow settles', Span(0.0f, 1.0f), () => $r->rayShadows->settle, function(float32 $x) : void {
+            $r->rayShadows->settle = $x;
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->toggle('skip', 'Trace nothing for what faces away from the light', () => $r->rayShadows->skipAway, function(bool $x) : void {
+            $r->rayShadows->skipAway = $x;
+        });
+        $v->toggle('debug hits', 'Paint what the rays hit', () => $r->rays->debugHits, function(bool $x) : void {
+            $r->rays->debugHits = $x;
+        });
+        $v->facts(function(DebugConsole $c) : void {
+            $c->writeLine($r->rays->stats());
+        });
     }
 }

@@ -1,0 +1,233 @@
+/**
+ * One value a verb owns: how to read it, how to write it, and what may be written. `Verb.toggle`,
+ * `number`, `whole`, `choice`, `color` and `vector` make them; the chained calls narrow them.
+ */
+
+namespace visu::runtime;
+
+public class Knob
+{
+    public const string $name;
+    public const string $help;
+
+    /**
+     * Both in lower case, so a search does not fold thousands of lines at every key.
+     */
+    internal const string $lowName;
+    internal const string $lowHelp;
+    public const KnobKind $kind;
+
+    /**
+     * Numbers it takes: 1, or 3 for a colour, or 2 to 4 for a vector.
+     */
+    public const int32 $size;
+    public Span $span;
+    public string $unit;
+    public float32? $floor;
+    public float32? $ceiling;
+
+    /**
+     * What a choice may be.
+     */
+    public array<string> $words;
+
+    /**
+     * Its value may follow the verb directly: `fog on`, `aa taa`.
+     */
+    public bool $leads;
+
+    /**
+     * A write is expensive (it re-bakes something), so a slider writes once, when it is let go.
+     */
+    public bool $settles;
+
+    /**
+     * What it held before the console or a panel first touched it. `reset` goes back here, and
+     * `changed` lists the knobs that differ from it.
+     */
+    public KnobValue? $was;
+
+    /**
+     * Its own number, so a panel can tell it from the knob a scene before declared.
+     */
+    public const int64 $serial;
+    private function<KnobValue()> $read;
+    private function<void(KnobValue)> $write;
+
+    public constructor(
+        string $name,
+        string $help,
+        KnobKind $kind,
+        function<KnobValue()> $read,
+        function<void(KnobValue)> $write,
+        size: int32 $size = 1,
+        span: Span $span = Span(0.0f, 1.0f)
+    )
+    {
+        $this->name = $name;
+        $this->help = $help;
+        $this->lowName = str::lower($name);
+        $this->lowHelp = str::lower($help);
+        $this->kind = $kind;
+        $this->size = $size;
+        $this->span = $span;
+        $this->unit = '';
+        $this->floor = null;
+        $this->ceiling = null;
+        $this->words = array<string>();
+        $this->leads = false;
+        $this->settles = false;
+        $this->was = null;
+        KnobSerial::$last = KnobSerial::$last + 1;
+        $this->serial = KnobSerial::$last;
+        $this->read = $read;
+        $this->write = $write;
+    }
+
+    /**
+     * Refuse anything under `$x`.
+     */
+    public function atLeast(float32 $x) : Knob
+    {
+        $this->floor = $x;
+        return $this;
+    }
+
+    /**
+     * Refuse anything over `$x`.
+     */
+    public function atMost(float32 $x) : Knob
+    {
+        $this->ceiling = $x;
+        return $this;
+    }
+
+    /**
+     * The unit it prints with, `m` or `deg`.
+     */
+    public function in(string $unit) : Knob
+    {
+        $this->unit = $unit;
+        return $this;
+    }
+
+    /**
+     * Let its value follow the verb directly. One knob a verb.
+     */
+    public function leading() : Knob
+    {
+        $this->leads = true;
+        return $this;
+    }
+
+    /**
+     * Write when a slider is let go, not while it moves.
+     */
+    public function settling() : Knob
+    {
+        $this->settles = true;
+        return $this;
+    }
+
+    public function value() : KnobValue
+    {
+        $read = $this->read;
+        return $read();
+    }
+
+    /**
+     * Write `$value` and remember what stood there the first time.
+     */
+    public function set(KnobValue $value) : void
+    {
+        $this->hold();
+        $write = $this->write;
+        $write($value);
+    }
+
+    /**
+     * Remember the value as it is, unless one is remembered already.
+     */
+    public function hold() : void
+    {
+        if ($this->was == null) {
+            $this->was = $this->value();
+        }
+    }
+
+    public function changed() : bool
+    {
+        KnobValue $was = guard $this->was else {
+            return false;
+        }
+        return !$was->same($this->value());
+    }
+
+    /**
+     * Back to what it was. False when it already is.
+     */
+    public function reset() : bool
+    {
+        if (!$this->changed()) {
+            return false;
+        }
+
+        KnobValue $was = guard $this->was;
+        $write = $this->write;
+        $write($was);
+        return true;
+    }
+
+    /**
+     * What may be typed: `0 to 1`, `at least 50`, `off|fxaa|smaa|taa`. Without a hard bound it is
+     * the slider's reach, marked with a tilde.
+     */
+    public const function range() : string
+    {
+        if ($this->kind == KnobKind::toggle) {
+            return 'on|off';
+        }
+
+        if ($this->kind == KnobKind::choice) {
+            return str::join($this->words, '|');
+        }
+
+        if ($this->kind == KnobKind::color) {
+            return 'r g b';
+        }
+
+        return boundsText($this->floor, $this->ceiling, $this->span);
+    }
+}
+
+internal class KnobSerial
+{
+    public static int64 $last = 0;
+}
+
+internal function boundsText(float32? $floor, float32? $ceiling, const Span& $span) : string
+{
+    if ($floor != null && $ceiling != null) {
+        float32 $lo = guard $floor;
+        float32 $hi = guard $ceiling;
+        string $a = numberText($lo);
+        string $b = numberText($hi);
+        return "{$a} to {$b}";
+    }
+
+    if ($floor != null) {
+        float32 $lo = guard $floor;
+        string $a = numberText($lo);
+        return "at least {$a}";
+    }
+
+    if ($ceiling != null) {
+        float32 $hi = guard $ceiling;
+        string $b = numberText($hi);
+        return "at most {$b}";
+    }
+
+    string $a = numberText($span->from);
+    string $b = numberText($span->to);
+    return "~{$a} to {$b}";
+}

@@ -34,6 +34,7 @@ use visu::instrument::{DrawSource, Instruments, Overlay, ResourceSource, Sample}
 use visu::math::Vec2;
 use visu::os::{Window, WindowHints};
 use visu::os::input::{ContextMap, InputHub};
+use visu::devui::DevUi;
 use visu::runtime::{DebugConsole, EventLoop};
 use visu::scene::Director;
 use visu::signal::Dispatcher;
@@ -55,6 +56,13 @@ public class Host
     public Instruments $instruments;
     public Ui? $ui;
     public DebugConsole? $console;
+    private DevUi? $devUi;
+
+    /**
+     * `--flag devui.scene=true`: draw console and panels into the scene, headless too, so a dump
+     * has them. Only for looking at them.
+     */
+    private bool $devUiInScene;
     public int32 $frameIndex;
 
     /**
@@ -159,6 +167,8 @@ public class Host
         $this->blit = FullscreenTextureRenderer();
         $this->overlay = null;
         $this->console = null;
+        $this->devUi = null;
+        $this->devUiInScene = false;
     }
 
     public function initialize() : status<HostError>
@@ -361,6 +371,9 @@ public class Host
         $scenePipe->add(ClearPass($sceneTarget, ClearPassOptions(color: $this->config->clearColor)));
         $scene($ctx, $sceneTarget);
         $this->addUi($scenePipe, $sceneTarget, $ui);
+        if ($this->devUiInScene) {
+            $this->addDevUi($scenePipe, $sceneTarget);
+        }
         visu::profile::end();
         bool $presented = $this->finishFrame($scenePipe, $frame, $color, $compensation);
         $frame->clear();
@@ -481,6 +494,13 @@ public class Host
             $this->overlay = null;
         }
 
+        DevUi? $maybePanels = $this->devUi;
+        if ($maybePanels != null) {
+            DevUi $panels = guard $maybePanels;
+            $panels->destroy();
+            $this->devUi = null;
+        }
+
         DebugConsole? $maybeConsole = $this->console;
 
         if ($maybeConsole != null) {
@@ -524,6 +544,7 @@ public class Host
         }
         float32 $dpi = $scene->contentScaleX;
         visu::profile::begin('ui');
+        $ui->block($this->devUi?->hovered() ?? false);
         $ui->beginFrame(
             Vec2($scene->width as float32, $scene->height as float32),
             $dpi,
@@ -533,6 +554,23 @@ public class Host
         $ui->endFrame();
         visu::profile::end();
         $ui->pass($pipeline, $scene);
+    }
+
+    /**
+     * The tweak panels, and the console over them.
+     */
+    private function addDevUi(Pipeline $pipeline, TargetRef $target) : void
+    {
+        DebugConsole $console = guard $this->console else {
+            return;
+        }
+        DevUi? $panels = $this->devUi;
+        if ($panels != null) {
+            DevUi $devUi = guard $panels;
+            $devUi->attachPass($pipeline, $target, $console, $this->uiScale);
+        }
+
+        $console->attachPass($pipeline, $target);
     }
 
     private function finishFrame(
@@ -578,11 +616,8 @@ public class Host
             $this->instruments->skip();
         }
 
-        DebugConsole? $maybeConsole = $this->console;
-
-        if ($maybeConsole != null) {
-            DebugConsole $console = guard $maybeConsole;
-            $console->attachPass($presentPipe, $back->target);
+        if (!$this->devUiInScene) {
+            $this->addDevUi($presentPipe, $back->target);
         }
 
         visu::profile::begin('present');
@@ -782,23 +817,21 @@ public class Host
         }
 
         DebugConsole $console = DebugConsole($this->dispatcher, $this->input);
-        if (!$this->config->headless) {
+        $this->devUiInScene = flags()->bool('devui.scene', false);
+        if (!$this->config->headless || $this->devUiInScene) {
             loadConsoleOverlay($console, $this->device);
+            Paths $paths = $this->services->get<Paths>();
+            $this->devUi = DevUi($this->device, $this->input, visu::ui::resolveFontDir($paths->resourcesFont));
         }
 
-        FlagConsole $flagVerbs = FlagConsole();
-        $flagVerbs->registerConsoleCommands($console->registry);
-        GpuConsole $gpuVerbs = GpuConsole($this->device, $this->pool);
-        $gpuVerbs->registerConsoleCommands($console->registry);
-        DCaptureConsole $verbs = DCaptureConsole($this->dumps, $this->script);
-        $verbs->registerConsoleCommands($console->registry);
-        ProfileConsole $profileVerbs = ProfileConsole(profiler(), $this->dumps);
-        $profileVerbs->registerConsoleCommands($console->registry);
+        $console->declare(FlagConsole());
+        $console->declare(GpuConsole($this->device, $this->pool));
+        $console->declare(DCaptureConsole($this->dumps, $this->script));
+        $console->declare(ProfileConsole(profiler(), $this->dumps));
         Overlay? $maybeOverlay = $this->overlay;
         if ($maybeOverlay != null) {
             Overlay $hud = guard $maybeOverlay;
-            OverlayConsole $metrics = OverlayConsole($hud);
-            $metrics->registerConsoleCommands($console->registry);
+            $console->declare(OverlayConsole($hud));
         }
 
         $this->console = $console;

@@ -1,0 +1,116 @@
+/**
+ * The console with 2000 verbs of six members each, about thirty times what the estate has. Writes
+ * what each step costs to `var/verbscale.txt`: `echoc test --filter verbscale_costs --define bench`.
+ */
+
+use visu::os::{Window, WindowHints};
+use visu::os::input::InputHub;
+use visu::runtime::{Arg, Args, DebugConsole, Span, Suggestion, Verb, VerbCall, VerbGroup, VerbSet, VerbTable, parseVerb, signatureAt, suggest, verbGroups};
+use visu::signal::Dispatcher;
+
+const int32 SCALE_VERBS = 2000;
+
+class Many
+{
+    public bool $on = true;
+    public float32 $x = 0.25f;
+}
+
+function scaleWord(int32 $i) : string
+{
+    array<string> $stems = ['fog', 'terrain', 'light', 'shadow', 'vehicle', 'person', 'cloud', 'road', 'grass', 'camera'];
+    string $stem = $stems[($i % 10) as usize];
+    // spread over the alphabet, not in order
+    int32 $k = ($i * 7919) % SCALE_VERBS;
+    return "{$stem}{$k}";
+}
+
+function scaleDeclare(VerbSet $set, Many $m) : void
+{
+    array<VerbGroup> $groups = verbGroups();
+    for (int32 $i = 0; $i < SCALE_VERBS; $i = $i + 1) {
+        Verb $v = $set->verb(scaleWord($i), 'What one can say about this one in a line of help', $groups[($i as usize) % $groups->count()]);
+        $v->enabled(() => $m->on, function(bool $on) : void { $m->on = $on; });
+        $v->number('density', 'Thickness per metre of it', Span(0.0f, 1.0f), () => $m->x, function(float32 $x) : void { $m->x = $x; });
+        $v->number('falloff', 'How fast it thins with height', Span(0.0f, 1.0f), () => $m->x, function(float32 $x) : void { $m->x = $x; });
+        $v->number('radius', 'How far it reaches from the eye', Span(0.0f, 1.0f), () => $m->x, function(float32 $x) : void { $m->x = $x; });
+        $v->action('preset', 'Load a stock one of these', [Arg::choice('name', ['clear', 'heavy'])], function(Args $a, DebugConsole $c) : void {});
+        $v->action('goto', 'Walk to a place on the map', [Arg::number('x'), Arg::number('z')], function(Args $a, DebugConsole $c) : void {});
+    }
+}
+
+function scaleSay(string& $out, const string& $what, std::time::instant $from) : void
+{
+    float64 $ms = (std::time::instant::now() - $from)->as_nanos() as float64 / 1000000.0;
+    $out->append("{$what:<28} {$ms:.3f} ms\n");
+}
+
+/**
+ * One look over them all: a wrong order, a list without end or a verb left behind shows here.
+ */
+test two_thousand_verbs_stay_sorted_and_leave_together
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = DebugConsole($d, InputHub(Window('console', 64, 64, WindowHints()), $d));
+    usize $before = $c->verbs->count();
+    VerbSet $set = VerbSet($c->verbs);
+    Many $m = Many();
+    scaleDeclare($set, $m);
+    array<string> $names = $c->verbs->names();
+    assert($names->count() == $before + (SCALE_VERBS as usize), 'all of them');
+    for (usize $i = 1; $i < $names->count(); $i = $i + 1) {
+        assert($names[$i - 1] < $names[$i], 'in the alphabet');
+    }
+
+    array<Suggestion> $offers = suggest('density', 7, $c->verbs);
+    assert($offers->count() == 200, 'a list has an end');
+    assert($offers[0]->value == '0.25', 'with the value as it is');
+    assert(suggest('help ', 5, $c->verbs)->count() == 200, 'live words too');
+    assert($c->run('help')->count() < 400, 'names alone, several a line');
+    $set->clear();
+    assert($c->verbs->count() == $before, 'only its own');
+    assert($c->verbs->find('fog0') == null, 'gone');
+}
+
+#[if: bench]
+test verbscale_costs
+{
+    string $out = '';
+    VerbTable $table = VerbTable();
+    VerbSet $set = VerbSet($table);
+    Many $m = Many();
+    std::time::instant $t = std::time::instant::now();
+    scaleDeclare($set, $m);
+    scaleSay($out, 'declare', $t);
+    foreach (['f', 'fo', 'fog', 'den', 'density', 'height', 'e', 'zzzz', 'fog1', 'fog110 ', 'fog110 den'] as const &$line) {
+        $t = std::time::instant::now();
+        usize $n = suggest($line, $line->size(), $table)->count();
+        scaleSay($out, "suggest '{$line}' ({$n})", $t);
+    }
+
+    $t = std::time::instant::now();
+    parseVerb('fog110 density 0.5', $table);
+    scaleSay($out, 'parse', $t);
+    $t = std::time::instant::now();
+    parseVerb('fogg110x density 0.5', $table);
+    scaleSay($out, 'parse a typo', $t);
+    $t = std::time::instant::now();
+    signatureAt('fog110 density', 14, $table);
+    scaleSay($out, 'signature', $t);
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = DebugConsole($d, InputHub(Window('console', 64, 64, WindowHints()), $d));
+    VerbSet $more = VerbSet($c->verbs);
+    scaleDeclare($more, $m);
+    foreach (['help', 'help density', 'help fog110', 'changed', 'fog110'] as const &$line) {
+        $t = std::time::instant::now();
+        usize $n = $c->run($line)->count();
+        scaleSay($out, "run '{$line}' ({$n} lines)", $t);
+    }
+
+    $t = std::time::instant::now();
+    $set->clear();
+    scaleSay($out, 'unload', $t);
+    assert($table->names()->empty());
+    guard std::fs::writefile('var/verbscale.txt', $out);
+}
+#[end]

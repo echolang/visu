@@ -1,202 +1,78 @@
 /**
- * Console grammar and handler for the camera exposure. `exposure` alone prints the state;
- * every other form edits `DeferredRenderer.exposure` and prints it again.
+ * `exposure`: how the camera meters, the renderer's `Exposure`.
  */
 
 namespace visu::console;
 
 use visu::graphics::{DeferredRenderer, Exposure};
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::math::Vec2;
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
 
-internal const EXPOSURE_USAGE = 'usage: exposure [auto|fixed|reset|ev <x>|strength <x>|room <x>|reference <lux>|min <ev>|max <ev>|speed <up> <down>|highlight <stops> <weight>|glint <x>]';
-
-/**
- * One parsed `exposure` form. `applyExposure` writes it onto a settings copy.
- */
-public enum ExposureEdit
+public class ExposureConsole : VerbSource
 {
-    case show;
-    case reset;
-    case auto(bool $on);
-    case compensation(float32 $ev);
-    case strength(float32 $x);
-    case room(float32 $x);
-    case reference(float32 $lux);
-    case min(float32 $ev);
-    case max(float32 $ev);
-    case speed(float32 $up, float32 $down);
-    case highlight(float32 $stops, float32 $weight);
-    case glint(float32 $x);
-    case invalid;
-}
-
-/**
- * Parse the words after `exposure`. Pure, so the grammar is testable without a renderer.
- */
-public function parseExposure(const array<string>& $parts) : ExposureEdit
-{
-    usize $n = $parts->count();
-    if ($n == 1) {
-        return .show;
-    }
-
-    string $verb = $parts[1];
-    if ($n == 2) {
-        if ($verb == 'auto') {
-            return .auto(true);
-        }
-        if ($verb == 'fixed') {
-            return .auto(false);
-        }
-        if ($verb == 'reset') {
-            return .reset;
-        }
-        return .invalid;
-    }
-
-    float64 $first = guard str::float($parts[2]) else {
-        return .invalid;
-    }
-    float32 $x = $first as float32;
-    if ($n == 4) {
-        float64 $second = guard str::float($parts[3]) else {
-            return .invalid;
-        }
-        float32 $y = $second as float32;
-        if ($verb == 'speed' && $x > 0.0f && $y > 0.0f && $x <= 60.0f && $y <= 60.0f) {
-            return .speed($x, $y);
-        }
-        if ($verb == 'highlight' && $x >= 0.0f && $x <= 16.0f && $y >= 0.0f && $y <= 1.0f) {
-            return .highlight($x, $y);
-        }
-        return .invalid;
-    }
-
-    if ($n != 3) {
-        return .invalid;
-    }
-
-    if ($verb == 'ev' && $x >= -16.0f && $x <= 16.0f) {
-        return .compensation($x);
-    }
-    if ($verb == 'room' && $x >= 0.0f && $x <= 1.0f) {
-        return .room($x);
-    }
-    if ($verb == 'strength' && $x >= 0.0f && $x <= 1.0f) {
-        return .strength($x);
-    }
-    if ($verb == 'reference' && $x > 0.0f) {
-        return .reference($x);
-    }
-    if ($verb == 'glint' && $x >= 0.0f) {
-        return .glint($x);
-    }
-    if ($verb == 'min' && $x >= -24.0f && $x <= 24.0f) {
-        return .min($x);
-    }
-    if ($verb == 'max' && $x >= -24.0f && $x <= 24.0f) {
-        return .max($x);
-    }
-    return .invalid;
-}
-
-/**
- * Write one edit onto `$exposure`. `show` and `invalid` leave it alone.
- */
-public function applyExposure(Exposure& $exposure, ExposureEdit $edit) : void
-{
-    match ($edit) {
-        ExposureEdit::show => {},
-        ExposureEdit::invalid => {},
-        ExposureEdit::reset => {
-            $exposure = Exposure();
-        },
-        ExposureEdit::auto($on) => {
-            $exposure->auto = $on;
-        },
-        ExposureEdit::compensation($ev) => {
-            $exposure->compensation = $ev;
-        },
-        ExposureEdit::room($x) => {
-            $exposure->room = $x;
-        }
-        ExposureEdit::strength($x) => {
-            $exposure->strength = $x;
-        },
-        ExposureEdit::reference($lux) => {
-            $exposure->reference = $lux;
-        },
-        ExposureEdit::min($ev) => {
-            $exposure->minEv = $ev;
-        },
-        ExposureEdit::max($ev) => {
-            $exposure->maxEv = $ev;
-        },
-        ExposureEdit::speed($up, $down) => {
-            $exposure->speedUp = $up;
-            $exposure->speedDown = $down;
-        },
-        ExposureEdit::highlight($stops, $weight) => {
-            $exposure->highlight = $stops;
-            $exposure->highlightWeight = $weight;
-        },
-        ExposureEdit::glint($x) => {
-            $exposure->glint = $x;
-        },
-    };
-}
-
-public class ExposureConsole : ConsoleCommandHandler
-{
-    public DeferredRenderer $renderer;
+    private DeferredRenderer $renderer;
 
     public constructor(DeferredRenderer $renderer)
     {
         $this->renderer = $renderer;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('exposure', $this, 'auto|fixed|reset|ev|strength|room|reference|min|max|speed|highlight|glint');
-        array<string> $names = array<string>();
-        $names[] = 'exposure';
-        return $names;
-    }
-
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if (!$cmd->isAction('exposure')) {
-            return;
-        }
-
-        ExposureEdit $edit = parseExposure($cmd->parts);
-        bool $bad = match ($edit) {
-            ExposureEdit::invalid => true,
-            else => false,
-        };
-        if ($bad) {
-            $console->writeLine(EXPOSURE_USAGE);
-            return;
-        }
-
-        Exposure $exposure = $this->renderer->exposure;
-        applyExposure($exposure, $edit);
-        $this->renderer->exposure = $exposure;
-        $console->writeLine($this->statusLine());
-    }
-
-    private function statusLine() : string
-    {
-        Exposure $e = $this->renderer->exposure;
-        string $mode = 'fixed';
-        if ($e->auto) {
-            $mode = 'auto (idle)';
-            if ($this->renderer->exposureLive()) {
-                $mode = 'auto (running)';
+        DeferredRenderer $r = $this->renderer;
+        Verb $v = $set->verb('exposure', 'How bright the camera takes the scene', .look);
+        $v->choice('mode', 'Meter the light, or take ev alone', ['auto', 'fixed'], function() : string {
+            if ($r->exposure->auto) {
+                return 'auto';
             }
-        }
 
-        return "exposure: {$mode}, ev {$e->compensation:.2f}, strength {$e->strength:.2f}, room {$e->room:.2f}, reference {$e->reference:.3f}, range {$e->minEv:.1f}..{$e->maxEv:.1f} EV, speed up {$e->speedUp:.2f} down {$e->speedDown:.2f} /s, highlight {$e->highlight:.1f} stops at {$e->highlightWeight:.2f}, glint {$e->glint:.1f}";
+            return 'fixed';
+        }, function(string $word) : void {
+            $r->exposure->auto = $word == 'auto';
+        })->leading();
+        $v->number('ev', 'Stops on top of the meter; fixed, the whole exposure', Span(-6.0f, 6.0f), () => $r->exposure->compensation, function(float32 $x) : void {
+            $r->exposure->compensation = $x;
+        })->atLeast(-16.0f)->atMost(16.0f);
+        $v->number('strength', 'How much of a metered change it follows', Span(0.0f, 1.0f), () => $r->exposure->strength, function(float32 $x) : void {
+            $r->exposure->strength = $x;
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->number('room', 'How far it opens for a room darker than the garden', Span(0.0f, 1.0f), () => $r->exposure->room, function(float32 $x) : void {
+            $r->exposure->room = $x;
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->number('reference', 'Light on the ground at which it adds nothing', Span(0.1f, 20.0f, curve: 2.0f), () => $r->exposure->reference, function(float32 $x) : void {
+            $r->exposure->reference = $x;
+        })->atLeast(0.0001f)->in('lux');
+        $v->number('min', 'Darkest it goes', Span(-16.0f, 0.0f), () => $r->exposure->minEv, function(float32 $x) : void {
+            $r->exposure->minEv = $x;
+        })->atLeast(-24.0f)->atMost(24.0f)->in('EV');
+        $v->number('max', 'Brightest it goes', Span(0.0f, 16.0f), () => $r->exposure->maxEv, function(float32 $x) : void {
+            $r->exposure->maxEv = $x;
+        })->atLeast(-24.0f)->atMost(24.0f)->in('EV');
+        $v->vector('speed', 'Rates a second towards brighter and towards darker', Span(0.1f, 10.0f, curve: 2.0f), function() : Vec2 {
+            return Vec2($r->exposure->speedUp, $r->exposure->speedDown);
+        }, function(Vec2 $x) : void {
+            $r->exposure->speedUp = $x->x;
+            $r->exposure->speedDown = $x->y;
+        })->atLeast(0.001f)->atMost(60.0f);
+        $v->number('highlight', 'Stops the brightest part may stand over the middle', Span(0.0f, 16.0f), () => $r->exposure->highlight, function(float32 $x) : void {
+            $r->exposure->highlight = $x;
+        })->atLeast(0.0f)->atMost(16.0f)->in('stops');
+        $v->number('highlight weight', 'Share of each stop past that it gives back', Span(0.0f, 1.0f), () => $r->exposure->highlightWeight, function(float32 $x) : void {
+            $r->exposure->highlightWeight = $x;
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->number('glint', 'Radiance from which a tiny glint stops counting in full, 0 never', Span(0.0f, 64.0f), () => $r->exposure->glint, function(float32 $x) : void {
+            $r->exposure->glint = $x;
+        })->atLeast(0.0f);
+        $v->action('reset', "Back to the engine's own values", array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $r->exposure = Exposure();
+        });
+        $v->facts(function(DebugConsole $c) : void {
+            string $live = 'idle';
+            if ($r->exposureLive()) {
+                $live = 'running';
+            }
+
+            $c->writeLine("  meter {$live}");
+        });
     }
 }

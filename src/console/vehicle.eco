@@ -1,185 +1,16 @@
 /**
- * The `vehicle` verb: every vehicle's speed and state, one vehicle's wheels (contact, spring,
- * spin, slip and forces), and live tuning of the spec the vehicles share.
+ * `vehicle`: every vehicle's speed and state, one vehicle's wheels (contact, spring, spin, slip and
+ * forces), and live tuning of the spec the vehicles share.
  */
 
 namespace visu::console;
 
 use visu::components::Vehicle;
-use visu::ecs::{Entities, Entity};
+use visu::ecs::Entities;
 use visu::math::degrees;
-use visu::physics::VehicleSpec;
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
 
-internal const string VEHICLE_USAGE = '[wheels [index]|tune <knob> <value>]';
-internal const string VEHICLE_KNOBS = 'spring bump rebound rest grip.accel grip.brake grip.front grip.rear grip.handbrake pitch roll load force power maxspeed brake handbrake steer steer.high yaw drift air air.max arb.front arb.rear drag inertia wheeldrag lowspeed torque enginebrake final shift byload help help.slip help.brake tread loose steer.rate steer.return steer.calm yaw.max drift.limit';
-
-internal enum VehicleConsoleAction
-{
-    case status;
-    case usage;
-    case wheels(int32 $vehicle);
-    case tune(string $knob, float32 $value);
-}
-
-internal function parseVehicleConsole(const ConsoleCommandSignal& $cmd) : VehicleConsoleAction
-{
-    if (!$cmd->isAction('vehicle')) {
-        return .usage;
-    }
-
-    usize $n = $cmd->parts->count();
-    if ($n == 1) {
-        return .status;
-    }
-
-    string $arg = $cmd->parts[1];
-    if ($arg == 'wheels' && $n <= 3) {
-        if ($n == 2) {
-            return .wheels(0);
-        }
-
-        int64 $i = guard str::int($cmd->parts[2]) else {
-            return .usage;
-        }
-        if ($i < 0) {
-            return .usage;
-        }
-        return .wheels($i as int32);
-    }
-
-    if ($arg == 'tune' && $n == 4) {
-        float32 $value = guard consoleFloat($cmd, 3) else {
-            return .usage;
-        }
-        return .tune($cmd->parts[2], $value);
-    }
-
-    return .usage;
-}
-
-/**
- * Set `$knob` on `$spec`; false for a knob it does not have. Per-wheel knobs set every wheel.
- */
-internal function tuneVehicle(VehicleSpec $spec, const string& $knob, float32 $value) : bool
-{
-    if ($knob == 'spring' || $knob == 'bump' || $knob == 'rebound' || $knob == 'rest') {
-        for (usize $i = 0; $i < ($spec->wheelCount as usize); $i++) {
-            if ($knob == 'spring') {
-                $spec->wheels[$i]->spring = $value;
-            } else if ($knob == 'bump') {
-                $spec->wheels[$i]->bump = $value;
-            } else if ($knob == 'rebound') {
-                $spec->wheels[$i]->rebound = $value;
-            } else {
-                $spec->wheels[$i]->restLength = $value;
-            }
-        }
-
-        return true;
-    }
-
-    if ($knob == 'grip.accel') {
-        $spec->gripAccel = $value;
-    } else if ($knob == 'grip.brake') {
-        $spec->gripBrake = $value;
-    } else if ($knob == 'grip.front') {
-        $spec->gripFront = $value;
-    } else if ($knob == 'grip.rear') {
-        $spec->gripRear = $value;
-    } else if ($knob == 'grip.handbrake') {
-        $spec->gripHandbrake = $value;
-    } else if ($knob == 'pitch') {
-        $spec->pitchScale = $value;
-    } else if ($knob == 'roll') {
-        $spec->rollScale = $value;
-    } else if ($knob == 'load') {
-        $spec->loadResponse = $value;
-    } else if ($knob == 'force') {
-        $spec->driveForce = $value;
-    } else if ($knob == 'power') {
-        $spec->power = $value;
-    } else if ($knob == 'maxspeed') {
-        $spec->maxSpeed = $value;
-    } else if ($knob == 'brake') {
-        $spec->brakeTorque = $value;
-    } else if ($knob == 'handbrake') {
-        $spec->handbrakeTorque = $value;
-    } else if ($knob == 'steer') {
-        $spec->steerLow = $value;
-    } else if ($knob == 'steer.high') {
-        $spec->steerHigh = $value;
-    } else if ($knob == 'yaw') {
-        $spec->yawAssist = $value;
-    } else if ($knob == 'drift') {
-        $spec->driftAssist = $value;
-    } else if ($knob == 'air') {
-        $spec->airRight = $value;
-    } else if ($knob == 'air.max') {
-        $spec->airRightMax = $value;
-    } else if ($knob == 'arb.front') {
-        $spec->antiRollFront = $value;
-    } else if ($knob == 'arb.rear') {
-        $spec->antiRollRear = $value;
-    } else if ($knob == 'drag') {
-        $spec->drag = $value;
-    } else if ($knob == 'inertia') {
-        $spec->wheelInertia = $value;
-    } else if ($knob == 'wheeldrag') {
-        $spec->wheelDrag = $value;
-    } else if ($knob == 'lowspeed') {
-        $spec->lowSpeed = $value;
-    } else {
-        return tuneEngine($spec, $knob, $value);
-    }
-
-    return true;
-}
-
-/**
- * The knobs of the gearbox, of how the push reaches the ground, and of the steering's pace.
- */
-internal function tuneEngine(VehicleSpec $spec, const string& $knob, float32 $value) : bool
-{
-    if ($knob == 'torque') {
-        $spec->gearbox->torque = $value;
-    } else if ($knob == 'enginebrake') {
-        $spec->gearbox->drag = $value;
-    } else if ($knob == 'final') {
-        $spec->gearbox->finalDrive = $value;
-    } else if ($knob == 'shift') {
-        $spec->gearbox->shiftSeconds = $value;
-    } else if ($knob == 'byload') {
-        $spec->driveByLoad = $value;
-    } else if ($knob == 'help') {
-        $spec->tractionHelp = $value;
-    } else if ($knob == 'help.slip') {
-        $spec->tractionSlip = $value;
-    } else if ($knob == 'help.brake') {
-        $spec->brakeHelp = $value;
-    } else if ($knob == 'tread') {
-        $spec->tread = $value;
-    } else if ($knob == 'loose') {
-        $spec->loose = $value;
-    } else if ($knob == 'steer.rate') {
-        $spec->steerRate = $value;
-    } else if ($knob == 'steer.return') {
-        $spec->steerReturn = $value;
-    } else if ($knob == 'steer.calm') {
-        $spec->steerCalm = $value;
-    } else if ($knob == 'yaw.max') {
-        $spec->yawAssistMax = $value;
-    } else if ($knob == 'drift.limit') {
-        $spec->driftLimit = $value;
-    } else {
-        return false;
-    }
-
-    return true;
-}
-
-public class VehicleConsole : ConsoleCommandHandler
+public class VehicleConsole : VerbSource
 {
     private Entities $entities;
 
@@ -188,89 +19,538 @@ public class VehicleConsole : ConsoleCommandHandler
         $this->entities = $entities;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('vehicle', $this, VEHICLE_USAGE);
-        array<string> $names = array<string>();
-        $names[] = 'vehicle';
-        return $names;
-    }
+        Entities $w = $this->entities;
+        Verb $v = $set->verb('vehicle', 'Cars: what they do, and how they are tuned', .vehicles);
+        $v->action('wheels', "One car's wheels", [Arg::whole('index')->atLeast(0.0f)->maybe()], function(Args $a, DebugConsole $c) : void {
+            int32 $index = $a->whole('index') as int32;
+            int32 $i = 0;
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                if ($i != $index) {
+                    $i = $i + 1;
+                    continue;
+                }
 
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        VehicleConsoleAction $action = parseVehicleConsole($cmd);
-        match ($action) {
-            VehicleConsoleAction::status => {
-                $this->status($console);
-            },
-            VehicleConsoleAction::usage => {
-                string $usage = VEHICLE_USAGE;
-                string $knobs = VEHICLE_KNOBS;
-                $console->writeLine("usage: vehicle {$usage}");
-                $console->writeLine("knobs: {$knobs}");
-            },
-            VehicleConsoleAction::wheels($index) => {
-                $this->wheels($console, $index);
-            },
-            VehicleConsoleAction::tune($knob, $value) => {
-                $this->tune($console, $knob, $value);
-            },
-        };
-    }
+                for (usize $n = 0; $n < ($v->spec->wheelCount as usize); $n++) {
+                    visu::physics::VehicleWheelState $s = $v->wheels[$n];
+                    float32 $alpha = degrees($s->slipAngle);
+                    $c->writeLine("wheel {$n}: contact {$s->contact} c {$s->compression} m, F {$s->force} N, load {$s->load} N, w {$s->omega} rad/s, k {$s->slipRatio}, a {$alpha} deg, fx {$s->fx} N, fy {$s->fy} N, surface {$s->surface}");
+                }
 
-    private function status(DebugConsole $console) : void
-    {
-        int32 $i = 0;
-        foreach ($this->entities->view<Vehicle>() as $e => &$v) {
-            float32 $kmh = $v->forwardSpeed * 3.6f;
-            float32 $steer = degrees($v->steerAngle);
-            int32 $id = $e->index() as int32;
-            $console->writeLine("vehicle {$i} entity {$id}: {$kmh} km/h, side {$v->sideSpeed} m/s, steer {$steer} deg, grounded {$v->grounded}, awake {$v->awake}, driven {$v->driven}");
-            $console->writeLine("  controls throttle {$v->controls->throttle} brake {$v->controls->brake} steer {$v->controls->steer} handbrake {$v->controls->handbrake}");
-            int32 $rpm = $v->engine->rpm as int32;
-            $console->writeLine("  gear {$v->engine->gear}, {$rpm} rpm, load {$v->engine->load}");
-            $i = $i + 1;
-        }
-
-        if ($i == 0) {
-            $console->writeLine('vehicle: none');
-        }
-    }
-
-    private function wheels(DebugConsole $console, int32 $index) : void
-    {
-        int32 $i = 0;
-        foreach ($this->entities->view<Vehicle>() as $e => &$v) {
-            if ($i != $index) {
-                $i = $i + 1;
-                continue;
-            }
-
-            for (usize $w = 0; $w < ($v->spec->wheelCount as usize); $w++) {
-                visu::physics::VehicleWheelState $s = $v->wheels[$w];
-                float32 $alpha = degrees($s->slipAngle);
-                $console->writeLine("wheel {$w}: contact {$s->contact} c {$s->compression} m, F {$s->force} N, load {$s->load} N, w {$s->omega} rad/s, k {$s->slipRatio}, a {$alpha} deg, fx {$s->fx} N, fy {$s->fy} N, surface {$s->surface}");
-            }
-
-            return;
-        }
-
-        $console->writeLine("vehicle: no vehicle {$index}");
-    }
-
-    private function tune(DebugConsole $console, const string& $knob, float32 $value) : void
-    {
-        int32 $n = 0;
-        foreach ($this->entities->view<Vehicle>() as $e => &$v) {
-            if (!tuneVehicle($v->spec, $knob, $value)) {
-                string $knobs = VEHICLE_KNOBS;
-                $console->writeLine("vehicle: no knob '{$knob}'; knobs: {$knobs}");
                 return;
             }
 
-            $n = $n + 1;
-        }
+            $c->writeError("vehicle wheels: no vehicle {$index}");
+        });
+        $v->number('tune spring', 'Springs, every wheel', Span(0.0f, 80000.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->wheels[0]->spring;
+            }
 
-        $console->writeLine("vehicle {$knob} {$value} ({$n} vehicles)");
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                for (usize $i = 0; $i < ($v->spec->wheelCount as usize); $i++) {
+                    $v->spec->wheels[$i]->spring = $x;
+                }
+            }
+        })->in('N/m');
+        $v->number('tune bump', 'Dampers going in, every wheel', Span(0.0f, 10000.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->wheels[0]->bump;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                for (usize $i = 0; $i < ($v->spec->wheelCount as usize); $i++) {
+                    $v->spec->wheels[$i]->bump = $x;
+                }
+            }
+        });
+        $v->number('tune rebound', 'Dampers coming out, every wheel', Span(0.0f, 10000.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->wheels[0]->rebound;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                for (usize $i = 0; $i < ($v->spec->wheelCount as usize); $i++) {
+                    $v->spec->wheels[$i]->rebound = $x;
+                }
+            }
+        });
+        $v->number('tune rest', 'Springs hanging free, every wheel', Span(0.0f, 1.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->wheels[0]->restLength;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                for (usize $i = 0; $i < ($v->spec->wheelCount as usize); $i++) {
+                    $v->spec->wheels[$i]->restLength = $x;
+                }
+            }
+        })->in('m');
+        $v->number('tune grip.accel', 'Grip pulling away', Span(0.0f, 3.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->gripAccel;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->gripAccel = $x;
+            }
+        });
+        $v->number('tune grip.brake', 'Grip braking', Span(0.0f, 3.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->gripBrake;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->gripBrake = $x;
+            }
+        });
+        $v->number('tune grip.front', 'Grip of the front tyres to the side', Span(0.0f, 3.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->gripFront;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->gripFront = $x;
+            }
+        });
+        $v->number('tune grip.rear', 'Grip of the rear ones', Span(0.0f, 3.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->gripRear;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->gripRear = $x;
+            }
+        });
+        $v->number('tune grip.handbrake', 'Share left under the handbrake', Span(0.0f, 1.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->gripHandbrake;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->gripHandbrake = $x;
+            }
+        });
+        $v->number('tune pitch', 'How much it nods', Span(0.0f, 2.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->pitchScale;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->pitchScale = $x;
+            }
+        });
+        $v->number('tune roll', 'How much it rolls', Span(0.0f, 2.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->rollScale;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->rollScale = $x;
+            }
+        });
+        $v->number('tune load', 'How grip follows the load', Span(0.0f, 1.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->loadResponse;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->loadResponse = $x;
+            }
+        });
+        $v->number('tune force', 'Push without a gearbox', Span(0.0f, 20000.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->driveForce;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->driveForce = $x;
+            }
+        })->in('N');
+        $v->number('tune power', 'Engine', Span(0.0f, 300000.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->power;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->power = $x;
+            }
+        })->in('W');
+        $v->number('tune maxspeed', 'Top speed', Span(1.0f, 100.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->maxSpeed;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->maxSpeed = $x;
+            }
+        })->in('m/s');
+        $v->number('tune brake', 'Brakes', Span(0.0f, 12000.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->brakeTorque;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->brakeTorque = $x;
+            }
+        })->in('Nm');
+        $v->number('tune handbrake', 'Handbrake', Span(0.0f, 12000.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->handbrakeTorque;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->handbrakeTorque = $x;
+            }
+        })->in('Nm');
+        $v->number('tune steer', 'Lock standing', Span(0.0f, 1.2f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->steerLow;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->steerLow = $x;
+            }
+        })->in('rad');
+        $v->number('tune steer.high', 'Lock at speed', Span(0.0f, 1.2f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->steerHigh;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->steerHigh = $x;
+            }
+        })->in('rad');
+        $v->number('tune yaw', 'Helped round a bend', Span(0.0f, 10.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->yawAssist;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->yawAssist = $x;
+            }
+        });
+        $v->number('tune drift', 'Helped out of a slide', Span(0.0f, 20.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->driftAssist;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->driftAssist = $x;
+            }
+        });
+        $v->number('tune air', 'Rights itself in the air', Span(0.0f, 10.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->airRight;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->airRight = $x;
+            }
+        });
+        $v->number('tune air.max', 'At most this hard', Span(0.0f, 20.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->airRightMax;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->airRightMax = $x;
+            }
+        });
+        $v->number('tune arb.front', 'Anti-roll bar in front', Span(0.0f, 30000.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->antiRollFront;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->antiRollFront = $x;
+            }
+        })->in('N/m');
+        $v->number('tune arb.rear', 'Anti-roll bar behind', Span(0.0f, 30000.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->antiRollRear;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->antiRollRear = $x;
+            }
+        })->in('N/m');
+        $v->number('tune drag', 'Air', Span(0.0f, 3.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->drag;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->drag = $x;
+            }
+        });
+        $v->number('tune inertia', 'How heavy a wheel turns', Span(0.1f, 5.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->wheelInertia;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->wheelInertia = $x;
+            }
+        });
+        $v->number('tune wheeldrag', 'What slows a free wheel', Span(0.0f, 200.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->wheelDrag;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->wheelDrag = $x;
+            }
+        });
+        $v->number('tune lowspeed', 'Under this the tyres are treated as standing', Span(0.1f, 5.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->lowSpeed;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->lowSpeed = $x;
+            }
+        })->in('m/s');
+        $v->number('tune torque', 'Engine at its best', Span(0.0f, 800.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->gearbox->torque;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->gearbox->torque = $x;
+            }
+        })->in('Nm');
+        $v->number('tune enginebrake', 'Engine braking', Span(0.0f, 300.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->gearbox->drag;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->gearbox->drag = $x;
+            }
+        })->in('Nm');
+        $v->number('tune final', 'Final drive', Span(1.0f, 8.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->gearbox->finalDrive;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->gearbox->finalDrive = $x;
+            }
+        });
+        $v->number('tune shift', 'A gear change takes', Span(0.0f, 2.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->gearbox->shiftSeconds;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->gearbox->shiftSeconds = $x;
+            }
+        })->in('s');
+        $v->number('tune byload', 'Push goes where the weight is', Span(0.0f, 1.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->driveByLoad;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->driveByLoad = $x;
+            }
+        });
+        $v->number('tune help', 'Traction control', Span(0.0f, 1.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->tractionHelp;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->tractionHelp = $x;
+            }
+        });
+        $v->number('tune help.slip', 'Slip it allows', Span(0.0f, 1.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->tractionSlip;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->tractionSlip = $x;
+            }
+        });
+        $v->number('tune help.brake', 'Keeps wheels from locking', Span(0.0f, 1.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->brakeHelp;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->brakeHelp = $x;
+            }
+        });
+        $v->number('tune tread', 'Tread on loose ground', Span(0.0f, 1.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->tread;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->tread = $x;
+            }
+        });
+        $v->number('tune loose', 'Pull from digging in', Span(0.0f, 5.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->loose;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->loose = $x;
+            }
+        });
+        $v->number('tune steer.rate', 'How fast it steers', Span(0.0f, 10.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->steerRate;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->steerRate = $x;
+            }
+        });
+        $v->number('tune steer.return', 'How fast it straightens', Span(0.0f, 10.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->steerReturn;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->steerReturn = $x;
+            }
+        });
+        $v->number('tune steer.calm', 'Slower steering at speed', Span(0.0f, 1.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->steerCalm;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->steerCalm = $x;
+            }
+        });
+        $v->number('tune yaw.max', 'Most help round a bend', Span(0.0f, 10.0f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->yawAssistMax;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->yawAssistMax = $x;
+            }
+        });
+        $v->number('tune drift.limit', 'The slide that is let be', Span(0.0f, 1.6f), function() : float32 {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                return $v->spec->driftLimit;
+            }
+
+            return 0.0f;
+        }, function(float32 $x) : void {
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                $v->spec->driftLimit = $x;
+            }
+        })->in('rad');
+        $v->facts(function(DebugConsole $c) : void {
+            int32 $i = 0;
+            foreach ($w->view<Vehicle>() as $e => &$v) {
+                float32 $kmh = $v->forwardSpeed * 3.6f;
+                float32 $steer = degrees($v->steerAngle);
+                int32 $id = $e->index() as int32;
+                $c->writeLine("vehicle {$i} entity {$id}: {$kmh} km/h, side {$v->sideSpeed} m/s, steer {$steer} deg, grounded {$v->grounded}, awake {$v->awake}, driven {$v->driven}");
+                $c->writeLine("  controls throttle {$v->controls->throttle} brake {$v->controls->brake} steer {$v->controls->steer} handbrake {$v->controls->handbrake}");
+                int32 $rpm = $v->engine->rpm as int32;
+                $c->writeLine("  gear {$v->engine->gear}, {$rpm} rpm, load {$v->engine->load}");
+                $i = $i + 1;
+            }
+
+            if ($i == 0) {
+                $c->writeLine('  no vehicle');
+            }
+        });
     }
 }

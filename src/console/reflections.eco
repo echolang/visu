@@ -1,82 +1,37 @@
 /**
- * Console grammar and handler for what glossy surfaces inside buildings reflect: the pictures of
- * the rooms and the frame itself.
+ * `reflections`: pictures of rooms and the traced screen. The water's own is `mirror`.
  */
 
 namespace visu::console;
 
 use visu::graphics::DeferredRenderer;
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{DebugConsole, Verb, VerbSet, VerbSource};
 
-internal const REFLECTIONS_USAGE = 'usage: reflections [on|off|rooms on|off|screen on|off]';
-
-/**
- * Write the words after `reflections` onto the two switches; false when they are none it knows.
- */
-internal function applyReflections(const array<string>& $parts, bool& $rooms, bool& $screen) : bool
+public class ReflectionsConsole : VerbSource
 {
-    usize $n = $parts->count();
-    if ($n == 1) {
-        return true;
-    }
-
-    string $word = $parts[$n - 1];
-    if ($n > 3 || ($word != 'on' && $word != 'off')) {
-        return false;
-    }
-
-    if ($n == 2) {
-        $rooms = $word == 'on';
-        $screen = $word == 'on';
-        return true;
-    }
-
-    if ($parts[1] == 'rooms') {
-        $rooms = $word == 'on';
-        return true;
-    }
-
-    if ($parts[1] == 'screen') {
-        $screen = $word == 'on';
-        return true;
-    }
-
-    return false;
-}
-
-public class ReflectionsConsole : ConsoleCommandHandler
-{
-    public DeferredRenderer $renderer;
+    private DeferredRenderer $renderer;
 
     public constructor(DeferredRenderer $renderer)
     {
         $this->renderer = $renderer;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('reflections', $this, 'on|off|rooms on|off|screen on|off');
-        array<string> $names = array<string>();
-        $names[] = 'reflections';
-        return $names;
-    }
-
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if (!$cmd->isAction('reflections')) {
-            return;
-        }
-
-        bool $rooms = $this->renderer->enclosures->rooms->enabled;
-        bool $screen = $this->renderer->screenReflections->enabled;
-        if (!applyReflections($cmd->parts, $rooms, $screen)) {
-            $console->writeLine(REFLECTIONS_USAGE);
-            return;
-        }
-
-        $this->renderer->enclosures->rooms->enabled = $rooms;
-        $this->renderer->screenReflections->enabled = $screen;
-        $console->writeLine("{$this->renderer->enclosures->rooms->stats()}, screen: {$screen}");
+        DeferredRenderer $r = $this->renderer;
+        Verb $v = $set->verb('reflections', 'Reflections on surfaces: rooms and screen', .render);
+        $v->enabled(() => $r->enclosures->rooms->enabled || $r->screenReflections->enabled, function(bool $x) : void {
+            $r->enclosures->rooms->enabled = $x;
+            $r->screenReflections->enabled = $x;
+        }, help: 'Both at once');
+        $v->toggle('rooms', 'A small picture of every room', () => $r->enclosures->rooms->enabled, function(bool $x) : void {
+            $r->enclosures->rooms->enabled = $x;
+        });
+        $v->toggle('screen', 'What is on screen, traced', () => $r->screenReflections->enabled, function(bool $x) : void {
+            $r->screenReflections->enabled = $x;
+        });
+        $v->facts(function(DebugConsole $c) : void {
+            $c->writeLine($r->enclosures->rooms->stats());
+        });
     }
 }

@@ -1,0 +1,296 @@
+/**
+ * One word of the debug console with everything under it: the values it owns and what it does.
+ * Typed alone it prints its values, and the facts `facts` adds, unless it has a bare action that
+ * needs no argument.
+ */
+
+namespace visu::runtime;
+
+use visu::math::{Vec2, Vec3, Vec4};
+
+public class Verb
+{
+    public const string $name;
+    public string $help;
+
+    /**
+     * Both in lower case, so a search does not fold thousands of lines at every key.
+     */
+    internal const string $lowName;
+    internal string $lowHelp;
+    public VerbGroup $group;
+    public array<Knob> $knobs;
+    public array<VerbAction> $actions;
+    private array<function<void(DebugConsole)>> $facts;
+
+    public constructor(string $name, string $help, VerbGroup $group)
+    {
+        $this->name = $name;
+        $this->lowName = str::lower($name);
+        $this->help = $help;
+        $this->lowHelp = str::lower($help);
+        $this->group = $group;
+        $this->knobs = array<Knob>();
+        $this->actions = array<VerbAction>();
+        $this->facts = array<function<void(DebugConsole)>>();
+    }
+
+    /**
+     * Say what it is, when another source has begun it.
+     */
+    internal function describe(string $help, VerbGroup $group) : void
+    {
+        $this->help = $help;
+        $this->lowHelp = str::lower($help);
+        $this->group = $group;
+    }
+
+    /**
+     * The verb's own switch: `fog on`, `fog off`, `fog toggle`.
+     */
+    public function enabled(function<bool()> $read, function<void(bool)> $write, help: string $help = 'Whether it runs at all') : Knob
+    {
+        return $this->toggle('enabled', $help, $read, $write)->leading();
+    }
+
+    public function toggle(string $name, string $help, function<bool()> $read, function<void(bool)> $write) : Knob
+    {
+        return $this->keep(Knob(
+            $name,
+            $help,
+            .toggle,
+            function() : KnobValue {
+                return KnobValue($read());
+            },
+            function(KnobValue $value) : void {
+                $write($value->on());
+            }
+        ));
+    }
+
+    public function number(string $name, string $help, Span $span, function<float32()> $read, function<void(float32)> $write) : Knob
+    {
+        return $this->keep(Knob(
+            $name,
+            $help,
+            .number,
+            function() : KnobValue {
+                return KnobValue($read());
+            },
+            function(KnobValue $value) : void {
+                $write($value->number->x);
+            },
+            span: $span
+        ));
+    }
+
+    public function whole(string $name, string $help, Span $span, function<int32()> $read, function<void(int32)> $write) : Knob
+    {
+        return $this->keep(Knob(
+            $name,
+            $help,
+            .whole,
+            function() : KnobValue {
+                return KnobValue($read() as float32);
+            },
+            function(KnobValue $value) : void {
+                $write(std::math::round($value->number->x) as int32);
+            },
+            span: $span
+        ));
+    }
+
+    /**
+     * One of `$words`. `$write` is never given another.
+     */
+    public function choice(string $name, string $help, array<string> $words, function<string()> $read, function<void(string)> $write) : Knob
+    {
+        Knob $knob = $this->keep(Knob(
+            $name,
+            $help,
+            .choice,
+            function() : KnobValue {
+                return KnobValue(word: $read());
+            },
+            function(KnobValue $value) : void {
+                $write($value->word);
+            }
+        ));
+        $knob->words = $words;
+        return $knob;
+    }
+
+    /**
+     * A linear colour, each channel from 0 up.
+     */
+    public function color(string $name, string $help, function<Vec3()> $read, function<void(Vec3)> $write, span: Span $span = Span(0.0f, 1.0f)) : Knob
+    {
+        return $this->keep(Knob(
+            $name,
+            $help,
+            .color,
+            function() : KnobValue {
+                return KnobValue(Vec4($read(), 0.0f));
+            },
+            function(KnobValue $value) : void {
+                $write($value->number->xyz());
+            },
+            size: 3,
+            span: $span
+        ));
+    }
+
+    public function vector(string $name, string $help, Span $span, function<Vec2()> $read, function<void(Vec2)> $write) : Knob
+    {
+        return $this->keep(Knob(
+            $name,
+            $help,
+            .vector,
+            function() : KnobValue {
+                Vec2 $v = $read();
+                return KnobValue(Vec4($v->x, $v->y, 0.0f, 0.0f));
+            },
+            function(KnobValue $value) : void {
+                $write($value->number->xy());
+            },
+            size: 2,
+            span: $span
+        ));
+    }
+
+    public function vector(string $name, string $help, Span $span, function<Vec3()> $read, function<void(Vec3)> $write) : Knob
+    {
+        return $this->keep(Knob(
+            $name,
+            $help,
+            .vector,
+            function() : KnobValue {
+                return KnobValue(Vec4($read(), 0.0f));
+            },
+            function(KnobValue $value) : void {
+                $write($value->number->xyz());
+            },
+            size: 3,
+            span: $span
+        ));
+    }
+
+    public function action(string $name, string $help, array<Arg> $args, function<void(Args, DebugConsole)> $body) : VerbAction
+    {
+        assert($this->member($name) == null, 'console: a verb has two members of one name');
+        VerbAction $action = VerbAction($name, $help, $args, $body);
+        $this->actions[] = $action;
+        return $action;
+    }
+
+    /**
+     * What the verb does with no member named.
+     */
+    public function bare(array<Arg> $args, function<void(Args, DebugConsole)> $body) : VerbAction
+    {
+        return $this->action('', $this->help, $args, $body);
+    }
+
+    /**
+     * Lines printed under the values when the verb is typed alone: what is live, not what is set.
+     */
+    public function facts(function<void(DebugConsole)> $print) : void
+    {
+        $this->facts[] = $print;
+    }
+
+    public const function hasFacts() : bool
+    {
+        return !$this->facts->empty();
+    }
+
+    public function printFacts(DebugConsole $console) : void
+    {
+        foreach ($this->facts as $each) {
+            // a typed local: echoc leaves a foreach binding over closures untyped
+            function<void(DebugConsole)> $print = $each;
+            $print($console);
+        }
+    }
+
+    public const function knob(const string& $name) : Knob?
+    {
+        foreach ($this->knobs as $knob) {
+            if ($knob->name == $name) {
+                return $knob;
+            }
+        }
+
+        return null;
+    }
+
+    public const function named(const string& $name) : VerbAction?
+    {
+        foreach ($this->actions as $action) {
+            if ($action->name == $name) {
+                return $action;
+            }
+        }
+
+        return null;
+    }
+
+    public const function leader() : Knob?
+    {
+        foreach ($this->knobs as $knob) {
+            if ($knob->leads) {
+                return $knob;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The name when a value or an action goes by it.
+     */
+    public const function member(const string& $name) : string?
+    {
+        if ($this->knob($name) != null || $this->named($name) != null) {
+            return $name;
+        }
+
+        return null;
+    }
+
+    /**
+     * Every member's name, values first.
+     */
+    public const function members() : array<string>
+    {
+        array<string> $out = array<string>();
+        foreach ($this->knobs as $knob) {
+            $out[] = $knob->name;
+        }
+
+        foreach ($this->actions as $action) {
+            if (!$action->name->empty()) {
+                $out[] = $action->name;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Remember every value as it stands: an action is about to run and may move any of them.
+     */
+    internal function hold() : void
+    {
+        foreach ($this->knobs as $knob) {
+            $knob->hold();
+        }
+    }
+
+    private function keep(Knob $knob) : Knob
+    {
+        assert($this->member($knob->name) == null, 'console: a verb has two members of one name');
+        $this->knobs[] = $knob;
+        return $knob;
+    }
+}

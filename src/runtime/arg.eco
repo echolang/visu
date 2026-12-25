@@ -1,0 +1,150 @@
+/**
+ * One argument of an action: its name, what it may be, and whether it may be left out. The
+ * labelled statics make them, the chained calls loosen them.
+ */
+
+namespace visu::runtime;
+
+public class Arg
+{
+    public const string $name;
+    public const ArgKind $kind;
+    public array<string> $words;
+
+    /**
+     * What it may be right now, asked while somebody types: map names, clips, items.
+     */
+    public function<array<string>(array<string>)>? $live;
+    public bool $optional;
+
+    /**
+     * Takes every word that is left, at least one unless it is optional.
+     */
+    public bool $repeats;
+    public float32? $floor;
+    public float32? $ceiling;
+
+    public constructor(string $name, ArgKind $kind)
+    {
+        $this->name = $name;
+        $this->kind = $kind;
+        $this->words = array<string>();
+        $this->live = null;
+        $this->optional = false;
+        $this->repeats = false;
+        $this->floor = null;
+        $this->ceiling = null;
+    }
+
+    public static function number(string $name) : Arg
+    {
+        return Arg($name, .number);
+    }
+
+    public static function whole(string $name) : Arg
+    {
+        return Arg($name, .whole);
+    }
+
+    public static function toggle(string $name = 'on') : Arg
+    {
+        return Arg($name, .toggle);
+    }
+
+    /**
+     * Any word. In quotes it may hold spaces.
+     */
+    public static function text(string $name) : Arg
+    {
+        return Arg($name, .text);
+    }
+
+    /**
+     * One of `$words`, nothing else.
+     */
+    public static function choice(string $name, array<string> $words) : Arg
+    {
+        Arg $arg = Arg($name, .choice);
+        $arg->words = $words;
+        return $arg;
+    }
+
+    /**
+     * Any word, with `$offer` asked for suggestions. The action judges the word itself.
+     */
+    public static function live(string $name, function<array<string>()> $offer) : Arg
+    {
+        return Arg::following($name, function(array<string> $before) : array<string> {
+            return $offer();
+        });
+    }
+
+    /**
+     * Like `live`, for words that depend on the arguments before this one, which `$offer` is given.
+     */
+    public static function following(string $name, function<array<string>(array<string>)> $offer) : Arg
+    {
+        Arg $arg = Arg($name, .text);
+        $arg->live = $offer;
+        return $arg;
+    }
+
+    public function maybe() : Arg
+    {
+        $this->optional = true;
+        return $this;
+    }
+
+    public function repeating() : Arg
+    {
+        $this->repeats = true;
+        return $this;
+    }
+
+    public function atLeast(float32 $x) : Arg
+    {
+        $this->floor = $x;
+        return $this;
+    }
+
+    public function atMost(float32 $x) : Arg
+    {
+        $this->ceiling = $x;
+        return $this;
+    }
+
+    /**
+     * The words to suggest here after the arguments `$before`. Empty for a number and for free text.
+     */
+    public function offers(const array<string>& $before) : array<string>
+    {
+        if ($this->kind == ArgKind::toggle) {
+            return ['on', 'off'];
+        }
+
+        function<array<string>(array<string>)>? $live = $this->live;
+        if ($live != null) {
+            function<array<string>(array<string>)> $ask = guard $live;
+            return $ask($before->clone());
+        }
+
+        return $this->words->clone();
+    }
+
+    /**
+     * `<x>`, `[count]`, `<points..>`, as help prints it.
+     */
+    public const function label() : string
+    {
+        string $inner = $this->name;
+        if ($this->repeats) {
+            $inner->append('..');
+        }
+
+        if ($this->optional) {
+            return "[{$inner}]";
+        }
+
+        return "<{$inner}>";
+    }
+}
