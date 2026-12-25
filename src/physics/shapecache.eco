@@ -5,7 +5,8 @@
  * which is also what makes two scales that differ only by float noise share a shape.
  *
  * A heightfield is not cached: it borrows its map, and a scene has one or two. A mesh keeps
- * its own shape (`CollisionMesh`), and another size of it is a wrapper over that one.
+ * its own shape (`CollisionMesh`), and another size of it is a wrapper over that one. A hull
+ * keeps its own too (`CollisionHull`); another size of it is built from its points.
  */
 
 namespace visu::physics;
@@ -54,6 +55,7 @@ internal class ShapeCache
         return match ($shape) {
             ColliderShape::heightfield($map) => $this->field($map),
             ColliderShape::mesh($mesh) => $this->triangles($mesh, $scale),
+            ColliderShape::hull($hull) => $this->convex($hull, $scale),
             else => $this->primitive($shape, $scale),
         };
     }
@@ -88,6 +90,29 @@ internal class ShapeCache
         return BuiltShape($sized, Vec3(0.0f, 0.0f, 0.0f), true);
     }
 
+    private function convex(CollisionHull $hull, Vec3 $scale) : BuiltShape?
+    {
+        bool $full = sameScale($scale, Vec3(1.0f, 1.0f, 1.0f));
+        if ($full && $hull->shape != null) {
+            bt::Shape $kept = guard $hull->shape;
+            return BuiltShape($kept, Vec3(0.0f, 0.0f, 0.0f), true);
+        }
+
+        $points = arr::room<bt::Vec3>($hull->points->count());
+        foreach ($hull->points as $p) {
+            $points[] = toBt($p * $scale);
+        }
+
+        bt::Shape $made = guard bt::Shape::hull($points) else {
+            return null;
+        }
+        if ($full) {
+            $hull->shape = $made;
+        }
+
+        return BuiltShape($made, Vec3(0.0f, 0.0f, 0.0f), true);
+    }
+
     private function primitive(const ColliderShape& $shape, Vec3 $scale) : BuiltShape?
     {
         uint64 $key = shapeKey($shape, $scale);
@@ -100,8 +125,8 @@ internal class ShapeCache
 }
 
 /**
- * Kind in the top three bits, then three 20-bit millimetre dimensions. Zero for a heightfield or a
- * mesh, which are never keyed.
+ * Kind in the top three bits, then three 20-bit millimetre dimensions. Zero for a heightfield, a
+ * mesh or a hull, which are never keyed.
  */
 internal function shapeKey(const ColliderShape& $shape, Vec3 $s) : uint64
 {
@@ -114,6 +139,7 @@ internal function shapeKey(const ColliderShape& $shape, Vec3 $s) : uint64
         ColliderShape::cylinder($half) => packShape(4, $half->x * $round, $half->y * $s->y, 0.0f),
         ColliderShape::heightfield($map) => 0,
         ColliderShape::mesh($mesh) => 0,
+        ColliderShape::hull($hull) => 0,
     };
 }
 

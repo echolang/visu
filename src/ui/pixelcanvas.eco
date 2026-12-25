@@ -1,0 +1,466 @@
+/**
+ * A picture made of whole pixels that an app draws into and shows on something in the world
+ * (`Material.live`): boxes, pieces of pictures and bitmap type, each over what came before. It is
+ * not FlyUI: nothing is laid out, nothing is smooth, and the order of the calls is the order on the
+ * picture, so windows can lie over each other.
+ *
+ *     $canvas->begin();
+ *     $canvas->fill(0, 0, 800, 560, $teal);
+ *     $canvas->text($font, 'Hello', 10, 10, $white);
+ *     $canvas->submit($pipeline);
+ *
+ * Colours and pictures are display colours (cook a picture with `srgb: false`); the texture is sRGB
+ * and has mips, so a material reads it like any map. `submit` adds a pass only after a `begin`, so a
+ * picture that stands still costs nothing. Its storage is reserved once: a picture of more than
+ * `PIXEL_QUADS` pieces loses the last ones, and says so once.
+ */
+
+namespace visu::ui;
+
+use visu::app::warn;
+use visu::graphics::{
+    Device, Frame, GpuPass, IoSink, Pass, Pipeline, PipelineError, Raster, RenderContext, RenderEncoder, RenderTarget,
+    ColorTarget, RenderPassDesc, Sampler, SamplerDesc, ShaderError, ShaderKind, ShaderProgram, TEXTURE_RENDER_TARGET,
+    TEXTURE_SAMPLED, TEXTURE_TRANSFER_DST, TEXTURE_TRANSFER_SRC, Texture, TextureDesc, TextureRef, TransientSlice,
+    VertexBuilder, VertexLayout, bakedProgram
+};
+use visu::math::{Vec2, Vec4};
+use visu::vg::Color;
+
+/**
+ * Pieces one picture holds.
+ */
+public const int32 PIXEL_QUADS = 8192;
+
+/**
+ * Clips inside each other.
+ */
+private const int32 PIXEL_CLIPS = 8;
+
+internal struct PixelVertex
+{
+    public Vec2 $pos;
+    public Vec2 $uv;
+    public Vec4 $color;
+}
+
+internal struct PixelRun
+{
+    public int32 $first = 0;
+    public int32 $count = 0;
+    public Texture? $texture = null;
+}
+
+/**
+ * How far a picture was drawn (`PixelCanvas.mark`).
+ */
+public struct PixelMark
+{
+    public usize $verts = 0;
+    public usize $indices = 0;
+    public usize $runs = 0;
+
+    /**
+     * The last run as it stood: pieces drawn later may have joined it.
+     */
+    internal PixelRun $last = PixelRun();
+}
+
+internal struct PixelUniforms
+{
+    public Vec4 $view = Vec4(0.0f);
+}
+
+/**
+ * A box of whole pixels.
+ */
+public struct PixelRect
+{
+    public int32 $x = 0;
+    public int32 $y = 0;
+    public int32 $w = 0;
+    public int32 $h = 0;
+
+    public const function holds(int32 $px, int32 $py) : bool
+    {
+        return $px >= $this->x && $py >= $this->y && $px < $this->x + $this->w && $py < $this->y + $this->h;
+    }
+
+    public const function inside(const PixelRect& $of) : PixelRect
+    {
+        int32 $x0 = std::math::max($this->x, $of->x);
+        int32 $y0 = std::math::max($this->y, $of->y);
+        int32 $x1 = std::math::min($this->x + $this->w, $of->x + $of->w);
+        int32 $y1 = std::math::min($this->y + $this->h, $of->y + $of->h);
+        return PixelRect($x0, $y0, std::math::max($x1 - $x0, 0), std::math::max($y1 - $y0, 0));
+    }
+}
+
+public class PixelCanvas : Pass
+{
+    public const int32 $width;
+    public const int32 $height;
+    public Texture $texture;
+    private Device $device;
+    private string $label;
+    private ShaderProgram $program;
+    private GpuPass $pass;
+    private Texture $white;
+    private Sampler $nearest;
+    private array<PixelVertex> $verts;
+    private array<uint32> $indices;
+    private array<PixelRun> $runs;
+    private array<PixelRect> $clips;
+    private PixelRect $bounds;
+    private TextureRef? $ref;
+    private bool $dirty = false;
+    private bool $full = false;
+
+    /**
+     * A load step. `$label` names the texture, so no two canvases may share one.
+     */
+    public static function open(Device $device, int32 $width, int32 $height, string $label) : result<PixelCanvas, ShaderError>
+    {
+        ShaderProgram $program = try bakedProgram(
+            $device,
+            'pixel',
+            function(string $name, ShaderKind $kind) : string? {
+                return pixelBytes($name, $kind);
+            },
+            label: 'pixel'
+        );
+        return .ok(PixelCanvas($device, $program, $width, $height, $label));
+    }
+
+    private constructor(Device $device, ShaderProgram $program, int32 $width, int32 $height, string $label)
+    {
+        TextureDesc $desc = TextureDesc($format: .rgba8Srgb, $width: $width, $height: $height);
+        $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET | TEXTURE_TRANSFER_SRC | TEXTURE_TRANSFER_DST;
+        $desc->label = $label;
+        int32 $mips = 1;
+        while ((std::math::min($width, $height) >> $mips) > 8) {
+            $mips = $mips + 1;
+        }
+
+        $desc->mips = $mips;
+        $this->width = $width;
+        $this->height = $height;
+        $this->texture = Texture($device, $label, $desc);
+        $this->device = $device;
+        $this->label = $label;
+        $this->program = $program;
+        Raster $raster = Raster::none();
+        $raster->depthWrite = false;
+        $raster->blend = .premultiplied;
+        $this->pass = GpuPass($program, VertexLayout::of<PixelVertex>(function(VertexBuilder $b) : void {
+            ptr<PixelVertex> $v = $b->vertex<PixelVertex>();
+            $b->attr(0, &$v->pos);
+            $b->attr(1, &$v->uv);
+            $b->attr(2, &$v->color);
+        }), $raster);
+        TextureDesc $one = TextureDesc($format: .rgba8, $width: 1, $height: 1);
+        $this->white = Texture($device, 'pixel-white', $one);
+        array<uint8> $px = [255 as uint8, 255 as uint8, 255 as uint8, 255 as uint8];
+        $this->white->upload(0, $px->data(), 4, 4);
+        $device->transitionTexture($this->white, .shaderRead);
+        SamplerDesc $point = SamplerDesc();
+        $point->min = .nearest;
+        $point->mag = .nearest;
+        $this->nearest = $device->createSampler($point);
+        $this->verts = arr::room<PixelVertex>((PIXEL_QUADS * 4) as usize);
+        $this->indices = arr::room<uint32>((PIXEL_QUADS * 6) as usize);
+        $this->runs = arr::room<PixelRun>(256);
+        $this->clips = arr::room<PixelRect>(PIXEL_CLIPS as usize);
+        $this->bounds = PixelRect(0, 0, $width, $height);
+        $this->ref = null;
+    }
+
+    public function destroy() : void
+    {
+        $this->program->destroy();
+        $this->white->destroy();
+        $this->texture->destroy();
+    }
+
+    /**
+     * A new picture, black until something is drawn.
+     */
+    public function begin() : void
+    {
+        $this->verts->clear();
+        $this->indices->clear();
+        $this->runs->clear();
+        $this->clips->clear();
+        $this->dirty = true;
+    }
+
+    /**
+     * Draw only inside this box, and inside the one before, until `unclip`.
+     */
+    public function clip(int32 $x, int32 $y, int32 $w, int32 $h) : void
+    {
+        assert($this->clips->count() < (PIXEL_CLIPS as usize), 'pixel: clips too deep');
+        $this->clips[] = PixelRect($x, $y, $w, $h)->inside($this->clipped());
+    }
+
+    public function unclip() : void
+    {
+        assert($this->clips->count() > 0, 'pixel: unclip without a clip');
+        $this->clips->pop();
+    }
+
+    public function fill(int32 $x, int32 $y, int32 $w, int32 $h, Color $color) : void
+    {
+        $this->shade($x, $y, $w, $h, $color, $color);
+    }
+
+    /**
+     * A box that runs from `$from` at its left side to `$to` at its right.
+     */
+    public function shade(int32 $x, int32 $y, int32 $w, int32 $h, Color $from, Color $to) : void
+    {
+        PixelRect $r = PixelRect($x, $y, $w, $h)->inside($this->clipped());
+        if ($r->w <= 0 || $r->h <= 0) {
+            return;
+        }
+
+        Vec4 $a = Vec4($from->r, $from->g, $from->b, $from->a);
+        Vec4 $b = Vec4($to->r, $to->g, $to->b, $to->a);
+        float32 $wide = $w as float32;
+        Vec4 $left = $a + ($b - $a) * ((($r->x - $x) as float32) / $wide);
+        Vec4 $right = $a + ($b - $a) * ((($r->x + $r->w - $x) as float32) / $wide);
+        $this->quad($r, Vec2(-1.0f), Vec2(-1.0f), $left, $right, null);
+    }
+
+    /**
+     * The one pixel wide outline of a box.
+     */
+    public function frame(int32 $x, int32 $y, int32 $w, int32 $h, Color $color) : void
+    {
+        $this->bevel($x, $y, $w, $h, $color, $color);
+    }
+
+    /**
+     * An outline lit from the upper left: `$light` along the top and the left, `$dark` along the
+     * bottom and the right.
+     */
+    public function bevel(int32 $x, int32 $y, int32 $w, int32 $h, Color $light, Color $dark) : void
+    {
+        $this->fill($x, $y, $w - 1, 1, $light);
+        $this->fill($x, $y + 1, 1, $h - 2, $light);
+        $this->fill($x, $y + $h - 1, $w, 1, $dark);
+        $this->fill($x + $w - 1, $y, 1, $h - 1, $dark);
+    }
+
+    /**
+     * The piece `$from` of `$texture` at `(x, y)`, dot for dot, or `$w` by `$h` pixels large.
+     */
+    public function picture(Texture $texture, PixelRect $from, int32 $x, int32 $y, Color $tint = Color(1.0f, 1.0f, 1.0f), int32 $w = 0, int32 $h = 0) : void
+    {
+        int32 $wide = $from->w;
+        int32 $high = $from->h;
+        if ($w > 0) {
+            $wide = $w;
+            $high = $h;
+        }
+
+        PixelRect $r = PixelRect($x, $y, $wide, $high)->inside($this->clipped());
+        if ($r->w <= 0 || $r->h <= 0) {
+            return;
+        }
+
+        float32 $sx = ($from->w as float32) / ($wide as float32);
+        float32 $sy = ($from->h as float32) / ($high as float32);
+        float32 $tw = $texture->desc->width as float32;
+        float32 $th = $texture->desc->height as float32;
+        float32 $u = (($from->x as float32) + (($r->x - $x) as float32) * $sx) / $tw;
+        float32 $v = (($from->y as float32) + (($r->y - $y) as float32) * $sy) / $th;
+        Vec4 $c = Vec4($tint->r, $tint->g, $tint->b, $tint->a);
+        $this->quad($r, Vec2($u, $v), Vec2($u + ($r->w as float32) * $sx / $tw, $v + ($r->h as float32) * $sy / $th), $c, $c, $texture);
+    }
+
+    /**
+     * One line of type with the top of its line at `$y`, every dot `$scale` pixels large. Answers
+     * where the next letter would go.
+     */
+    public function text(PixelFont $font, const string& $text, int32 $x, int32 $y, Color $color, int32 $scale = 1) : int32
+    {
+        int32 $at = $x;
+        usize $i = 0;
+        while ($i < $text->size()) {
+            $at = $this->letter($font, pixelCode($text, $i), $at, $y, $color, $scale);
+        }
+
+        return $at;
+    }
+
+    /**
+     * One letter by its code point, so a number is set without a string. Answers where the next goes.
+     */
+    public function letter(PixelFont $font, int32 $code, int32 $x, int32 $y, Color $color, int32 $scale = 1) : int32
+    {
+        PixelGlyph $g = $font->glyph($code);
+        if ($g->width > 0) {
+            $this->picture(
+                $font->texture,
+                PixelRect($g->x, $g->y, $g->width, $g->height),
+                $x + $g->left * $scale,
+                $y + $g->top * $scale,
+                $color,
+                $g->width * $scale,
+                $g->height * $scale
+            );
+        }
+
+        return $x + $g->advance * $scale;
+    }
+
+    /**
+     * How far the picture is drawn. `back` takes away what was drawn since, so what moves alone over
+     * the rest (a cursor) is drawn again without the rest.
+     */
+    public const function mark() : PixelMark
+    {
+        PixelMark $m = PixelMark($this->verts->count(), $this->indices->count(), $this->runs->count());
+        if ($m->runs > 0) {
+            $m->last = $this->runs[$m->runs - 1];
+        }
+
+        return $m;
+    }
+
+    public function back(const PixelMark& $to) : void
+    {
+        while ($this->verts->count() > $to->verts) {
+            $this->verts->pop();
+        }
+        while ($this->indices->count() > $to->indices) {
+            $this->indices->pop();
+        }
+        while ($this->runs->count() > $to->runs) {
+            $this->runs->pop();
+        }
+        if ($to->runs > 0) {
+            $this->runs[$to->runs - 1] = $to->last;
+        }
+
+        $this->dirty = true;
+    }
+
+    /**
+     * Join this frame when a new picture was begun: before the passes that show it are added.
+     */
+    public function submit(Pipeline $pipeline) : void
+    {
+        $this->ref = $pipeline->importTexture($this->label, $this->texture);
+        if (!$this->dirty) {
+            return;
+        }
+
+        $this->dirty = false;
+        $pipeline->add($this);
+    }
+
+    public function name() : string
+    {
+        return $this->label;
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        TextureRef $ref = guard $this->ref;
+        $io->writes($ref);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        RenderPassDesc $desc = RenderPassDesc();
+        ColorTarget $color = ColorTarget($this->texture);
+        $color->load = .clear;
+        $color->clear = Vec4(0.0f, 0.0f, 0.0f, 1.0f);
+        $desc->colors[] = $color;
+        usize $nv = $this->verts->count();
+        usize $ni = $this->indices->count();
+        RenderEncoder $enc = $this->device->beginRender($desc);
+        if ($ni > 0) {
+            TransientSlice $vs = $this->device->allocTransient(($nv as uint64) * (mem::size<PixelVertex>() as uint64), 16);
+            TransientSlice $is = $this->device->allocTransient(($ni as uint64) * (mem::size<uint32>() as uint64), 4);
+            $vs->write<PixelVertex>($this->verts->data(), $nv);
+            $is->write<uint32>($this->indices->data(), $ni);
+            $this->pass->bind($enc);
+            $enc->setVertexTransient(0, $vs);
+            $enc->setIndexTransient($is, .uint32);
+            $enc->setViewport(0, 0, $this->width, $this->height);
+            PixelUniforms $view = PixelUniforms(Vec4($this->width as float32, $this->height as float32, 0.0f, 0.0f));
+            $enc->upload($view, slot: 0);
+            foreach ($this->runs as const &$run) {
+                $enc->bindTexture(0, $run->texture ?? $this->white, $this->nearest);
+                $enc->drawIndexed($run->first, $run->count);
+            }
+        }
+
+        $enc->endRender();
+        $this->device->generateMipmaps($this->texture);
+        return .ok;
+    }
+
+    private const function clipped() : PixelRect
+    {
+        if ($this->clips->count() == 0) {
+            return $this->bounds;
+        }
+
+        return $this->clips[$this->clips->count() - 1];
+    }
+
+    private function quad(const PixelRect& $r, Vec2 $uv0, Vec2 $uv1, Vec4 $left, Vec4 $right, Texture? $texture) : void
+    {
+        if ($this->verts->count() >= ((PIXEL_QUADS * 4) as usize)) {
+            if (!$this->full) {
+                $this->full = true;
+                warn("pixel: '{$this->label}' has more pieces than fit, the rest is left out");
+            }
+
+            return;
+        }
+
+        $this->join($texture);
+        uint32 $base = $this->verts->count() as uint32;
+        float32 $x0 = $r->x as float32;
+        float32 $y0 = $r->y as float32;
+        float32 $x1 = ($r->x + $r->w) as float32;
+        float32 $y1 = ($r->y + $r->h) as float32;
+        $this->verts[] = PixelVertex(Vec2($x0, $y0), $uv0, $left);
+        $this->verts[] = PixelVertex(Vec2($x1, $y0), Vec2($uv1->x, $uv0->y), $right);
+        $this->verts[] = PixelVertex(Vec2($x1, $y1), $uv1, $right);
+        $this->verts[] = PixelVertex(Vec2($x0, $y1), Vec2($uv0->x, $uv1->y), $left);
+        $this->indices[] = $base;
+        $this->indices[] = $base + 1;
+        $this->indices[] = $base + 2;
+        $this->indices[] = $base;
+        $this->indices[] = $base + 2;
+        $this->indices[] = $base + 3;
+        $this->runs[$this->runs->count() - 1]->count = $this->runs[$this->runs->count() - 1]->count + 6;
+    }
+
+    /**
+     * The next piece reads `$texture`: go on with the run before when it can. A box reads none, so it
+     * goes with any.
+     */
+    private function join(Texture? $texture) : void
+    {
+        if ($this->runs->count() > 0) {
+            PixelRun& $last = $this->runs[$this->runs->count() - 1];
+            if ($texture == null || $last->texture == $texture) {
+                return;
+            }
+
+            if ($last->texture == null) {
+                $last->texture = $texture;
+                return;
+            }
+        }
+
+        $this->runs[] = PixelRun($this->indices->count() as int32, 0, $texture);
+    }
+}

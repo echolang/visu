@@ -85,6 +85,13 @@ const BAKES = [
         'title' => 'Baked FlyUI shaders.',
     ],
     [
+        'dir' => 'pixel',
+        'out' => 'src/ui/pixelshader.eco',
+        'ns' => 'visu::ui',
+        'prefix' => 'pixel',
+        'title' => 'Baked pixel canvas shaders.',
+    ],
+    [
         'dir' => 'gpu',
         'out' => 'src/graphics/compute/gpushader.eco',
         'ns' => 'visu::graphics',

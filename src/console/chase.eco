@@ -1,0 +1,153 @@
+/**
+ * The `chase` verb: how the camera behind a vehicle hangs, live. It reaches every `ChaseCamera`
+ * there is, so a value can be tried while driving.
+ */
+
+namespace visu::console;
+
+use visu::components::ChaseCamera;
+use visu::ecs::Entities;
+use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
+use visu::signal::ConsoleCommandSignal;
+
+internal const CHASE_USAGE = '<knob> <value>|look <yaw> <pitch>';
+internal const CHASE_KNOBS = 'distance speed.distance height pitch swing swing.damp velocity spring spring.up damp give slope slope.ease lead lean lean.max shake fov fov.fast fov.speed look.speed look.hold look.return';
+
+public class ChaseConsole : ConsoleCommandHandler
+{
+    private Entities $entities;
+
+    public constructor(Entities $entities)
+    {
+        $this->entities = $entities;
+    }
+
+    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    {
+        $registry->add('chase', $this, CHASE_USAGE);
+        array<string> $names = array<string>();
+        $names[] = 'chase';
+        return $names;
+    }
+
+    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
+    {
+        usize $n = $cmd->parts->count();
+        if ($n == 1) {
+            $this->status($console);
+            return;
+        }
+
+        if ($n == 4 && $cmd->parts[1] == 'look') {
+            float32 $yaw = guard consoleFloat($cmd, 2) else {
+                $this->usage($console);
+                return;
+            }
+            float32 $pitch = guard consoleFloat($cmd, 3) else {
+                $this->usage($console);
+                return;
+            }
+            foreach ($this->entities->view<ChaseCamera>() as $id => &$chase) {
+                $chase->lookYaw = visu::math::radians($yaw);
+                $chase->lookPitch = visu::math::radians($pitch);
+                $chase->idle = 0.0f;
+            }
+            $console->writeLine("chase: looks {$yaw} {$pitch} deg off");
+            return;
+        }
+
+        if ($n != 3) {
+            $this->usage($console);
+            return;
+        }
+
+        float32 $value = guard consoleFloat($cmd, 2) else {
+            $this->usage($console);
+            return;
+        }
+        foreach ($this->entities->view<ChaseCamera>() as $id => &$chase) {
+            ChaseCamera& $held = $chase;
+            if (!tuneChase($held, $cmd->parts[1], $value)) {
+                $this->usage($console);
+                return;
+            }
+        }
+        $console->writeLine("chase {$cmd->parts[1]} {$value}");
+    }
+
+    private function usage(DebugConsole $console) : void
+    {
+        string $usage = CHASE_USAGE;
+        string $knobs = CHASE_KNOBS;
+        $console->writeLine("usage: chase {$usage}");
+        $console->writeLine("knobs: {$knobs}");
+    }
+
+    private function status(DebugConsole $console) : void
+    {
+        foreach ($this->entities->view<ChaseCamera>() as $id => &$chase) {
+            float32 $climb = visu::math::degrees($chase->climb);
+            float32 $lens = $chase->lens(0.0f);
+            $console->writeLine("chase: {$chase->shown:.2f} m, open {$chase->open:.2f}, lens {$lens:.1f} deg, climb {$climb:.1f} deg, rough {$chase->rough:.2f}");
+            $console->writeLine("  lag {$chase->lag->x:.2f} {$chase->lag->y:.2f} {$chase->lag->z:.2f}, lead {$chase->leading:.2f}, distance {$chase->distance} spring {$chase->spring}/{$chase->springUp} give {$chase->give} swing {$chase->swing} slope {$chase->slopeShare} shake {$chase->shake}");
+        }
+    }
+}
+
+/**
+ * Set `$knob` on `$c`; false for a knob it does not have.
+ */
+internal function tuneChase(ChaseCamera& $c, const string& $knob, float32 $value) : bool
+{
+    if ($knob == 'distance') {
+        $c->distance = $value;
+    } else if ($knob == 'speed.distance') {
+        $c->speedDistance = $value;
+    } else if ($knob == 'height') {
+        $c->height = $value;
+    } else if ($knob == 'pitch') {
+        $c->pitch = $value;
+    } else if ($knob == 'swing') {
+        $c->swing = $value;
+    } else if ($knob == 'swing.damp') {
+        $c->swingDamp = $value;
+    } else if ($knob == 'velocity') {
+        $c->velocityShare = $value;
+    } else if ($knob == 'spring') {
+        $c->spring = $value;
+    } else if ($knob == 'spring.up') {
+        $c->springUp = $value;
+    } else if ($knob == 'damp') {
+        $c->damp = $value;
+    } else if ($knob == 'give') {
+        $c->give = $value;
+    } else if ($knob == 'slope') {
+        $c->slopeShare = $value;
+    } else if ($knob == 'slope.ease') {
+        $c->slopeEase = $value;
+    } else if ($knob == 'lead') {
+        $c->lead = $value;
+    } else if ($knob == 'lean') {
+        $c->lean = $value;
+    } else if ($knob == 'lean.max') {
+        $c->leanMost = $value;
+    } else if ($knob == 'shake') {
+        $c->shake = $value;
+    } else if ($knob == 'fov') {
+        $c->fov = $value;
+    } else if ($knob == 'fov.fast') {
+        $c->fovFast = $value;
+    } else if ($knob == 'fov.speed') {
+        $c->fovSpeed = $value;
+    } else if ($knob == 'look.speed') {
+        $c->lookSpeed = $value;
+    } else if ($knob == 'look.hold') {
+        $c->lookHold = $value;
+    } else if ($knob == 'look.return') {
+        $c->lookReturn = $value;
+    } else {
+        return false;
+    }
+
+    return true;
+}

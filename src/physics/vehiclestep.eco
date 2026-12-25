@@ -1,7 +1,8 @@
 /**
  * One physics step of one vehicle, the whole tire model in order:
  *
- * 1. Query: a ray per wheel down the suspension axis from its mount, past the chassis itself.
+ * 1. Query: a ray per wheel down the suspension axis from its mount, past the chassis itself, and
+ *    with a `tread` two more round the wheel, of which the one that presses it most counts.
  * 2. Suspension: spring, bump stop, damper and anti-roll bar give each wheel's load, pushed up
  *    into the chassis at the contact, and down into the ground when the ground is a dynamic body.
  * 3. Measure: the tire's frame on the ground and the contact patch's velocity in it, relative to
@@ -75,6 +76,8 @@ public function stepVehicle(PhysicsWorld $world, PhysicsBody $body, Vehicle& $v,
     if (std::math::abs($target) < std::math::abs($v->steerAngle) || $target * $v->steerAngle < 0.0f) {
         $rate = $spec->steerReturn;
     }
+    float32 $fast = std::math::clamp(std::math::abs($speed) / std::math::max($spec->steerFadeSpeed, 0.1f), 0.0f, 1.0f);
+    $rate = $rate * (1.0f + ($spec->steerCalm - 1.0f) * $fast);
     $v->steerAngle = $v->steerAngle + std::math::clamp($target - $v->steerAngle, -$rate * $dt, $rate * $dt);
 
     // the dynamic body under each wheel, if any: a crate or another car feels the wheel back
@@ -87,8 +90,31 @@ public function stepVehicle(PhysicsWorld $world, PhysicsBody $body, Vehicle& $v,
     for (int32 $i = 0; $i < $n; $i++) {
         VehicleWheel $w = $spec->wheels[$i as usize];
         Vec3 $mount = $origin + $q * $w->mount;
-        float32 $reach = $w->restLength + $w->radius;
-        PhysicsHit? $found = $world->ray(Ray($mount, $up * -1.0f), $reach, mask: $spec->rayMask, ignore: $body);
+        PhysicsHit? $found = $world->ray(Ray($mount, $up * -1.0f), $w->restLength + $w->radius, mask: $spec->rayMask, ignore: $body);
+        float32 $c = 0.0f;
+        if ($found != null) {
+            PhysicsHit $below = guard $found;
+            $c = $w->restLength + $w->radius - $below->distance;
+        }
+
+        if ($spec->tread > 0.0f) {
+            Vec3 $roll = $forward;
+            if ($w->steers) {
+                $roll = $q * Vec3(std::math::sin($v->steerAngle), 0.0f, std::math::cos($v->steerAngle));
+            }
+            $roll = $roll * ($w->radius * std::math::sin($spec->tread));
+            float32 $far = $w->restLength + $w->radius * std::math::cos($spec->tread);
+            for (int32 $k = 0; $k < 2; $k++) {
+                PhysicsHit $edge = guard $world->ray(Ray($mount + $roll * (1.0f - 2.0f * ($k as float32)), $up * -1.0f), $far, mask: $spec->rayMask, ignore: $body) else {
+                    continue;
+                }
+                if ($found == null || $far - $edge->distance > $c) {
+                    $found = $edge;
+                    $c = $far - $edge->distance;
+                }
+            }
+        }
+
         PhysicsHit $hit = guard $found else {
             $v->wheels[$i as usize]->contact = false;
             $v->wheels[$i as usize]->compression = 0.0f;
@@ -99,7 +125,7 @@ public function stepVehicle(PhysicsWorld $world, PhysicsBody $body, Vehicle& $v,
 
         PhysicsBody? $under = $world->body($hit->entity);
         $grounds[$i as usize] = $under;
-        float32 $c = std::math::clamp($reach - $hit->distance, 0.0f, $w->restLength);
+        $c = std::math::clamp($c, 0.0f, $w->restLength);
         float32 $closing = -dot($body->velocity(at: $mount) - groundVelocity($under, $hit->point), $up);
         float32 $force = $w->spring * $c;
         float32 $stop = $w->restLength - $w->bumpStop;
@@ -158,7 +184,34 @@ public function stepVehicle(PhysicsWorld $world, PhysicsBody $body, Vehicle& $v,
     $v->grounded = $grounded;
 
     // 3 to 6: the tires, alternating the order each step so the clamps favour no side
-    float32 $drive = driveForceAt($spec, $in->throttle, $speed);
+    float32 $drive = 0.0f;
+    float32 $coast = 0.0f;
+    if ($spec->gearbox->count > 0) {
+        float32 $turning = 0.0f;
+        float32 $size = 0.0f;
+        for (int32 $i = 0; $i < $n; $i++) {
+            $turning = $turning + $v->wheels[$i as usize]->omega * $spec->wheels[$i as usize]->drive;
+            $size = $size + $spec->wheels[$i as usize]->radius * $spec->wheels[$i as usize]->drive;
+        }
+
+        float32 $against = $spec->drag * $speed * $speed - $mass * dot($gravity, $forward);
+        VehicleEngine& $engine = $v->engine;
+        $drive = stepGearbox($spec->gearbox, $engine, $in->throttle, $in->brake > 0.0f || $in->handbrake, $speed, $turning, $against, $size, $dt);
+        if (($speed >= $spec->maxSpeed && $drive > 0.0f) || (-$speed >= $spec->reverseSpeed && $drive < 0.0f)) {
+            $drive = 0.0f;
+        }
+        $coast = engineHold($spec->gearbox, $v->engine, $in->throttle, $turning);
+    } else {
+        $drive = driveForceAt($spec, $in->throttle, $speed);
+    }
+
+    // the push follows the weight: each share scaled by what its wheel carries, the whole kept
+    float32 $carried = 0.0f;
+    if ($total > 0.0f) {
+        for (int32 $i = 0; $i < $n; $i++) {
+            $carried = $carried + $spec->wheels[$i as usize]->drive * $v->wheels[$i as usize]->force;
+        }
+    }
     float32 $brake = std::math::clamp($in->brake, 0.0f, 1.0f);
     float32 $inertia = std::math::max($spec->wheelInertia, 0.01f);
     float32 $peak = $spec->longitudinal->peak();
@@ -172,8 +225,24 @@ public function stepVehicle(PhysicsWorld $world, PhysicsBody $body, Vehicle& $v,
         VehicleWheel $w = $spec->wheels[$i as usize];
         VehicleWheelState $s = $v->wheels[$i as usize];
         float32 $r = $w->radius;
-        float32 $omega = $s->omega + $drive * $w->drive * $r / $inertia * $dt;
-        float32 $braking = $brake * $spec->brakeTorque * $w->brake;
+        float32 $part = $w->drive;
+        if ($carried > 0.0f) {
+            $part = $part + ($w->drive * $s->force / $carried - $part) * $spec->driveByLoad;
+        }
+
+        float32 $push = $drive * $part;
+        if ($spec->tractionHelp > 0.0f && $push * $s->slipRatio > 0.0f) {
+            float32 $past = (std::math::abs($s->slipRatio) - $spec->tractionSlip) / std::math::max($spec->tractionSlip, 0.01f);
+            $push = $push * (1.0f - $spec->tractionHelp * std::math::clamp($past, 0.0f, 1.0f));
+        }
+
+        float32 $omega = $s->omega + $push * $r / $inertia * $dt;
+        float32 $pedal = $brake;
+        if ($spec->brakeHelp > 0.0f && $s->contact && $s->slipRatio * $speed < 0.0f) {
+            float32 $past = (std::math::abs($s->slipRatio) - $spec->tractionSlip) / std::math::max($spec->tractionSlip, 0.01f);
+            $pedal = $pedal * (1.0f - $spec->brakeHelp * std::math::clamp($past, 0.0f, 1.0f));
+        }
+        float32 $braking = $pedal * $spec->brakeTorque * $w->brake + $coast * $w->drive;
         if ($in->handbrake && $w->handbrake) {
             $braking = $braking + $spec->handbrakeTorque;
         }
@@ -212,10 +281,12 @@ public function stepVehicle(PhysicsWorld $world, PhysicsBody $body, Vehicle& $v,
         float32 $vx = dot($patch, $f);
         float32 $vy = dot($patch, $side);
         float32 $alpha = tireSlipAngle($vx, $vy, $spec->lowSpeed);
-        float32 $aa = std::math::abs($alpha);
+        // loose ground reads every slip as less
+        float32 $give = 1.0f + $spec->loose * std::math::max(1.0f - $s->surface, 0.0f);
+        float32 $aa = std::math::abs($alpha) / $give;
         float32 $load = tireLoad($restLoad, $s->force, $spec->loadResponse, $spec->loadMax * $restLoad);
         float32 $useful = $mass * $s->force / std::math::max($total, 0.001f);
-        float32 $over = std::math::max(std::math::abs($vx), std::math::max($spec->lowSpeed, 0.001f));
+        float32 $over = std::math::max(std::math::abs($vx), std::math::max($spec->lowSpeed, 0.001f)) * $give;
         float32 $reach = $spec->longByLateral->at($aa) * $load * $s->surface * $dt;
         Vec3 $lever = $s->point - $com;
         float32 $groundX = groundInverseMass($under, $s->point, $f);
@@ -298,7 +369,7 @@ public function stepVehicle(PhysicsWorld $world, PhysicsBody $body, Vehicle& $v,
         $s->omega = std::math::clamp($omega, -VEHICLE_MAX_OMEGA, VEHICLE_MAX_OMEGA);
         $s->spin = wrapTurn($s->spin + $s->omega * $dt);
         $s->load = $load;
-        $s->slipRatio = $kappa;
+        $s->slipRatio = $kappa * $give;
         $s->slipAngle = $alpha;
         $s->fx = $jx / $dt;
         $s->fy = $jy / $dt;

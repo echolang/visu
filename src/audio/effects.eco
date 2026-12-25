@@ -1,0 +1,99 @@
+/**
+ * Sound effects on an `ma::Engine` the app opened, beside its `MusicPlayer`. Ask for a `loop` or a
+ * `shot` at load, which decodes the file whole; playing one afterwards allocates nothing. All of
+ * them go through one group, so one volume rules them and `hold` hushes them behind a pause card.
+ */
+
+namespace visu::audio;
+
+public class Effects
+{
+    private ma::Engine $engine;
+    private ma::SoundGroup $group;
+    private float32 $loudness = 1.0f;
+    private bool $held = false;
+
+    private constructor(ma::Engine $engine, ma::SoundGroup $group)
+    {
+        $this->engine = $engine;
+        $this->group = $group;
+    }
+
+    public static function create(ma::Engine $engine) : result<Effects, PlayerError>
+    {
+        ma::SoundGroup $group = guard $engine->group() else ($e) {
+            return .error(.engine($e));
+        }
+        return .ok(Effects($engine, $group));
+    }
+
+    /**
+     * A sound that goes on, silent until it is given a volume.
+     */
+    public function loop(const string& $path) : result<EffectLoop, PlayerError>
+    {
+        ma::Sound $sound = try $this->open($path, true);
+        return .ok(EffectLoop($sound));
+    }
+
+    /**
+     * A sound that plays once, up to `$voices` of it at a time.
+     */
+    public function shot(const string& $path, int32 $voices = 2) : result<EffectShot, PlayerError>
+    {
+        $sounds = array<ma::Sound>();
+        for (int32 $i = 0; $i < $voices; $i++) {
+            ma::Sound $sound = try $this->open($path, false);
+            $sounds[] = $sound;
+        }
+        return .ok(EffectShot($sounds));
+    }
+
+    public const function volume() : float32
+    {
+        return $this->loudness;
+    }
+
+    /**
+     * 0 to 1, over every effect.
+     */
+    public function setVolume(float32 $volume) : void
+    {
+        $this->loudness = std::math::clamp($volume, 0.0f, 1.0f);
+        $this->level();
+    }
+
+    /**
+     * Hush every effect while the game stands still, and let them be heard again.
+     */
+    public function hold(bool $on) : void
+    {
+        if ($on != $this->held) {
+            $this->held = $on;
+            $this->level();
+        }
+    }
+
+    private function level() : void
+    {
+        if ($this->held) {
+            $this->group->setVolume(0.0f);
+        } else {
+            $this->group->setVolume($this->loudness);
+        }
+    }
+
+    private function open(const string& $path, bool $looping) : result<ma::Sound, PlayerError>
+    {
+        bool $here = std::fs::exists($path)->or(false);
+        if (!$here) {
+            return .error(.missingFile($path));
+        }
+
+        ma::SoundOptions $opt = ma::SoundOptions($decode: true, $looping: $looping, $noSpatialization: true);
+        ma::Sound $sound = guard $this->engine->sound($path, $opt, group: $this->group) else ($e) {
+            return .error(.engine($e));
+        }
+        return .ok($sound);
+    }
+}

@@ -568,3 +568,138 @@ test a_car_pushes_back_on_what_it_stands_on
     float32 $moved = $rig->entities->get<Transform>($slab)->position->z - $from;
     assert($moved < -0.1f);
 }
+
+/**
+ * The rig's car with everything a spec leaves off by default: gears, a tread that feels round the
+ * wheel, push that follows the weight, loose ground and a little traction help.
+ */
+internal function carTruckSpec() : VehicleSpec
+{
+    VehicleSpec $spec = carTestSpec();
+    $spec->gearbox->add(4.6f);
+    $spec->gearbox->add(2.6f);
+    $spec->gearbox->add(1.7f);
+    $spec->gearbox->add(1.25f);
+    $spec->gearbox->add(0.98f);
+    $spec->tread = 0.75f;
+    $spec->driveByLoad = 0.7f;
+    $spec->loose = 2.0f;
+    $spec->tractionHelp = 0.6f;
+    for (usize $i = 0; $i < 4; $i++) {
+        $spec->wheels[$i]->drive = 0.3f;
+        if ($i < 2) {
+            $spec->wheels[$i]->drive = 0.2f;
+        }
+    }
+
+    return $spec;
+}
+
+internal function truckRig(float32 $grip = 1.0f) : CarRig
+{
+    CarRig $rig = CarRig($grip: $grip);
+    $rig->vehicle()->spec = carTruckSpec();
+    $rig->run(60);
+    $rig->vehicle()->driven = true;
+    return $rig;
+}
+
+test gears_go_up_one_by_one_and_come_down_again
+{
+    CarRig $rig = truckRig();
+    $rig->vehicle()->controls->throttle = 1.0f;
+    int32 $gear = 1;
+    int32 $shifts = 0;
+    // the ground ends 200 m out
+    while ($rig->pose()->position->z < 120.0f) {
+        $rig->run(1);
+        int32 $now = $rig->vehicle()->engine->gear;
+        if ($now != $gear) {
+            // never a gear skipped, never one given back while it pulls on the flat
+            assert($now == $gear + 1);
+            $shifts = $shifts + 1;
+            $gear = $now;
+        }
+    }
+    assert($shifts >= 2);
+    assert($rig->vehicle()->forwardSpeed > 18.0f);
+
+    // brakes to a stop, and is back in first
+    $rig->vehicle()->controls->throttle = 0.0f;
+    $rig->vehicle()->controls->brake = 1.0f;
+    $rig->run(500);
+    assert($rig->vehicle()->engine->gear == 1);
+
+    $rig->vehicle()->controls->brake = 0.0f;
+    $rig->vehicle()->controls->throttle = -1.0f;
+    $rig->run(120);
+    assert($rig->vehicle()->engine->gear == -1);
+    assert($rig->vehicle()->forwardSpeed < -2.0f);
+}
+
+test a_lifted_throttle_slows_it_through_the_engine
+{
+    CarRig $rig = truckRig();
+    $rig->vehicle()->controls->throttle = 1.0f;
+    while ($rig->vehicle()->forwardSpeed < 12.0f) {
+        $rig->run(1);
+    }
+    CarRig $free = truckRig();
+    $free->vehicle()->spec->gearbox->drag = 0.0f;
+    $free->vehicle()->controls->throttle = 1.0f;
+    while ($free->vehicle()->forwardSpeed < 12.0f) {
+        $free->run(1);
+    }
+    $rig->vehicle()->controls->throttle = 0.0f;
+    $free->vehicle()->controls->throttle = 0.0f;
+    $rig->run(120);
+    $free->run(120);
+    assert($rig->vehicle()->forwardSpeed < $free->vehicle()->forwardSpeed - 0.4f);
+    assert($rig->vehicle()->forwardSpeed > 6.0f);
+}
+
+test it_pulls_away_up_a_steep_meadow
+{
+    // 25 degrees on dry grass, from a standstill
+    CarRig $rig = truckRig(0.72f);
+    $rig->vehicle()->controls->brake = 1.0f;
+    $rig->tilt(Vec3(1.0f, 0.0f, 0.0f), 0.436f);
+    $rig->run(60);
+    $rig->vehicle()->controls->brake = 0.0f;
+    $rig->vehicle()->controls->throttle = 1.0f;
+    $rig->run(180);
+    assert($rig->vehicle()->forwardSpeed > 1.5f);
+}
+
+test a_tread_rolls_up_a_step_a_single_ray_jumps
+{
+    // a 14 cm plank across the way: the most the front spring gives in one step coming onto it
+    float32 $soft = plankHit(0.75f);
+    float32 $hard = plankHit(0.0f);
+    assert($soft < $hard * 0.75f);
+}
+
+internal function plankHit(float32 $tread) : float32
+{
+    CarRig $rig = truckRig();
+    $rig->vehicle()->spec->tread = $tread;
+    Entity $plank = $rig->entities->create();
+    Transform $t = Transform();
+    $t->position = Vec3(0.0f, -0.06f, 26.0f);
+    $rig->entities->attach<Transform>($plank, $t);
+    $rig->entities->attach<Collider>($plank, Collider(ColliderShape::box(Vec3(3.0f, 0.2f, 10.0f))));
+    $rig->vehicle()->controls->throttle = 0.6f;
+    float32 $most = 0.0f;
+    float32 $last = $rig->vehicle()->wheels[0]->compression;
+    for (int32 $i = 0; $i < 400; $i++) {
+        $rig->run(1);
+        float32 $now = $rig->vehicle()->wheels[0]->compression;
+        $most = std::math::max($most, $now - $last);
+        $last = $now;
+        if ($rig->pose()->position->z > 18.0f) {
+            break;
+        }
+    }
+
+    return $most;
+}
