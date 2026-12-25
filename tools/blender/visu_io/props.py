@@ -119,8 +119,8 @@ def register():
         name="Include this object in export",
         description=(
             "Mark this mesh so Export writes it to disk. Then click Export to folder "
-            "and save under the game's resources/source directory, e.g. "
-            "resources/source/props/robot/robot.glb. That folder is what the game "
+            "and save under the game's assets/cook directory, e.g. "
+            "assets/cook/props/robot/robot.glb. That folder is what the game "
             "loads after you run 'echoc run --target cook'. Child objects named "
             "_L1_… _L5_… (simpler versions for far away) are included automatically."
         ),

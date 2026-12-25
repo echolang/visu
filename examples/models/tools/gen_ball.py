@@ -1,5 +1,5 @@
 """
-Writes examples/models/resources/source/props/ball/ball.glb: one object `ball` with three LOD
+Writes examples/models/assets/cook/props/ball/ball.glb: one object `ball` with three LOD
 levels (a 32x16 uv sphere, a 12x6 sphere, an octahedron) and two materials (`model.ball` for the
 sphere, `model.ball_far` for the octahedron), plus a checker albedo and a roughness map.
 Run from the visu repo root: python3 examples/models/tools/gen_ball.py

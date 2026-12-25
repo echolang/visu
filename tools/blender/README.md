@@ -29,10 +29,10 @@ Select the object. In the N-panel **VISU** tab, tick **Include this object in ex
 Then File > Export > VISU model (`.glb`), or the **Export to folder...** button in the same panel. Save under the game's source tree:
 
 ```text
-resources/source/props/robot/robot.glb
+assets/cook/props/robot/robot.glb
 ```
 
-The catalog id is the path under `resources/source/` without the extension: `props/robot/robot`. In this repo, cook it with:
+The catalog id is the path under `assets/cook/` without the extension: `props/robot/robot`. In this repo, cook it with:
 
 ```bash
 echoc run -m examples --target cli -- cook
@@ -47,7 +47,7 @@ If nothing is selected, export walks objects tagged for export, or meshes sittin
 Export does not stuff textures into the glb. It writes a pile of siblings the cooker already knows how to walk. The ball fixture in this tree is the real example:
 
 ```text
-examples/models/resources/source/props/ball/
+examples/models/assets/cook/props/ball/
     ball.glb
     ball.vmod
     skin.vmat
@@ -160,7 +160,7 @@ The panel exports what is on screen. A hero prop wants more: millions of triangl
 
 ```python
 from visu_io import publish
-found = publish.publish(objects, Path("resources/source/props/bed/bed.glb"), spec, root)
+found = publish.publish(objects, Path("assets/cook/props/bed/bed.glb"), spec, root)
 ```
 
 Each object carries two custom properties: `visu_atlas` (which texture set it shares) and `visu_tris` (how many triangles the game may keep of it, 0 for all). It needs a UV layer called `uv` in metres. The atlas is packed for you.
