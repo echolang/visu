@@ -1,0 +1,189 @@
+/**
+ * Water over an empty scene, under a sky whose six faces have a colour each: a mesh cut like the unit
+ * quad draws what the quad draws, one that carries a current draws where it lies and moves with the
+ * clock, a river that falls is no plane, and running water never takes the mirror from a pond.
+ */
+
+use visu::components::WaterSurface;
+use visu::ecs::{Entities, Entity};
+use visu::geo::{AABB, Pose, Transform};
+use visu::graphics::{Camera, DeferredRenderer, DirectionalLight, Mesh, Pipeline, Projection, RenderContext, TargetRef, WaterFrame};
+use visu::math::{Quat, Vec3, radians};
+use visu::system::WaterSurfaceSystem;
+
+internal class WaterYard
+{
+    public GpuContext $gpu;
+    public Entities $world;
+    public DeferredRenderer $renderer;
+    public WaterSurfaceSystem $water;
+    public Camera $camera;
+    public Pose $eye;
+    public int32 $mirror = -2;
+
+    public constructor(GpuContext $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->world = Entities();
+        $this->renderer = DeferredRenderer($gpu->device);
+        $this->camera = Camera(Projection::perspective);
+        // four metres up, looking down at the origin
+        $this->eye = Pose(Vec3(0.0f, 4.0f, 4.0f), Quat(angleAxis: radians(-45.0f), Vec3(1.0f, 0.0f, 0.0f)), Vec3(1.0f));
+        guard $this->renderer->load() else ($e) {
+            die($e->message());
+        }
+        $this->renderer->sun = DirectionalLight(Vec3(0.0f, -1.0f, 0.0f), Vec3(1.0f), 2.0f);
+        $this->renderer->renderSkybox = false;
+        $this->renderer->setEnvironment(solidCube($gpu->device, 'water.sky'));
+        $this->water = WaterSurfaceSystem($gpu->device);
+        $this->water->register($this->world);
+    }
+
+    public function lay(WaterSurface $surface, Vec3 $at, Vec3 $size) : Entity
+    {
+        Entity $e = $this->world->create();
+        Transform $t = Transform();
+        $t->position = $at;
+        $t->scale = $size;
+        $this->world->attach($e, $t);
+        $this->world->attach($e, $surface);
+        return $e;
+    }
+
+    public function frame() : array<uint8>
+    {
+        drawYard($this);
+        $this->world->roll();
+        return $this->gpu->readOffscreen('yard');
+    }
+
+    public function settle() : void
+    {
+        int32 $frames = 0;
+        while ($frames < 3 || !$this->renderer->iblReady()) {
+            $this->frame();
+            $frames++;
+            assert($frames < 300, 'water: the sky settles');
+        }
+    }
+}
+
+private function drawYard(WaterYard $yard) : void
+{
+    $yard->gpu->runFrame(function(Pipeline $p, RenderContext $ctx) : void {
+        TargetRef $out = offscreen64($p, 'yard');
+        $ctx->frame->set($yard->camera->data($yard->eye, 64, 64, 1.0f, 1.0f, 0.0f));
+        $yard->water->render($yard->world, $ctx);
+        $yard->mirror = $ctx->frame->find<WaterFrame>()?->mirrorIndex ?? -2;
+        $yard->renderer->render($ctx, $out);
+    });
+}
+
+/**
+ * Texels that differ by more than `$by` in any channel.
+ */
+private function unlike(const array<uint8>& $a, const array<uint8>& $b, int32 $by) : int32
+{
+    int32 $many = 0;
+    for (usize $i = 0; $i < $a->count(); $i = $i + 4) {
+        bool $far = false;
+        for (usize $c = 0; $c < 3; $c++) {
+            if (std::math::abs(($a[$i + $c] as int32) - ($b[$i + $c] as int32)) > $by) {
+                $far = true;
+            }
+        }
+
+        if ($far) {
+            $many++;
+        }
+    }
+
+    return $many;
+}
+
+/**
+ * Two triangles over the unit quad's plan, falling `$fall` from its near to its far edge.
+ */
+private function stream(GpuContext $gpu, float32 $fall, float32 $speed, float32 $broken) : WaterSurface
+{
+    array<float32> $v = array<float32>();
+    array<float32> $plan = [-0.5f, -0.5f, -0.5f, 0.5f, 0.5f, -0.5f, 0.5f, -0.5f, -0.5f, 0.5f, 0.5f, 0.5f];
+    for (usize $i = 0; $i < 12; $i = $i + 2) {
+        array<float32> $row = [$plan[$i], ($plan[$i + 1] - 0.5f) * $fall, $plan[$i + 1], 0.0f, 0.0f, 0.0f, $speed, $broken, 0.0f];
+        foreach ($row as $f) {
+            $v[] = $f;
+        }
+    }
+
+    WaterSurface $s = WaterSurface();
+    $s->mesh = Mesh($gpu->device, $v, stride: 36);
+    $s->bounds = AABB(Vec3(-0.5f, -$fall, -0.5f), Vec3(0.5f, 0.0f, 0.5f));
+    $s->running = true;
+    return $s;
+}
+
+public function checkWater(GpuContext $gpu) : void
+{
+    WaterYard $yard = WaterYard($gpu);
+    $yard->settle();
+    array<uint8> $bare = $yard->frame();
+    $size = Vec3(3.0f, 1.0f, 3.0f);
+
+    // still water, its ripples stopped: the quad, and the same quad handed over as a mesh
+    WaterSurface $still = WaterSurface();
+    $still->rippleSpeed = 0.0f;
+    Entity $pond = $yard->lay($still, Vec3(0.0f), $size);
+    array<uint8> $quad = $yard->frame();
+    assert(unlike($bare, $quad, 4) > 300, 'water: a pond shows');
+    $yard->world->destroy($pond);
+    array<float32> $flat = [
+        -0.5f, 0.0f, -0.5f, 0.0f, 0.0f, -0.5f, 0.0f, 0.5f, 0.0f, 1.0f, 0.5f, 0.0f, -0.5f, 1.0f, 0.0f,
+        0.5f, 0.0f, -0.5f, 1.0f, 0.0f, -0.5f, 0.0f, 0.5f, 0.0f, 1.0f, 0.5f, 0.0f, 0.5f, 1.0f, 1.0f,
+    ];
+    $still->mesh = Mesh($gpu->device, $flat, stride: 20);
+    $pond = $yard->lay($still, Vec3(0.0f), $size);
+    assert(unlike($quad, $yard->frame(), 1) == 0, 'water: a mesh like the quad draws like the quad');
+    assert($yard->mirror == 0, 'water: a lake has the mirror');
+    $yard->world->destroy($pond);
+
+    // running water: it is there, it moves, and it leaves the mirror alone
+    Entity $brook = $yard->lay(stream($gpu, 0.0f, 1.5f, 0.0f), Vec3(0.0f), $size);
+    array<uint8> $first = $yard->frame();
+    assert(unlike($bare, $first, 4) > 300, 'water: a river shows');
+    assert($yard->mirror == -1, 'water: a river has no mirror');
+    for (int32 $i = 0; $i < 20; $i++) {
+        std::thread::sleep(10);
+        $yard->frame();
+    }
+
+    int32 $moved = unlike($first, $yard->frame(), 1);
+    assert($moved > 30, 'water: it runs');
+    Entity $beside = $yard->lay($still, Vec3(6.0f, 0.0f, -6.0f), Vec3(8.0f, 1.0f, 8.0f));
+    $yard->frame();
+    assert($yard->mirror == 1, 'water: the pond beside a river keeps the mirror');
+    $yard->world->destroy($beside);
+    array<uint8> $calm = $yard->frame();
+    $yard->world->destroy($brook);
+
+    // broken water is white, and one that falls lies lower at its far end
+    $brook = $yard->lay(stream($gpu, 0.0f, 1.5f, 1.0f), Vec3(0.0f), $size);
+    int64 $gain = light($yard->frame()) - light($calm);
+    assert($gain > 0, 'water: rapids are whiter');
+    $yard->world->destroy($brook);
+    $brook = $yard->lay(stream($gpu, 1.5f, 1.5f, 0.0f), Vec3(0.0f), $size);
+    assert(unlike($calm, $yard->frame(), 4) > 60, 'water: a river that falls is not the flat one');
+    echo "water: {$moved} texels moved, rapids brighter by {$gain}";
+
+    $gpu->device->waitIdle();
+    $yard->renderer->destroy();
+}
+
+private function light(const array<uint8>& $pixels) : int64
+{
+    int64 $sum = 0;
+    for (usize $i = 0; $i < $pixels->count(); $i = $i + 4) {
+        $sum = $sum + ($pixels[$i] as int64) + ($pixels[$i + 1] as int64) + ($pixels[$i + 2] as int64);
+    }
+
+    return $sum;
+}

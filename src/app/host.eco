@@ -25,8 +25,8 @@ use visu::graphics::{
     Pool, RenderTarget, SceneTargetData, ShaderCollection, TargetRef, Texture,
     TextureOptions, TextureRef
 };
-use visu::console::{DCaptureConsole, FlagConsole, GpuConsole, OverlayConsole, ProfileConsole};
-use visu::dcapture::{DCapture, DumpQueue, StepRunner};
+use visu::console::{DCaptureConsole, FlagConsole, GpuConsole, OverlayConsole, ProfileConsole, ShotConsole};
+use visu::dcapture::{DCapture, DumpQueue, Shots, StepRunner};
 #[if: os != windows && os != ios && !VISU_RELEASE]
 use visu::debugserver::{DebugContext, DebugServer};
 #[end]
@@ -76,6 +76,11 @@ public class Host
     public int32 $tickIndex;
     public HostError $fail;
     public DumpQueue $dumps;
+
+    /**
+     * Pictures taken by hand, into the folder of `--flag shots=<context>`.
+     */
+    public Shots $shots;
 
     /**
      * Applies dcapture steps, scripted or live: the one camera pin and click feed of the process.
@@ -135,6 +140,7 @@ public class Host
         });
         $this->dumps = $services->get<DumpQueue>();
         $this->steps = StepRunner();
+        $this->shots = Shots(shotsRoot($services));
         #[if: os != windows && os != ios && !VISU_RELEASE]
         $this->debugServer = null;
         #[end]
@@ -196,6 +202,7 @@ public class Host
         $this->bootOverlay();
         $this->bootUi();
         $this->bootConsole();
+        $this->bootShots();
         $this->bootDebugServer();
         if ($this->config->deferAssets) {
             if ($this->fail->failed()) {
@@ -687,6 +694,7 @@ public class Host
         $this->inputContext->endFrame();
         $this->frameIndex = $this->frameIndex + 1;
         $this->dumps->afterPresent($frame, $this->pool, $this->window, $this->frameIndex - 1, $this->tickIndex);
+        $this->shots->afterPresent($frame, $this->pool);
         #[if: os != windows && os != ios && !VISU_RELEASE]
         DebugServer? $maybeServer = $this->debugServer;
         if ($maybeServer != null) {
@@ -870,6 +878,25 @@ public class Host
         $this->console = $console;
     }
 
+    private function bootShots() : void
+    {
+        $this->shots->open(flags()->str('shots', ''));
+        $this->shots->listen($this->dispatcher);
+        Ui? $ui = $this->ui;
+        DebugConsole? $console = $this->console;
+        $this->shots->typing = function() : bool {
+            return ($ui?->typing() ?? false) || ($console?->yields ?? false);
+        };
+        DevUi? $panels = $this->devUi;
+        $this->shots->said = function(string $text) : void {
+            $panels?->say($text);
+        };
+        if ($console != null) {
+            DebugConsole $c = guard $console;
+            $c->declare(ShotConsole($this->shots));
+        }
+    }
+
     public function scanShaders() : status<HostError>
     {
         string $dir = $this->shaders->loader->directory;
@@ -1023,6 +1050,15 @@ internal function hostHints(HostConfig $config) : WindowHints
     }
 
     return $hints;
+}
+
+internal function shotsRoot(Services $services) : string
+{
+    $ds = std::fs::DS;
+    Paths $paths = guard $services->find<Paths>() else {
+        return "var{$ds}shots";
+    }
+    return "{$paths->root}{$ds}var{$ds}shots";
 }
 
 internal function hostShaderDir(Services $services) : string

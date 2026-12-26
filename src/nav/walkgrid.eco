@@ -15,7 +15,7 @@
 namespace visu::nav;
 
 use visu::geo::{AABB, Ray};
-use visu::math::Vec3;
+use visu::math::{Mat4, Vec3};
 
 public const float32 WALK_CELL = 0.2f;
 
@@ -117,6 +117,13 @@ public class WalkGrid
     private array<WalkBox> $near;
     private array<WalkBox> $row;
 
+    /**
+     * Which places hang together: for each one another of the same area, the last one itself (`area`), worked out
+     * for the `version` it is of when somebody asks.
+     */
+    private array<int32> $joins;
+    private int64 $joined = -1;
+
     public constructor(WalkBody $body = WalkBody())
     {
         $this->body = $body;
@@ -133,6 +140,7 @@ public class WalkGrid
         }
 
         $this->near = arr::room<WalkBox>(2048);
+        $this->joins = array<int32>();
         $this->row = arr::room<WalkBox>(512);
         $this->used = WalkRect();
         $half = (WALK_WIDE as float32) * WALK_CELL * 0.5f;
@@ -486,6 +494,84 @@ public class WalkGrid
     }
 
     /**
+     * Work out which places hang together, unless that is known: some two milliseconds after a change of a large
+     * house. Whoever searches asks for it; a load step may ask first.
+     */
+    public function join() : void
+    {
+        if ($this->joined == $this->version) {
+            return;
+        }
+
+        $this->joined = $this->version;
+        usize $n = $this->levels->count();
+        if ($this->joins->count() < $n) {
+            $this->joins = arr::room<int32>($n);
+            for (usize $i = 0; $i < $n; $i++) {
+                $this->joins[] = 0;
+            }
+        }
+
+        $r = $this->used;
+        for (int32 $z = $r->z0; $z <= $r->z1; $z++) {
+            for (int32 $x = $r->x0; $x <= $r->x1; $x++) {
+                int32 $first = ($z * WALK_WIDE + $x) * WALK_LEVELS;
+                for (int32 $k = $first; $k < $first + WALK_LEVELS; $k++) {
+                    $this->joins[$k as usize] = $k;
+                }
+            }
+        }
+
+        // a step may lead up one way and not the other: both count, so an area is never too small
+        for (int32 $z = $r->z0; $z <= $r->z1; $z++) {
+            for (int32 $x = $r->x0; $x <= $r->x1; $x++) {
+                int32 $first = ($z * WALK_WIDE + $x) * WALK_LEVELS;
+                for (int32 $k = $first; $k < $first + WALK_LEVELS; $k++) {
+                    float32 $h = $this->levels[$k as usize];
+                    if ($h == WALK_NONE) {
+                        break;
+                    }
+
+                    $this->tie($k, $this->step($x - 1, $z, $h));
+                    $this->tie($k, $this->step($x + 1, $z, $h));
+                    $this->tie($k, $this->step($x, $z - 1, $h));
+                    $this->tie($k, $this->step($x, $z + 1, $h));
+                }
+            }
+        }
+    }
+
+    /**
+     * The area `$node` lies in, after `join`. Between two areas there is no way on this grid.
+     */
+    internal const function area(int32 $node) : int32
+    {
+        int32 $at = $node;
+        while ($this->joins[$at as usize] != $at) {
+            $at = $this->joins[$at as usize];
+        }
+
+        return $at;
+    }
+
+    private function tie(int32 $a, int32 $b) : void
+    {
+        if ($b < 0) {
+            return;
+        }
+
+        int32 $one = $this->area($a);
+        int32 $other = $this->area($b);
+        if ($one < $other) {
+            $this->joins[$other as usize] = $one;
+            $this->joins[$b as usize] = $one;
+        } else {
+            $this->joins[$one as usize] = $other;
+            $this->joins[$a as usize] = $other;
+        }
+    }
+
+    /**
      * The node nearest `$at` on the plane, a little height counting as a lot of way; -1 when
      * nothing is free of `$blocks` within `$reach`.
      */
@@ -520,6 +606,66 @@ public class WalkGrid
         }
 
         return $found;
+    }
+
+    /**
+     * Append the boxes of every piece that `$round` meets, each taken through `$frame` first: what another
+     * building has to walk round that stands within its margin. Its floors stand up as blocks there, or a way
+     * would lead in through a wall.
+     */
+    public const function boxes(const AABB& $round, const Mat4& $frame, array<AABB>& $into) : void
+    {
+        foreach ($this->pieces as $key => const &$piece) {
+            if (!$piece->around->transformed($frame)->intersects($round)) {
+                continue;
+            }
+
+            foreach ($piece->boxes as const &$own) {
+                AABB $box = $own->transformed($frame);
+                if ($box->intersects($round)) {
+                    $into[] = $box;
+                }
+
+                if (!$piece->floor) {
+                    continue;
+                }
+
+                // a way over its floors is its own to find, but one may pass right along their edge
+                float32 $in = $this->body->radius;
+                AABB $over = AABB(
+                    Vec3($box->min->x + $in, $box->max->y, $box->min->z + $in),
+                    Vec3($box->max->x - $in, $box->max->y + $this->body->step * 2.0f, $box->max->z - $in)
+                );
+                if ($over->min->x < $over->max->x && $over->min->z < $over->max->z && $over->intersects($round)) {
+                    $into[] = $over;
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether a piece is in the way of a body whose feet are at `$at`, whatever carries it there.
+     */
+    public const function bars(Vec3 $at) : bool
+    {
+        foreach ($this->pieces as $key => const &$piece) {
+            if ($this->against($piece->around, $at->x, $at->z) && $this->blocked($at, $piece->boxes)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The box of the cells that count, from `$low` to `$high`.
+     */
+    public const function reach(float32 $low, float32 $high) : AABB
+    {
+        return AABB(
+            Vec3($this->cornerX + $this->used->x0 as float32 * WALK_CELL, $low, $this->cornerZ + $this->used->z0 as float32 * WALK_CELL),
+            Vec3($this->cornerX + ($this->used->x1 + 1) as float32 * WALK_CELL, $high, $this->cornerZ + ($this->used->z1 + 1) as float32 * WALK_CELL)
+        );
     }
 
     /**

@@ -15,7 +15,7 @@ layout(location = 0) out vec4 fragment_color;
 layout(std140, set = 0, binding = 0) uniform PeopleShadowUniforms {
     mat4 u_light_space[5];
     vec4 u_splits;
-    // xyz toward the key light
+    // xyz toward the key light, w 1 when the cascades' edges are smooth
     vec4 u_key;
 };
 
@@ -64,7 +64,7 @@ float cascades(vec3 world, vec3 normal)
     for (int i = 0; i < 4; i++) {
         float a = (float(i) + g_dither) * 1.5707963;
         float r = texel * 1.4 * sqrt((float(i) + 0.5) / 4.0);
-        shut += shadow_sample(shadowmap, world + (side * cos(a) + over * sin(a)) * r, normal, u_key.xyz, space, c);
+        shut += shadow_sample(shadowmap, world + (side * cos(a) + over * sin(a)) * r, normal, u_key.xyz, space, c, u_key.w > 0.5);
     }
     return 1.0 - shut * 0.25;
 }

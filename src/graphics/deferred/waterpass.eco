@@ -6,7 +6,7 @@
 
 namespace visu::graphics;
 
-use visu::math::{Vec3, Vec4};
+use visu::math::{Vec2, Vec3, Vec4};
 
 /**
  * View and light samples for the mirror sky. The mirror target is mostly empty, so the main
@@ -476,14 +476,53 @@ public class WaterPass : Pass
             $enc->endRender();
             return .error($e);
         }
-        array<WaterDraw> $draws = $this->water->draws;
-        foreach ($draws as $draw) {
+        bool $runs = false;
+        foreach ($this->water->draws as const &$draw) {
+            if ($draw->running) {
+                $runs = true;
+                continue;
+            }
+
             $enc->upload($draw->uniforms, slot: 0);
-            $surface->draw($enc);
+            Mesh $shape = $draw->mesh ?? $surface;
+            $shape->draw($enc);
         }
+
+        if ($runs) {
+            ShaderProgram $running = guard $this->gpu->shaders->program('water+running') else ($e) {
+                $enc->endRender();
+                return .error(.shader($e));
+            }
+            // the same slots as the still water's, so all that is bound stays
+            GpuPass $pass = $this->gpu->streamPass($running);
+            $pass->bind($enc);
+            foreach ($this->water->draws as const &$draw) {
+                if (!$draw->running) {
+                    continue;
+                }
+
+                Mesh $shape = guard $draw->mesh;
+                $enc->upload($draw->uniforms, slot: 0);
+                $shape->draw($enc);
+            }
+        }
+
         $enc->endRender();
         return .ok;
     }
+}
+
+/**
+ * What a mesh of running water has a vertex: where it is, uv, and the current: metres a second along
+ * the world's x and z, how broken the water is there (0 to 1), and one to spare.
+ */
+public function runningWaterLayout() : VertexLayout
+{
+    return VertexLayout::build(function(VertexBuilder $b) : void {
+        $b->attr<Vec3>(0);
+        $b->attr<Vec2>(1);
+        $b->attr<Vec4>(2);
+    });
 }
 
 /**

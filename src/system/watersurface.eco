@@ -113,7 +113,7 @@ public class WaterSurfaceSystem : System
 
             Vec3 $normal = $up / $len;
             Plane $plane = Plane($normal, -dot($normal, $origin));
-            AABB $bounds = waterBounds($world);
+            AABB $bounds = waterBounds($world, $surface->bounds);
             if (!$camera->cullFrustum->contains($bounds)) {
                 continue;
             }
@@ -140,7 +140,7 @@ public class WaterSurfaceSystem : System
             $uniforms->flow = Vec4($surface->flow->x, $surface->flow->y, $surface->distortion, $round);
             $uniforms->extra = Vec4(0.0f, $this->frame->time, 0.0f, 0.0f);
             $uniforms->body = Vec4($surface->scatter->x, $surface->scatter->y, $surface->scatter->z, $surface->turbidity);
-            $this->frame->draws[] = WaterDraw($world, $plane, $origin, $bounds, $uniforms, $radius);
+            $this->frame->draws[] = WaterDraw($world, $plane, $origin, $bounds, $uniforms, $radius, $surface->mesh, $surface->running && $surface->mesh != null);
         }
 
         if ($this->frame->draws->count() == 0) {
@@ -274,20 +274,29 @@ internal function waterPixels(int32 $full, float32 $scale) : int32
     return $n;
 }
 
-internal function waterBounds(const Mat4& $world) : AABB
+internal function waterBounds(const Mat4& $world, const AABB& $box) : AABB
 {
-    Vec3 $a = ($world * Vec4(-0.5f, 0.0f, -0.5f, 1.0f))->xyz();
-    Vec3 $b = ($world * Vec4(-0.5f, 0.0f, 0.5f, 1.0f))->xyz();
-    Vec3 $c = ($world * Vec4(0.5f, 0.0f, -0.5f, 1.0f))->xyz();
-    Vec3 $d = ($world * Vec4(0.5f, 0.0f, 0.5f, 1.0f))->xyz();
-    Vec3 $min = $a;
-    Vec3 $max = $a;
-    $min = waterMin($min, $b);
-    $min = waterMin($min, $c);
-    $min = waterMin($min, $d);
-    $max = waterMax($max, $b);
-    $max = waterMax($max, $c);
-    $max = waterMax($max, $d);
+    Vec3 $min = ($world * Vec4($box->min, 1.0f))->xyz();
+    Vec3 $max = $min;
+    for (int32 $i = 1; $i < 8; $i++) {
+        Vec3 $corner = $box->min;
+        if (($i & 1) != 0) {
+            $corner->x = $box->max->x;
+        }
+
+        if (($i & 2) != 0) {
+            $corner->y = $box->max->y;
+        }
+
+        if (($i & 4) != 0) {
+            $corner->z = $box->max->z;
+        }
+
+        Vec3 $at = ($world * Vec4($corner, 1.0f))->xyz();
+        $min = waterMin($min, $at);
+        $max = waterMax($max, $at);
+    }
+
     $min = Vec3($min->x, $min->y - 0.05f, $min->z);
     $max = Vec3($max->x, $max->y + 0.05f, $max->z);
     return AABB($min, $max);
@@ -334,7 +343,8 @@ internal function waterMax(Vec3 $a, Vec3 $b) : Vec3
 }
 
 /**
- * The surface the view center lands in, else the closest.
+ * The still surface the view center lands in, else the one whose box is closest. Running water never
+ * is: -1 with nothing else in view.
  */
 internal function waterPick(const CameraData& $camera, const array<WaterDraw>& $draws) : int32
 {
@@ -344,7 +354,12 @@ internal function waterPick(const CameraData& $camera, const array<WaterDraw>& $
     int32 $i = 0;
     int32 $n = $draws->count() as int32;
     while ($i < $n) {
-        WaterDraw $draw = $draws[$i as usize];
+        const WaterDraw& $draw = $draws[$i as usize];
+        if ($draw->running) {
+            $i = $i + 1;
+            continue;
+        }
+
         float32 $denom = dot($draw->plane->normal, $ray->direction);
         float32 $ad = $denom;
         if ($ad < 0.0f) {
@@ -369,8 +384,11 @@ internal function waterPick(const CameraData& $camera, const array<WaterDraw>& $
     float32 $bestD = 1000000000.0f;
     $i = 0;
     while ($i < $n) {
-        float32 $d = length($draws[$i as usize]->origin - $camera->position);
-        if ($d < $bestD) {
+        const WaterDraw& $draw = $draws[$i as usize];
+        // a lake's middle may be a kilometre off while its shore is at one's feet
+        Vec3 $near = waterMin(waterMax($camera->position, $draw->bounds->min), $draw->bounds->max);
+        float32 $d = length($near - $camera->position);
+        if (!$draw->running && $d < $bestD) {
             $bestD = $d;
             $best = $i;
         }
@@ -389,16 +407,11 @@ internal function waterInside(const WaterDraw& $draw, Vec3 $world) : bool
         return $r <= 0.25f;
     }
 
-    float32 $ax = $local->x;
-    if ($ax < 0.0f) {
-        $ax = -$ax;
+    if ($draw->mesh != null) {
+        // near enough for a lake: its box in the world
+        return $world->x >= $draw->bounds->min->x && $world->x <= $draw->bounds->max->x
+            && $world->z >= $draw->bounds->min->z && $world->z <= $draw->bounds->max->z;
     }
 
-    float32 $az = $local->z;
-    if ($az < 0.0f) {
-        $az = -$az;
-    }
-
-    return $ax <= 0.5f && $az <= 0.5f;
+    return std::math::abs($local->x) <= 0.5f && std::math::abs($local->z) <= 0.5f;
 }
-

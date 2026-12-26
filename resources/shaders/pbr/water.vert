@@ -1,7 +1,13 @@
 #version 450
 
+#pragma visu variant running WATER_RUNNING=1
+
 layout(location = 0) in vec3 a_position;
 layout(location = 1) in vec2 a_uv;
+#ifdef WATER_RUNNING
+// xy the current in metres a second along the world's x and z, z how broken the water is (0..1)
+layout(location = 2) in vec4 a_current;
+#endif
 
 #include "visu/camera.glsl"
 
@@ -25,6 +31,9 @@ layout(location = 5) out vec4 v_ripple;
 layout(location = 6) out vec4 v_flow;
 layout(location = 7) out vec4 v_extra;
 layout(location = 8) out vec4 v_body;
+#ifdef WATER_RUNNING
+layout(location = 9) out vec4 v_current;
+#endif
 
 void main()
 {
@@ -38,5 +47,10 @@ void main()
     v_flow = u_flow;
     v_extra = u_extra;
     v_body = u_body;
+#ifdef WATER_RUNNING
+    // a river falls, so its surface is no plane: each point answers for the level at its own height
+    v_plane = vec4(0.0, 1.0, 0.0, -world.y);
+    v_current = a_current;
+#endif
     gl_Position = u_projection_view * world;
 }

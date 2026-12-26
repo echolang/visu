@@ -9,6 +9,9 @@ layout(location = 5) in vec4 v_ripple;
 layout(location = 6) in vec4 v_flow;
 layout(location = 7) in vec4 v_extra;
 layout(location = 8) in vec4 v_body;
+#ifdef WATER_RUNNING
+layout(location = 9) in vec4 v_current;
+#endif
 
 layout(location = 0) out vec4 fragment_color;
 
@@ -135,6 +138,61 @@ vec3 ripple_normal(vec3 planeN, vec3 world, float time)
     return normalize(planeN - T * gT - B * gB);
 }
 
+#ifdef WATER_RUNNING
+// seconds a pattern rides the current before it starts again; the clock wraps at a whole number of them
+const float STREAM_ROUND = 4.0;
+
+float stream_hash(ivec2 cell)
+{
+    uvec2 q = uvec2(cell) * uvec2(1597334673u, 3812015801u);
+    uint n = (q.x ^ q.y) * 1597334673u;
+    n ^= n >> 15u;
+    return float(n & 0xffffu) * (1.0 / 65535.0);
+}
+
+// value noise: its slope along x and y, and its height 0..1
+vec3 stream_noise(vec2 at)
+{
+    vec2 cell = floor(at);
+    vec2 f = at - cell;
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
+    ivec2 i = ivec2(cell);
+    float a = stream_hash(i);
+    float b = stream_hash(i + ivec2(1, 0));
+    float c = stream_hash(i + ivec2(0, 1));
+    float d = stream_hash(i + ivec2(1, 1));
+    float k = a - b - c + d;
+    return vec3(du * (vec2(b - a, c - a) + k * u.yx), a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y);
+}
+
+// the ripples `age` seconds down the current: slope in xy, foam's pattern in z
+vec3 stream_ripples(vec2 at, float age, vec2 own, float wide)
+{
+    vec2 p = at - v_current.xy * age + own;
+    float broad = max(v_ripple.x, 0.05);
+    float fine = broad * 0.31;
+    // a ripple narrower than a pixel or two is left out, or the far river sparkles
+    vec3 a = stream_noise(p / broad) * vec3(vec2(1.0 - smoothstep(0.35, 1.0, wide / broad)), 1.0);
+    vec3 b = stream_noise(p / fine + 37.0) * vec3(vec2(1.0 - smoothstep(0.35, 1.0, wide / fine)), 1.0);
+    return vec3(a.xy + b.xy * 0.55, a.z * 0.55 + b.z * 0.45);
+}
+
+// two rounds half a round apart, each unseen while it starts again, and out of step from place to
+// place so the river does not pulse
+vec3 stream_surface(vec2 at, float time)
+{
+    float wide = max(length(dFdx(at)), length(dFdy(at)));
+    float turn = time / STREAM_ROUND + stream_noise(at * 0.07).z;
+    float one = fract(turn);
+    float two = fract(turn + 0.5);
+    float share = abs(2.0 * one - 1.0);
+    vec3 a = stream_ripples(at, (one - 0.5) * STREAM_ROUND, vec2(0.0), wide);
+    vec3 b = stream_ripples(at, (two - 0.5) * STREAM_ROUND, vec2(17.3, 41.7), wide);
+    return mix(a, b, share);
+}
+#endif
+
 void main()
 {
     if (v_flow.w > 0.5 && dot(v_local.xz, v_local.xz) > 0.25) {
@@ -142,7 +200,13 @@ void main()
     }
 
     vec3 planeN = normalize(v_plane.xyz);
+#ifdef WATER_RUNNING
+    vec3 stream = stream_surface(v_world.xz, v_extra.y);
+    float lively = v_ripple.z * (0.4 + min(length(v_current.xy), 2.5) * 0.6 + v_current.z);
+    vec3 N = normalize(vec3(-stream.x * lively, 1.0, -stream.y * lively));
+#else
     vec3 N = ripple_normal(planeN, v_world, v_extra.y);
+#endif
     vec3 V = normalize(u_camera_position.xyz - v_world);
     // Facing the plane, not the ripple. The peak stays low so a grazing view
     // keeps the bed; a full mirror was turning the basin into the meadow.
@@ -171,7 +235,7 @@ void main()
         float viewZ = (u_view * vec4(v_world, 1.0)).z;
         int cascade = csm_index(viewZ, u_splits);
         vec3 keyDir = moonKey ? u_moon_direction.xyz : u_sun_direction.xyz;
-        keyVis = 1.0 - shadow_sample(shadowmap, v_world, N, normalize(keyDir), u_light_space[cascade], cascade);
+        keyVis = 1.0 - shadow_sample(shadowmap, v_world, N, normalize(keyDir), u_light_space[cascade], cascade, u_shadow.y > 1.5);
     }
     keyVis *= cloud_shade(u_cloud_shadow, u_cloud_place, u_cloud_light, v_world);
     float sunVis = moonKey ? 1.0 : keyVis;
@@ -268,6 +332,13 @@ void main()
 
     // scene, mirror, probe and body are all linear radiance here; the tone-map pass encodes
     vec3 color = mix(refr, reflected, fresnel) + spec;
+#ifdef WATER_RUNNING
+    // white water where it breaks, and a thread of it where a quick stream meets its bank
+    float bank = (1.0 - smoothstep(0.02, 0.22, thickness)) * min(length(v_current.xy) * 0.35, 0.45);
+    float broken = clamp(v_current.z + bank, 0.0, 1.0);
+    float foam = smoothstep(1.0 - broken * 0.75, 1.25 - broken * 0.6, stream.z + 0.25) * step(0.01, broken);
+    color = mix(color, vec3(0.72) * ((sunIn + moonIn) / PI + skyAmbient), foam * 0.85);
+#endif
     color = water_fog_rays(color, v_world - u_camera_position.xyz, gl_FragCoord.xy * u_resolution.zw);
     fragment_color = vec4(color, 1.0);
 }
