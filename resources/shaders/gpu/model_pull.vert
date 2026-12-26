@@ -38,6 +38,9 @@ layout(location = 6) out vec3 v_previous;
 // the vertex in the frame of the whole it is part of, and that part's seed
 layout(location = 7) out vec3 v_surface;
 layout(location = 8) flat out uint v_seed;
+#if !defined(PREPASS) && !defined(PANE)
+layout(location = 9) flat out uint v_wear;
+#endif
 #endif
 
 #if defined(SKINNED) && !defined(PREPASS) && !defined(PANE)
@@ -169,6 +172,9 @@ void main()
 #ifndef SKINNED
     v_surface = surface_point(item.extra.w, item.head.w, position);
     v_seed = surface_seed(item.head.w);
+#if !defined(PREPASS) && !defined(PANE)
+    v_wear = item.extra.y >> 16u;
+#endif
 #endif
 #ifdef VISU_GBUFFER_MOTION
     v_previous = (previous * vec4(position, 1.0)).xyz;

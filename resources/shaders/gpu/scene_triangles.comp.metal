@@ -251,7 +251,7 @@ uint2 debug_tint(thread const uint& id)
     float hue = float(h & 65535u) / 65535.0;
     float3 c = fast::clamp(abs((fract(float3(hue) + float3(0.0, 0.666666686534881591796875, 0.3333333432674407958984375)) * 6.0) - float3(3.0)) - float3(1.0), float3(0.0), float3(1.0));
     c = mix(float3(1.0), c, float3(0.85000002384185791015625)) * 3.0;
-    return uint2(as_type<uint>(half2(c.xy)), as_type<uint>(half2(float2(c.z, 1.0))));
+    return uint2(as_type<uint>(half2(c.xy)), as_type<uint>(half2(float2(c.z, 0.0))));
 }
 
 kernel void cs(constant SceneCullParams& _250 [[buffer(2)]], device Items& _452 [[buffer(6)]], constant WindUniforms& _98 [[buffer(3)]], device Meshlets& _464 [[buffer(7)]], device Detail& _623 [[buffer(8)]], device Indices& _638 [[buffer(9)]], device Instances& _480 [[buffer(10)]], device DrawItems& _594 [[buffer(11)]], device Poses& _305 [[buffer(12)]], texture2d<float> map_wind [[texture(6)]], sampler map_windSmplr [[sampler(6)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
@@ -312,7 +312,7 @@ kernel void cs(constant SceneCullParams& _250 [[buffer(2)]], device Items& _452 
             {
                 bool fresh = (fade & 256u) != 0u;
                 d.extra.x = as_type<uint>(half2(fresh ? float2(0.100000001490116119384765625, 4.0) : float2(4.0, 0.100000001490116119384765625)));
-                d.extra.y = as_type<uint>(half2(float2(0.100000001490116119384765625, 1.0)));
+                d.extra.y = as_type<uint>(half2(float2(0.100000001490116119384765625, 0.0)));
             }
         }
         SceneDrawItem_1 _599;

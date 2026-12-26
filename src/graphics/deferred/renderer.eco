@@ -170,6 +170,12 @@ public class DeferredRenderer
     public GroundGlow $groundGlow;
 
     /**
+     * What lies on floors and walls; nothing until a `DecalSystem` fills it.
+     */
+    public DecalTable $decals;
+    private DecalPass? $decalPass = null;
+
+    /**
      * The key light and the lamps through the leaves of crowns.
      */
     public LeafLight $leaves;
@@ -308,6 +314,7 @@ public class DeferredRenderer
         $this->screenReflections = ScreenReflections($device, $settings->screenReflections);
         $this->skyShade = SkyShade($device);
         $this->groundGlow = GroundGlow($device, $settings->groundGlow);
+        $this->decals = DecalTable($device, $settings->decals);
         $this->leaves = LeafLight($settings->leaves);
         $this->people = PeopleLight();
         $this->lens = DepthOfField();
@@ -606,6 +613,10 @@ public class DeferredRenderer
         }
 
         $pipeline->add(GeometryPass($gbuffer, $this->geometry, $gpu->camera, $this->splitGeometry));
+        if ($this->decals->active() && $this->scene->bank != null) {
+            $this->addDecals($pipeline, $gpu);
+        }
+
         if ($scene && $this->enclosures->rooms->camera != null) {
             $pipeline->add(RoomCapturePass($gpu, $this->scene, $this->enclosures->rooms));
         }
@@ -681,6 +692,17 @@ public class DeferredRenderer
         if ($outlining) {
             $pipeline->add(OutlinePass($gpu, $output, $this->outlineStyles, $this->outline->bounds));
         }
+    }
+
+    private function addDecals(Pipeline $pipeline, DeferredGpu $gpu) : void
+    {
+        if ($this->decalPass == null) {
+            ModelBank $bank = guard $this->scene->bank;
+            $this->decalPass = DecalPass($gpu, $this->decals, $bank);
+        }
+
+        DecalPass $pass = guard $this->decalPass;
+        $pipeline->add($pass);
     }
 
     /**

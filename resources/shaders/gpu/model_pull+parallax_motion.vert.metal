@@ -78,6 +78,7 @@ struct vs_out
     float3 v_previous [[user(locn6)]];
     float3 v_surface [[user(locn7)]];
     uint v_seed [[user(locn8)]];
+    uint v_wear [[user(locn9)]];
     float4 gl_Position [[position]];
 };
 
@@ -148,7 +149,7 @@ uint surface_seed(thread const uint& high)
     return high >> 24u;
 }
 
-vertex vs_out vs(const device Words& _312 [[buffer(6)]], const device Detail& _356 [[buffer(7)]], constant CameraUniforms& _626 [[buffer(3)]], const device Poses& _409 [[buffer(10)]], const device DrawItems& _344 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
+vertex vs_out vs(const device Words& _312 [[buffer(6)]], const device Detail& _356 [[buffer(7)]], constant CameraUniforms& _630 [[buffer(3)]], const device Poses& _409 [[buffer(10)]], const device DrawItems& _344 [[buffer(11)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint index = uint(int(gl_VertexIndex));
@@ -227,6 +228,7 @@ vertex vs_out vs(const device Words& _312 [[buffer(6)]], const device Detail& _3
     out.v_surface = surface_point(param_15, param_16, param_17);
     uint param_18 = item.head.w;
     out.v_seed = surface_seed(param_18);
+    out.v_wear = item.extra.y >> 16u;
     out.v_previous = (previous * float4(position, 1.0)).xyz;
     if (flutter.x > 0.0)
     {
@@ -237,7 +239,7 @@ vertex vs_out vs(const device Words& _312 [[buffer(6)]], const device Detail& _3
         float param_23 = as_type<float>(item.wind.w) - (flutter.y / 64.0);
         out.v_previous += leaf_flutter(param_19, param_20, param_21, param_22, param_23);
     }
-    out.gl_Position = _626.u_projection_view * world;
+    out.gl_Position = _630.u_projection_view * world;
     float fresh = float(((item.head.z >> 16u) >> 8u) & 1u);
     out.gl_Position.z -= ((out.gl_Position.z * fresh) * 2.3999999143597960937768220901489e-07);
     return out;

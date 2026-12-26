@@ -89,6 +89,7 @@ layout(location = 10) in vec3 v_from_eye;
 #include "visu/surface.glsl"
 layout(location = 7) in vec3 v_surface;
 layout(location = 8) flat in uint v_seed;
+layout(location = 9) flat in uint v_wear;
 #endif
 
 #ifdef MODEL_PARALLAX
@@ -149,6 +150,7 @@ void main()
 #ifndef SKINNED
 #include "visu/camera.glsl"
 #include "visu/grain.glsl"
+#include "visu/wear.glsl"
 #else
 #include "visu/people_surface.glsl"
 #include "visu/cloth.glsl"
@@ -276,6 +278,12 @@ void main()
     if ((flags & MODEL_MAP_AO) != 0) {
         ao = table_sample(mat.maps1.x, MODEL_TABLE_SAMPLER, uv).r;
     }
+
+#ifndef SKINNED
+    if (v_wear != 0u) {
+        surface_wear(v_wear, mat.surface.y > 0.0, v_surface, v_normal.y, flags, dFdx(v_position), dFdy(v_position), n, albedo, roughness, ao);
+    }
+#endif
 
     vec3 emissive = vec3(0.0);
 #ifdef SKINNED
