@@ -1,0 +1,322 @@
+/**
+ * The bytes of one save. Layout, little endian: 'VSAV', version u32, header size u32, checksum of
+ * the header u64, the header as JSON, then the sections' bodies. The header holds the `SaveInfo`
+ * and a table of the sections (key, version, where, how long, checksum), so a list of saves reads the
+ * first few hundred bytes of each file only.
+ *
+ * The checksum is FNV-1a, written out here: the standard library may change its hash, and a save
+ * has to be readable for years.
+ */
+
+namespace visu::save;
+
+use visu::asset::{getU32, getU64, putMagic, putU32, putU64};
+use std::io;
+
+internal const string SAVE_MAGIC = 'VSAV';
+public const uint32 SAVE_FILE_VERSION = 1;
+internal const usize SAVE_LEAD = 20;
+
+/**
+ * More than this is no header.
+ */
+internal const usize SAVE_HEADER_MOST = 1048576;
+
+/**
+ * A section as it is taken: its fields, its raw bytes. The fields become text in `pack`, on the worker:
+ * writing numbers out is ten times the work of taking them.
+ */
+#[atomic]
+internal class SavePart
+{
+    public const string $key;
+    public const int32 $version;
+    public const json::Value $fields;
+    public const string $bytes;
+
+    public constructor(string $key, int32 $version, json::Value $fields, string $bytes)
+    {
+        $this->key = $key;
+        $this->version = $version;
+        $this->fields = $fields;
+        $this->bytes = $bytes;
+    }
+}
+
+/**
+ * Everything a save holds, taken at one moment. Nothing in it is shared with the app any more, so a
+ * worker may write it while the app goes on.
+ */
+#[atomic]
+public class SaveSnapshot
+{
+    internal string $info;
+    internal array<SavePart> $parts;
+
+    public constructor(const SaveInfo& $info)
+    {
+        json::Value $head = json::object();
+        $head['title'] = json::str($info->title);
+        $head['auto'] = json::bool($info->auto);
+        $head['savedAt'] = json::int($info->savedAt);
+        $head['about'] = $info->about;
+        $this->info = json::dump($head);
+        $this->parts = array<SavePart>();
+    }
+
+    public function add(SaveSection $section) : void
+    {
+        SaveWriter $out = SaveWriter();
+        $section->write($out);
+        $this->parts[] = SavePart($section->key(), $section->version(), $out->fields, $out->bytes);
+    }
+
+    /**
+     * The whole file.
+     */
+    public const function pack() : string
+    {
+        string $body = '';
+        string $table = '';
+        foreach ($this->parts as $i => const &$part) {
+            if ($i > 0) {
+                $table->append(',');
+            }
+
+            string $text = json::dump($part->fields);
+            // as text: JSON integers are signed
+            string $sum = sumText($text, $part->bytes);
+            $table->append("\{\"key\":\"{$part->key}\",\"version\":{$part->version},\"at\":{$body->size()},\"text\":{$text->size()},\"bytes\":{$part->bytes->size()},\"sum\":\"{$sum}\"}");
+            $body->append($text);
+            $body->append($part->bytes);
+        }
+
+        string $head = "\{\"info\":{$this->info},\"sections\":[{$table}]}";
+        string $out = '';
+        $out->reserve(SAVE_LEAD + $head->size() + $body->size());
+        putMagic($out, SAVE_MAGIC);
+        putU32($out, SAVE_FILE_VERSION);
+        putU32($out, $head->size() as uint32);
+        putU64($out, saveSum($head));
+        $out->append($head);
+        $out->append($body);
+        return $out;
+    }
+}
+
+internal struct SaveSlice
+{
+    public int32 $version;
+    public usize $at;
+    public usize $text;
+    public usize $bytes;
+    public string $sum;
+}
+
+/**
+ * A save read back.
+ */
+public class SaveFile
+{
+    public const SaveInfo $info;
+    private map<string, SaveSlice> $slices;
+    private string $raw;
+    private usize $body;
+
+    internal constructor(SaveInfo $info, map<string, SaveSlice> $slices, string $raw, usize $body)
+    {
+        $this->info = $info;
+        $this->slices = $slices;
+        $this->raw = $raw;
+        $this->body = $body;
+    }
+
+    public const function has(const string& $key) : bool
+    {
+        return $this->slices->has($key);
+    }
+
+    /**
+     * Give `$section` what the save holds of it. One the save does not know is left as it is.
+     */
+    public function restore(SaveSection $section) : status<SaveError>
+    {
+        string $key = $section->key();
+        if (!$this->slices->has($key)) {
+            return .ok;
+        }
+
+        SaveSlice $slice = $this->slices[$key];
+        if ($slice->version > $section->version()) {
+            return .error(.newer($key, $slice->version as int64, $section->version() as int64));
+        }
+
+        string $text = string($this->raw->sub($this->body + $slice->at, $slice->text));
+        string $bytes = string($this->raw->sub($this->body + $slice->at + $slice->text, $slice->bytes));
+        if (sumText($text, $bytes) != $slice->sum) {
+            return .error(.corrupt($key));
+        }
+
+        json::Value $fields = guard json::parse($text) else ($e) {
+            return .error(.syntax($key, $e));
+        }
+        if (!$fields->isObject()) {
+            return .error(.corrupt($key));
+        }
+
+        return $section->read(SaveReader($slice->version, $key, $fields, $bytes));
+    }
+}
+
+/**
+ * Read a whole save. The sections are checked as they are restored.
+ */
+public function openSave(const string& $path) : result<SaveFile, SaveError>
+{
+    string $raw = guard std::fs::readfile($path) else ($e) {
+        return .error(.io($path, $e->message()));
+    }
+    usize $size = try saveHeaderSize($raw, $path);
+    if ($raw->size() < SAVE_LEAD + $size) {
+        return .error(.corrupt('cut short'));
+    }
+
+    SaveReader $head = try saveHeader($raw, $size);
+    SaveInfo $info = try saveInfo($head);
+    usize $body = SAVE_LEAD + $size;
+    usize $room = $raw->size() - $body;
+    map<string, SaveSlice> $slices = map<string, SaveSlice>();
+    array<SaveReader> $rows = try $head->rows('sections', 4096);
+    foreach ($rows as const &$row) {
+        string $key = try $row->str('key');
+        int32 $version = try $row->int32('version', 0, 1000000);
+        int64 $at = try $row->int64('at', 0, $room as int64);
+        int64 $text = try $row->int64('text', 0, $room as int64);
+        int64 $bytes = try $row->int64('bytes', 0, $room as int64);
+        string $sum = try $row->str('sum');
+        SaveSlice $slice = SaveSlice($version, $at as usize, $text as usize, $bytes as usize, $sum);
+        if ($slice->at + $slice->text + $slice->bytes > $room) {
+            return .error(.corrupt('cut short'));
+        }
+
+        $slices[$key] = $slice;
+    }
+
+    return .ok(SaveFile($info, $slices, $raw, $body));
+}
+
+/**
+ * Read what a list shows of the save at `$path`, and no more of the file than that.
+ */
+public function peekSave(const string& $path) : result<SaveInfo, SaveError>
+{
+    std::io::file $file = guard std::io::file::open($path, .read) else ($e) {
+        return .error(.io($path, $e->message()));
+    }
+    string $raw = try readPart($file, SAVE_LEAD, $path);
+    usize $size = try saveHeaderSize($raw, $path);
+    string $rest = try readPart($file, $size, $path);
+    $raw->append($rest);
+    SaveReader $head = try saveHeader($raw, $size);
+    return saveInfo($head);
+}
+
+private function readPart(std::io::file& $file, usize $count, const string& $path) : result<string, SaveError>
+{
+    string $out = '';
+    $out->reserve($count);
+    array<uint8> $chunk = arr::room<uint8>(4096);
+    for (usize $i = 0; $i < 4096; $i++) {
+        $chunk[] = 0;
+    }
+
+    while ($out->size() < $count) {
+        usize $want = std::math::min($count - $out->size(), $chunk->count());
+        usize $got = guard $file->read(ptr<uint8>(&$chunk[0]), $want) else ($e) {
+            return .error(.io($path, $e->message()));
+        }
+        if ($got == 0) {
+            return .error(.corrupt('cut short'));
+        }
+
+        for (usize $i = 0; $i < $got; $i++) {
+            $out->push($chunk[$i]);
+        }
+    }
+
+    return .ok($out);
+}
+
+/**
+ * The size of the header, once the first `SAVE_LEAD` bytes are what they should be.
+ */
+private function saveHeaderSize(const string& $raw, const string& $path) : result<usize, SaveError>
+{
+    if ($raw->size() < SAVE_LEAD || !$raw->starts(SAVE_MAGIC)) {
+        return .error(.notSave($path));
+    }
+
+    usize $at = 4;
+    uint32 $version = getU32($raw, $at, $path)->or(0);
+    if ($version > SAVE_FILE_VERSION) {
+        return .error(.newer('format', $version as int64, SAVE_FILE_VERSION as int64));
+    }
+
+    usize $size = getU32($raw, $at, $path)->or(0) as usize;
+    if ($size == 0 || $size > SAVE_HEADER_MOST) {
+        return .error(.corrupt('header'));
+    }
+
+    return .ok($size);
+}
+
+private function saveHeader(const string& $raw, usize $size) : result<SaveReader, SaveError>
+{
+    string $text = string($raw->sub(SAVE_LEAD, $size));
+    usize $at = 12;
+    if (getU64($raw, $at, 'header')->or(0) != saveSum($text)) {
+        return .error(.corrupt('header'));
+    }
+
+    json::Value $head = guard json::parse($text) else ($e) {
+        return .error(.syntax('header', $e));
+    }
+    if (!$head->isObject()) {
+        return .error(.corrupt('header'));
+    }
+
+    return .ok(SaveReader(SAVE_FILE_VERSION as int32, 'header', $head));
+}
+
+private function saveInfo(const SaveReader& $head) : result<SaveInfo, SaveError>
+{
+    SaveReader $info = try $head->child('info');
+    SaveReader $about = try $info->child('about');
+    string $title = try $info->str('title');
+    bool $auto = try $info->bool('auto');
+    int64 $savedAt = try $info->int64('savedAt', 0, 9000000000000000);
+    return .ok(SaveInfo($title, $auto, $savedAt, $about->fields));
+}
+
+/**
+ * FNV-1a, going on from `$seed`.
+ */
+internal function saveSum(const string& $bytes, uint64 $seed = 14695981039346656037) : uint64
+{
+    uint64 $sum = $seed;
+    usize $n = $bytes->size();
+    for (usize $i = 0; $i < $n; $i++) {
+        $sum = ($sum ^ ($bytes->byte($i) as uint64)) * 1099511628211;
+    }
+
+    return $sum;
+}
+
+/**
+ * A section's checksum, over its text and then its bytes.
+ */
+private function sumText(const string& $text, const string& $bytes) : string
+{
+    uint64 $sum = saveSum($bytes, saveSum($text));
+    return "{$sum}";
+}

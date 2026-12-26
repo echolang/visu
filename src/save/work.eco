@@ -1,0 +1,124 @@
+/**
+ * Writes a snapshot on a thread of its own, so a save made while the app runs costs the displayed
+ * frame only the taking of it. One at a time: `start` waits for the one before.
+ */
+
+namespace visu::save;
+
+use std::thread;
+
+#[atomic]
+internal class SaveOrder
+{
+    public const string $path;
+    public const SaveSnapshot $snapshot;
+    public SaveError? $failed = null;
+
+    /**
+     * 1 once the thread is through; `$failed` is read only after that.
+     */
+    public atomic<int32> $done;
+
+    public constructor(string $path, SaveSnapshot $snapshot)
+    {
+        $this->path = $path;
+        $this->snapshot = $snapshot;
+        $this->done = atomic<int32>(0);
+    }
+
+    public function run() : void
+    {
+        status<SaveError> $wrote = writeSave($this->path, $this->snapshot->pack());
+        if ($wrote->failed()) {
+            $this->failed = $wrote->failure();
+        }
+
+        $this->done->store(1);
+    }
+}
+
+public class SaveWork
+{
+    private SaveOrder? $order = null;
+    private thread::handle? $hand = null;
+
+    /**
+     * What came of the ones finished since `take`.
+     */
+    private SaveError? $failed = null;
+    private bool $told = true;
+
+    public constructor() {}
+
+    destructor()
+    {
+        $this->finish();
+    }
+
+    public function start(string $path, SaveSnapshot $snapshot) : void
+    {
+        $this->finish();
+        SaveOrder $order = SaveOrder($path, $snapshot);
+        $this->told = false;
+        $this->failed = null;
+        result<thread::handle, thread::error> $hand = thread::spawn(function() : void {
+            $order->run();
+        });
+        $this->order = $order;
+        if ($hand->failed()) {
+            // no thread to be had: a hitch is better than no save
+            $order->run();
+            return;
+        }
+
+        $this->hand = $hand->unwrap();
+    }
+
+    public const function busy() : bool
+    {
+        return $this->order != null;
+    }
+
+    /**
+     * True once, when a save that was started is through. `failure` says how it went.
+     */
+    public function done() : bool
+    {
+        SaveOrder? $held = $this->order;
+        if ($held != null) {
+            SaveOrder $order = guard $held;
+            if ($order->done->load() == 0) {
+                return false;
+            }
+
+            $this->finish();
+        }
+
+        bool $news = !$this->told;
+        $this->told = true;
+        return $news;
+    }
+
+    public const function failure() : SaveError?
+    {
+        return $this->failed;
+    }
+
+    /**
+     * Wait for the one under way.
+     */
+    public function finish() : void
+    {
+        SaveOrder $order = guard $this->order else {
+            return;
+        }
+        if ($this->hand != null) {
+            thread::handle $hand = guard $this->hand;
+            $hand->join();
+        }
+
+        $this->hand = null;
+        $this->failed = $order->failed;
+        $this->order = null;
+    }
+}

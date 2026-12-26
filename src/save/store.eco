@@ -1,0 +1,290 @@
+/**
+ * The folder of an app's saves. A group is one game somebody plays: its folder holds the saves they
+ * made of it (`save-1.vsave`, ..) and a ring of the ones it made by itself (`auto-1.vsave`, ..).
+ * Names of groups and slots are small letters, digits and `-`, so nothing given here leaves the folder.
+ */
+
+namespace visu::save;
+
+use visu::app::Paths;
+
+internal const string SAVE_ENDING = '.vsave';
+internal const string SAVE_AUTO = 'auto';
+internal const string SAVE_MANUAL = 'save';
+internal const int32 SAVE_SLOTS_MOST = 100000;
+
+/**
+ * One file of the list. One that cannot be read is listed with the reason, so it can be deleted.
+ */
+public struct SaveEntry
+{
+    public string $group;
+    public string $slot;
+    public string $path;
+    public SaveInfo? $info = null;
+    public SaveError? $problem = null;
+
+    public const function savedAt() : int64
+    {
+        return $this->info?->savedAt ?? 0;
+    }
+}
+
+public class SaveStore
+{
+    public const string $root;
+
+    public constructor(string $root)
+    {
+        $this->root = $root;
+    }
+
+    /**
+     * Every save, the newest first. Reads the header of each file: a step for a menu, not a frame.
+     */
+    public const function list() : array<SaveEntry>
+    {
+        array<SaveEntry> $out = array<SaveEntry>();
+        std::fs::dir $dir = guard std::fs::opendir($this->root) else {
+            return $out;
+        }
+        foreach ($dir as $ent) {
+            if ($ent->is_directory() && saveName($ent->name())) {
+                $this->collect($ent->name(), $out);
+            }
+        }
+
+        $out->sort(by: function(const SaveEntry& $a, const SaveEntry& $b) : ordering {
+            return $b->savedAt() <=> $a->savedAt();
+        });
+        return $out;
+    }
+
+    /**
+     * The saves of one group, in no order.
+     */
+    public const function group(const string& $group) : array<SaveEntry>
+    {
+        array<SaveEntry> $out = array<SaveEntry>();
+        if (saveName($group)) {
+            $this->collect($group, $out);
+        }
+
+        return $out;
+    }
+
+    private const function collect(const string& $group, array<SaveEntry>& $out) : void
+    {
+        $ds = std::fs::DS;
+        std::fs::dir $dir = guard std::fs::opendir("{$this->root}{$ds}{$group}") else {
+            return;
+        }
+        foreach ($dir as $ent) {
+            string $file = $ent->name();
+            if ($ent->is_directory() || !$file->ends(SAVE_ENDING)) {
+                continue;
+            }
+
+            string $slot = string($file->sub(0, $file->size() - SAVE_ENDING->size()));
+            if (!saveName($slot)) {
+                continue;
+            }
+
+            SaveEntry $entry = SaveEntry($group, $slot, "{$this->root}{$ds}{$group}{$ds}{$file}");
+            result<SaveInfo, SaveError> $info = peekSave($entry->path);
+            if ($info->failed()) {
+                $entry->problem = $info->failure();
+            } else {
+                $entry->info = $info->unwrap();
+            }
+
+            $out[] = $entry;
+        }
+    }
+
+    public const function path(const string& $group, const string& $slot) : result<string, SaveError>
+    {
+        if (!saveName($group)) {
+            return .error(.name($group));
+        }
+        if (!saveName($slot)) {
+            return .error(.name($slot));
+        }
+
+        $ds = std::fs::DS;
+        $ending = SAVE_ENDING;
+        return .ok("{$this->root}{$ds}{$group}{$ds}{$slot}{$ending}");
+    }
+
+    public const function has(const string& $group, const string& $slot) : bool
+    {
+        string $path = guard $this->path($group, $slot) else {
+            return false;
+        }
+        return std::fs::exists($path)->or(false);
+    }
+
+    /**
+     * Write now, on this thread. `SaveWork` does it on a worker.
+     */
+    public const function write(const string& $group, const string& $slot, const SaveSnapshot& $snapshot) : status<SaveError>
+    {
+        string $path = try $this->path($group, $slot);
+        return writeSave($path, $snapshot->pack());
+    }
+
+    public const function read(const string& $group, const string& $slot) : result<SaveFile, SaveError>
+    {
+        string $path = try $this->path($group, $slot);
+        return openSave($path);
+    }
+
+    /**
+     * Delete one save, and the group's folder with its last one.
+     */
+    public const function remove(const string& $group, const string& $slot) : status<SaveError>
+    {
+        string $path = try $this->path($group, $slot);
+        guard std::fs::remove($path) else ($e) {
+            return .error(.io($path, $e->message()));
+        }
+
+        $ds = std::fs::DS;
+        // refused while anything is left in it, which is what is wanted
+        bool $last = std::fs::rmdir("{$this->root}{$ds}{$group}")->or(false);
+        return .ok;
+    }
+
+    /**
+     * The first free `save-<n>` of the group.
+     */
+    public const function free(const string& $group) : string
+    {
+        $stem = SAVE_MANUAL;
+        for (int32 $i = 1; $i < SAVE_SLOTS_MOST; $i++) {
+            string $slot = "{$stem}-{$i}";
+            if (!$this->has($group, $slot)) {
+                return $slot;
+            }
+        }
+
+        return $stem;
+    }
+
+    /**
+     * Where the group's next automatic save goes: a place not used yet, else the oldest of `$keep`.
+     */
+    public const function ring(const string& $group, int32 $keep) : string
+    {
+        $stem = SAVE_AUTO;
+        string $oldest = "{$stem}-1";
+        int64 $when = 9000000000000000;
+        for (int32 $i = 1; $i <= $keep; $i++) {
+            string $slot = "{$stem}-{$i}";
+            if (!$this->has($group, $slot)) {
+                return $slot;
+            }
+
+            string $path = $this->path($group, $slot)->or('');
+            // one that cannot be read counts as the oldest: it is no loss
+            int64 $at = 0;
+            result<SaveInfo, SaveError> $info = peekSave($path);
+            if (!$info->failed()) {
+                $at = $info->unwrap()->savedAt;
+            }
+
+            if ($at < $when) {
+                $when = $at;
+                $oldest = $slot;
+            }
+        }
+
+        return $oldest;
+    }
+
+    /**
+     * A name no group has yet, after `$like`.
+     */
+    public const function freeGroup(const string& $like) : string
+    {
+        $ds = std::fs::DS;
+        string $stem = saveSlug($like);
+        for (int32 $i = 1; $i < SAVE_SLOTS_MOST; $i++) {
+            string $name = "{$stem}-{$i}";
+            if (!std::fs::exists("{$this->root}{$ds}{$name}")->or(false)) {
+                return $name;
+            }
+        }
+
+        return $stem;
+    }
+}
+
+/**
+ * Put `$bytes` at `$path` whole or not at all: beside it first, then renamed over.
+ */
+internal function writeSave(const string& $path, const string& $bytes) : status<SaveError>
+{
+    guard Paths::ensureParentDir($path) else ($e) {
+        return .error(.io($path, $e->message()));
+    }
+    guard std::fs::replace($path, $bytes) else ($e) {
+        return .error(.io($path, $e->message()));
+    }
+    return .ok;
+}
+
+/**
+ * Whether `$name` may name a group or a slot.
+ */
+internal function saveName(const string& $name) : bool
+{
+    if ($name->empty() || $name->size() > 80) {
+        return false;
+    }
+
+    for (usize $i = 0; $i < $name->size(); $i++) {
+        uint8 $c = $name->byte($i);
+        if (!saveLetter($c) && $c != 45) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+private function saveLetter(uint8 $c) : bool
+{
+    return ($c >= 97 && $c <= 122) || ($c >= 48 && $c <= 57);
+}
+
+/**
+ * `$title` as a name: small letters and digits, `-` for a run of anything else.
+ */
+internal function saveSlug(const string& $title) : string
+{
+    string $out = '';
+    bool $gap = false;
+    for (usize $i = 0; $i < $title->size() && $out->size() < 40; $i++) {
+        uint8 $c = $title->byte($i);
+        if ($c >= 65 && $c <= 90) {
+            $c = $c + 32;
+        }
+        if (!saveLetter($c)) {
+            $gap = !$out->empty();
+            continue;
+        }
+        if ($gap) {
+            $out->push(45);
+            $gap = false;
+        }
+
+        $out->push($c);
+    }
+
+    if ($out->empty()) {
+        return 'game';
+    }
+
+    return $out;
+}
