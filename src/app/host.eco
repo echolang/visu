@@ -40,6 +40,11 @@ use visu::scene::Director;
 use visu::signal::Dispatcher;
 use visu::ui::Ui;
 
+/**
+ * Milliseconds a resting run sleeps before it looks for a request again.
+ */
+private const int64 HOST_REST_SLICE = 20;
+
 public class Host
 {
     public const HostConfig $config;
@@ -85,9 +90,11 @@ public class Host
     public float32 $renderScale = 1.0f;
 
     /**
-     * Frames a second at most, 0 for no limit. A headless run knows none.
+     * Frames a second at most, 0 for no limit. A headless run knows none: it goes flat out while a script
+     * or a debug client wants frames, and rests in between (`IdlePace`).
      */
     public int32 $frameCap = 0;
+    private IdlePace $idle = IdlePace();
     private std::time::instant $paced = std::time::instant::now();
     private DCapture? $script;
     #[if: os != windows && os != ios && !VISU_RELEASE]
@@ -325,7 +332,32 @@ public class Host
             }
         }
 
+        $this->rest();
         $this->paced = std::time::instant::now();
+    }
+
+    /**
+     * Sleep out the frame of a headless run that waits for a debug client, in slices, so a request is
+     * answered at once. Any other run never rests here.
+     */
+    private function rest() : void
+    {
+        #[if: os != windows && os != ios && !VISU_RELEASE]
+        if (!$this->config->headless || $this->config->maxFrames != null) {
+            return;
+        }
+        DebugServer $server = guard $this->debugServer else {
+            return;
+        }
+
+        bool $busy = $server->pending() || $server->parked() || $this->steps->playing() || ($this->script?->busy() ?? false);
+        int64 $budget = $this->idle->budget($busy);
+        int64 $slept = 0;
+        while ($slept < $budget && !$server->pending()) {
+            std::thread::sleep(HOST_REST_SLICE);
+            $slept = $slept + HOST_REST_SLICE;
+        }
+        #[end]
     }
 
     /**
@@ -744,6 +776,7 @@ public class Host
             return;
         }
         $this->debugServer = $server;
+        $this->idle->fps = flags()->int('headless.idlefps', IDLE_FPS as int64) as int32;
         #[end]
     }
 

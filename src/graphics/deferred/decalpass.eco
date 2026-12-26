@@ -1,0 +1,111 @@
+/**
+ * Lays the decals over the G-buffer's colour and gloss, after the geometry and before anything reads
+ * them, so occlusion, light and reflections all see a stained floor. One instanced draw of boxes; the
+ * vertex stage throws out what is off screen, too small or no decal at all. Added only while there are
+ * decals and the switch is on.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+internal struct DecalUniforms
+{
+    /**
+     * x pixels a metre covers from a metre away, y the least pixels a decal is drawn at.
+     */
+    public Vec4 $view;
+}
+
+public class DecalPass : Pass
+{
+    private DeferredGpu $gpu;
+    private DecalTable $decals;
+    private ModelBank $bank;
+    private GpuPass? $draw = null;
+
+    public constructor(DeferredGpu $gpu, DecalTable $decals, ModelBank $bank)
+    {
+        $this->gpu = $gpu;
+        $this->decals = $decals;
+        $this->bank = $bank;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.decals';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $io->reads($gbuffer->id);
+        $io->writes($gbuffer->albedo);
+        $io->writes($gbuffer->material);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        Device $device = $ctx->device;
+        GpuTable<DecalGpu> $table = $this->decals->table();
+        $table->grow($ctx);
+        ComputeProgram $scatter = guard $device->gpuShaders->kernel($device, 'scene_scatter') else ($e) {
+            return .error(.shader($e));
+        }
+        ComputeEncoder $rows = $ctx->beginCompute();
+        $table->scatter($rows, $scatter);
+        $rows->endCompute();
+
+        Texture $albedo = guard $ctx->pool->getTexture($gbuffer->albedo) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $material = guard $ctx->pool->getTexture($gbuffer->material) else ($e) {
+            return .error(.pool($e));
+        }
+        if ($this->draw == null) {
+            ShaderProgram $program = guard $device->gpuShaders->program($device, 'decal') else ($e) {
+                return .error(.shader($e));
+            }
+            // only the far sides, so the eye may stand in a box
+            Raster $raster = Raster::none();
+            $raster->depthWrite = false;
+            $raster->blend = .alpha;
+            $raster->cull = .front;
+            $this->draw = GpuPass($program, VertexLayout::none(), $raster);
+        }
+
+        GpuPass $pass = guard $this->draw;
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->colors[] = ColorTarget($albedo);
+        $desc->colors[] = ColorTarget($material);
+        RenderEncoder $enc = $device->beginRender($desc);
+        $pass->bind($enc);
+        $this->gpu->camera->bind($enc);
+        float32 $zoom = std::math::abs($camera->projection->c1->y) * ($gbuffer->target->height as float32) * 0.5f;
+        $enc->upload(DecalUniforms(Vec4($zoom, $this->decals->least, 0.0f, 0.0f)), slot: 0);
+        $enc->bindStorage(0, $table->buffer());
+        $enc->bindStorage(8, $this->bank->materialTable());
+        TextureTable $textures = $this->bank->textureTable();
+        $textures->refresh();
+        $enc->bindTextureTable($textures);
+        Sampler $point = $this->gpu->point;
+        guard $this->bindInputs($ctx, $enc, $gbuffer, $point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $enc->draw(0, 36, $table->rows);
+        $enc->endRender();
+        return .ok;
+    }
+
+    private function bindInputs(RenderContext $ctx, RenderEncoder $enc, GBufferData $gbuffer, Sampler $point) : status<PipelineError>
+    {
+        try bindPooled($ctx, $enc, 0, $gbuffer->position, $point);
+        try bindPooled($ctx, $enc, 1, $gbuffer->normal, $point);
+        return bindPooled($ctx, $enc, 2, $gbuffer->id, $point);
+    }
+}

@@ -1,0 +1,127 @@
+/**
+ * Every decal as a row on the GPU. `DecalSystem` writes a row when one is attached, edited or moved
+ * and frees it when it goes; nothing walks them per frame, and a view culls them on the GPU.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4};
+
+/**
+ * Most decals at once.
+ */
+public const int32 DECALS_MAX = 16384;
+
+/**
+ * One row (std430 `DecalGpu` in `gpu/decal.vert`, 80 bytes). The three axes are half the box, in the
+ * world. `middle` w is the material's index, `across` w how much is left, `up` w how wet it is,
+ * `along` w a number of its own; `tint` w is 1 for a decal and 0 for a free row.
+ */
+public struct DecalGpu
+{
+    public Vec4 $middle;
+    public Vec4 $across;
+    public Vec4 $up;
+    public Vec4 $along;
+    public Vec4 $tint;
+}
+
+/**
+ * A free row: nothing is drawn of it.
+ */
+public function noDecal() : DecalGpu
+{
+    return DecalGpu(Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f));
+}
+
+public class DecalTable
+{
+    public bool $enabled;
+
+    /**
+     * Pixels a decal has to be across to be drawn; they thin out toward it.
+     */
+    public float32 $least = 3.0f;
+    private GpuTable<DecalGpu> $rows;
+    private array<int32> $free;
+    private int32 $live = 0;
+
+    public constructor(Device $device, bool $enabled = true)
+    {
+        $this->enabled = $enabled;
+        $this->rows = GpuTable<DecalGpu>($device, 'decals.table');
+        $this->free = array<int32>();
+    }
+
+    /**
+     * Take room for `$n` decals at load, so attaching one in a displayed frame grows nothing.
+     */
+    public function reserve(int32 $n) : void
+    {
+        $this->rows->reserve($n);
+        $this->free->reserve($n as usize);
+    }
+
+    /**
+     * A slot for a new decal, or -1 when all `DECALS_MAX` are taken.
+     */
+    public function add(const DecalGpu& $row) : int32
+    {
+        int32 $slot = $this->rows->rows;
+        if ($this->free->count() > 0) {
+            $slot = $this->free[$this->free->count() - 1];
+            $this->free->pop();
+        } else if ($slot >= DECALS_MAX) {
+            return -1;
+        }
+
+        $this->rows->set($slot, $row);
+        $this->live = $this->live + 1;
+        return $slot;
+    }
+
+    public function set(int32 $slot, const DecalGpu& $row) : void
+    {
+        $this->rows->set($slot, $row);
+    }
+
+    public function remove(int32 $slot) : void
+    {
+        $this->rows->set($slot, noDecal());
+        $this->free[] = $slot;
+        $this->live = $this->live - 1;
+    }
+
+    /**
+     * Decals there are now.
+     */
+    public const function count() : int32
+    {
+        return $this->live;
+    }
+
+    /**
+     * Rows a view walks: one past the highest slot ever used.
+     */
+    public const function rows() : int32
+    {
+        return $this->rows->rows;
+    }
+
+    public const function active() : bool
+    {
+        return $this->enabled && $this->live > 0;
+    }
+
+    public function clear() : void
+    {
+        $this->rows->clear();
+        $this->free->clear();
+        $this->live = 0;
+    }
+
+    internal function table() : GpuTable<DecalGpu>
+    {
+        return $this->rows;
+    }
+}

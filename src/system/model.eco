@@ -28,7 +28,7 @@ namespace visu::system;
 
 use visu::app::{FlagValue, Flags, flags, info};
 use visu::asset::{Assembly, AssemblyNode, AssemblyPart, MODEL_MAX_LODS};
-use visu::components::{AssemblyInstance, Carried, DynamicModel, SkinPose, SkinnedModel, StaticModel, assemblyParts, assemblyRootOf, carriedAt};
+use visu::components::{AssemblyInstance, Carried, DynamicModel, SkinPose, SkinnedModel, StaticModel, SurfaceWear, assemblyParts, assemblyRootOf, carriedAt};
 use visu::ecs::{Entities, Entity, EntityHook, Schedule, System, View};
 use std::time;
 use visu::geo::{AABB, Frustum, Plane, Pose, Transform, decomposePose, poseBounds};
@@ -136,9 +136,11 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
     private usize $arrivalsRead;
 
     /**
-     * Skins attached since the last fill. They never wait behind a scatter of plants.
+     * Skins, and whatever was attached inside a frame, since the last fill. They never wait behind a
+     * scatter of plants.
      */
-    private array<Entity> $skinArrivals;
+    private array<Entity> $urgent;
+    private usize $urgentRead = 0;
     private array<Entity> $refreshes;
     private array<Entity> $skins;
 
@@ -278,7 +280,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         $this->evictions = arr::room<string>(MODEL_EVICT_RESERVE as usize);
         $this->records = View<ModelRecord>();
         $this->arrivals = array<Entity>();
-        $this->skinArrivals = arr::room<Entity>(64);
+        $this->urgent = arr::room<Entity>(64);
         $this->arrivalsRead = 0;
         $this->refreshes = array<Entity>();
         $this->skins = array<Entity>();
@@ -371,12 +373,13 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         });
         $this->moveReader = $entities->moveReader();
 
-        foreach ($entities->view<StaticModel>() as $id => &$static) {
-            $this->arrive($id, $static->model);
-        }
-
+        // what moves first: there are few, and a country of plants takes seconds
         foreach ($entities->view<DynamicModel>() as $id => &$dynamic) {
             $this->arrive($id, $dynamic->model);
+        }
+
+        foreach ($entities->view<StaticModel>() as $id => &$static) {
+            $this->arrive($id, $static->model);
         }
 
         foreach ($entities->view<SkinnedModel>() as $id => &$skin) {
@@ -392,6 +395,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
     {
         $this->records->reserve($models as usize);
         $this->arrivals->reserve($models as usize);
+        $this->urgent->reserve($movers as usize);
         $this->refreshes->reserve($models as usize);
         $this->moved->reserve(($movers * 2) as usize);
         $this->movingRecords->reserve($movers as usize);
@@ -433,7 +437,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         $this->records = View<ModelRecord>();
         $this->arrivals->clear();
         $this->arrivalsRead = 0;
-        $this->skinArrivals->clear();
+        $this->urgent->clear();
         $this->refreshes->clear();
         $this->skins->clear();
         $this->skinTrails->clear();
@@ -674,7 +678,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
 
         visu::profile::begin('acquire');
         $this->acquireArrivals($entities);
-        $this->scene->arriving = $this->arrivals->count() > $this->arrivalsRead;
+        $this->scene->arriving = $this->arrivals->count() > $this->arrivalsRead || $this->urgent->count() > $this->urgentRead;
         $this->applyRefreshes($entities);
         visu::profile::end();
         visu::profile::begin('dynamics');
@@ -1123,12 +1127,12 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
      * `$e` gained a model component drawing `$model`: its row is placed at the next fill. Outside a
      * frame the model is decoded now (a map hit after the first); inside one it waits for the
      * fill, where the bank logs it as a late decode. `$first` places it ahead of everything that
-     * waits.
+     * waits, and so does arriving inside a frame: somebody just put it there.
      */
     internal function arrive(Entity $e, const string& $model, first: bool $first = false) : void
     {
-        if ($first) {
-            $this->skinArrivals[] = $e;
+        if ($first || $this->bank->device->inFrame()) {
+            $this->urgent[] = $e;
         } else {
             $this->arrivals[] = $e;
         }
@@ -1171,26 +1175,25 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
      */
     private function acquireArrivals(Entities $entities) : void
     {
-        if ($this->skinArrivals->count() > 0) {
-            foreach ($this->skinArrivals as $e) {
-                if ($entities->valid($e) && !$this->records->contains($e)) {
-                    $this->acquireEntity($entities, $e);
-                }
-            }
-            $this->skinArrivals->clear();
-        }
-
         usize $n = $this->arrivals->count();
-        if ($this->arrivalsRead >= $n) {
+        usize $ahead = $this->urgent->count();
+        if ($this->arrivalsRead >= $n && $ahead == 0) {
             return;
         }
 
         int32 $taken = 0;
         bool $timed = !visu::runtime::clockPinned();
         time::instant $start = time::instant::now();
-        while ($this->arrivalsRead < $n && $taken < MODEL_ACQUIRE_BUDGET) {
-            Entity $e = $this->arrivals[$this->arrivalsRead];
-            $this->arrivalsRead = $this->arrivalsRead + 1;
+        while (($this->urgentRead < $ahead || $this->arrivalsRead < $n) && $taken < MODEL_ACQUIRE_BUDGET) {
+            Entity $e = Entity::none();
+            if ($this->urgentRead < $ahead) {
+                $e = $this->urgent[$this->urgentRead];
+                $this->urgentRead = $this->urgentRead + 1;
+            } else {
+                $e = $this->arrivals[$this->arrivalsRead];
+                $this->arrivalsRead = $this->arrivalsRead + 1;
+            }
+
             if ($entities->valid($e) && !$this->records->contains($e)) {
                 $this->acquireEntity($entities, $e);
                 $taken = $taken + 1;
@@ -1202,6 +1205,11 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
                     }
                 }
             }
+        }
+
+        if ($this->urgentRead >= $ahead) {
+            $this->urgent->clear();
+            $this->urgentRead = 0;
         }
 
         if ($this->arrivalsRead >= $n) {
@@ -1234,6 +1242,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             ModelRecord $rec = ModelRecord($row, $handles, ModelKind::statics, $slot, 0, false, true, 0, $this->outlineOf($e));
             SceneRow $shown = $this->rowFor($rec, $bounds, $static->lodBias, $static->tint, 0.0f, $h->anyCast, false, true);
             $shown->surface = $static->surface;
+            $shown->wear = $this->wearCode($static->wear);
             $shown->main = $static->shown;
             $this->scene->write($row, $shown, $world);
             $this->scene->change($bounds);
@@ -1349,10 +1358,14 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
 
         SceneRow $shown = $this->rowFor($rec, $bounds, $static->lodBias, $static->tint, 0.0f, $h->anyCast, false, true);
         $shown->surface = $static->surface;
+        $shown->wear = $this->wearCode($static->wear);
         $shown->main = $static->shown;
         $this->scene->write($rec->row, $shown, $world);
-        $this->scene->change($old);
-        $this->scene->change($bounds);
+        // one that only looks different throws the shadow it threw
+        if ($old->min != $bounds->min || $old->max != $bounds->max) {
+            $this->scene->change($old);
+            $this->scene->change($bounds);
+        }
         ModelRecord& $held = $this->records->get($e);
         $held->slot = $slot;
     }
@@ -2069,6 +2082,18 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         }
 
         return -1;
+    }
+
+    /**
+     * `$wear` for a row, nothing while the scene shows none (`--flag wear=false`).
+     */
+    private const function wearCode(const SurfaceWear& $wear) : uint32
+    {
+        if (!$this->scene->showWear) {
+            return 0;
+        }
+
+        return $wear->code();
     }
 
     /**

@@ -105,7 +105,7 @@ struct SceneInstance {
     vec4 hi;
     // x scene model, y flags, z first pose row (the world matrix), w spatial chunk
     uvec4 meta;
-    // x tint rg, y tint ba (two halves each); z a skin's last palette row plus one, else z and w
+    // x tint rg (two halves), y tint b in its low half and a rigid row's wear over it (visu/wear.glsl); z a skin's last palette row plus one, else z and w
     // the surface frame (visu/surface.glsl)
     uvec4 extra;
 };
