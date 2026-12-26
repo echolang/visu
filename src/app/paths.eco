@@ -1,6 +1,7 @@
 /**
  * Application filesystem roots.
- * Replaces VISU_PATH_* constants; derived from one root.
+ * Replaces VISU_PATH_* constants; derived from the root the app is read from and, for an installed
+ * app, the folder its user's own files are kept in.
  */
 
 namespace visu::app;
@@ -12,6 +13,11 @@ public class Paths
 {
     public const string $root;
     public const string $cache;
+
+    /**
+     * What belongs to the user: settings, saves, whatever they make. `var/storage` under the root, or
+     * the folder an installed app names (`userDataDir`), as it may not write beside itself.
+     */
     public const string $store;
     public const string $resources;
     public const string $resourcesShader;
@@ -28,12 +34,12 @@ public class Paths
     public const string $assetsData;
     public const string $pack;
 
-    public constructor(root: string $root)
+    public constructor(root: string $root, user: string? $user = null)
     {
         $ds = std::fs::DS;
         $this->root = $root;
         $this->cache = "{$root}{$ds}var{$ds}cache";
-        $this->store = "{$root}{$ds}var{$ds}storage";
+        $this->store = $user ?? "{$root}{$ds}var{$ds}storage";
         $this->resources = "{$root}{$ds}resources";
         $this->resourcesShader = "{$root}{$ds}resources{$ds}shader";
         $this->resourcesFont = "{$root}{$ds}resources{$ds}font";
@@ -96,4 +102,38 @@ public class Paths
         string $dir = $path->sub(0, $cut)->clone();
         return Paths::ensureDir($dir);
     }
+}
+
+/**
+ * Where the operating system wants the files of `$app`'s user: `~/Library/Application Support/<app>`
+ * on macOS, `%APPDATA%\<app>` on Windows, `$XDG_DATA_HOME/<app>` or `~/.local/share/<app>` elsewhere.
+ * Null when the environment names no home.
+ */
+public function userDataDir(const string& $app) : string?
+{
+    $ds = std::fs::DS;
+    #[if: os == windows]
+    string $roaming = string(env::var('APPDATA', ''));
+    if ($roaming->empty()) {
+        return null;
+    }
+
+    return "{$roaming}{$ds}{$app}";
+    #[else]
+    #[if: os != darwin && os != ios]
+    string $shared = string(env::var('XDG_DATA_HOME', ''));
+    if (!$shared->empty()) {
+        return "{$shared}{$ds}{$app}";
+    }
+    #[end]
+
+    std::fs::path $home = guard env::home() else {
+        return null;
+    }
+    #[if: os == darwin || os == ios]
+    return "{$home->string()}{$ds}Library{$ds}Application Support{$ds}{$app}";
+    #[else]
+    return "{$home->string()}{$ds}.local{$ds}share{$ds}{$app}";
+    #[end]
+    #[end]
 }

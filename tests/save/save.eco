@@ -1,0 +1,258 @@
+/**
+ * Saves on disk: what goes in comes out, and what is damaged, foreign or from the future is refused
+ * by name instead of half read.
+ */
+
+use visu::save::{SaveEntry, SaveError, SaveFile, SaveInfo, SaveReader, SaveSection, SaveSnapshot, SaveStore, SaveWork, SaveWriter, openSave, peekSave};
+
+internal class Purse : SaveSection
+{
+    public int64 $cents = 7;
+    public float32 $weight = 0.0f;
+    public array<string> $coins;
+    public string $raw = '';
+    public int32 $layout = 1;
+
+    public constructor()
+    {
+        $this->coins = array<string>();
+    }
+
+    public const function key() : string
+    {
+        return 'purse';
+    }
+
+    public const function version() : int32
+    {
+        return $this->layout;
+    }
+
+    public function write(SaveWriter $out) : void
+    {
+        $out->fields['cents'] = json::int($this->cents);
+        $out->fields['weight'] = json::float($this->weight as float64);
+        json::Value $coins = json::arr();
+        foreach ($this->coins as const &$coin) {
+            json::Value $row = json::object();
+            $row['name'] = json::str($coin);
+            $coins[] = $row;
+        }
+
+        $out->fields['coins'] = $coins;
+        $out->bytes->append($this->raw);
+    }
+
+    public function read(const SaveReader& $in) : status<SaveError>
+    {
+        int64 $cents = try $in->int64('cents', -1000000, 1000000);
+        float32 $weight = try $in->float32('weight', 0.0, 100.0);
+        array<SaveReader> $rows = try $in->rows('coins', 8);
+        array<string> $coins = array<string>();
+        foreach ($rows as const &$row) {
+            string $name = try $row->str('name');
+            $coins[] = $name;
+        }
+
+        $this->cents = $cents;
+        $this->weight = $weight;
+        $this->coins = $coins;
+        $this->raw = $in->bytes;
+        return .ok;
+    }
+}
+
+internal function freshStore(const string& $name) : SaveStore
+{
+    string $root = "var/test/saves-{$name}";
+    guard std::fs::remove_all($root);
+    return SaveStore($root);
+}
+
+internal function purseInfo(const string& $title, int64 $at) : SaveInfo
+{
+    json::Value $about = json::object();
+    $about['map'] = json::str('user:hills-1');
+    return SaveInfo($title, false, $at, $about);
+}
+
+internal function pack(Purse $purse, const string& $title = 'One', int64 $at = 5) : SaveSnapshot
+{
+    SaveSnapshot $snapshot = SaveSnapshot(purseInfo($title, $at));
+    $snapshot->add($purse);
+    return $snapshot;
+}
+
+test a_save_gives_back_what_it_was_given
+{
+    SaveStore $store = freshStore('round');
+    Purse $mine = Purse();
+    $mine->cents = -12345;
+    $mine->weight = 0.1f;
+    $mine->coins[] = "Fünf \"Lire\"\n";
+    $mine->raw->push(0);
+    $mine->raw->push(255);
+    $mine->raw->push(10);
+    guard $store->write('podere-1', 'save-1', pack($mine, 'The "good" one'));
+    SaveFile $file = guard $store->read('podere-1', 'save-1');
+    Purse $back = Purse();
+    guard $file->restore($back);
+    assert($back->cents == -12345, 'cents');
+    assert($back->weight == 0.1f, 'a float comes back to the bit');
+    assert($back->coins[0] == "Fünf \"Lire\"\n", 'text');
+    assert($back->raw == $mine->raw, 'bytes');
+    assert($file->info->title == 'The "good" one', 'title');
+    string $map = guard $file->info->facts()->str('map');
+    assert($map == 'user:hills-1', 'about');
+}
+
+test a_section_the_save_does_not_know_stays_as_new
+{
+    SaveStore $store = freshStore('missing');
+    guard $store->write('a-1', 'save-1', SaveSnapshot(purseInfo('Empty', 1)));
+    SaveFile $file = guard $store->read('a-1', 'save-1');
+    Purse $back = Purse();
+    guard $file->restore($back);
+    assert($back->cents == 7, 'untouched');
+}
+
+test a_newer_section_is_refused
+{
+    SaveStore $store = freshStore('newer');
+    Purse $mine = Purse();
+    $mine->layout = 2;
+    guard $store->write('a-1', 'save-1', pack($mine));
+    SaveFile $file = guard $store->read('a-1', 'save-1');
+    status<SaveError> $read = $file->restore(Purse());
+    assert($read->failed(), 'refused');
+    bool $named = match ($read->failure()) {
+        SaveError::newer($what, $found, $known) => $what == 'purse' && $found == 2 && $known == 1,
+        default => false,
+    };
+    assert($named, 'and says which');
+}
+
+test a_newer_file_is_refused
+{
+    guard std::fs::mkdir('var/test', recursive: true);
+    string $raw = pack(Purse())->pack();
+    string $newer = string($raw->sub(0, 4));
+    $newer->push(9);
+    $newer->append(string($raw->sub(5, $raw->size() - 5)));
+    guard std::fs::writefile('var/test/newer.vsave', $newer);
+    assert(openSave('var/test/newer.vsave')->failed(), 'whole');
+    assert(peekSave('var/test/newer.vsave')->failed(), 'the list');
+}
+
+test a_save_cut_short_anywhere_is_refused
+{
+    guard std::fs::mkdir('var/test', recursive: true);
+    Purse $mine = Purse();
+    $mine->raw->append('some bytes');
+    string $raw = pack($mine)->pack();
+    for (usize $n = 0; $n < $raw->size(); $n = $n + 7) {
+        guard std::fs::writefile('var/test/short.vsave', string($raw->sub(0, $n)));
+        assert(openSave('var/test/short.vsave')->failed(), "cut at {$n}");
+    }
+}
+
+test one_wrong_byte_is_noticed
+{
+    guard std::fs::mkdir('var/test', recursive: true);
+    Purse $mine = Purse();
+    $mine->raw->append('some bytes');
+    string $raw = pack($mine)->pack();
+    for (usize $n = 0; $n < $raw->size(); $n = $n + 5) {
+        string $bad = string($raw->sub(0, $n));
+        $bad->push($raw->byte($n) ^ 1);
+        $bad->append(string($raw->sub($n + 1, $raw->size() - $n - 1)));
+        guard std::fs::writefile('var/test/bad.vsave', $bad);
+        result<SaveFile, SaveError> $file = openSave('var/test/bad.vsave');
+        if (!$file->failed()) {
+            assert($file->unwrap()->restore(Purse())->failed(), "byte {$n}");
+        }
+    }
+}
+
+test a_field_out_of_range_is_named
+{
+    Purse $mine = Purse();
+    $mine->cents = 5000000;
+    SaveStore $store = freshStore('range');
+    guard $store->write('a-1', 'save-1', pack($mine));
+    SaveFile $file = guard $store->read('a-1', 'save-1');
+    status<SaveError> $read = $file->restore(Purse());
+    assert($read->failed(), 'refused');
+    assert($read->failure()->message()->contains('purse.cents'), 'by name');
+}
+
+test the_list_is_newest_first_and_keeps_what_it_cannot_read
+{
+    SaveStore $store = freshStore('list');
+    guard $store->write('a-1', 'save-1', pack(Purse(), 'Old', 10));
+    guard $store->write('b-1', 'save-1', pack(Purse(), 'New', 30));
+    guard $store->write('a-1', 'auto-1', pack(Purse(), 'Middle', 20));
+    guard std::fs::writefile('var/test/saves-list/a-1/save-2.vsave', 'nonsense');
+    guard std::fs::writefile('var/test/saves-list/a-1/notes.txt', 'not listed');
+    array<SaveEntry> $all = $store->list();
+    assert($all->count() == 4, 'four');
+    assert(($all[0]->info?->title ?? '') == 'New', 'newest');
+    assert(($all[1]->info?->title ?? '') == 'Middle', 'then');
+    assert(($all[2]->info?->title ?? '') == 'Old', 'then');
+    assert($all[3]->problem != null, 'the broken one says why');
+}
+
+test automatic_saves_go_round
+{
+    SaveStore $store = freshStore('ring');
+    for (int64 $i = 1; $i <= 3; $i++) {
+        string $slot = $store->ring('a-1', 3);
+        assert($slot == "auto-{$i}", 'free ones first');
+        guard $store->write('a-1', $slot, pack(Purse(), 'x', $i));
+    }
+    assert($store->ring('a-1', 3) == 'auto-1', 'then the oldest');
+    guard $store->write('a-1', 'auto-1', pack(Purse(), 'x', 9));
+    assert($store->ring('a-1', 3) == 'auto-2', 'and on');
+}
+
+test names_never_leave_the_folder
+{
+    SaveStore $store = freshStore('names');
+    assert($store->write('../out', 'save-1', pack(Purse()))->failed(), 'group');
+    assert($store->write('a-1', '../save', pack(Purse()))->failed(), 'slot');
+    assert($store->remove('..', 'x')->failed(), 'remove');
+    assert($store->freeGroup('Il Mio Podere!') == 'il-mio-podere-1', 'a title makes a name');
+    assert($store->freeGroup('../..') == 'game-1', 'whatever it is');
+}
+
+test the_last_save_takes_its_folder_along
+{
+    SaveStore $store = freshStore('remove');
+    guard $store->write('a-1', 'save-1', pack(Purse()));
+    guard $store->write('a-1', 'save-2', pack(Purse()));
+    assert($store->free('a-1') == 'save-3', 'the next');
+    guard $store->remove('a-1', 'save-1');
+    assert($store->has('a-1', 'save-2'), 'the other stays');
+    guard $store->remove('a-1', 'save-2');
+    assert(!std::fs::exists('var/test/saves-remove/a-1')->or(true), 'gone');
+}
+
+test a_worker_writes_it_and_says_so_once
+{
+    SaveStore $store = freshStore('work');
+    SaveWork $work = SaveWork();
+    assert(!$work->done(), 'nothing yet');
+    string $path = guard $store->path('a-1', 'save-1');
+    $work->start($path, pack(Purse()));
+    $work->finish();
+    assert($work->done(), 'told');
+    assert(!$work->done(), 'once');
+    assert($work->failure() == null, 'well');
+    assert(!openSave($path)->failed(), 'and there it is');
+
+    guard std::fs::writefile('var/test/saves-work/file', 'x');
+    $work->start('var/test/saves-work/file/a.vsave', pack(Purse()));
+    $work->finish();
+    assert($work->done(), 'told');
+    assert($work->failure() != null, 'a failure is not lost');
+}
