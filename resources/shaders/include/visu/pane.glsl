@@ -28,7 +28,7 @@ layout(std140, set = 0, binding = 3) uniform GlazingUniforms {
     vec4 u_glazing;
     mat4 u_light_space[5];
     vec4 u_splits;
-    // x fifth split, y enabled
+    // x fifth split, y enabled (2: with smooth edges)
     vec4 u_shadow;
     // the clouds' shadow map (visu/cloud_shade.glsl); all zero without clouds
     vec4 u_cloud_place;
@@ -85,7 +85,7 @@ vec3 pane_sun(vec3 P, vec3 N, vec3 V, vec4 direction, vec3 tint, bool keyed, flo
     float seen = 1.0;
     if (keyed && u_shadow.y > 0.5) {
         int cascade = csm_index((u_view * vec4(P, 1.0)).z, u_splits);
-        seen = 1.0 - shadow_sample(shadowmap, P, N, normalize(direction.xyz), u_light_space[cascade], cascade);
+        seen = 1.0 - shadow_sample(shadowmap, P, N, normalize(direction.xyz), u_light_space[cascade], cascade, u_shadow.y > 1.5);
     }
     if (keyed) {
         seen *= cloud_shade(u_cloud_shadow, u_cloud_place, u_cloud_light, P);

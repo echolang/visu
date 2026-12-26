@@ -1,0 +1,87 @@
+/**
+ * Pictures by hand: who gets the key P, and how they are numbered. No GPU.
+ */
+
+use visu::console::ShotConsole;
+use visu::dcapture::{Shots, lastShot};
+use visu::os::{Window, WindowHints};
+use visu::os::input::{InputHub, Key, KeyPhase, MOD_CONTROL};
+use visu::runtime::DebugConsole;
+use visu::signal::{Dispatcher, Flow, KeySignal};
+
+private class Heard
+{
+    public int32 $keys = 0;
+}
+
+private function appHears(Dispatcher $d) : Heard
+{
+    Heard $heard = Heard();
+    $d->register<KeySignal>(function(const KeySignal& $key) : Flow {
+        $heard->keys = $heard->keys + 1;
+        return .proceed;
+    });
+    return $heard;
+}
+
+test the_key_is_the_apps_without_a_context
+{
+    Dispatcher $d = Dispatcher();
+    Heard $app = appHears($d);
+    Shots $shots = Shots('var/test/shots');
+    $shots->listen($d);
+    $d->dispatch(KeySignal(Key::p, 0, KeyPhase::press, 0));
+    assert($app->keys == 1, 'the app has it');
+    assert(!$shots->take(''), 'and there is no picture');
+
+    $shots->open('evening walk');
+    assert($shots->context == 'evening_walk', 'a folder name');
+    $d->dispatch(KeySignal(Key::p, 0, KeyPhase::press, 0));
+    $d->dispatch(KeySignal(Key::p, 0, KeyPhase::repeat, 0));
+    assert($app->keys == 1, 'taken before the app');
+    $d->dispatch(KeySignal(Key::p, 0, KeyPhase::press, MOD_CONTROL));
+    $d->dispatch(KeySignal(Key::o, 0, KeyPhase::press, 0));
+    assert($app->keys == 3, 'other keys go on');
+}
+
+test p_is_a_letter_while_somebody_types
+{
+    Dispatcher $d = Dispatcher();
+    Heard $app = appHears($d);
+    Shots $shots = Shots('var/test/shots');
+    $shots->listen($d);
+    $shots->open('names');
+    $shots->typing = function() : bool {
+        return true;
+    };
+    $d->dispatch(KeySignal(Key::p, 0, KeyPhase::press, 0));
+    assert($app->keys == 1, 'typed');
+}
+
+test numbers_go_on_after_the_last_picture
+{
+    guard visu::app::Paths::ensureDir('var/test/shots/numbers');
+    guard std::fs::writefile('var/test/shots/numbers/003.png', 'x');
+    guard std::fs::writefile('var/test/shots/numbers/012.png', 'x');
+    guard std::fs::writefile('var/test/shots/numbers/cover.png', 'x');
+    guard std::fs::writefile('var/test/shots/numbers/shots.jsonl', 'x');
+    assert(lastShot('var/test/shots/numbers') == 12, 'the highest');
+    assert(lastShot('var/test/shots/nowhere') == 0, 'none yet');
+    Shots $shots = Shots('var/test/shots');
+    $shots->open('numbers');
+    assert($shots->count == 12, 'goes on');
+}
+
+test the_verb_names_a_context
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = DebugConsole($d, InputHub(Window('verbs', 64, 64, WindowHints()), $d));
+    Shots $shots = Shots('var/test/shots');
+    $c->declare(ShotConsole($shots));
+    assert($c->run('shot too dark here')[0]->starts('! '), 'refused without one');
+    $c->run('shot into pond');
+    assert($shots->context == 'pond', 'opened');
+    assert(!$c->run('shot too dark here')[0]->starts('! '), 'taken');
+    $c->run('shot off');
+    assert($shots->context->empty(), 'closed');
+}

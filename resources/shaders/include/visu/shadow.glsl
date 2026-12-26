@@ -56,13 +56,17 @@ int csm_index(float depth, vec4 splits)
     return shadow_index;
 }
 
+// `even` (visu::graphics::SunShadows.smooth) weights the nine taps by how much of each texel lies
+// under a square two texels wide round the point, so an edge moves with the point. Without it every
+// tap counts the same and the edge moves in whole texels
 float shadow_gather(
     sampler2DArray shadowmap,
     vec3 world_position,
     vec3 normal,
     vec3 light_dir,
     mat4 light_space,
-    int shadow_index
+    int shadow_index,
+    bool even
 )
 {
     // off its surface by the size of a texel of this cascade: a surface tilted to the light climbs
@@ -89,8 +93,18 @@ float shadow_gather(
 
     // a tap past this face is not a sample of it; dividing by nine would count it as lit
     float shadow = 0.0;
-    int taps = 0;
+    float taps = 0.0;
     vec3 texel = 1.0 / vec3(textureSize(shadowmap, 0));
+    vec2 before = vec2(1.0);
+    vec2 after = vec2(1.0);
+    if (even) {
+        vec2 size = vec2(textureSize(shadowmap, 0).xy);
+        vec2 at = uv * size;
+        after = fract(at);
+        before = 1.0 - after;
+        // from the middle of the texel, or the sampler may round to another one than the weights did
+        uv = (floor(at) + 0.5) / size;
+    }
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
             vec2 sample_uv = uv + vec2(x, y) * texel.xy;
@@ -98,14 +112,15 @@ float shadow_gather(
                 continue;
             }
             float closest = texture(shadowmap, vec3(sample_uv, float(shadow_index))).r;
-            shadow += current_depth - bias > closest ? 1.0 : 0.0;
-            taps++;
+            float weight = (x < 0 ? before.x : x > 0 ? after.x : 1.0) * (y < 0 ? before.y : y > 0 ? after.y : 1.0);
+            shadow += current_depth - bias > closest ? weight : 0.0;
+            taps += weight;
         }
     }
-    if (taps == 0) {
+    if (taps == 0.0) {
         return 0.0;
     }
-    return clamp(shadow / float(taps), 0.0, 1.0);
+    return clamp(shadow / taps, 0.0, 1.0);
 }
 
 float shadow_sample(
@@ -114,7 +129,8 @@ float shadow_sample(
     vec3 normal,
     vec3 light_dir,
     mat4 light_space,
-    int shadow_index
+    int shadow_index,
+    bool even
 )
 {
     return shadow_gather(
@@ -123,7 +139,8 @@ float shadow_sample(
         normal,
         light_dir,
         light_space,
-        shadow_index
+        shadow_index,
+        even
     );
 }
 

@@ -54,7 +54,7 @@ layout(std140, set = 0, binding = 2) uniform LightUniforms {
     vec4 u_ibl;
     mat4 u_light_space[5];
     vec4 u_splits;
-    // x fifth split, y enabled, z cascade tint, w 1 picks the cascade from world position
+    // x fifth split, y enabled (2: with smooth edges), z cascade tint, w 1 picks the cascade from world position
     vec4 u_shadow;
     // xyz direction the moon's light travels, w intensity
     vec4 u_moon_direction;
@@ -169,7 +169,8 @@ void main()
             s.N,
             normalize(keyDir),
             u_light_space[cascade],
-            cascade
+            cascade,
+            u_shadow.y > 1.5
         );
     }
 #ifdef VISU_RTSHADOW
@@ -190,7 +191,7 @@ void main()
             vec3 toKey = -normalize(moonKey ? u_moon_direction.xyz : u_sun_direction.xyz);
             vec3 past = s.P + toKey * u_shade.w;
             int c = csm_pick(past);
-            beyond = 1.0 - shadow_sample(shadowmap, past, toKey, toKey, u_light_space[c], c);
+            beyond = 1.0 - shadow_sample(shadowmap, past, toKey, toKey, u_light_space[c], c, u_shadow.y > 1.5);
         }
 #endif
         beyond *= gbuffer.sunlit;
