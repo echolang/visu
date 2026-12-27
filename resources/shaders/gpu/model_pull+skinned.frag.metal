@@ -575,7 +575,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         ao = table_sample(param_31, param_32, param_33, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
     }
     float3 emissive = float3(0.0);
-    bool glows = (flags & 512) == 0;
+    bool glows = (flags & 7680) == 0;
     bool _1863;
     if (glows)
     {
@@ -665,18 +665,18 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     float param_73 = ao;
     uint param_74 = kind;
     gbuffer_write(param_67, param_68, param_69, param_70, param_71, param_72, param_73, param_74, out.gbuffer_out_position, _168, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
-    float _2043;
+    float _2044;
     if (kind == 4u)
     {
         float param_75 = mat.detail.w;
         float param_76 = in.v_tint.w;
-        _2043 = leaf_pack(param_75, param_76);
+        _2044 = leaf_pack(param_75, param_76);
     }
     else
     {
-        _2043 = mat.detail.w;
+        _2044 = mat.detail.w;
     }
-    float param_77 = _2043;
+    float param_77 = _2044;
     gbuffer_finish(param_77, out.gbuffer_out_material);
     return out;
 }

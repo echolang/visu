@@ -60,6 +60,37 @@ public function checkFinishRecords(GpuContext $gpu) : void
     $arena->clear();
 }
 
+/**
+ * The arena keeps no vertices on the CPU: what was put in first is still there once its buffer grew.
+ */
+public function checkArenaGrows(GpuContext $gpu) : void
+{
+    Device $device = $gpu->device;
+    MeshArena $arena = MeshArena($device);
+    ModelForm $form = modelForm(finishBox());
+    array<ArenaSlot> $slots = [ArenaSlot(0, 3, 0, false), ArenaSlot(0, 4, 0, false)];
+    ArenaModel $first = $arena->add($form, $slots, false);
+    uint64 $room = $arena->vertices()->handle->bytes;
+    ArenaModel $last = $first;
+    while ($arena->vertices()->handle->bytes < $room * 4) {
+        $last = $arena->add($form, $slots, false);
+    }
+
+    foreach ([$first, $last] as const &$model) {
+        uint64 $size = ($form->words->count() as uint64) * 4;
+        array<uint8> $held = guard $device->readbackBuffer($arena->vertices(), ($model->firstWord as uint64) * 4, $size);
+        foreach ($form->words as $i => $word) {
+            for (usize $b = 0; $b < 4; $b++) {
+                if ((($word >> (($b * 8) as uint32)) & 0xFF) != ($held[$i * 4 + $b] as uint32)) {
+                    die('the arena lost vertices when it grew');
+                }
+            }
+        }
+    }
+
+    $arena->clear();
+}
+
 public function checkFinishBank(GpuContext $gpu) : void
 {
     Device $device = $gpu->device;

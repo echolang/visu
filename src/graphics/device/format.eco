@@ -23,6 +23,16 @@ public enum PixelFormat
     case astc4x4;
     case astc4x4Srgb;
 
+    /**
+     * One channel, half the bytes of BC7: roughness, metal, occlusion, masks. The others read 0.
+     */
+    case bc4;
+
+    /**
+     * Two channels that share nothing: the x and y of a normal.
+     */
+    case bc5;
+
     public const function isDepth() : bool
     {
         return match ($this) {
@@ -33,7 +43,7 @@ public enum PixelFormat
     }
 
     /**
-     * BC7 and ASTC 4x4. Upload is block rows, not bytes-per-pixel.
+     * BC4, BC5, BC7 and ASTC 4x4. Upload is block rows, not bytes-per-pixel.
      */
     public const function isCompressed() : bool
     {
@@ -42,7 +52,20 @@ public enum PixelFormat
             PixelFormat::bc7Srgb => true,
             PixelFormat::astc4x4 => true,
             PixelFormat::astc4x4Srgb => true,
+            PixelFormat::bc4 => true,
+            PixelFormat::bc5 => true,
             else => false,
+        };
+    }
+
+    /**
+     * Bytes of one 4 x 4 block of a compressed format.
+     */
+    public const function blockBytes() : int32
+    {
+        return match ($this) {
+            PixelFormat::bc4 => 8,
+            else => 16,
         };
     }
 
@@ -79,6 +102,8 @@ public enum PixelFormat
             PixelFormat::bc7Srgb => 4,
             PixelFormat::astc4x4 => 4,
             PixelFormat::astc4x4Srgb => 4,
+            PixelFormat::bc4 => 1,
+            PixelFormat::bc5 => 2,
             else => 0,
         };
     }
@@ -97,6 +122,8 @@ public enum PixelFormat
             PixelFormat::bc7Srgb => Component::unorm8,
             PixelFormat::astc4x4 => Component::unorm8,
             PixelFormat::astc4x4Srgb => Component::unorm8,
+            PixelFormat::bc4 => Component::unorm8,
+            PixelFormat::bc5 => Component::unorm8,
             PixelFormat::rgba16f => Component::half,
             PixelFormat::rg16f => Component::half,
             PixelFormat::r16f => Component::half,
@@ -207,11 +234,13 @@ internal function pixelByteCount(PixelFormat $format) : uint32
         PixelFormat::bc7Srgb => 0,
         PixelFormat::astc4x4 => 0,
         PixelFormat::astc4x4Srgb => 0,
+        PixelFormat::bc4 => 0,
+        PixelFormat::bc5 => 0,
     };
 }
 
 /**
- * Bytes for one tightly packed mip of `$width` x `$height`. Compressed is 16-byte 4x4 blocks.
+ * Bytes for one tightly packed mip of `$width` x `$height`. Compressed is 4x4 blocks.
  */
 internal function mipByteCount(PixelFormat $format, int32 $width, int32 $height) : uint64
 {
@@ -225,7 +254,7 @@ internal function mipByteCount(PixelFormat $format, int32 $width, int32 $height)
             $bh = 1;
         }
 
-        return (($bw as uint64) * ($bh as uint64)) * 16;
+        return (($bw as uint64) * ($bh as uint64)) * ($format->blockBytes() as uint64);
     }
 
     uint32 $bpp = pixelByteCount($format);
@@ -247,7 +276,7 @@ internal function mipRowBytes(PixelFormat $format, int32 $width) : uint64
             $bw = 1;
         }
 
-        return ($bw as uint64) * 16;
+        return ($bw as uint64) * ($format->blockBytes() as uint64);
     }
 
     uint32 $bpp = pixelByteCount($format);

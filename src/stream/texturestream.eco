@@ -1,0 +1,728 @@
+/**
+ * The maps of all materials, each as sharp as it has to be. A map opens with its tail, the few kilobytes at
+ * the front of its file that hold everything up to 128 texels, and that never leaves. What the scene asks for
+ * (`SceneDemand`) and the budget give every map a level (`StreamPlanner`). A map changes its level by becoming
+ * another texture: read off the disk into mapped memory by a thread (`StreamReader`), copied on the GPU, put
+ * into a table slot of its own, and shown once every frame in flight has that slot. The old one goes when no
+ * frame can still read it. So nothing that is drawn with ever changes, and no frame waits for a disk.
+ *
+ * The bank owns it, tells it which material lays which map how finely (`lay`) and shows what has come.
+ */
+
+namespace visu::stream;
+
+use visu::app::info;
+use visu::asset::{AssetRef, Assets, CatalogEntry, CookedImage, TextureHead, TEXTURE_HEADER, levelOffset, readTextureHead};
+use visu::graphics::{
+    BUFFER_READBACK, Buffer, BufferDesc, Device, FRAMES_IN_FLIGHT, ModelBank, PixelFormat, SceneDemand,
+    TEXTURE_SAMPLED, TEXTURE_TABLE_FULL, TEXTURE_TRANSFER_DST, TEXTURE_TRANSFER_SRC, Texture, TextureDesc, mipByteCount, mipSize
+};
+
+/**
+ * Texels of the longer side a map never goes under.
+ */
+public const int32 STREAM_TAIL_TEXELS = 128;
+
+/**
+ * Mapped memory the reader writes into, and the largest map that streams: two have to find room.
+ */
+internal const uint64 STREAM_STAGING = 50331648;
+
+/**
+ * Maps on their way at once, and what of them a frame takes in. While nothing is shown yet it may be more.
+ */
+internal const int32 STREAM_SWAPS = 8;
+internal const int32 STREAM_LANDINGS = 2;
+internal const uint64 STREAM_LANDING_BYTES = 25165824;
+internal const int32 STREAM_SWAPS_HURRY = 24;
+internal const int32 STREAM_LANDINGS_HURRY = 12;
+
+/**
+ * Of the budget, what is kept free for a map and the one it replaces to be there together.
+ */
+internal const uint64 STREAM_TRANSIT = 50331648;
+
+/**
+ * Pixels, as log2, so few that nothing is wanted.
+ */
+internal const float32 DEMAND_NONE = -200.0f;
+
+/**
+ * Maps a material can have.
+ */
+internal const int32 STREAM_LAYS = 12;
+
+/**
+ * The levels of one map.
+ */
+internal class StreamedMap
+{
+    public const string $id;
+    public const string $path;
+
+    /**
+     * Where its texels begin in the file.
+     */
+    public const uint64 $from;
+    public const TextureHead $head;
+
+    /**
+     * log2 of its longer side.
+     */
+    public const float32 $fine;
+    public Texture $texture;
+
+    /**
+     * Dense indices of the materials that have it.
+     */
+    public array<int32> $users;
+
+    public constructor(string $id, string $path, uint64 $from, TextureHead $head, Texture $texture)
+    {
+        $this->id = $id;
+        $this->path = $path;
+        $this->from = $from;
+        $this->head = $head;
+        $this->fine = std::math::log2(std::math::max($head->width, $head->height) as float32);
+        $this->texture = $texture;
+        $this->users = array<int32>();
+    }
+
+    public function usedBy(int32 $material) : void
+    {
+        foreach ($this->users as $user) {
+            if ($user == $material) {
+                return;
+            }
+        }
+
+        $this->users[] = $material;
+    }
+}
+
+/**
+ * How finely a material lays a map: log2 of its tiles in a unit of uv.
+ */
+internal struct StreamLay
+{
+    public int32 $map = -1;
+    public float32 $tiles = 0.0f;
+}
+
+internal enum SwapStage
+{
+    case reading;
+
+    /**
+     * It is in the table, but frames in flight may not have it there.
+     */
+    case known;
+
+    /**
+     * The rows name it; frames in flight may still read the old one.
+     */
+    case shown;
+    case over;
+}
+
+/**
+ * A map on its way from one level to another.
+ */
+internal class TextureSwap
+{
+    public const int32 $map;
+    public const int32 $level;
+    public const StreamRead $read;
+    public const StreamSpan $span;
+    public SwapStage $stage = .reading;
+
+    /**
+     * The frame the stage began in.
+     */
+    public uint64 $frame = 0;
+
+    /**
+     * The new texture, then, once that is shown, the one it replaced.
+     */
+    public Texture? $other = null;
+    public int32 $slot = -1;
+
+    public constructor(int32 $map, int32 $level, StreamRead $read, StreamSpan $span)
+    {
+        $this->map = $map;
+        $this->level = $level;
+        $this->read = $read;
+        $this->span = $span;
+    }
+}
+
+public class TextureStream
+{
+    private Device $device;
+    public SceneDemand $demand;
+    public StreamPlanner $planner;
+
+    /**
+     * Bytes all maps together may take.
+     */
+    public uint64 $budget;
+
+    /**
+     * Nothing is shown yet, so a frame may take in as much as comes.
+     */
+    public bool $hurry = false;
+
+    private map<string, int32> $index;
+    private array<StreamedMap> $maps;
+
+    /**
+     * What the planner sees of each map, in the same order.
+     */
+    private array<StreamItem> $items;
+
+    /**
+     * `STREAM_LAYS` a material.
+     */
+    private array<StreamLay> $lays;
+    private StreamReader $reader;
+    private Buffer? $staging = null;
+    private StreamRing $ring;
+    private array<TextureSwap> $swaps;
+    private uint64 $held = 0;
+
+    /**
+     * What the maps under way will give back.
+     */
+    private uint64 $freeing = 0;
+
+    /**
+     * The answer of the demand the targets are of.
+     */
+    private int32 $weighed = 0;
+
+    /**
+     * The planner had nothing more to say, and nothing changed since.
+     */
+    private bool $resting = false;
+
+    /**
+     * Read since the start, for the console.
+     */
+    public uint64 $readBytes = 0;
+    public int32 $readCount = 0;
+
+    public constructor(Device $device, uint64 $budget)
+    {
+        $this->device = $device;
+        $this->budget = $budget;
+        $this->demand = SceneDemand($device);
+        $this->planner = StreamPlanner();
+        $this->index = map<string, int32>();
+        $this->maps = array<StreamedMap>();
+        $this->items = array<StreamItem>();
+        $this->lays = array<StreamLay>();
+        $this->reader = StreamReader();
+        $this->ring = StreamRing(STREAM_STAGING);
+        $this->swaps = arr::room<TextureSwap>(STREAM_SWAPS_HURRY as usize);
+    }
+
+    /**
+     * The map of `$ref` as it is now, its tail the first time; null for one that does not stream: its
+     * format or its size does not allow it, or it is not there. A load step, though a cheap one.
+     */
+    public function open(Assets $assets, AssetRef $ref) : Texture?
+    {
+        if ($this->index->has($ref->id)) {
+            return $this->maps[$this->index[$ref->id]]->texture;
+        }
+
+        CatalogEntry $entry = guard $assets->entry($ref->id) else {
+            return null;
+        }
+        string $front = $assets->range($ref->id, 0, TEXTURE_HEADER as usize)->or('');
+        TextureHead $head = guard readTextureHead($front) else {
+            return null;
+        }
+        int32 $tail = guard streamTail($head) else {
+            return null;
+        }
+
+        uint64 $size = streamBytes($head, $tail);
+        string $texels = $assets->range($ref->id, TEXTURE_HEADER, $size as usize)->or('');
+        if ($texels->empty()) {
+            return null;
+        }
+
+        CookedImage $image = CookedImage(
+            $head->format,
+            mipSize($head->width, $tail),
+            mipSize($head->height, $tail),
+            $head->mips - $tail,
+            $texels
+        );
+        Texture $texture = $image->upload($this->device, $ref->id);
+        StreamItem $item = StreamItem();
+        for (int32 $l = 0; $l < STREAM_LEVELS; $l++) {
+            $item->bytes[$l] = streamBytes($head, std::math::min($l, $tail));
+        }
+        $item->tail = $tail;
+        $item->has = $tail;
+        $item->target = $tail;
+        $this->index[$ref->id] = $this->maps->count() as int32;
+        $this->maps[] = StreamedMap($ref->id, $entry->path, $entry->offset + TEXTURE_HEADER, $head, $texture);
+        $this->items[] = $item;
+        $this->held = $this->held + $size;
+        return $texture;
+    }
+
+    /**
+     * Forget what `$material` lays; the bank lays it anew.
+     */
+    public function bare(int32 $material) : void
+    {
+        while ($this->lays->count() < ((($material + 1) * STREAM_LAYS) as usize)) {
+            $this->lays[] = StreamLay();
+        }
+        for (int32 $i = 0; $i < STREAM_LAYS; $i++) {
+            $this->lays[$material * STREAM_LAYS + $i] = StreamLay();
+        }
+    }
+
+    /**
+     * `$material` lays the map `$ref` with 2^`$tiles` tiles in a unit of uv. Nothing for a map that does
+     * not stream.
+     */
+    public function lay(int32 $material, AssetRef? $ref, float32 $tiles = 0.0f) : void
+    {
+        AssetRef $held = guard $ref else {
+            return;
+        }
+        if (!$this->index->has($held->id)) {
+            return;
+        }
+
+        int32 $map = $this->index[$held->id];
+        $this->maps[$map]->usedBy($material);
+
+        for (int32 $i = $material * STREAM_LAYS; $i < ($material + 1) * STREAM_LAYS; $i++) {
+            if ($this->lays[$i]->map < 0) {
+                $this->lays[$i] = StreamLay($map, $tiles);
+                return;
+            }
+        }
+        assert(false, 'TextureStream: a material with more maps than there is room for');
+    }
+
+    /**
+     * Keep all maps of `$material` whole: something draws with it that the scene knows no row of.
+     */
+    public function pin(int32 $material) : void
+    {
+        for (int32 $i = $material * STREAM_LAYS; $i < ($material + 1) * STREAM_LAYS; $i++) {
+            if (($i as usize) < $this->lays->count() && $this->lays[$i]->map >= 0) {
+                $this->pinMap($this->lays[$i]->map);
+            }
+        }
+    }
+
+    /**
+     * Keep the map `$ref` of `$material` whole.
+     */
+    public function pin(int32 $material, map: AssetRef? $ref) : void
+    {
+        AssetRef $held = guard $ref else {
+            return;
+        }
+        if ($this->index->has($held->id)) {
+            int32 $map = $this->index[$held->id];
+            // whoever has it in its row is told when it moves, pinned or not
+            $this->maps[$map]->usedBy($material);
+            $this->pinMap($map);
+        }
+    }
+
+    private function pinMap(int32 $map) : void
+    {
+        $this->items[$map]->pinned = true;
+        $this->items[$map]->target = 0;
+        $this->resting = false;
+    }
+
+    /**
+     * Once a frame, inside it and outside any encoder: show what has come, take in what was read, and ask
+     * for what is missing most.
+     */
+    public function step(ModelBank $bank) : void
+    {
+        visu::profile::begin('stream');
+        $this->move($bank);
+        if ($this->demand->answered != $this->weighed) {
+            $this->weighed = $this->demand->answered;
+            visu::profile::begin('weigh');
+            $this->weigh();
+            visu::profile::end();
+            $this->resting = false;
+        }
+
+        if (!$this->resting) {
+            visu::profile::begin('order');
+            $this->order();
+            visu::profile::end();
+        }
+        if (visu::runtime::clockPinned()) {
+            // a pinned clock wants the same picture every run, however fast the disk is
+            $this->reader->wait();
+        }
+        visu::profile::end();
+    }
+
+    /**
+     * What is seen is as sharp as it will be: two rounds have been answered and nothing is under way.
+     */
+    public const function settled() : bool
+    {
+        return $this->demand->answered >= 2 && $this->swaps->empty() && $this->resting;
+    }
+
+    /**
+     * Start over: another place, another budget. Everything that is here stays while there is room.
+     */
+    public function refresh() : void
+    {
+        $this->demand->restart();
+        $this->demand->answered = 0;
+        $this->weighed = 0;
+        $this->resting = false;
+    }
+
+    /**
+     * Let go of everything, the thread too. waitIdle first.
+     */
+    public function clear() : void
+    {
+        $this->reader->close();
+        foreach ($this->swaps as $swap) {
+            $swap->other?->destroy();
+        }
+        foreach ($this->maps as $map) {
+            $map->texture->destroy();
+        }
+
+        $this->swaps->clear();
+        $this->maps->clear();
+        $this->items->clear();
+        $this->index->clear();
+        $this->lays->clear();
+        $this->ring = StreamRing(STREAM_STAGING);
+        $this->staging?->destroy();
+        $this->staging = null;
+        $this->demand->clear();
+        $this->held = 0;
+        $this->freeing = 0;
+        $this->weighed = 0;
+        $this->resting = false;
+    }
+
+    public const function heldBytes() : uint64
+    {
+        return $this->held;
+    }
+
+    public const function mapCount() : int32
+    {
+        return $this->maps->count() as int32;
+    }
+
+    public const function underWay() : int32
+    {
+        return $this->swaps->count() as int32;
+    }
+
+    /**
+     * Maps that are softer than their target, and the bytes all targets come to.
+     */
+    public const function missing() : int32
+    {
+        int32 $count = 0;
+        foreach ($this->items as const &$item) {
+            if ($item->has > $item->target) {
+                $count = $count + 1;
+            }
+        }
+        return $count;
+    }
+
+    /**
+     * What the planner knows of map `$i`, and its id.
+     */
+    public const function item(int32 $i) : StreamItem
+    {
+        return $this->items[$i];
+    }
+
+    public const function id(int32 $i) : string
+    {
+        return $this->maps[$i]->id;
+    }
+
+    /**
+     * Turn the demand of the materials into one of the maps, and that into targets.
+     */
+    private function weigh() : void
+    {
+        foreach ($this->items as &$item) {
+            $item->age = $item->age + 1;
+            $item->want = STREAM_UNSEEN;
+            $item->soon = STREAM_UNSEEN;
+            $item->weight = 0.0f;
+        }
+
+        int32 $materials = ($this->lays->count() as int32) / STREAM_LAYS;
+        for (int32 $m = 0; $m < $materials; $m++) {
+            float32? $now = $this->demand->pixels($m, soon: false);
+            float32? $soon = $this->demand->pixels($m, soon: true);
+            if ($now == null && $soon == null) {
+                continue;
+            }
+
+            float32 $weight = $this->demand->covered($m, soon: false) / 65536.0f;
+            for (int32 $i = $m * STREAM_LAYS; $i < ($m + 1) * STREAM_LAYS; $i++) {
+                StreamLay $lay = $this->lays[$i];
+                if ($lay->map < 0) {
+                    break;
+                }
+
+                float32 $texels = $this->maps[$lay->map]->fine + $lay->tiles;
+                StreamItem& $item = $this->items->at($lay->map as usize);
+                $item->age = 0;
+                $item->weight = std::math::max($item->weight, $weight);
+                $item->want = std::math::min($item->want, $texels - ($now ?? DEMAND_NONE));
+                $item->soon = std::math::min($item->soon, $texels - ($soon ?? DEMAND_NONE));
+            }
+        }
+
+        $this->planner->fit($this->items, $this->budget - $this->transit());
+    }
+
+    private const function transit() : uint64
+    {
+        return std::math::min(STREAM_TRANSIT, $this->budget / 8);
+    }
+
+    /**
+     * Every map under way one stage on, in the order they were asked for.
+     */
+    private function move(ModelBank $bank) : void
+    {
+        uint64 $now = $this->device->frameIndex();
+        int32 $landings = STREAM_LANDINGS;
+        uint64 $room = STREAM_LANDING_BYTES;
+        if ($this->hurry) {
+            $landings = STREAM_LANDINGS_HURRY;
+            $room = STREAM_STAGING;
+        }
+
+        bool $open = true;
+        foreach ($this->swaps as $swap) {
+            if ($swap->stage == SwapStage::reading) {
+                uint64 $bytes = $this->items[$swap->map]->bytes[$swap->level];
+                $open = $open && $landings > 0 && $bytes <= $room && $swap->read->over();
+                if ($open) {
+                    visu::profile::begin('land');
+                    $this->land($bank, $swap, $now);
+                    visu::profile::end();
+                    $landings = $landings - 1;
+                    $room = $room - $bytes;
+                }
+                continue;
+            }
+
+            if ($swap->stage == SwapStage::known && $now >= $swap->frame + (FRAMES_IN_FLIGHT as uint64)) {
+                visu::profile::begin('show');
+                $this->show($bank, $swap, $now);
+                visu::profile::end();
+                continue;
+            }
+
+            if ($swap->stage == SwapStage::shown && $now > $swap->frame + (FRAMES_IN_FLIGHT as uint64)) {
+                visu::profile::begin('leave');
+                $this->leave($bank, $swap);
+                visu::profile::end();
+            }
+        }
+
+        while (!$this->swaps->empty() && $this->swaps[0]->stage == SwapStage::over) {
+            $this->ring->give($this->swaps[0]->span);
+            $this->swaps->remove(0);
+        }
+    }
+
+    /**
+     * The bytes are there: a texture of them, in a slot nothing names yet.
+     */
+    private function land(ModelBank $bank, TextureSwap $swap, uint64 $now) : void
+    {
+        StreamedMap $map = $this->maps[$swap->map];
+        if ($swap->read->failed()) {
+            info("stream: '{$map->id}' cannot be read; it stays as it is");
+            $this->giveUp($swap);
+            return;
+        }
+
+        TextureHead $head = $map->head;
+        TextureDesc $desc = TextureDesc(
+            $format: $head->format,
+            $width: mipSize($head->width, $swap->level),
+            $height: mipSize($head->height, $swap->level)
+        );
+        $desc->mips = $head->mips - $swap->level;
+        $desc->usage = $map->texture->desc->usage;
+        $desc->label = $map->id;
+        Texture $fresh = Texture($this->device, $map->id, $desc);
+        $fresh->mean = $map->texture->mean;
+        Buffer $staging = guard $this->staging;
+        for (int32 $mip = 0; $mip < $desc->mips; $mip++) {
+            uint64 $at = levelOffset($desc->format, $desc->width, $desc->height, $desc->mips, $mip);
+            $this->device->copyBufferToTexture($staging, $swap->span->at + $at, $fresh, $mip);
+        }
+
+        int32 $slot = $bank->textureTable()->add($fresh);
+        if ($slot == TEXTURE_TABLE_FULL) {
+            $fresh->destroy();
+            info("stream: the texture table is full; '{$map->id}' stays as it is");
+            $this->giveUp($swap);
+            return;
+        }
+
+        $swap->other = $fresh;
+        $swap->slot = $slot;
+        $swap->stage = .known;
+        $swap->frame = $now;
+    }
+
+    /**
+     * It will not come, now or later.
+     */
+    private function giveUp(TextureSwap $swap) : void
+    {
+        // busy for good, so the planner leaves it alone
+        $this->held = $this->held - $this->items[$swap->map]->bytes[$swap->level];
+        $this->freeing = $this->freeing - $this->items[$swap->map]->held();
+        $swap->stage = .over;
+    }
+
+    private function show(ModelBank $bank, TextureSwap $swap, uint64 $now) : void
+    {
+        StreamedMap $map = $this->maps[$swap->map];
+        Texture $fresh = guard $swap->other;
+        $swap->other = $map->texture;
+        $map->texture = $fresh;
+        $swap->slot = $bank->show($map->id, $swap->slot, $map->users);
+        $swap->stage = .shown;
+        $swap->frame = $now;
+    }
+
+    private function leave(ModelBank $bank, TextureSwap $swap) : void
+    {
+        StreamItem& $item = $this->items->at($swap->map as usize);
+        uint64 $was = $item->held();
+        $item->has = $swap->level;
+        $item->busy = false;
+        $this->held = $this->held - $was;
+        $this->freeing = $this->freeing - $was;
+        if ($swap->slot >= 0) {
+            assert(!$bank->names($swap->slot), 'stream: a material still has the map that goes');
+            $bank->textureTable()->release($swap->slot);
+        }
+        $swap->other?->destroy();
+        $swap->other = null;
+        $swap->stage = .over;
+        $this->resting = false;
+    }
+
+    /**
+     * Ask the disk for what the planner wants next, as long as there is room.
+     */
+    private function order() : void
+    {
+        int32 $most = STREAM_SWAPS;
+        if ($this->hurry) {
+            $most = STREAM_SWAPS_HURRY;
+        }
+
+        while (!$this->resting && ($this->swaps->count() as int32) < $most) {
+            StreamMove $next = guard $this->planner->next($this->items, $this->budget, $this->held, $this->freeing) else {
+                $this->resting = true;
+                return;
+            }
+            StreamItem& $item = $this->items->at($next->item as usize);
+            uint64 $bytes = $item->bytes[$next->level];
+            StreamSpan $span = guard $this->ring->take($bytes) else {
+                return;
+            }
+
+            StreamedMap $map = $this->maps[$next->item];
+            ptr<uint8> $into = $this->device->mapped($this->stagingBuffer());
+            $into:$ = $into:$ + ($span->at as isize);
+            StreamRead $read = StreamRead($map->path, $map->from, $bytes, $into);
+            $item->busy = true;
+            $this->held = $this->held + $bytes;
+            $this->freeing = $this->freeing + $item->held();
+            $this->swaps[] = TextureSwap($next->item, $next->level, $read, $span);
+            $this->readBytes = $this->readBytes + $bytes;
+            $this->readCount = $this->readCount + 1;
+            $this->reader->read($read);
+        }
+    }
+
+    private function stagingBuffer() : Buffer
+    {
+        Buffer? $have = $this->staging;
+        if ($have != null) {
+            Buffer $held = guard $have;
+            return $held;
+        }
+
+        Buffer $fresh = Buffer($this->device, BufferDesc(BUFFER_READBACK, STREAM_STAGING, 'stream.staging'));
+        $this->staging = $fresh;
+        return $fresh;
+    }
+}
+
+/**
+ * Bytes of `$head`'s chain from `$level` down to its smallest.
+ */
+internal function streamBytes(const TextureHead& $head, int32 $level) : uint64
+{
+    return levelOffset($head->format, $head->width, $head->height, $head->mips, $level - 1);
+}
+
+/**
+ * The level of `$head` that is always there, null for a map that cannot stream: a small one, one without all
+ * its levels, one the staging has no room for, or blocks that a level would cut.
+ */
+internal function streamTail(const TextureHead& $head) : int32?
+{
+    bool $plain = $head->format == PixelFormat::rgba8 || $head->format == PixelFormat::rgba8Srgb;
+    if (!$plain && !$head->format->isCompressed()) {
+        return null;
+    }
+
+    int32 $side = std::math::max($head->width, $head->height);
+    if (mipSize($side, $head->mips - 1) != 1 || streamBytes($head, 0) > STREAM_STAGING / 2) {
+        return null;
+    }
+
+    int32 $tail = 0;
+    while (mipSize($side, $tail) > STREAM_TAIL_TEXELS) {
+        $tail = $tail + 1;
+        if (!$plain && (mipSize($head->width, $tail) % 4 != 0 || mipSize($head->height, $tail) % 4 != 0)) {
+            return null;
+        }
+    }
+    if ($tail == 0 || $tail >= STREAM_LEVELS) {
+        return null;
+    }
+
+    return $tail;
+}

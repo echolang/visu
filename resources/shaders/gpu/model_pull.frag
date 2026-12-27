@@ -149,6 +149,7 @@ void main()
 #else
 #ifndef SKINNED
 #include "visu/camera.glsl"
+#include "visu/normal_map.glsl"
 #include "visu/grain.glsl"
 #include "visu/wear.glsl"
 #else
@@ -224,9 +225,12 @@ void main()
 #endif
 
     if ((flags & MODEL_MAP_NORMAL) != 0) {
-        vec3 tn = table_sample(mat.maps0.y, MODEL_TABLE_SAMPLER, uv).rgb * 2.0 - 1.0;
 #ifdef SKINNED
+        // a person's map keeps z: how long the mean normal is says how smooth the spot is
+        vec3 tn = table_sample(mat.maps0.y, MODEL_TABLE_SAMPLER, uv).rgb * 2.0 - 1.0;
         smooth_by = length(tn);
+#else
+        vec3 tn = tangent_normal(table_sample(mat.maps0.y, MODEL_TABLE_SAMPLER, uv).rg);
 #endif
         n = normalize(mat3(t, b, n) * tn);
     }
@@ -287,8 +291,8 @@ void main()
 
     vec3 emissive = vec3(0.0);
 #ifdef SKINNED
-    // a cloth's emissive is its pattern's second colour
-    bool glows = (flags & MODEL_CLOTH) == 0;
+    // people never glow: their row holds colours where other materials name a map
+    bool glows = (flags & (MODEL_CLOTH | MODEL_SKIN | MODEL_HAIR | MODEL_EYE)) == 0;
 #else
     const bool glows = true;
 #endif

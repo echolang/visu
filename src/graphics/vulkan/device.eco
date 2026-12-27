@@ -100,6 +100,11 @@ public class Device : DeviceProtocol
     public DrawCounters $draws;
     public GpuProfiler $gpuProfiler;
     internal GpuCounts $counts;
+
+    /**
+     * Who holds how much memory.
+     */
+    public MemoryLedger $ledger;
     internal DeferredCache $deferred;
     internal GpuShaders $gpuShaders;
     internal BakedShaderCache $sceneShaders;
@@ -175,6 +180,7 @@ public class Device : DeviceProtocol
         $this->draws = DrawCounters();
         $this->gpuProfiler = GpuProfiler();
         $this->counts = GpuCounts();
+        $this->ledger = MemoryLedger();
         $this->deferred = DeferredCache();
         $this->gpuShaders = GpuShaders();
         $this->sceneShaders = BakedShaderCache();
@@ -1059,6 +1065,22 @@ public class Device : DeviceProtocol
         vkRecordBufferCopy($this->currentCmd(), $src->handle->buffer, $srcOffset, $dst->handle->buffer, $dstOffset, $bytes);
     }
 
+    public function carryBuffer(Buffer $src, Buffer $dst, uint64 $bytes) : void
+    {
+        assert(!$this->encoderOpen, 'carryBuffer with an open encoder');
+        assert($bytes <= $src->handle->bytes && $bytes <= $dst->handle->bytes, 'carryBuffer: past a buffer');
+        if ($bytes == 0) {
+            return;
+        }
+
+        if ($this->inFrame) {
+            $this->copyBuffer($src, 0, $dst, 0, $bytes);
+            return;
+        }
+
+        vkOneShotCopy($this, $src->handle, $dst->handle, 0, $bytes);
+    }
+
     /**
      * Copy the top level of `$texture` into `$dst` (BUFFER_READBACK), tight rows from the top, on this
      * frame's commands. Nothing waits: `readMapped` it once this frame slot has come round again.
@@ -1084,6 +1106,37 @@ public class Device : DeviceProtocol
         if ($prev != ResourceState::undefined) {
             $this->transitionTexture($texture, $prev);
         }
+    }
+
+    public function mapped(Buffer $buffer) : ptr<uint8>
+    {
+        assert($buffer->handle->mapped:$ != null, 'vulkan: mapped needs BUFFER_READBACK');
+        return $buffer->handle->mapped;
+    }
+
+    public function copyBufferToTexture(Buffer $src, uint64 $offset, Texture $dst, int32 $mip) : void
+    {
+        assert($this->inFrame, 'copyBufferToTexture outside beginFrame');
+        assert(!$this->encoderOpen, 'copyBufferToTexture with an open encoder');
+        assert(($offset % mipByteCount($dst->desc->format, 1, 1)) == 0, 'copyBufferToTexture: the offset cuts a block');
+        PixelFormat $fmt = $dst->desc->format;
+        int32 $w = mipSize($dst->desc->width, $mip);
+        int32 $h = mipSize($dst->desc->height, $mip);
+        assert($src->handle->bytes >= $offset + mipByteCount($fmt, $w, $h), 'copyBufferToTexture: past the buffer');
+        vk::BufferImageCopy $region = vkFillBufferImageCopy($dst, 0, 0, $w, $h, $mip, 0, mipRowBytes($fmt, $w), pixelByteCount($fmt));
+        $region->bufferOffset = $offset;
+        vk::CommandBuffer $cmd = $this->currentCmd();
+        vkRecordBarrier($cmd, $dst->handle->image, $dst->state, .transferDst, vkAspect($fmt));
+        vk::CmdCopyBufferToImage(
+            $cmd,
+            $src->handle->buffer,
+            $dst->handle->image,
+            vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1,
+            &$region
+        );
+        vkRecordBarrier($cmd, $dst->handle->image, .transferDst, .shaderRead, vkAspect($fmt));
+        $dst->state = .shaderRead;
     }
 
     public function createTexture(const TextureDesc& $desc) : result<TextureHandle, DeviceError>

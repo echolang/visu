@@ -1,0 +1,167 @@
+/**
+ * How finely every model lays its maps on: a row for each of its material slots at each of its levels,
+ * which `SceneDemand` works out from how sharp a map has to be. Rows are the models' as long as they are in
+ * the bank.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec2, Vec3, cross, length};
+
+/**
+ * std430 `uvec2`: the material, and its uv units a metre of the model.
+ */
+public struct ModelUseGpu
+{
+    public uint32 $material = 0;
+    public float32 $density = 0.0f;
+}
+
+/**
+ * Triangles of one slot at one level that are looked at.
+ */
+internal const int32 USE_SAMPLES = 256;
+
+/**
+ * Quarter octaves the densities are sorted into, from 2^-8 up.
+ */
+internal const int32 USE_BINS = 80;
+
+/**
+ * Share of a slot's area that may be laid on coarser than its row says, and so show softer.
+ */
+internal const float32 USE_SHARE = 0.1f;
+
+public class ModelUses
+{
+    public GpuTable<ModelUseGpu> $table;
+    private array<ModelUseGpu> $rows;
+    private ArenaRanges $ranges;
+
+    public constructor(Device $device)
+    {
+        $this->table = GpuTable<ModelUseGpu>($device, 'bank.uses');
+        $this->rows = array<ModelUseGpu>();
+        $this->ranges = ArenaRanges();
+    }
+
+    /**
+     * Take in `$densities` (`formDensities`) of a model with `$materials`, the bank's dense index of each
+     * slot: its first row.
+     */
+    public function add(const array<float32>& $densities, const array<int32>& $materials, uint64 $frame) : int32
+    {
+        int32 $count = $densities->count() as int32;
+        $this->ranges->reclaim($frame);
+        int32 $first = $this->ranges->take($count);
+        while ($this->rows->count() < (($first + $count) as usize)) {
+            $this->rows[] = ModelUseGpu();
+        }
+
+        usize $slots = $materials->count();
+        for (int32 $i = 0; $i < $count; $i++) {
+            ModelUseGpu $row = ModelUseGpu($materials[($i as usize) % $slots] as uint32, $densities[$i as usize]);
+            $this->rows[($first + $i) as usize] = $row;
+            $this->table->set($first + $i, $row);
+        }
+
+        return $first;
+    }
+
+    public function remove(int32 $first, int32 $count, uint64 $frame) : void
+    {
+        $this->ranges->retire($first, $count, $frame);
+    }
+
+    public function clear() : void
+    {
+        $this->table->clear();
+        $this->rows->clear();
+        $this->ranges = ArenaRanges();
+    }
+}
+
+/**
+ * The uv units a metre of every slot of `$form`, level after level; 0 where a level has none of the slot.
+ */
+internal function formDensities(ModelForm $form, usize $slots) : array<float32>
+{
+    $out = array<float32>();
+    usize $levels = $form->lodStart->count() - 1;
+    for (usize $level = 0; $level < $levels; $level++) {
+        for (usize $slot = 0; $slot < $slots; $slot++) {
+            $out[] = slotDensity($form, $form->lodStart[$level], $form->lodStart[$level + 1], $slot as int32);
+        }
+    }
+
+    return $out;
+}
+
+/**
+ * The density that all but `USE_SHARE` of a slot's area reaches: a mean would leave stretched parts soft.
+ */
+private function slotDensity(ModelForm $form, int32 $first, int32 $end, int32 $slot) : float32
+{
+    int32 $triangles = 0;
+    for (int32 $i = $first; $i < $end; $i++) {
+        if ($form->meshlets[$i as usize]->slot == $slot) {
+            $triangles = $triangles + $form->meshlets[$i as usize]->triangles;
+        }
+    }
+    if ($triangles == 0) {
+        return 0.0f;
+    }
+
+    int32 $step = $triangles / USE_SAMPLES + 1;
+    fixed_array<float32, 80> $bins = fixed_array<float32, 80>();
+    float32 $whole = 0.0f;
+    int32 $k = 0;
+    for (int32 $i = $first; $i < $end; $i++) {
+        const FormMeshlet& $m = $form->meshlets[$i as usize];
+        if ($m->slot != $slot) {
+            continue;
+        }
+
+        for (int32 $t = $m->firstTriangle; $t < $m->firstTriangle + $m->triangles; $t++) {
+            $k = $k + 1;
+            if ($k % $step != 0) {
+                continue;
+            }
+
+            uint32 $word = $form->triangles[$t as usize];
+            uint32 $ia = $form->vertexList[($m->firstVertex + (($word & 255) as int32)) as usize];
+            uint32 $ib = $form->vertexList[($m->firstVertex + ((($word >> 8) & 255) as int32)) as usize];
+            uint32 $ic = $form->vertexList[($m->firstVertex + ((($word >> 16) & 255) as int32)) as usize];
+            Vec3 $a = formPosition($form, $ia);
+            float32 $area = length(cross(formPosition($form, $ib) - $a, formPosition($form, $ic) - $a));
+            Vec2 $ua = formUv($form, $ia);
+            Vec2 $ub = formUv($form, $ib) - $ua;
+            Vec2 $uc = formUv($form, $ic) - $ua;
+            float32 $laid = std::math::abs($ub->x * $uc->y - $ub->y * $uc->x);
+            if ($area <= 0.0f || $laid <= $area * 0.00002f) {
+                continue;
+            }
+
+            int32 $bin = ((std::math::log2($laid / $area) * 0.5f + 8.0f) * 4.0f) as int32;
+            $bin = std::math::max(0, std::math::min($bin, USE_BINS - 1));
+            $bins[$bin as usize] = $bins[$bin as usize] + $area;
+            $whole = $whole + $area;
+        }
+    }
+
+    float32 $under = 0.0f;
+    for (int32 $bin = 0; $bin < USE_BINS; $bin++) {
+        $under = $under + $bins[$bin as usize];
+        if ($under > $whole * USE_SHARE) {
+            return std::math::pow(2.0f, ($bin as float32) * 0.25f - 8.0f);
+        }
+    }
+
+    return 0.0f;
+}
+
+private function formUv(ModelForm $form, uint32 $vertex) : Vec2
+{
+    usize $at = ($vertex as usize) * ($form->stride as usize) + 3;
+    return Vec2(mem::bit_cast<float32, uint32>($form->words[$at]), mem::bit_cast<float32, uint32>($form->words[$at + 1]));
+}

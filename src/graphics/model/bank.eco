@@ -11,6 +11,7 @@ namespace visu::graphics;
 use visu::app::info;
 use visu::asset::{AssetError, AssetRef, Assets, Vmat};
 use visu::math::{Vec2, Vec3, Vec4};
+use visu::stream::TextureStream;
 
 /**
  * One material's textures on the GPU plus its slot 0 payload. `$index` is the dense key the
@@ -106,6 +107,16 @@ public class MaterialGpu
     }
 }
 
+/**
+ * Metres a tile of folds covers (`visu/cloth.glsl`).
+ */
+internal const float32 FOLD_METRES = 0.48f;
+
+/**
+ * Megabytes for streamed maps where nobody says otherwise.
+ */
+public const int64 STREAM_BUDGET_MB = 1280;
+
 public class ModelBank
 {
     public Device $device;
@@ -138,6 +149,23 @@ public class ModelBank
      * it is off, so a bank that never traces builds nothing.
      */
     public RayBank? $rays;
+
+    /**
+     * How finely each model lays its maps on, for the stream.
+     */
+    public ModelUses $uses;
+
+    /**
+     * Keeps the materials' maps as sharp as the picture needs and the budget allows. Null until the first
+     * map, on a device without bindless textures, and with `--flag stream=false`, which loads all of them
+     * whole.
+     */
+    public TextureStream? $stream = null;
+
+    /**
+     * Bytes the stream may take (`streamBudget`).
+     */
+    private uint64 $budget;
 
     /**
      * False once `dropClassicMeshes` ran: every model's classic mesh is freed as its form reaches
@@ -195,6 +223,8 @@ public class ModelBank
         $this->flatNormal = null;
         $this->sampler = null;
         $this->arena = MeshArena($device);
+        $this->uses = ModelUses($device);
+        $this->budget = visu::app::flags()->int('stream.budget', STREAM_BUDGET_MB) as uint64 * 1048576;
         $this->rays = null;
         $this->table = null;
         $this->tableSlots = map<string, int32>();
@@ -289,6 +319,7 @@ public class ModelBank
             $fresh->arena = $this->arena->refinish($held, $swaps);
         }
 
+        $this->tellUses($fresh, $base->densities);
         $this->models[$id] = $fresh;
         $this->finished[$id] = $model;
         RayBank? $rays = $this->rays;
@@ -393,6 +424,7 @@ public class ModelBank
             $this->arena->remove($held);
             $model->arena = null;
         }
+        $this->uses->remove($model->firstUse, $model->densities->count() as int32, $this->device->frameIndex());
 
         $model->destroy();
     }
@@ -474,12 +506,15 @@ public class ModelBank
 
     /**
      * The table row of the material `$id` of the catalog, for what draws one without a model (a
-     * decal). Loads it the first time; -1 when there is none.
+     * decal). Loads it the first time; -1 when there is none. Its maps stay whole, for the scene cannot
+     * tell how near such a thing is.
      */
     public function materialIndex(const string& $id) : int32
     {
         if ($this->materials->has($id)) {
-            return $this->materials[$id]->index;
+            int32 $known = $this->materials[$id]->index;
+            $this->stream?->pin($known);
+            return $known;
         }
 
         Vmat $sheet = guard $this->assets->load<Vmat>($id) else ($e) {
@@ -488,7 +523,9 @@ public class ModelBank
         }
         Material $material = Material($sheet);
         $material->bind($this->assets);
-        return $this->materialGpu($material)->index;
+        int32 $index = $this->materialGpu($material)->index;
+        $this->stream?->pin($index);
+        return $index;
     }
 
     /**
@@ -726,12 +763,15 @@ public class ModelBank
 
         $this->materials->clear();
         $this->byIndex->clear();
+        TextureStream? $stream = $this->stream;
+        $stream?->clear();
         $this->dropTable();
         $this->classes->clear();
         $this->fadeClasses[0] = 0;
         $this->fadeClasses[1] = 0;
         $this->fades = 0;
         $this->arena->clear();
+        $this->uses->clear();
         foreach ($ids as $id) {
             $this->assets->forget($id);
         }
@@ -829,6 +869,12 @@ public class ModelBank
      * saw. Nothing on a device without bindless textures.
      */
     private function tableRow(MaterialGpu $gpu) : void
+    {
+        $this->writeRow($gpu);
+        $this->layMaps($gpu);
+    }
+
+    private function writeRow(MaterialGpu $gpu) : void
     {
         if (!$this->device->limits()->bindless) {
             return;
@@ -1039,6 +1085,7 @@ public class ModelBank
         }
 
         $model->arena = $this->arena->add($form, $slots, $skinned);
+        $this->tellUses($model, formDensities($form, $model->materials->count()));
         $model->form = null;
         RayBank? $rays = $this->rays;
         if ($rays != null) {
@@ -1048,6 +1095,192 @@ public class ModelBank
         if (!$this->classic) {
             $model->dropMesh();
         }
+    }
+
+    /**
+     * Tell the stream how finely `$model` lays its maps on.
+     */
+    private function tellUses(Model $model, array<float32> $densities) : void
+    {
+        array<int32> $materials = arr::room<int32>($model->materials->count());
+        foreach ($model->materials as $material) {
+            $materials[] = $this->materialGpu($material)->index;
+        }
+
+        $model->densities = $densities;
+        $model->firstUse = $this->uses->add($densities, $materials, $this->device->frameIndex());
+    }
+
+    /**
+     * Let everything the maps are `$bytes`. Takes effect over the next frames.
+     */
+    public function streamBudget(uint64 $bytes) : void
+    {
+        if ($bytes == $this->budget) {
+            return;
+        }
+
+        $this->budget = $bytes;
+        TextureStream? $stream = $this->stream;
+        if ($stream != null) {
+            TextureStream $held = guard $stream;
+            $held->budget = $bytes;
+            $held->refresh();
+        }
+    }
+
+    public const function streamBytes() : uint64
+    {
+        return $this->budget;
+    }
+
+    /**
+     * The eye will be at `$eye` in a moment, with a lens of `$fov` degrees: have what is seen from there
+     * ready, as well as there is room. A `$fov` of 0 says nothing any more.
+     */
+    public function lookAhead(Vec3 $eye, float32 $fov) : void
+    {
+        $this->stream?->demand->look($eye, $fov);
+    }
+
+    /**
+     * Whether the maps are as sharp as the picture and the budget let them be.
+     */
+    public const function streamSettled() : bool
+    {
+        return $this->stream?->settled() ?? true;
+    }
+
+    /**
+     * Nobody looks closely now, as behind a loading screen: bring maps in faster than play could bear.
+     */
+    public function streamHurry(bool $on) : void
+    {
+        TextureStream $stream = guard $this->stream else {
+            return;
+        }
+        $stream->hurry = $on;
+    }
+
+    /**
+     * Once a frame, after the scene's tables were scattered and outside any encoder: ask what the
+     * picture needs and move the maps toward it.
+     */
+    internal function streamFrame(GpuScene $scene, CameraData $camera) : void
+    {
+        TextureStream $stream = guard $this->stream else {
+            return;
+        }
+        $stream->demand->ask($scene, $this->uses, $this->byIndex->count() as int32, $camera);
+        $stream->step($this);
+    }
+
+    /**
+     * Whether a material's row has table slot `$slot`. Walks them all: for asserts. A person's row keeps
+     * colours where others have maps, so those are not looked at.
+     */
+    internal const function names(int32 $slot) : bool
+    {
+        uint32 $s = $slot as uint32;
+        foreach ($this->materialRows as $i => const &$row) {
+            if ($this->byIndex[$i]->material->people != PeopleSurface::none) {
+                continue;
+            }
+
+            if ($row->albedo == $s || $row->normal == $s || $row->roughness == $s || $row->metallic == $s
+                || $row->ao == $s || $row->alpha == $s || $row->emissiveMap == $s || $row->height == $s
+                || ($row->detail->y > 0.0f && ($row->surface->w as int32) == $slot)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The map `$id` is in table slot `$slot` from now on, for all `$users`: the slot it had before. Every frame in flight
+     * has to know the new slot already.
+     */
+    internal function show(const string& $id, int32 $slot, const array<int32>& $users) : int32
+    {
+        int32 $was = -1;
+        if ($this->tableSlots->has($id)) {
+            $was = $this->tableSlots[$id];
+        }
+
+        $this->tableSlots[$id] = $slot;
+        foreach ($users as $index) {
+            MaterialGpu $gpu = $this->byIndex[$index];
+            MaterialGpu $now = $this->mint($gpu->material, $index);
+            $gpu->albedo = $now->albedo;
+            $gpu->normal = $now->normal;
+            $gpu->roughness = $now->roughness;
+            $gpu->metallic = $now->metallic;
+            $gpu->ao = $now->ao;
+            $gpu->alpha = $now->alpha;
+            $gpu->emissive = $now->emissive;
+            $gpu->height = $now->height;
+            $this->writeRow($gpu);
+        }
+
+        return $was;
+    }
+
+    /**
+     * Tell the stream which maps `$gpu` lays, and how finely against its uv.
+     */
+    private function layMaps(MaterialGpu $gpu) : void
+    {
+        TextureStream $stream = guard $this->stream else {
+            return;
+        }
+        Material $m = $gpu->material;
+        int32 $index = $gpu->index;
+        float32 $tiles = std::math::log2(std::math::max(std::math::max($m->textureScale->x, $m->textureScale->y), 0.001f));
+        if ($m->impostor > 1) {
+            // a card shows one picture of the atlas
+            $tiles = $tiles - std::math::log2($m->impostor as float32);
+        }
+
+        $stream->bare($index);
+        $stream->lay($index, $m->albedo, $tiles);
+        $stream->lay($index, $m->normal, $tiles);
+        $stream->lay($index, $m->roughness, $tiles);
+        $stream->lay($index, $m->metal, $tiles);
+        $stream->lay($index, $m->ao, $tiles);
+        $stream->lay($index, $m->alpha, $tiles);
+        if ($m->live == null) {
+            $stream->lay($index, $m->emissive, $tiles);
+        }
+        if ($gpu->parallax) {
+            $stream->lay($index, $m->height, $tiles);
+        }
+
+        if ($m->people == PeopleSurface::cloth) {
+            // cloth never has a detail, so its own maps have the room
+            if ($m->clothMetres > 0.0f) {
+                $stream->lay($index, $m->folds, std::math::log2($m->clothMetres / FOLD_METRES));
+                if ($m->look->repeat > 0.0f) {
+                    $stream->lay($index, $m->pattern, std::math::log2($m->clothMetres / $m->look->repeat));
+                }
+            }
+            $stream->lay($index, $m->stitches, $tiles);
+            return;
+        }
+
+        if ($m->people != PeopleSurface::none) {
+            $stream->lay($index, $m->mask, $tiles);
+            $stream->lay($index, $m->marks, $tiles);
+            $stream->lay($index, $m->form, $tiles);
+            return;
+        }
+
+        if ($m->grainMetres > 0.0f) {
+            // laid by the metre, whatever the uv does
+            $stream->pin($index, map: $m->detail);
+            return;
+        }
+        $stream->lay($index, $m->detail, $tiles + std::math::log2(std::math::max($m->detailScale, 0.001f)));
     }
 
     /**
@@ -1134,6 +1367,15 @@ public class ModelBank
         AssetRef $ref = guard $slot else {
             return null;
         }
+        TextureStream? $stream = $this->streamOfMaps();
+        if ($stream != null) {
+            TextureStream $maps = guard $stream;
+            Texture? $held = $maps->open($this->assets, $ref);
+            if ($held != null) {
+                return $held;
+            }
+        }
+
         result<Texture, AssetError> $r = $ref->load<Texture>();
         if ($r->failed()) {
             string $why = $r->failure()->message();
@@ -1142,6 +1384,15 @@ public class ModelBank
         }
 
         return $r->or($this->whiteTexture());
+    }
+
+    private function streamOfMaps() : TextureStream?
+    {
+        if ($this->stream == null && $this->device->limits()->bindless && visu::app::flags()->bool('stream', true)) {
+            $this->stream = TextureStream($this->device, $this->budget);
+        }
+
+        return $this->stream;
     }
 
     private function whiteTexture() : Texture

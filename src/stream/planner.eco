@@ -1,0 +1,250 @@
+/**
+ * Which level of everything that streams should be in memory, and what to do about it next. Pure
+ * numbers: it knows no file, no device and no thread, so a test plays it by hand.
+ *
+ * Levels count from 0, the finest. An item always keeps its tail, the coarsest it can go, so nothing is
+ * ever missing, only softer. What is wanted comes as a finest useful level per item. If all of it does
+ * not fit into the budget, everything gives up the same share of a level (`bias`), and what is only near
+ * but out of view gives up twice that. What was loaded once stays as long as nothing better needs its room.
+ */
+
+namespace visu::stream;
+
+/**
+ * Most levels an item can have.
+ */
+public const int32 STREAM_LEVELS = 16;
+
+/**
+ * The `want` and `soon` of what nobody asks for.
+ */
+public const float32 STREAM_UNSEEN = 99.0f;
+
+/**
+ * Steps of a quarter level the bias is looked for in.
+ */
+internal const int32 BIAS_STEPS = 48;
+internal const float32 BIAS_STEP = 0.25f;
+
+/**
+ * How far the bias has to be able to fall before it does, so the picture does not breathe at the limit.
+ */
+internal const float32 BIAS_EASE = 0.5f;
+
+/**
+ * Share of a level something may be finer than it has to be before it counts as spare.
+ */
+internal const float32 SPARE_MARGIN = 0.25f;
+
+public struct StreamItem
+{
+    /**
+     * Bytes it holds while level `l` is the finest one there.
+     */
+    public uint64[16] $bytes;
+    public int32 $tail = 0;
+
+    /**
+     * The finest level there now.
+     */
+    public int32 $has = 0;
+
+    /**
+     * The finest level that would show in what is seen now, and in what may be seen soon.
+     */
+    public float32 $want = STREAM_UNSEEN;
+    public float32 $soon = STREAM_UNSEEN;
+
+    /**
+     * How much of the picture it takes, any measure: more is served first.
+     */
+    public float32 $weight = 0.0f;
+
+    /**
+     * The level `fit` gives it.
+     */
+    public int32 $target = 0;
+
+    /**
+     * Rounds since it was last asked for.
+     */
+    public int32 $age = 0;
+
+    /**
+     * It is changing its level now.
+     */
+    public bool $busy = false;
+
+    /**
+     * Always whole, whoever asks.
+     */
+    public bool $pinned = false;
+
+    public constructor() {}
+
+    public const function held() : uint64
+    {
+        return $this->bytes[$this->has];
+    }
+
+    public const function seen() : bool
+    {
+        return $this->want < STREAM_UNSEEN || $this->soon < STREAM_UNSEEN;
+    }
+}
+
+public struct StreamMove
+{
+    public const int32 $item;
+    public const int32 $level;
+}
+
+public class StreamPlanner
+{
+    /**
+     * Levels everything in view gives up so that it fits.
+     */
+    public float32 $bias = 0.0f;
+
+    public constructor() {}
+
+    /**
+     * Give every item its `target` for `$budget` bytes. O(items), a few times over.
+     */
+    public function fit(array<StreamItem>& $items, uint64 $budget) : void
+    {
+        int32 $low = 0;
+        int32 $high = BIAS_STEPS;
+        while ($low < $high) {
+            int32 $mid = ($low + $high) / 2;
+            if (streamNeed($items, ($mid as float32) * BIAS_STEP) <= $budget) {
+                $high = $mid;
+            } else {
+                $low = $mid + 1;
+            }
+        }
+
+        float32 $least = ($low as float32) * BIAS_STEP;
+        if ($least > $this->bias || $least <= $this->bias - BIAS_EASE || $least == 0.0f) {
+            $this->bias = $least;
+        }
+
+        foreach ($items as &$item) {
+            $item->target = streamLevel($item, $this->bias);
+        }
+    }
+
+    /**
+     * What to do next, or null: the item that is softest where it shows most, or, when there is no room
+     * for it or the budget itself has shrunk, one that holds more than it has to. `$held` is all that is held, `$freeing` the part of
+     * it that will be given back by what is under way.
+     */
+    public const function next(const array<StreamItem>& $items, uint64 $budget, uint64 $held, uint64 $freeing) : StreamMove?
+    {
+        int32 $raise = -1;
+        float32 $best = 0.0f;
+        foreach ($items as $i => const &$item) {
+            if ($item->busy || $item->target >= $item->has) {
+                continue;
+            }
+
+            float32 $score = (($item->has - $item->target) as float32) * (1.0f + $item->weight);
+            if ($item->pinned || streamClamp($item, $item->want + $this->bias) < $item->has) {
+                $score = $score * 1000.0f;
+            }
+            if ($score > $best) {
+                $best = $score;
+                $raise = $i as int32;
+            }
+        }
+
+        if ($raise < 0) {
+            // nothing wants to be finer, but a budget that shrank is passed all the same
+            if ($held > $budget + $freeing) {
+                return $this->spare($items);
+            }
+            return null;
+        }
+
+        int32 $level = $items[$raise]->target;
+        uint64 $cost = $items[$raise]->bytes[$level];
+        if ($held + $cost <= $budget) {
+            return StreamMove($raise, $level);
+        }
+
+        // what is on its way out makes the room by itself
+        if ($held + $cost <= $budget + $freeing) {
+            return null;
+        }
+
+        return $this->spare($items);
+    }
+
+    /**
+     * The item to make coarser: what holds the most for nothing, longest.
+     */
+    private const function spare(const array<StreamItem>& $items) : StreamMove?
+    {
+        int32 $found = -1;
+        float32 $best = 0.0f;
+        foreach ($items as $i => const &$item) {
+            if ($item->busy || $item->target <= $item->has) {
+                continue;
+            }
+
+            float32 $score = (($item->bytes[$item->has] - $item->bytes[$item->target]) as float32) * ((1 + $item->age) as float32);
+            if (streamLevel($item, $this->bias - SPARE_MARGIN) <= $item->has) {
+                $score = $score * 0.001f;
+            }
+            if ($score > $best) {
+                $best = $score;
+                $found = $i as int32;
+            }
+        }
+
+        if ($found < 0) {
+            return null;
+        }
+
+        return StreamMove($found, $items[$found]->target);
+    }
+}
+
+/**
+ * Bytes all items need when what is in view gives up `$bias` levels.
+ */
+internal function streamNeed(const array<StreamItem>& $items, float32 $bias) : uint64
+{
+    uint64 $sum = 0;
+    foreach ($items as const &$item) {
+        $sum = $sum + $item->bytes[streamLevel($item, $bias)];
+    }
+
+    return $sum;
+}
+
+internal function streamLevel(const StreamItem& $item, float32 $bias) : int32
+{
+    if ($item->pinned) {
+        return 0;
+    }
+
+    int32 $now = streamClamp($item, $item->want + $bias);
+    int32 $soon = streamClamp($item, $item->soon + $bias * 2.0f);
+    return std::math::min($now, $soon);
+}
+
+/**
+ * The level that is there for the exact one: the next finer, as a sampler mixes the two round it.
+ */
+private function streamClamp(const StreamItem& $item, float32 $level) : int32
+{
+    if ($level <= 0.0f) {
+        return 0;
+    }
+    if ($level >= ($item->tail as float32)) {
+        return $item->tail;
+    }
+
+    return $level as int32;
+}

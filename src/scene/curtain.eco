@@ -1,0 +1,95 @@
+/**
+ * Covers a scene's first moments until its maps are sharp, and lets it fade in. Without a loading
+ * screen (`loadingEnabled`) there is none, so frame numbers of captures mean the same.
+ *
+ * The scene paints it before anything else in its `ui` and paints nothing else while `closed()`. It also
+ * keeps the keys and its clock to itself that long: nobody plays what they cannot see.
+ */
+
+namespace visu::scene;
+
+use visu::app::Host;
+use visu::graphics::ModelBank;
+use visu::math::Vec2;
+use visu::ui::{Layout, Ui};
+use visu::vg::Color;
+
+/**
+ * Seconds it stays closed at most, whatever is still under way, and seconds it takes to open.
+ */
+internal const float64 CURTAIN_MOST = 2.0;
+internal const float64 CURTAIN_FADE = 0.35;
+
+public class Curtain
+{
+    private ModelBank $bank;
+    private float64 $since = -1.0;
+
+    /**
+     * When it began to open, negative while it is closed.
+     */
+    private float64 $opened = -1.0;
+    private bool $gone = false;
+
+    public constructor(Host $host, ModelBank $bank)
+    {
+        $this->bank = $bank;
+        $this->gone = !loadingEnabled($host);
+        if (!$this->gone) {
+            $bank->streamHurry(true);
+        }
+    }
+
+    public const function closed() : bool
+    {
+        return !$this->gone && $this->opened < 0.0;
+    }
+
+    /**
+     * Before the scene goes.
+     */
+    public function release() : void
+    {
+        $this->gone = true;
+        $this->bank->streamHurry(false);
+    }
+
+    public function paint(Ui $ui) : void
+    {
+        if ($this->gone) {
+            return;
+        }
+
+        float64 $now = visu::runtime::seconds();
+        if ($this->since < 0.0) {
+            $this->since = $now;
+        }
+
+        if ($this->opened < 0.0 && ($this->bank->streamSettled() || $now - $this->since > CURTAIN_MOST)) {
+            $this->opened = $now;
+            $this->bank->streamHurry(false);
+        }
+
+        float32 $dark = 1.0f;
+        if ($this->opened >= 0.0) {
+            $dark = 1.0f - (($now - $this->opened) / CURTAIN_FADE) as float32;
+        }
+
+        if ($dark <= 0.0f) {
+            $this->gone = true;
+            return;
+        }
+
+        Vec2 $size = $ui->size();
+        Layout $l = Layout();
+        $l->bg = Color::black()->withAlpha($dark);
+        // no click goes through it to a world one does not see
+        $l->solid = $this->closed();
+        $l->width = $size->x;
+        $l->height = $size->y;
+        $ui->beginFloat(Vec2(0.0f, 0.0f), pivot: Vec2(0.0f, 0.0f), id: 'curtain');
+        $ui->begin($l);
+        $ui->end();
+        $ui->endFloat();
+    }
+}

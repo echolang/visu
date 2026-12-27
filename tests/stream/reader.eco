@@ -1,0 +1,58 @@
+/**
+ * StreamRing and StreamReader: pieces in a circle, and bytes off the disk on another thread.
+ */
+
+use visu::stream::{StreamRead, StreamReader, StreamRing, StreamSpan};
+
+test a_ring_hands_out_whole_pieces_in_order
+{
+    StreamRing $ring = StreamRing(256);
+    StreamSpan $a = guard $ring->take(90);
+    StreamSpan $b = guard $ring->take(100);
+    assert($a->at == 0 && $a->taken == 96 && $b->at == 96);
+    assert($ring->take(64) == null, 'the end is too short and the front is taken');
+    $ring->give($a);
+    StreamSpan $c = guard $ring->take(64);
+    assert($c->at == 0, 'round to the front');
+    $ring->give($b);
+    $ring->give($c);
+    assert($ring->empty());
+    assert($ring->take(256) != null, 'all of it once it is empty');
+}
+
+test pieces_of_a_file_land_where_they_should
+{
+    std::fs::path $path = std::fs::path('/tmp/visu_stream.bin');
+    string $bytes = '';
+    for (int32 $i = 0; $i < 4000; $i++) {
+        $bytes->push(($i % 251) as uint8);
+    }
+    guard std::fs::writefile($path, $bytes);
+
+    array<uint8> $room = array<uint8>();
+    for (int32 $i = 0; $i < 64; $i++) {
+        $room[] = 0;
+    }
+    StreamReader $reader = StreamReader();
+    array<StreamRead> $reads = array<StreamRead>();
+    for (int32 $i = 0; $i < 4; $i++) {
+        ptr<uint8> $into = ptr<uint8>(&$room[($i * 16) as usize]);
+        $reads[] = StreamRead("{$path}", ($i * 1000) as uint64, 16, $into);
+        $reader->read($reads[$i as usize]);
+    }
+    $reader->wait();
+    for (int32 $i = 0; $i < 4; $i++) {
+        assert(!$reads[$i as usize]->failed());
+        for (int32 $k = 0; $k < 16; $k++) {
+            assert($room[($i * 16 + $k) as usize] == (($i * 1000 + $k) % 251) as uint8);
+        }
+    }
+
+    StreamRead $past = StreamRead("{$path}", 3990, 16, ptr<uint8>(&$room[0]));
+    $reader->read($past);
+    $reader->wait();
+    assert($past->failed(), 'past the end');
+    $reader->close();
+    $reader->close();
+    guard std::fs::remove($path);
+}

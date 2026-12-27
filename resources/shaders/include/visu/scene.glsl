@@ -156,7 +156,8 @@ vec4 scene_tint(SceneInstance inst)
 struct SceneModel {
     // x lod count, y flags, z words per vertex
     uvec4 head;
-    // x model lod bias, y cull distance (0 = never)
+    // x model lod bias, y cull distance (0 = never), z its first row of what its slots ask of their
+    // maps (stream_demand.comp), w slots a level has there
     vec4 bias;
     // switch-in distance of lod 0..7
     vec4 dist0;
