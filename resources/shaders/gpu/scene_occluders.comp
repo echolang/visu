@@ -1,0 +1,179 @@
+#version 450
+
+// visu::graphics::SceneOccluders: what of the rows that may hide things the camera sees, as draw items
+// for a depth draw by index (scene_indices writes the triangles). They come in no order: a depth does
+// not ask for one. What finds no room is not drawn and hides nothing.
+// Mode 0, a thread a row: one that is near and large enough hands on the solid meshlets of the level it
+// shows, 64 at a time. Mode 1, a workgroup for each of those: the ones that face the eye become items.
+// Mode 2 and 3 turn the counts into the arguments of the step after 0 and 1
+layout(local_size_x = 64) in;
+
+#include "visu/scenecull.glsl"
+#include "visu/scene_lod.glsl"
+
+// visu::graphics SCENE_BUCKET_OPAQUE
+#define OCCLUDER_BUCKET 0u
+
+layout(std430, set = 2, binding = 0) readonly buffer Rows {
+    uint rows[];
+};
+
+layout(std430, set = 2, binding = 1) readonly buffer Instances {
+    SceneInstance instances[];
+};
+
+layout(std430, set = 2, binding = 2) readonly buffer Poses {
+    ScenePose poses[];
+};
+
+layout(std430, set = 2, binding = 3) readonly buffer Models {
+    SceneModel models[];
+};
+
+layout(std430, set = 2, binding = 4) readonly buffer Runs {
+    SceneRun runs[];
+};
+
+layout(std430, set = 2, binding = 5) readonly buffer Meshlets {
+    SceneMeshlet meshlets[];
+};
+
+layout(std430, set = 2, binding = 6) readonly buffer Views {
+    SceneView views[];
+};
+
+layout(std430, set = 2, binding = 7) readonly buffer Levels {
+    uint levels[];
+};
+
+layout(std430, set = 2, binding = 8) writeonly buffer Items {
+    uvec4 items[];
+};
+
+// x items asked for, y triangles asked for, z the end of the last triangle that found room, w groups of
+// meshlets asked for
+layout(std430, set = 2, binding = 9) buffer Counts {
+    uint counts[4];
+};
+
+// the dispatch of scene_indices, the draw from word 4 on, and at word 9 the dispatch of mode 1
+layout(std430, set = 2, binding = 10) writeonly buffer Args {
+    uint args[];
+};
+
+// x the row, y the first meshlet, z how many
+layout(std430, set = 2, binding = 11) buffer Groups {
+    uvec4 groups[];
+};
+
+void find_row(uint row)
+{
+    SceneInstance inst = instances[row];
+    SceneView view = views[0];
+    uint require = SCENE_INSTANCE_LIVE | SCENE_INSTANCE_MAIN;
+    if ((inst.meta.y & require) != require
+        || (inst.meta.y & SCENE_INSTANCE_SKINNED) != 0u
+        || scene_sway(inst.meta.y) > 0.0
+        || !scene_box_reached(view, inst.lo.xyz, inst.hi.xyz)
+        || !scene_box_visible(view, inst.lo.xyz, inst.hi.xyz)
+        || scene_too_small(view, inst.lo.xyz, inst.hi.xyz, length(inst.hi.xyz - inst.lo.xyz) * 0.5)) {
+        return;
+    }
+
+    SceneModel m = models[inst.meta.x];
+    uint word = scene_lod_next(levels[row], m, scene_box_distance(u_eye.xyz, inst.lo.xyz, inst.hi.xyz), inst.lo.w, u_eye.w, u_lod, u_fade.w);
+    // between two levels it is part see-through
+    if (scene_lod_fading(word)) {
+        return;
+    }
+
+    uvec2 shows = scene_lod_runs(m, scene_lod_settled(word));
+    for (uint r = shows.x; r < shows.y; r++) {
+        uvec4 run = runs[r].range;
+        if (run.w != OCCLUDER_BUCKET) {
+            continue;
+        }
+
+        for (uint i = 0u; i < run.y; i += 64u) {
+            uint at = atomicAdd(counts[3], 1u);
+            if (at < u_caps.x) {
+                groups[at] = uvec4(row, run.x + i, min(run.y - i, 64u), 0u);
+            }
+        }
+    }
+}
+
+void find_meshlet(uvec4 group, uint t)
+{
+    if (t >= group.z) {
+        return;
+    }
+
+    uint i = group.y + t;
+    SceneInstance inst = instances[group.x];
+    SceneView view = views[0];
+    mat4 world = scene_world(poses[inst.meta.z]);
+    float sx = length(world[0].xyz);
+    float sy = length(world[1].xyz);
+    float sz = length(world[2].xyz);
+    float scale = max(sx, max(sy, sz));
+    bool even = min(sx, min(sy, sz)) * 1.01 >= scale;
+    SceneMeshlet c = meshlets[i];
+    vec3 centre = (world * vec4(c.sphere.xyz, 1.0)).xyz;
+    float radius = c.sphere.w * scale * 1.001 + 0.001;
+    if (!scene_sphere_visible(view, centre, radius)) {
+        return;
+    }
+    if (even && c.cone.w < 1.0 && scene_cone_backfacing(view.eye.xyz, centre, radius, normalize(mat3(world) * c.cone.xyz), c.cone.w)) {
+        return;
+    }
+
+    uint at = atomicAdd(counts[0], 1u);
+    if (at >= u_caps.z) {
+        return;
+    }
+    // an item without room for its triangles stays, and scene_indices passes over it
+    uint tri = atomicAdd(counts[1], c.range.z);
+    if (tri + c.range.z <= u_caps.w) {
+        atomicMax(counts[2], tri + c.range.z);
+    } else {
+        tri = u_caps.w;
+    }
+    items[at] = uvec4(i, group.x, 0u, tri);
+}
+
+void main()
+{
+    uint t = gl_GlobalInvocationID.x;
+    if (u_mode.x == 0u) {
+        if (t < u_counts.x) {
+            find_row(rows[t]);
+        }
+        return;
+    }
+
+    if (u_mode.x == 1u) {
+        find_meshlet(groups[gl_WorkGroupID.x], gl_LocalInvocationID.x);
+        return;
+    }
+
+    if (t != 0u) {
+        return;
+    }
+
+    if (u_mode.x == 2u) {
+        args[9] = min(counts[3], u_caps.x);
+        args[10] = 1u;
+        args[11] = 1u;
+        return;
+    }
+
+    args[0] = min(counts[0], u_caps.z);
+    args[1] = 1u;
+    args[2] = 1u;
+    args[4] = counts[2] * 3u;
+    args[5] = 1u;
+    args[6] = 0u;
+    args[7] = 0u;
+    args[8] = 0u;
+}

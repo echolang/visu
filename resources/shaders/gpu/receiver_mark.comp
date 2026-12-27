@@ -1,0 +1,163 @@
+#version 450
+
+// visu::graphics::ReceiverMask: a thread for each coarse tile of the occlusion pyramid, cascade and slice.
+// All of the air between the eye and the farthest surface of the tile is looked up, for fog is lit
+// anywhere in it; what of it lies in the cascade goes into the light's picture, slice by slice. Where
+// the tile shows water that mirrors, the ray goes on from there as the water turns it, and a second
+// thread marks that part
+layout(local_size_x = 64) in;
+
+#include "visu/receiver_mark.glsl"
+#include "visu/occlusion_levels.glsl"
+
+layout(std430, set = 2, binding = 1) readonly buffer Tail {
+    float tail[];
+};
+
+// the rays through the corners of a tile, a metre deep each
+vec3 s_ray[4];
+
+void rays(ivec2 tile, float wide, vec2 slack)
+{
+    vec2 a = vec2(tile) * wide / vec2(u_size.xy) - slack;
+    vec2 b = vec2(tile + 1) * wide / vec2(u_size.xy) + slack;
+    for (uint k = 0u; k < 4u; k++) {
+        vec2 uv = vec2((k & 1u) != 0u ? b.x : a.x, (k & 2u) != 0u ? b.y : a.y);
+        vec4 w = u_inverse_view * vec4(ndc_from_uv(uv), 1.0, 1.0);
+        s_ray[k] = (w.xyz / w.w - u_eye.xyz) / u_eye.w;
+    }
+}
+
+vec3 mirrored(vec3 p)
+{
+    return p - 2.0 * (dot(u_water.xyz, p) + u_water.w) * u_water.xyz;
+}
+
+// metres deep where the tile first meets the water, beyond `reach` when none of it shows there
+float water_at(float reach)
+{
+    float height = dot(u_water.xyz, u_eye.xyz) + u_water.w;
+    float from = 1.0e30;
+    for (uint k = 0u; k < 4u; k++) {
+        float down = -dot(u_water.xyz, s_ray[k]);
+        if (down > 1.0e-6) {
+            from = min(from, height / down);
+        }
+    }
+    if (height <= 0.0 || from > reach) {
+        return 1.0e30;
+    }
+
+    // whether that piece of the view comes over the water at all
+    vec3 lo = vec3(1.0e30);
+    vec3 hi = vec3(-1.0e30);
+    for (uint k = 0u; k < 4u; k++) {
+        vec3 p0 = u_eye.xyz + s_ray[k] * from;
+        vec3 p1 = u_eye.xyz + s_ray[k] * reach;
+        lo = min(lo, min(p0, p1));
+        hi = max(hi, max(p0, p1));
+    }
+    bool over = all(lessThanEqual(lo, u_water_hi.xyz)) && all(greaterThanEqual(hi, u_water_lo.xyz));
+    return over ? from : 1.0e30;
+}
+
+// keep of `from` .. `end` where `p + v * d` is at most `limit`
+void within(float p, float v, float limit, inout float from, inout float end)
+{
+    if (abs(v) < 1.0e-9) {
+        end = p > limit ? from : end;
+    } else if (v > 0.0) {
+        end = min(end, (limit - p) / v);
+    } else {
+        from = max(from, (limit - p) / v);
+    }
+}
+
+void main()
+{
+    ivec2 tiles = occlusion_level_size(u_size.xy, OCCLUSION_GROUP_LEVELS - 1);
+    int i = int(gl_GlobalInvocationID.x);
+    int slice_ = i % RECEIVER_SLICES;
+    int cascade = (i / RECEIVER_SLICES) % RECEIVER_CASCADES;
+    int tile = i / (RECEIVER_SLICES * RECEIVER_CASCADES);
+    bool turned = tile >= tiles.x * tiles.y;
+    if (turned) {
+        tile -= tiles.x * tiles.y;
+    }
+    if (tile >= tiles.x * tiles.y || (turned && u_size.z == 0)) {
+        return;
+    }
+
+    // the tile and the texel round it that its depth was taken from
+    ivec2 at = ivec2(tile % tiles.x, tile / tiles.x);
+    float wide = float(1 << OCCLUSION_GROUP_LEVELS);
+    rays(at, wide, 1.0 / vec2(u_size.xy) + (turned ? u_depth.z : 0.0));
+
+    vec4 range = u_slice[cascade];
+    mat4 m = u_light[cascade];
+    vec3 across = vec3(m[0].x, m[1].x, m[2].x);
+    vec3 toward = vec3(m[0].z, m[1].z, m[2].z);
+    float slack = range.z * length(across);
+    float reach = min(u_depth.y / min(tail[tile] + u_depth.x, -1.0e-9), u_eye.w) * 1.002 + 0.05;
+    float from = range.x;
+    float end = min(range.y, reach);
+    if (turned) {
+        // the mirror takes the first cascade that holds a point, however far along the ray it is
+        from = water_at(reach);
+        end = u_eye.w;
+        if (from >= end) {
+            return;
+        }
+
+        // the part over the cascade: on each side of it, how far the tile's outermost rays keep out
+        vec2 start = (m * vec4(mirrored(u_eye.xyz), 1.0)).xy;
+        vec2 least = vec2(1.0e30);
+        vec2 most = vec2(-1.0e30);
+        for (uint k = 0u; k < 4u; k++) {
+            vec2 v = (m * vec4(mirrored(u_eye.xyz + s_ray[k]), 1.0)).xy - start;
+            least = min(least, v);
+            most = max(most, v);
+        }
+        within(start.x, least.x, 1.0 + slack, from, end);
+        within(start.y, least.y, 1.0 + slack, from, end);
+        within(-start.x, -most.x, 1.0 + slack, from, end);
+        within(-start.y, -most.y, 1.0 + slack, from, end);
+    }
+
+    if (end <= from) {
+        return;
+    }
+
+    float step_ = (end - from) / float(RECEIVER_SLICES);
+    float d0 = from + step_ * float(slice_);
+    float d1 = d0 + step_;
+    vec3 lo = vec3(1.0e30);
+    vec3 hi = vec3(-1.0e30);
+    for (uint k = 0u; k < 4u; k++) {
+        vec3 a = u_eye.xyz + s_ray[k] * d0;
+        vec3 b = u_eye.xyz + s_ray[k] * d1;
+        vec3 p0 = (m * vec4(turned ? mirrored(a) : a, 1.0)).xyz;
+        vec3 p1 = (m * vec4(turned ? mirrored(b) : b, 1.0)).xyz;
+        lo = min(lo, min(p0, p1));
+        hi = max(hi, max(p0, p1));
+    }
+
+    // a lookup stands off its point and takes the texels round it
+    lo.xy -= slack;
+    hi.xy += slack;
+    hi.z += range.z * length(toward);
+    vec2 low = uv_from_ndc(vec2(lo.x, hi.y)) * float(RECEIVER_SIDE);
+    vec2 high = uv_from_ndc(vec2(hi.x, lo.y)) * float(RECEIVER_SIDE);
+    if (any(lessThan(high, vec2(0.0))) || any(greaterThanEqual(low, vec2(float(RECEIVER_SIDE))))) {
+        return;
+    }
+
+    ivec2 p = ivec2(max(floor(low), vec2(0.0)));
+    ivec2 q = ivec2(min(floor(high), vec2(float(RECEIVER_SIDE - 1))));
+    uint far = floatBitsToUint(clamp(hi.z, 0.0, 1.0) + 1.0);
+    for (int y = p.y; y <= q.y; y++) {
+        for (int x = p.x; x <= q.x; x++) {
+            atomicMax(cells[(cascade * RECEIVER_SIDE + y) * RECEIVER_SIDE + x], far);
+        }
+    }
+}

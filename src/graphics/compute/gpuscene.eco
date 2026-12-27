@@ -79,6 +79,11 @@ public const uint32 SCENE_INSTANCE_ACTIVE = 64;
 public const uint32 SCENE_INSTANCE_PREVIOUS = 128;
 
 /**
+ * Its solid triangles may hide what stands behind them (`Occlusion`).
+ */
+public const uint32 SCENE_INSTANCE_OCCLUDER = 1 << 27;
+
+/**
  * The pose row of a four-row block that holds last frame's world matrix.
  */
 internal const int32 SCENE_POSE_PREVIOUS = 3;
@@ -99,6 +104,21 @@ public const uint32 SCENE_VIEW_CONE = 4;
  * Levels are picked from the view's own eye; nothing of the active set and no skin draws.
  */
 public const uint32 SCENE_VIEW_ROOM = 8;
+
+/**
+ * What lies behind this frame's occluders is left out (`Occlusion`).
+ */
+public const uint32 SCENE_VIEW_OCCLUDED = 64;
+
+/**
+ * Nothing draws while the water that mirrors lies behind them.
+ */
+public const uint32 SCENE_VIEW_WATER = 128;
+
+/**
+ * A sun cascade that leaves out what shades nothing the camera sees (`ReceiverMask`).
+ */
+public const uint32 SCENE_VIEW_RECEIVERS = 256;
 
 /**
  * Where a row is a candidate when it is in no chunk: nowhere yet, or the active set.
@@ -256,6 +276,11 @@ public struct SceneRow
      * What lies on a rigid row's surface (`SurfaceWear.code`).
      */
     public uint32 $wear = 0;
+
+    /**
+     * Whether it may hide what stands behind it (`StaticModel.occludes`).
+     */
+    public bool $occludes = false;
 }
 
 /**
@@ -372,18 +397,18 @@ internal struct SceneLodStep
 internal struct SceneCullParams
 {
     public Vec4 $eye;
-    public uint32 $chunks;
-    public uint32 $active;
-    public uint32 $views;
-    public uint32 $keys;
-    public uint32 $chunkPairCap;
-    public uint32 $pairCap;
-    public uint32 $itemCap;
-    public uint32 $triangleCap;
-    public uint32 $mode;
-    public uint32 $require;
-    public uint32 $gbuffer;
-    public uint32 $passes;
+    public uint32 $chunks = 0;
+    public uint32 $active = 0;
+    public uint32 $views = 0;
+    public uint32 $keys = 0;
+    public uint32 $chunkPairCap = 0;
+    public uint32 $pairCap = 0;
+    public uint32 $itemCap = 0;
+    public uint32 $triangleCap = 0;
+    public uint32 $mode = 0;
+    public uint32 $require = 0;
+    public uint32 $gbuffer = 0;
+    public uint32 $passes = 0;
     public uint32 $debug = 0;
 
     /**
@@ -401,7 +426,7 @@ internal struct SceneCullParams
     /**
      * The chunk grid: its west x, north z, metres a cell, and the chunks' overhang.
      */
-    public Vec4 $grid;
+    public Vec4 $grid = Vec4(0.0f, 0.0f, 1.0f, 0.0f);
 
     /**
      * Cells a side of a local set's window round each view's reach sphere, 0 for a set whose
@@ -427,6 +452,24 @@ internal struct SceneCullParams
 }
 
 /**
+ * The kernels of a cull's chunk, member and meshlet stages: as they are, asking the occlusion
+ * pyramid, or asking the receiver mask.
+ */
+internal class SceneKernels
+{
+    public const ComputeProgram $chunks;
+    public const ComputeProgram $members;
+    public const ComputeProgram $meshlets;
+
+    public constructor(ComputeProgram $chunks, ComputeProgram $members, ComputeProgram $meshlets)
+    {
+        $this->chunks = $chunks;
+        $this->members = $members;
+        $this->meshlets = $meshlets;
+    }
+}
+
+/**
  * One set this frame's cull runs: its views (a CPU transient or a buffer the GPU wrote) and the
  * uniform every stage reads.
  */
@@ -438,8 +481,24 @@ internal class SceneCullJob
     public int32 $views;
     public SceneCullParams $params;
 
-    public constructor(SceneCullSet $set, TransientSlice? $cpuViews, Buffer? $gpuViews, int32 $views, SceneCullParams $params)
+    /**
+     * What its first three stages run.
+     */
+    public SceneKernels $kernels;
+
+    /**
+     * The pyramid some of its views ask, null when none does.
+     */
+    public Occlusion? $occlusion = null;
+
+    /**
+     * The mask some of its views ask, null when none does. A job has one or the other.
+     */
+    public ReceiverMask? $receivers = null;
+
+    public constructor(SceneKernels $kernels, SceneCullSet $set, TransientSlice? $cpuViews, Buffer? $gpuViews, int32 $views, SceneCullParams $params)
     {
+        $this->kernels = $kernels;
         $this->set = $set;
         $this->cpuViews = $cpuViews;
         $this->gpuViews = $gpuViews;
@@ -522,6 +581,17 @@ public class GpuScene
      */
     public int32 $pageWindow;
     public SceneCullSet $main;
+
+    /**
+     * What hides things from the camera, and the rows it is made of.
+     */
+    public Occlusion $occlusion;
+    public SceneOccluders $occluders;
+
+    /**
+     * What the sun's first cascades need not draw.
+     */
+    public ReceiverMask $receivers;
 
     /**
      * The main views come from the scene: `ModelSystem` draws the camera, the mirror and the
@@ -666,6 +736,9 @@ public class GpuScene
     private GpuPass? $alpha;
     private GpuPass? $opaqueIndexed;
     private GpuPass? $alphaIndexed;
+    private SceneKernels? $plainKernels = null;
+    private SceneKernels? $hidingKernels = null;
+    private SceneKernels? $shadingKernels = null;
     private GpuScan? $scan;
     private array<SceneCullJob> $jobs;
 
@@ -717,6 +790,9 @@ public class GpuScene
         $this->pageWindow = 0;
         $this->moverRoom = 0;
         $this->main = SceneCullSet('scene.main', true, 4096, 65536, 262144, 4194304, SCENE_MAIN_PASSES, SCENE_CLASSES_MAX, SCENE_DEPTH_BINS);
+        $this->occlusion = Occlusion($device, $settings->occlusion);
+        $this->occluders = SceneOccluders($device);
+        $this->receivers = ReceiverMask($device, $settings->receivers);
         $this->mainViews = false;
         $this->outlining = false;
         $this->showChunks = false;
@@ -773,6 +849,8 @@ public class GpuScene
         $this->showMeshlets = $settings->showMeshlets;
         $this->lodFade = $settings->lodFade;
         $this->showWear = $settings->wear;
+        $this->occlusion->enabled = $settings->occlusion;
+        $this->receivers->enabled = $settings->receivers;
     }
 
     /**
@@ -952,6 +1030,7 @@ public class GpuScene
         $this->homeOf->reserve($rows as usize);
         $this->slotOf->reserve($rows as usize);
         $this->pinnedTo->reserve($rows as usize);
+        $this->occluders->reserve($rows);
         $this->chunks->reserve($rows);
         $this->chunks->reserveActive($movers);
         $this->moverRoom = std::math::max($this->moverRoom, $movers);
@@ -994,6 +1073,7 @@ public class GpuScene
         $this->leaveMoving($id);
         $this->freePose($id);
         $this->leaveHome($id);
+        $this->occluders->keep($id, false);
         $this->pinnedTo[$id as usize] = false;
         SceneInstanceGpu $dead = sceneInstance(SceneRow(0, AABB(Vec3(0.0f), Vec3(0.0f)), 1.0f, Vec4(1.0f), 0.0f, false, false, false), 0, 0, SCENE_HOME_NONE);
         $dead->flags = 0;
@@ -1209,6 +1289,7 @@ public class GpuScene
         $this->pages->culled = false;
         $this->persons->culled = false;
         $this->main->culled = false;
+        $this->occluders->clear();
         $this->mainViews = false;
         $this->outlining = false;
         $this->prepared = false;
@@ -1246,6 +1327,7 @@ public class GpuScene
         $this->chunks->list->grow($ctx);
         $this->chunks->table->grow($ctx);
         $this->chunks->occupiedTable->grow($ctx);
+        $this->occluders->grow($ctx);
         ComputeEncoder $enc = $ctx->beginCompute();
         $bank->uses->table->scatter($enc, $scatter);
         $this->models->scatter($enc, $scatter);
@@ -1255,6 +1337,7 @@ public class GpuScene
         $this->chunks->list->scatter($enc, $scatter);
         $this->chunks->table->scatter($enc, $scatter);
         $this->chunks->occupiedTable->scatter($enc, $scatter);
+        $this->occluders->scatter($enc, $scatter);
         uint32 $moving = $this->movingIds->count() as uint32;
         if ($moving > 0) {
             $enc->barrier();
@@ -1343,12 +1426,22 @@ public class GpuScene
             while ($c < SHADOW_CASCADES) {
                 SceneViewGpu $v = SceneViewGpu($held->cascades[$c]->frustum, $c);
                 $v->minRadius = mem::bit_cast<uint32, float32>(cascadeTexel($held->cascades[$c], $mapTexels) * $this->minCasterTexels);
+                if ($c < RECEIVER_CASCADES && $this->receivers->ready()) {
+                    $v->tests = SCENE_VIEW_RECEIVERS;
+                }
+
                 $this->views[] = $v;
                 $c = $c + 1;
             }
 
             TransientSlice $slice = transientRows<SceneViewGpu>($this->device, $this->views, 1);
-            $this->jobs[] = $this->job($camera, $this->cascades, $slice, null, SHADOW_CASCADES, SHADOW_CASCADES, SCENE_SHADOW_BUCKETS, SCENE_INSTANCE_CASTS, SCENE_CASCADE_CHUNK_SHARE);
+            SceneCullJob $casts = $this->job($camera, $this->cascades, $slice, null, SHADOW_CASCADES, SHADOW_CASCADES, SCENE_SHADOW_BUCKETS, SCENE_INSTANCE_CASTS, SCENE_CASCADE_CHUNK_SHARE);
+            if ($this->receivers->ready()) {
+                $casts->receivers = $this->receivers;
+                $casts->kernels = $this->shading();
+            }
+
+            $this->jobs[] = $casts;
         }
 
         if ($this->people->count() > 0) {
@@ -1373,6 +1466,11 @@ public class GpuScene
             }
 
             $this->jobs[] = $this->job($camera, $this->main, $slice, null, $this->views->count() as int32, SCENE_MAIN_PASSES, $classes * SCENE_DEPTH_BINS, 0, SCENE_MAIN_CHUNK_SHARE);
+            if ($this->occlusion->ready()) {
+                SceneCullJob $main = $this->jobs[$this->jobs->count() - 1];
+                $main->occlusion = $this->occlusion;
+                $main->kernels = $this->hiding();
+            }
         }
 
         if ($this->jobs->count() == 0) {
@@ -1382,6 +1480,92 @@ public class GpuScene
         visu::profile::begin('scene');
         $this->cull($ctx);
         visu::profile::end();
+    }
+
+    /**
+     * Whether an occlusion pyramid is worth making for `$camera`: it is wanted, the cull follows the
+     * camera, and some chunk near the eye ever held an occluder.
+     */
+    public const function hides(CameraData $camera) : bool
+    {
+        return $this->occlusion->enabled && $this->mainViews && !$camera->cullFrozen
+            && $this->chunks->near($camera->cullPosition, OCCLUDER_REACH, SCENE_INSTANCE_OCCLUDER);
+    }
+
+    /**
+     * Find the occluders `$camera` sees. False when there is nothing to draw them from.
+     */
+    internal function findOccluders(RenderContext $ctx, CameraData $camera) : bool
+    {
+        ModelBank $bank = guard $this->bank else {
+            return false;
+        }
+        if ($this->occluders->count() == 0 || !$this->prepare($ctx)) {
+            return false;
+        }
+
+        SceneViewGpu $v = SceneViewGpu($camera->cullFrustum, 0);
+        $v->tests = SCENE_VIEW_SPHERE;
+        $v->sphere = Vec4($camera->cullPosition, OCCLUDER_REACH);
+        $v->eye = Vec4($camera->cullPosition, sceneScreenFactor($camera->projection, $camera->renderHeight, OCCLUDER_PIXELS));
+        $this->views->clear();
+        $this->views[] = $v;
+        SceneCullParams $params = SceneCullParams($eye: Vec4($camera->cullPosition, $this->lodBias), $lod: $this->lodStep, $lodFrame: $this->lodFrame);
+        visu::profile::begin('find');
+        $this->occluders->find($ctx, $this, $bank, transientRows<SceneViewGpu>($this->device, $this->views, 1), $params);
+        visu::profile::end();
+        return true;
+    }
+
+    /**
+     * Record them into an open depth encoder with the camera at slot 1.
+     */
+    internal function drawOccluders(RenderEncoder $enc) : void
+    {
+        ModelBank $bank = guard $this->bank;
+        $this->occluders->pipeline()->bind($enc);
+        $this->bindArena($enc, $bank);
+        $this->occluders->draw($enc);
+    }
+
+    private function plain() : SceneKernels
+    {
+        if ($this->plainKernels == null) {
+            $this->plainKernels = $this->kernels('scene_chunks', 'scene_members', 'scene_meshlets');
+        }
+
+        SceneKernels $held = guard $this->plainKernels;
+        return $held;
+    }
+
+    private function hiding() : SceneKernels
+    {
+        if ($this->hidingKernels == null) {
+            $this->hidingKernels = $this->kernels('scene_chunks+occlusion', 'scene_members+occlusion', 'scene_meshlets+occlusion');
+        }
+
+        SceneKernels $held = guard $this->hidingKernels;
+        return $held;
+    }
+
+    private function shading() : SceneKernels
+    {
+        if ($this->shadingKernels == null) {
+            $this->shadingKernels = $this->kernels('scene_chunks+receivers', 'scene_members+receivers', 'scene_meshlets+receivers');
+        }
+
+        SceneKernels $held = guard $this->shadingKernels;
+        return $held;
+    }
+
+    private const function kernels(const string& $chunks, const string& $members, const string& $meshlets) : SceneKernels
+    {
+        GpuShaders $shaders = $this->device->gpuShaders;
+        return SceneKernels(
+            sceneKernel($this->device, $shaders, $chunks),
+            sceneKernel($this->device, $shaders, $members),
+            sceneKernel($this->device, $shaders, $meshlets)
+        );
     }
 
     private function personJob(CameraData $camera) : SceneCullJob
@@ -1580,6 +1764,33 @@ public class GpuScene
     }
 
     /**
+     * The triangles pass `$pass` of `$set`, an indexed one, drew last frame, read back with the device
+     * idle: for the `gpuscene` verb and checks.
+     */
+    public function triangles(SceneCullSet $set, int32 $pass) : int32
+    {
+        Buffer $args = guard $set->args else {
+            return 0;
+        }
+        int32 $draws = $set->keys;
+        if ($set->bins > 0) {
+            $draws = $set->keys / $set->bins;
+        }
+
+        int32 $words = $draws * SCENE_DRAW_WORDS;
+        int32 $from = SCENE_ARGS_DRAW_BASE + $pass * $words;
+        array<uint8> $a = guard $this->device->readbackBuffer($args, ($from * 4) as uint64, ($words * 4) as uint64) else {
+            return 0;
+        }
+        uint32 $drawn = 0;
+        for (int32 $i = 0; $i < $draws; $i++) {
+            $drawn = $drawn + sceneWord($a, $i * SCENE_DRAW_WORDS) / 3;
+        }
+
+        return $drawn as int32;
+    }
+
+    /**
      * The last frame's counters of `$set`, read back with the device idle: what each stage kept
      * and dropped. The `scene` verb; a debug stall, never the play path.
      */
@@ -1604,43 +1815,11 @@ public class GpuScene
             $out->append(" triangles {$tris}/{$set->triangleCap}");
         }
 
-        if ($set->gbuffer && $set->bins > 0) {
-            Buffer $args = sceneHeld($set->args);
-            int32 $classes = $set->keys / $set->bins;
-            int32 $draws = $set->passes * $classes;
-            array<uint8> $a = guard $this->device->readbackBuffer($args, 0 as uint64, ((SCENE_ARGS_DRAW_BASE + $draws * SCENE_DRAW_WORDS) * 4) as uint64) else ($e) {
-                return $out;
-            }
-            int32 $p = 0;
-            while ($p < $set->passes) {
-                uint32 $tris = 0;
-                int32 $k = 0;
-                while ($k < $classes) {
-                    $tris = $tris + sceneWord($a, SCENE_ARGS_DRAW_BASE + ($p * $classes + $k) * SCENE_DRAW_WORDS) / 3;
-                    $k = $k + 1;
-                }
-
-                $out->append(" pass{$p} {$tris} tris");
-                $p = $p + 1;
-            }
-        }
-
-        if (!$set->gbuffer && $set->indexed) {
+        if ($set->indexed) {
             // what each pass draws, solid and cut-out together
-            array<uint8> $a = guard $this->device->readbackBuffer(sceneHeld($set->args), 0 as uint64, ((SCENE_ARGS_DRAW_BASE + $set->passes * $set->keys * SCENE_DRAW_WORDS) * 4) as uint64) else ($e) {
-                return $out;
-            }
-            int32 $p = 0;
-            while ($p < $set->passes) {
-                uint32 $drawn = 0;
-                int32 $k = 0;
-                while ($k < $set->keys) {
-                    $drawn = $drawn + sceneWord($a, SCENE_ARGS_DRAW_BASE + ($p * $set->keys + $k) * SCENE_DRAW_WORDS) / 3;
-                    $k = $k + 1;
-                }
-
+            for (int32 $p = 0; $p < $set->passes; $p++) {
+                int32 $drawn = $this->triangles($set, $p);
                 $out->append(" pass{$p} {$drawn} tris");
-                $p = $p + 1;
             }
         }
 
@@ -1665,6 +1844,9 @@ public class GpuScene
         $this->pages->destroy();
         $this->persons->destroy();
         $this->main->destroy();
+        $this->occluders->destroy();
+        $this->occlusion->destroy();
+        $this->receivers->destroy();
     }
 
     /**
@@ -1696,19 +1878,26 @@ public class GpuScene
 
     private function bindPulled(RenderEncoder $enc, SceneCullSet $set, ModelBank $bank) : void
     {
-        $enc->bindStorage(SKIN_PALETTE_SLOT, transient: $this->paletteOrStandIn());
-        $enc->bindStorage(0, $bank->arena->vertices());
-        $enc->bindStorage(1, $bank->arena->detailBuffer());
-        $enc->bindStorage(2, $bank->arena->meshletBuffer());
-        $enc->bindStorage(3, $this->instances->buffer());
-        $enc->bindStorage(4, $this->poses->buffer());
+        $this->bindArena($enc, $bank);
         // the pulled G-buffer programs read the items' draw records, the depth ones the items
         if ($set->gbuffer) {
             $enc->bindStorage(5, sceneHeld($set->drawItems));
         } else {
             $enc->bindStorage(5, sceneHeld($set->items));
         }
+    }
 
+    /**
+     * What every pulled program reads but its items.
+     */
+    private function bindArena(RenderEncoder $enc, ModelBank $bank) : void
+    {
+        $enc->bindStorage(SKIN_PALETTE_SLOT, transient: $this->paletteOrStandIn());
+        $enc->bindStorage(0, $bank->arena->vertices());
+        $enc->bindStorage(1, $bank->arena->detailBuffer());
+        $enc->bindStorage(2, $bank->arena->meshletBuffer());
+        $enc->bindStorage(3, $this->instances->buffer());
+        $enc->bindStorage(4, $this->poses->buffer());
         $enc->bindStorage(8, $bank->materialTable());
     }
 
@@ -1727,6 +1916,10 @@ public class GpuScene
         SceneViewGpu $v = SceneViewGpu($camera->cullFrustum, SCENE_PASS_CAMERA);
         $v->require = SCENE_INSTANCE_MAIN;
         $v->tests = SCENE_VIEW_CONE;
+        if ($this->occlusion->ready()) {
+            $v->tests = $v->tests | SCENE_VIEW_OCCLUDED;
+        }
+
         $v->eye = Vec4($camera->cullPosition, sceneScreenFactor($camera->projection, $camera->renderHeight, $this->minPixels));
         $this->views[] = $v;
     }
@@ -1748,6 +1941,10 @@ public class GpuScene
         SceneViewGpu $v = SceneViewGpu($water->camera->cullFrustum, SCENE_PASS_MIRROR);
         $v->require = SCENE_INSTANCE_MAIN;
         $v->tests = SCENE_VIEW_CLIP | SCENE_VIEW_SPHERE | SCENE_VIEW_CONE;
+        if ($this->occlusion->waterArgs() != null) {
+            $v->tests = $v->tests | SCENE_VIEW_WATER;
+        }
+
         $v->clip = scenePlane($chosen->plane);
         $v->sphere = Vec4($chosen->origin, $chosen->radius);
         $v->eye = Vec4($water->camera->position, sceneScreenFactor($water->camera->projection, $water->camera->resolutionY, $this->minPixels));
@@ -1843,7 +2040,7 @@ public class GpuScene
             $params->fades = $bank->fades;
         }
 
-        return SceneCullJob($set, $cpuViews, $gpuViews, $views, $params);
+        return SceneCullJob($this->plain(), $set, $cpuViews, $gpuViews, $views, $params);
     }
 
     /**
@@ -1866,9 +2063,6 @@ public class GpuScene
             return;
         }
         GpuShaders $shaders = $this->device->gpuShaders;
-        ComputeProgram $chunkKernel = sceneKernel($this->device, $shaders, 'scene_chunks');
-        ComputeProgram $memberKernel = sceneKernel($this->device, $shaders, 'scene_members');
-        ComputeProgram $meshletKernel = sceneKernel($this->device, $shaders, 'scene_meshlets');
         ComputeProgram $argsKernel = sceneKernel($this->device, $shaders, 'scene_args');
         ComputeProgram $triangleKernel = sceneKernel($this->device, $shaders, 'scene_triangles');
         ComputeProgram $indexKernel = sceneKernel($this->device, $shaders, 'scene_indices');
@@ -1885,7 +2079,7 @@ public class GpuScene
         ComputeEncoder $enc = $this->stage($ctx, null, 'chunks');
         // the chunk stage: count per view, scan the views, write the chunk pairs
         foreach ($this->jobs as $job) {
-            $this->chunkStage($enc, $chunkKernel, $job, $chunkTable, 0);
+            $this->chunkStage($enc, $job, $chunkTable, 0);
         }
         $enc->barrier();
         foreach ($this->jobs as $job) {
@@ -1893,7 +2087,7 @@ public class GpuScene
             $enc->barrier();
         }
         foreach ($this->jobs as $job) {
-            $this->chunkStage($enc, $chunkKernel, $job, $chunkTable, 1);
+            $this->chunkStage($enc, $job, $chunkTable, 1);
         }
         $enc->barrier();
         foreach ($this->jobs as $job) {
@@ -1903,7 +2097,7 @@ public class GpuScene
         // the member stage: count pairs per segment into the matrix, scan it, write the pairs
         $enc = $this->stage($ctx, $enc, 'members');
         foreach ($this->jobs as $job) {
-            $this->memberStage($enc, $memberKernel, $job, $chunkTable, $lists, $bank, 0);
+            $this->memberStage($enc, $job, $chunkTable, $lists, $bank, 0);
         }
         $enc = $this->stage($ctx, $enc, 'members.scan');
         foreach ($this->jobs as $job) {
@@ -1913,7 +2107,7 @@ public class GpuScene
         }
         $enc = $this->stage($ctx, $enc, 'members.write');
         foreach ($this->jobs as $job) {
-            $this->memberStage($enc, $memberKernel, $job, $chunkTable, $lists, $bank, 1);
+            $this->memberStage($enc, $job, $chunkTable, $lists, $bank, 1);
         }
         $enc->barrier();
         foreach ($this->jobs as $job) {
@@ -1933,7 +2127,7 @@ public class GpuScene
         }
         $enc = $this->stage($ctx, $enc, 'meshlets');
         foreach ($this->jobs as $job) {
-            $this->meshletStage($enc, $meshletKernel, $job, $bank, 0);
+            $this->meshletStage($enc, $job, $bank, 0);
         }
         $enc = $this->stage($ctx, $enc, 'meshlets.scan');
         foreach ($this->jobs as $job) {
@@ -1948,7 +2142,7 @@ public class GpuScene
         }
         $enc = $this->stage($ctx, $enc, 'meshlets.write');
         foreach ($this->jobs as $job) {
-            $this->meshletStage($enc, $meshletKernel, $job, $bank, 1);
+            $this->meshletStage($enc, $job, $bank, 1);
         }
         $enc->barrier();
         foreach ($this->jobs as $job) {
@@ -2024,13 +2218,21 @@ public class GpuScene
         }
     }
 
-    private function chunkStage(ComputeEncoder $enc, ComputeProgram $kernel, SceneCullJob $job, Buffer $chunkTable, uint32 $mode) : void
+    private function chunkStage(ComputeEncoder $enc, SceneCullJob $job, Buffer $chunkTable, uint32 $mode) : void
     {
         SceneCullSet $set = $job->set;
         SceneCullParams $p = $job->params;
         $p->mode = $mode;
-        $enc->setKernel($kernel);
+        $enc->setKernel($job->kernels->chunks);
         $enc->upload($p, slot: 0);
+        if ($job->occlusion != null) {
+            Occlusion $walls = guard $job->occlusion;
+            $walls->bind($enc);
+            $enc->bindStorage(5, $walls->water());
+        }
+
+        $job->receivers?->bind($enc);
+
         $enc->bindStorage(0, $chunkTable);
         sceneBindViews($enc, 1, $job->cpuViews, $job->gpuViews);
         $enc->bindStorage(2, $this->chunks->occupiedTable->buffer());
@@ -2041,7 +2243,6 @@ public class GpuScene
 
     private function memberStage(
         ComputeEncoder $enc,
-        ComputeProgram $kernel,
         SceneCullJob $job,
         Buffer $chunkTable,
         Buffer $lists,
@@ -2052,8 +2253,10 @@ public class GpuScene
         SceneCullSet $set = $job->set;
         SceneCullParams $p = $job->params;
         $p->mode = $mode;
-        $enc->setKernel($kernel);
+        $enc->setKernel($job->kernels->members);
         $enc->upload($p, slot: 0);
+        $job->occlusion?->bind($enc);
+        $job->receivers?->bind($enc);
         $enc->bindStorage(0, sceneHeld($set->chunkPairs));
         $enc->bindStorage(1, $chunkTable);
         $enc->bindStorage(2, $lists);
@@ -2069,13 +2272,15 @@ public class GpuScene
         $enc->dispatchIndirect(sceneHeld($set->args), (SCENE_ARGS_MEMBERS * 4) as uint64);
     }
 
-    private function meshletStage(ComputeEncoder $enc, ComputeProgram $kernel, SceneCullJob $job, ModelBank $bank, uint32 $mode) : void
+    private function meshletStage(ComputeEncoder $enc, SceneCullJob $job, ModelBank $bank, uint32 $mode) : void
     {
         SceneCullSet $set = $job->set;
         SceneCullParams $p = $job->params;
         $p->mode = $mode;
-        $enc->setKernel($kernel);
+        $enc->setKernel($job->kernels->meshlets);
         $enc->upload($p, slot: 0);
+        $job->occlusion?->bind($enc);
+        $job->receivers?->bind($enc);
         $enc->bindStorage(0, sceneHeld($set->pairs));
         $enc->bindStorage(1, $bank->arena->meshletBuffer());
         $enc->bindStorage(2, $this->instances->buffer());
@@ -2151,6 +2356,7 @@ public class GpuScene
      */
     private function place(int32 $id, bool $active, const SceneRow& $row) : int32
     {
+        $this->occluders->keep($id, $row->occludes);
         if ($row->sway > 0.0f) {
             $this->swayReach = std::math::max($this->swayReach, $row->sway * WIND_LEAN_REACH * ($row->bounds->max->y - $row->bounds->min->y));
         }
@@ -2285,12 +2491,14 @@ public class GpuScene
 /**
  * A depth-only pass over the gpu tree's vertex-pulling program `$program`.
  */
-internal function depthPullPass(Device $device, const string& $program) : GpuPass
+internal function depthPullPass(Device $device, const string& $program, CullMode $cull = .none) : GpuPass
 {
     ShaderProgram $shader = guard $device->gpuShaders->program($device, $program) else ($e) {
         die($e->message());
     }
-    return GpuPass($shader, VertexLayout::none(), Raster::depth());
+    Raster $raster = Raster::depth();
+    $raster->cull = $cull;
+    return GpuPass($shader, VertexLayout::none(), $raster);
 }
 
 /**
@@ -2538,6 +2746,10 @@ internal function sceneFlags(const SceneRow& $row) : uint32
 
     if ($row->skinned) {
         $flags = $flags | SCENE_INSTANCE_SKINNED;
+    }
+
+    if ($row->occludes) {
+        $flags = $flags | SCENE_INSTANCE_OCCLUDER;
     }
 
     if ($row->sway > 0.0f) {

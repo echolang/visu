@@ -1,5 +1,8 @@
 #version 450
 
+#pragma visu variant occlusion OCCLUSION=1
+#pragma visu variant receivers RECEIVERS=1
+
 // visu::graphics::GpuScene, the chunk stage: one workgroup per (view, tile) of 256 candidates,
 // the occupied spatial chunks in list order (a local set: the window of grid cells round the
 // view's reach sphere, row by row) and then the active set's blocks, keeps the chunks
@@ -10,6 +13,12 @@
 layout(local_size_x = 256) in;
 
 #include "visu/scenecull.glsl"
+#ifdef OCCLUSION
+#include "visu/occlusion.glsl"
+#endif
+#ifdef RECEIVERS
+#include "visu/receivers.glsl"
+#endif
 
 layout(std430, set = 2, binding = 0) readonly buffer Chunks {
     SceneChunk chunks[];
@@ -32,6 +41,13 @@ layout(std430, set = 2, binding = 4) buffer Tiles {
     uint tiles[];
 };
 
+#ifdef OCCLUSION
+// what occlusion_water found: word 1 is 0 when nothing of the water that mirrors shows
+layout(std430, set = 2, binding = 5) readonly buffer Water {
+    uint water[];
+};
+#endif
+
 // a local window cell outside the view's reach
 #define SCENE_NO_CHUNK 0xFFFFFFFFu
 
@@ -49,7 +65,11 @@ void main()
     SceneView view = views[v];
     // an empty view (a page set's views past this frame's dirty pages) keeps nothing: the whole
     // workgroup shares the view, so it leaves before the scan and its barriers
-    if (view.meta.x == SCENE_PASS_NONE) {
+    bool empty = view.meta.x == SCENE_PASS_NONE;
+#ifdef OCCLUSION
+    empty = empty || ((view.meta.z & SCENE_VIEW_WATER) != 0u && water[1] == 0u);
+#endif
+    if (empty) {
         if (u_mode.x == 0u && t == 0u) {
             tiles[g] = 0u;
         }
@@ -83,6 +103,16 @@ void main()
                 && scene_box_visible(view, lo, hi)
                 && scene_box_reached(view, lo, hi)
                 && !scene_too_small(view, c.lo.xyz, c.hi.xyz, uintBitsToFloat(c.range.w));
+#ifdef OCCLUSION
+            if (keep && (view.meta.z & SCENE_VIEW_OCCLUDED) != 0u) {
+                keep = !occlusion_hides(lo, hi);
+            }
+#endif
+#ifdef RECEIVERS
+            if (keep && (view.meta.z & SCENE_VIEW_RECEIVERS) != 0u) {
+                keep = !receivers_miss(int(view.meta.x), lo, hi);
+            }
+#endif
         } else if (!spatialCandidate) {
             keep = (view.meta.z & SCENE_VIEW_RESTING) == 0u;
         }

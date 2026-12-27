@@ -1,0 +1,260 @@
+/**
+ * What stands behind the walls of this frame. A few rows of the scene, chosen by whoever places
+ * them (`SceneRow.occludes`: the walls, floors and roofs of a house), are drawn first into a small
+ * depth of their own, and a pyramid of the farthest depths is made of it. The camera's cull then
+ * leaves out every chunk, row and meshlet that lies wholly behind them (`visu/occlusion.glsl`).
+ * It is this frame's geometry seen by this frame's camera: nothing is carried over, so a cut, a
+ * door or a wall that is taken out is right at once. `OcclusionPass` makes it, `GpuScene` owns it.
+ *
+ * Papers: Greene, Kass and Miller, "Hierarchical Z-Buffer Visibility", SIGGRAPH 1993, for the pyramid;
+ * Haar and Aaltonen, "GPU-Driven Rendering Pipelines", SIGGRAPH 2015, for the few occluders drawn first.
+ */
+
+namespace visu::graphics;
+
+use visu::geo::AABB;
+use visu::math::{Mat4, Vec3, Vec4};
+
+/**
+ * Metres round the eye occluders are looked for. What stands farther covers little.
+ */
+public const float32 OCCLUDER_REACH = 64.0f;
+
+/**
+ * The pixels an occluder's bounding radius has to cover to be drawn.
+ */
+internal const float32 OCCLUDER_PIXELS = 16.0f;
+
+/**
+ * As `visu/occlusion_levels.glsl` has them.
+ */
+internal const int32 OCCLUSION_GROUP_LEVELS = 5;
+internal const int32 OCCLUSION_LEVELS_MAX = 12;
+
+/**
+ * Floats the coarse end of the pyramid is made in: room for a depth of 8192 x 8192.
+ */
+internal const int32 OCCLUSION_TAIL_WORDS = 90000;
+
+/**
+ * `OcclusionLevelParams` of the kernels that make the pyramid.
+ */
+internal struct OcclusionLevelParams
+{
+    public int32 $width;
+    public int32 $height;
+    public int32 $levels;
+    public int32 $pad = 0;
+}
+
+/**
+ * `OcclusionParams` of whoever asks it, uniform slot 2.
+ */
+internal struct OcclusionParams
+{
+    public Mat4 $view;
+    public OcclusionLevelParams $size;
+}
+
+/**
+ * `OcclusionWaterParams`: the vertices the mirror's light and sky draw, and the water's box.
+ */
+internal struct OcclusionWaterParams
+{
+    public uint32 $light;
+    public uint32 $sky;
+    public uint32 $pad0 = 0;
+    public uint32 $pad1 = 0;
+    public Vec4 $low = Vec4(0.0f);
+    public Vec4 $high = Vec4(0.0f);
+}
+
+/**
+ * Where the arguments of the mirror's sky follow those of its light, in bytes.
+ */
+internal const uint64 OCCLUSION_SKY_ARGS = 16;
+
+/**
+ * Metres the water's box is taken higher and lower than its surface.
+ */
+internal const float32 OCCLUSION_WATER_PAD = 0.1f;
+
+/**
+ * The size of level `$level` along a side of `$pixels` occluder depth texels.
+ */
+internal function occlusionLevelSize(int32 $pixels, int32 $level) : int32
+{
+    int32 $texel = 1 << ($level + 1);
+    return ($pixels + $texel - 1) / $texel;
+}
+
+/**
+ * Levels until the last one is 2 x 2 at most.
+ */
+internal function occlusionLevels(int32 $width, int32 $height) : int32
+{
+    int32 $levels = 1;
+    int32 $side = std::math::max($width, $height);
+    while ($levels < OCCLUSION_LEVELS_MAX && occlusionLevelSize($side, $levels - 1) > 2) {
+        $levels = $levels + 1;
+    }
+
+    return $levels;
+}
+
+/**
+ * The height of the texture that holds every level: level 0 on the left, the others stacked.
+ */
+internal function occlusionStackHeight(int32 $height, int32 $levels) : int32
+{
+    int32 $stack = 0;
+    for (int32 $i = 1; $i < $levels; $i++) {
+        $stack = $stack + occlusionLevelSize($height, $i);
+    }
+
+    return std::math::max(occlusionLevelSize($height, 0), $stack);
+}
+
+public class Occlusion
+{
+    /**
+     * Whether the camera leaves out what is hidden (`--flag scene.occlusion`).
+     */
+    public bool $enabled;
+
+    /**
+     * What the coarse levels are made in.
+     */
+    internal Buffer? $tail = null;
+
+    /**
+     * The mirror's draws, and whether this frame wrote them.
+     */
+    private Buffer? $args = null;
+    private bool $waters = false;
+
+    /**
+     * This frame's pyramid and how to read it.
+     */
+    private Texture? $pyramid = null;
+    private OcclusionParams $params;
+    private uint64 $frame = 0;
+    private bool $made = false;
+    private Sampler? $sampler = null;
+    private Device $device;
+
+    public constructor(Device $device, bool $enabled)
+    {
+        $this->device = $device;
+        $this->enabled = $enabled;
+        $this->params = OcclusionParams(Mat4(1.0f), OcclusionLevelParams(1, 1, 1));
+    }
+
+    /**
+     * The pyramid is there for the rest of the frame.
+     */
+    internal function publish(Texture $pyramid, const Mat4& $view, OcclusionLevelParams $size) : void
+    {
+        $this->pyramid = $pyramid;
+        $this->params = OcclusionParams($view, $size);
+        $this->frame = $this->device->frameIndex();
+        $this->made = true;
+        $this->waters = false;
+    }
+
+    /**
+     * Ask whether `$water`, which mirrors, is hidden, for the mirror's full-screen draws of `$light`
+     * and `$sky` vertices. After `publish`, outside any encoder.
+     */
+    internal function askWater(RenderContext $ctx, const AABB& $water, int32 $light, int32 $sky) : void
+    {
+        Vec3 $pad = Vec3(0.0f, OCCLUSION_WATER_PAD, 0.0f);
+        OcclusionWaterParams $params = OcclusionWaterParams($light as uint32, $sky as uint32);
+        $params->low = Vec4($water->min - $pad, 1.0f);
+        $params->high = Vec4($water->max + $pad, 1.0f);
+        $this->waters = true;
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'occlusion_water'));
+        $enc->upload($params, slot: 0);
+        $this->bind($enc);
+        $enc->bindStorage(0, $this->water());
+        $enc->dispatch(16, 16);
+        $enc->endCompute();
+    }
+
+    /**
+     * What `askWater` writes; the scene's chunk kernel binds it whether it was asked or not.
+     */
+    internal function water() : Buffer
+    {
+        if ($this->args == null) {
+            $this->args = Buffer($this->device, BufferDesc(BUFFER_STORAGE | BUFFER_INDIRECT, OCCLUSION_SKY_ARGS * 2, 'scene.occlusion.water'));
+        }
+
+        Buffer $held = guard $this->args;
+        return $held;
+    }
+
+    /**
+     * The arguments `askWater` wrote this frame, null when it did not.
+     */
+    internal const function waterArgs() : Buffer?
+    {
+        if (!$this->waters || !$this->ready()) {
+            return null;
+        }
+
+        return $this->args;
+    }
+
+    /**
+     * Whether this frame made one.
+     */
+    public const function ready() : bool
+    {
+        return $this->made && $this->frame == $this->device->frameIndex();
+    }
+
+    /**
+     * Bind it for a kernel that includes `visu/occlusion.glsl`.
+     */
+    internal const function bind(ComputeEncoder $enc) : void
+    {
+        Texture $pyramid = guard $this->pyramid;
+        Sampler $texels = guard $this->sampler;
+        $enc->upload($this->params, slot: 2);
+        $enc->bindTexture(7, $pyramid, $texels);
+    }
+
+    /**
+     * Texels as they are. The pass takes it before anything binds the pyramid.
+     */
+    internal function texels() : Sampler
+    {
+        if ($this->sampler == null) {
+            $this->sampler = $this->device->createSampler(SamplerDesc($min: .nearest, $mag: .nearest));
+        }
+
+        Sampler $held = guard $this->sampler;
+        return $held;
+    }
+
+    internal function tailBuffer() : Buffer
+    {
+        if ($this->tail == null) {
+            $this->tail = Buffer($this->device, BufferDesc(BUFFER_STORAGE, (OCCLUSION_TAIL_WORDS * 4) as uint64, 'scene.occlusion.tail'));
+        }
+
+        Buffer $held = guard $this->tail;
+        return $held;
+    }
+
+    public function destroy() : void
+    {
+        $this->tail = dropBuffer($this->tail);
+        $this->args = dropBuffer($this->args);
+        $this->waters = false;
+        $this->pyramid = null;
+        $this->made = false;
+    }
+}

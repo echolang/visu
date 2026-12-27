@@ -1,0 +1,44 @@
+#version 450
+
+// visu::graphics::OcclusionPass: the coarse end of the farthest-depth pyramid, one workgroup level
+// after level, each from the one before in the buffer occlusion_pyramid left its last level in
+layout(local_size_x = 64) in;
+
+#include "visu/occlusion_levels.glsl"
+
+layout(std140, set = 0, binding = 0) uniform OcclusionLevelParams {
+    // xy the size of the occluders' depth, z levels
+    ivec4 u_size;
+};
+
+layout(set = 2, binding = 16, r32f) uniform writeonly image2D u_levels;
+
+layout(std430, set = 2, binding = 0) coherent buffer Tail {
+    float tail[];
+};
+
+void main()
+{
+    int from = 0;
+    ivec2 was = occlusion_level_size(u_size.xy, OCCLUSION_GROUP_LEVELS - 1);
+    for (int k = OCCLUSION_GROUP_LEVELS; k < u_size.z; k++) {
+        ivec2 size = occlusion_level_size(u_size.xy, k);
+        ivec2 at = occlusion_level_at(u_size.xy, k);
+        int to = from + was.x * was.y;
+        for (int i = int(gl_LocalInvocationID.x); i < size.x * size.y; i += 64) {
+            ivec2 p = ivec2(i % size.x, i / size.x);
+            ivec2 a = p * 2;
+            ivec2 b = min(a + 1, was - 1);
+            float v = max(
+                max(tail[from + a.y * was.x + a.x], tail[from + a.y * was.x + b.x]),
+                max(tail[from + b.y * was.x + a.x], tail[from + b.y * was.x + b.x])
+            );
+            tail[to + i] = v;
+            imageStore(u_levels, at + p, vec4(v));
+        }
+        memoryBarrierBuffer();
+        barrier();
+        from = to;
+        was = size;
+    }
+}

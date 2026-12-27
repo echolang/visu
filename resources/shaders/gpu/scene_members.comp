@@ -1,5 +1,8 @@
 #version 450
 
+#pragma visu variant occlusion OCCLUSION=1
+#pragma visu variant receivers RECEIVERS=1
+
 // visu::graphics::GpuScene, the member stage: one workgroup per chunk pair walks the chunk's
 // members (or one block of the active set) in list order. An instance passes when it carries
 // every flag the set and the view require, when its candidate source is this list (a row of the
@@ -11,11 +14,19 @@
 // run's key (see visu/scenecull.glsl). Mode 0 counts the pairs per segment into the matrix;
 // mode 1 writes them at the scanned offsets, in member order then run order within a segment:
 // each round's pairs go to a list in that order, and each finds its rank among the earlier pairs
-// of its key by walking the list
+// of its key by walking the list.
+// OCCLUSION: a view may leave out what the frame's occluders hide, its level stepped as ever.
+// RECEIVERS: a sun cascade may leave out what shades nothing in view
 layout(local_size_x = 64) in;
 
 #include "visu/scenecull.glsl"
 #include "visu/scene_lod.glsl"
+#ifdef OCCLUSION
+#include "visu/occlusion.glsl"
+#endif
+#ifdef RECEIVERS
+#include "visu/receivers.glsl"
+#endif
 
 // pairs one member may emit in a round: the runs of its levels that draw in this set
 #define SCENE_MEMBER_RUNS 16u
@@ -171,6 +182,12 @@ MemberDraw member_runs(uint row, SceneView view, uint require, bool fromActive)
         return none;
     }
 
+#ifdef RECEIVERS
+    if ((view.meta.z & SCENE_VIEW_RECEIVERS) != 0u && receivers_miss(int(view.meta.x), inst.lo.xyz - pad, inst.hi.xyz + pad)) {
+        return none;
+    }
+#endif
+
     SceneModel m = models[inst.meta.x];
     float dist = scene_box_distance(room ? view.eye.xyz : u_eye.xyz, inst.lo.xyz, inst.hi.xyz);
     MemberDraw d = none;
@@ -181,12 +198,20 @@ MemberDraw member_runs(uint row, SceneView view, uint require, bool fromActive)
     }
 
     uint word = scene_lod_next(levels[row], m, dist, inst.lo.w, u_eye.w, u_lod, u_fade.w);
+#ifdef OCCLUSION
+    bool hidden = (view.meta.z & SCENE_VIEW_OCCLUDED) != 0u && occlusion_hides(inst.lo.xyz - pad, inst.hi.xyz + pad);
+#endif
     // SCENE_PASS_CAMERA of a G-buffer set
     if (u_mode.z != 0u && view.meta.x == 0u && u_lod.x > 0.0) {
         if (u_mode.x == 0u) {
             levels[row] = word;
         }
 
+#ifdef OCCLUSION
+        if (hidden) {
+            return none;
+        }
+#endif
         if (scene_lod_fading(word)) {
             d.shows = scene_lod_runs(m, word & 7u);
             d.from = scene_lod_runs(m, (word >> 3u) & 7u);
@@ -197,6 +222,11 @@ MemberDraw member_runs(uint row, SceneView view, uint require, bool fromActive)
         }
     }
 
+#ifdef OCCLUSION
+    if (hidden) {
+        return none;
+    }
+#endif
     uint level = scene_lod_settled(word);
     // a page with wide texels has no use for the finest: what it draws is as coarse as it is itself
     if ((view.meta.z & SCENE_VIEW_LAMP) != 0u && level != SCENE_LOD_GONE) {
