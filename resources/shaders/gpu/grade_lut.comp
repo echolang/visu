@@ -9,7 +9,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #include "visu/grade.glsl"
 
 layout(std140, set = 0, binding = 0) uniform GradeUniforms {
-    // x strength, y contrast, z saturation
+    // x strength, y contrast, z saturation, w vibrance
     vec4 u_params;
     vec4 u_weights;
     vec4 u_balance;
@@ -30,6 +30,20 @@ layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_to;
 const float PIVOT = 0.45;
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
+// how much of the vibrance a colour takes: less the more colour it has, little where skin is.
+// mirrored by vibranceShare in colorgrade.eco
+float vibrance_share(vec3 d)
+{
+    float colour = max(d.r, max(d.g, d.b)) - min(d.r, min(d.g, d.b));
+    float dull = 1.0 - clamp(colour, 0.0, 1.0);
+    float skin = 0.0;
+    if (colour > 0.0001 && d.r >= d.g && d.g >= d.b) {
+        float hue = (d.g - d.b) / colour;
+        skin = max(1.0 - abs(hue - 0.45) / 0.35, 0.0);
+    }
+    return dull * dull * (1.0 - 0.75 * skin);
+}
+
 // mirrored by gradeKnobs in colorgrade.eco
 vec3 grade_knobs(vec3 c)
 {
@@ -39,6 +53,7 @@ vec3 grade_knobs(vec3 c)
     d = PIVOT + (d - PIVOT) * u_params.y;
     float luma = dot(d, LUMA);
     d = luma + (d - luma) * u_params.z;
+    d += (d - luma) * (u_params.w * vibrance_share(d));
     float l = clamp(luma, 0.0, 1.0);
     d += u_shadows.rgb * (1.0 - l) * (1.0 - l) + u_highlights.rgb * l * l;
     return clamp(d, 0.0, 1.0);

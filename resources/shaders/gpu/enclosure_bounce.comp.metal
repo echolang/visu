@@ -89,9 +89,14 @@ struct EnclosureAfter
     uint u_after[1];
 };
 
+struct EnclosureLamps
+{
+    uint u_kept[1];
+};
+
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
 
-constant spvUnsafeArray<float3, 6> _1136 = spvUnsafeArray<float3, 6>({ float3(0.0), float3(0.0), float3(0.0), float3(0.0), float3(0.0), float3(0.0) });
+constant spvUnsafeArray<float3, 6> _1144 = spvUnsafeArray<float3, 6>({ float3(0.0), float3(0.0), float3(0.0), float3(0.0), float3(0.0), float3(0.0) });
 
 static inline __attribute__((always_inline))
 uint enclosure_probe(thread const int3& p, thread const uint& slot)
@@ -107,40 +112,40 @@ float3 enclosure_probe_at(thread const int3& p)
 }
 
 static inline __attribute__((always_inline))
-uint enclosure_word(thread const uint& i, device EnclosureBlocks& _82)
+uint enclosure_word(thread const uint& i, device EnclosureBlocks& _87)
 {
-    return _82.u_blocks[i];
+    return _87.u_blocks[i];
 }
 
 static inline __attribute__((always_inline))
-bool enclosure_solid(thread const int3& c, thread const uint& slot, device EnclosureBlocks& _82)
+bool enclosure_solid(thread const int3& c, thread const uint& slot, device EnclosureBlocks& _87)
 {
-    bool _94 = any(c < int3(0));
-    bool _104;
-    if (!_94)
+    bool _99 = any(c < int3(0));
+    bool _109;
+    if (!_99)
     {
-        _104 = any(c >= int3(192, 80, 192));
+        _109 = any(c >= int3(192, 80, 192));
     }
     else
     {
-        _104 = _94;
+        _109 = _99;
     }
-    if (_104)
+    if (_109)
     {
         return false;
     }
     uint row = (((slot * 192u) + uint(c.z)) * 80u) + uint(c.y);
     uint param = (row * 6u) + (uint(c.x) >> 5u);
-    uint word = enclosure_word(param, _82);
+    uint word = enclosure_word(param, _87);
     return ((word >> (uint(c.x) & 31u)) & 1u) != 0u;
 }
 
 static inline __attribute__((always_inline))
-bool march(thread const float3& from, thread int3& cell, thread const float3& d, thread const float& end, thread float& t, thread float3& n, thread int3& open, device EnclosureBlocks& _82, constant EnclosureBounceParams& _343)
+bool march(thread const float3& from, thread int3& cell, thread const float3& d, thread const float& end, thread float& t, thread float3& n, thread int3& open, device EnclosureBlocks& _87, constant EnclosureBounceParams& _348)
 {
-    uint slot = uint(_343.u_first.w);
-    int3 lo = _343.u_first.xyz * int3(4);
-    int3 hi = (_343.u_first.xyz + _343.u_region.xyz) * int3(4);
+    uint slot = uint(_348.u_first.w);
+    int3 lo = _348.u_first.xyz * int3(4);
+    int3 hi = (_348.u_first.xyz + _348.u_region.xyz) * int3(4);
     int3 dir = int3(sign(d));
     float3 inv = float3(1.0) / fast::max(abs(d), float3(9.9999997473787516355514526367188e-06));
     float3 next = select(float3(cell + int3(1)) - from, from - float3(cell), d < float3(0.0)) * inv;
@@ -150,17 +155,17 @@ bool march(thread const float3& from, thread int3& cell, thread const float3& d,
     for (int i = 0; i < 400; i++)
     {
         open = cell;
-        bool _408 = next.x <= next.y;
-        bool _416;
-        if (_408)
+        bool _413 = next.x <= next.y;
+        bool _421;
+        if (_413)
         {
-            _416 = next.x <= next.z;
+            _421 = next.x <= next.z;
         }
         else
         {
-            _416 = _408;
+            _421 = _413;
         }
-        if (_416)
+        if (_421)
         {
             t = next.x;
             n = float3(float(-dir.x), 0.0, 0.0);
@@ -184,32 +189,32 @@ bool march(thread const float3& from, thread int3& cell, thread const float3& d,
                 next.z += inv.z;
             }
         }
-        bool _487 = t >= end;
-        bool _495;
-        if (!_487)
+        bool _492 = t >= end;
+        bool _500;
+        if (!_492)
         {
-            _495 = any(cell < lo);
+            _500 = any(cell < lo);
         }
         else
         {
-            _495 = _487;
+            _500 = _492;
         }
-        bool _503;
-        if (!_495)
+        bool _508;
+        if (!_500)
         {
-            _503 = any(cell >= hi);
+            _508 = any(cell >= hi);
         }
         else
         {
-            _503 = _495;
+            _508 = _500;
         }
-        if (_503)
+        if (_508)
         {
             return false;
         }
         int3 param = cell;
         uint param_1 = slot;
-        if (enclosure_solid(param, param_1, _82))
+        if (enclosure_solid(param, param_1, _87))
         {
             return true;
         }
@@ -222,28 +227,28 @@ bool march(thread const float3& from, thread int3& cell, thread const float3& d,
 }
 
 static inline __attribute__((always_inline))
-float3 tone_at(thread const int3& cell, constant EnclosureBounceParams& _343, device EnclosureTones& _853)
+float3 tone_at(thread const int3& cell, constant EnclosureBounceParams& _348, device EnclosureTones& _861)
 {
     int3 c = cell / int3(2);
     int3 n = int3(96, 40, 96);
-    uint row = (((uint(_343.u_first.w) * uint(n.z)) + uint(c.z)) * uint(n.y)) + uint(c.y);
-    uint word = _853.u_tones[(row * uint(n.x / 2)) + uint(c.x >> 1)];
-    uint _872;
+    uint row = (((uint(_348.u_first.w) * uint(n.z)) + uint(c.z)) * uint(n.y)) + uint(c.y);
+    uint word = _861.u_tones[(row * uint(n.x / 2)) + uint(c.x >> 1)];
+    uint _880;
     if ((c.x & 1) == 0)
     {
-        _872 = word & 65535u;
+        _880 = word & 65535u;
     }
     else
     {
-        _872 = word >> 16u;
+        _880 = word >> 16u;
     }
-    uint bits = _872;
+    uint bits = _880;
     float3 s = float3(float(bits & 31u) / 31.0, float((bits >> 5u) & 63u) / 63.0, float(bits >> 11u) / 31.0);
     return s * s;
 }
 
 static inline __attribute__((always_inline))
-bool reaches(thread const float3& from, thread const int3& cell, thread const float3& d, thread const float& end, device EnclosureBlocks& _82, constant EnclosureBounceParams& _343)
+bool reaches(thread const float3& from, thread const int3& cell, thread const float3& d, thread const float& end, device EnclosureBlocks& _87, constant EnclosureBounceParams& _348)
 {
     float3 param = from;
     int3 param_1 = cell;
@@ -252,51 +257,58 @@ bool reaches(thread const float3& from, thread const int3& cell, thread const fl
     float param_4;
     float3 param_5;
     int3 param_6;
-    bool _539 = march(param, param_1, param_2, param_3, param_4, param_5, param_6, _82, _343);
+    bool _544 = march(param, param_1, param_2, param_3, param_4, param_5, param_6, _87, _348);
     float t = param_4;
     float3 n = param_5;
     int3 open = param_6;
-    return !_539;
+    return !_544;
 }
 
 static inline __attribute__((always_inline))
-float3 direct(thread const float3& at, thread const float3& n, thread const int3& open, device EnclosureBlocks& _82, constant EnclosureBounceParams& _343)
+float3 direct_key(thread const float3& at, thread const float3& n, thread const int3& open, device EnclosureBlocks& _87, constant EnclosureBounceParams& _348)
 {
-    float3 sum = float3(0.0);
     float3 from = at + (n * 0.00999999977648258209228515625);
-    float facing = dot(n, _343.u_key.xyz);
-    bool _561 = facing > 0.0;
-    bool _572;
-    if (_561)
+    float facing = dot(n, _348.u_key.xyz);
+    bool _565 = facing > 0.0;
+    bool _576;
+    if (_565)
     {
-        _572 = (_343.u_key_light.y + _343.u_key_light.x) > 0.0;
+        _576 = (_348.u_key_light.y + _348.u_key_light.x) > 0.0;
     }
     else
     {
-        _572 = _561;
+        _576 = _565;
     }
-    bool _591;
-    if (_572)
+    bool _595;
+    if (_576)
     {
         float3 param = from;
         int3 param_1 = open;
-        float3 param_2 = _343.u_key.xyz / _343.u_voxel.xyz;
+        float3 param_2 = _348.u_key.xyz / _348.u_voxel.xyz;
         float param_3 = 1000000.0;
-        _591 = reaches(param, param_1, param_2, param_3, _82, _343);
+        _595 = reaches(param, param_1, param_2, param_3, _87, _348);
     }
     else
     {
-        _591 = _572;
+        _595 = _576;
     }
-    if (_591)
+    if (_595)
     {
-        sum += (_343.u_key_light.xyz * facing);
+        return _348.u_key_light.xyz * facing;
     }
-    for (int i = 0; i < int(_343.u_voxel.w); i++)
+    return float3(0.0);
+}
+
+static inline __attribute__((always_inline))
+float3 direct_lamps(thread const float3& at, thread const float3& n, thread const int3& open, device EnclosureBlocks& _87, constant EnclosureBounceParams& _348)
+{
+    float3 sum = float3(0.0);
+    float3 from = at + (n * 0.00999999977648258209228515625);
+    for (int i = 0; i < int(_348.u_voxel.w); i++)
     {
-        float4 lamp = _343.u_lamps[i * 2];
+        float4 lamp = _348.u_lamps[i * 2];
         float3 d = lamp.xyz - from;
-        float3 metres = d * _343.u_voxel.xyz;
+        float3 metres = d * _348.u_voxel.xyz;
         float dist = length(metres);
         float cosine = dot(n, metres) / fast::max(dist, 9.9999997473787516355514526367188e-05);
         if ((dist >= lamp.w) || (cosine <= 0.0))
@@ -304,33 +316,33 @@ float3 direct(thread const float3& at, thread const float3& n, thread const int3
             continue;
         }
         float end = 1.0 - (1.5 / fast::max(length(d), 1.5));
-        bool _660 = end > 0.0;
-        bool _673;
-        if (_660)
+        bool _671 = end > 0.0;
+        bool _684;
+        if (_671)
         {
-            float3 param_4 = from;
-            int3 param_5 = open;
-            float3 param_6 = d;
-            float param_7 = end;
-            _673 = !reaches(param_4, param_5, param_6, param_7, _82, _343);
+            float3 param = from;
+            int3 param_1 = open;
+            float3 param_2 = d;
+            float param_3 = end;
+            _684 = !reaches(param, param_1, param_2, param_3, _87, _348);
         }
         else
         {
-            _673 = _660;
+            _684 = _671;
         }
-        if (_673)
+        if (_684)
         {
             continue;
         }
         float x = dist / lamp.w;
         float window = fast::clamp(1.0 - (((x * x) * x) * x), 0.0, 1.0);
-        sum += (_343.u_lamps[(i * 2) + 1].xyz * (((cosine * window) * window) / ((dist * dist) + 1.0)));
+        sum += (_348.u_lamps[(i * 2) + 1].xyz * (((cosine * window) * window) / ((dist * dist) + 1.0)));
     }
-    return sum / float3(3.1415927410125732421875);
+    return sum;
 }
 
 static inline __attribute__((always_inline))
-bool enclosure_clear(thread const float3& from, thread const float3& to, thread const uint& slot, device EnclosureBlocks& _82)
+bool enclosure_clear(thread const float3& from, thread const float3& to, thread const uint& slot, device EnclosureBlocks& _87)
 {
     float3 d = to - from;
     int3 cell = int3(floor(from));
@@ -342,35 +354,35 @@ bool enclosure_clear(thread const float3& from, thread const float3& to, thread 
     {
         int3 param = cell;
         uint param_1 = slot;
-        if (enclosure_solid(param, param_1, _82))
+        if (enclosure_solid(param, param_1, _87))
         {
             return false;
         }
-        bool _254 = all(cell == last);
-        bool _267;
-        if (!_254)
+        bool _259 = all(cell == last);
+        bool _272;
+        if (!_259)
         {
-            _267 = fast::min(next.x, fast::min(next.y, next.z)) > 1.0;
+            _272 = fast::min(next.x, fast::min(next.y, next.z)) > 1.0;
         }
         else
         {
-            _267 = _254;
+            _272 = _259;
         }
-        if (_267)
+        if (_272)
         {
             return true;
         }
-        bool _276 = next.x <= next.y;
-        bool _284;
-        if (_276)
+        bool _281 = next.x <= next.y;
+        bool _289;
+        if (_281)
         {
-            _284 = next.x <= next.z;
+            _289 = next.x <= next.z;
         }
         else
         {
-            _284 = _276;
+            _289 = _281;
         }
-        if (_284)
+        if (_289)
         {
             cell.x += dir.x;
             next.x += inv.x;
@@ -400,23 +412,23 @@ float3 glow_unpack(thread const uint& w)
 }
 
 static inline __attribute__((always_inline))
-float3 bounced(thread const float3& at, thread const float3& n, device EnclosureBlocks& _82, constant EnclosureBounceParams& _343, device EnclosureShown& _993, device EnclosureBefore& _1024)
+float3 bounced(thread const float3& at, thread const float3& n, device EnclosureBlocks& _87, constant EnclosureBounceParams& _348, device EnclosureShown& _1001, device EnclosureBefore& _1032)
 {
-    if (_343.u_batch.y == 0)
+    if (_348.u_batch.y == 0)
     {
         return float3(0.0);
     }
     float3 from = at + (n * 0.5);
-    uint _923;
+    uint _931;
     if (abs(n.x) > 0.5)
     {
-        _923 = 0u;
+        _931 = 0u;
     }
     else
     {
-        _923 = (abs(n.y) > 0.5) ? 1u : 2u;
+        _931 = (abs(n.y) > 0.5) ? 1u : 2u;
     }
-    uint face = _923;
+    uint face = _931;
     if (((n.x + n.y) + n.z) < 0.0)
     {
         face += 3u;
@@ -424,41 +436,41 @@ float3 bounced(thread const float3& at, thread const float3& n, device Enclosure
     for (int k = 1; k <= 2; k++)
     {
         int3 p = int3(floor((at + (n * float(2 * k))) / float3(4.0)));
-        bool _971 = any(p < _343.u_first.xyz);
-        bool _985;
-        if (!_971)
+        bool _979 = any(p < _348.u_first.xyz);
+        bool _993;
+        if (!_979)
         {
-            _985 = any(p >= (_343.u_first.xyz + _343.u_region.xyz));
+            _993 = any(p >= (_348.u_first.xyz + _348.u_region.xyz));
         }
         else
         {
-            _985 = _971;
+            _993 = _979;
         }
-        if (_985)
+        if (_993)
         {
             return float3(0.0);
         }
         int3 param = p;
-        uint param_1 = uint(_343.u_first.w);
-        bool _1004 = (((device uint*)&_993.u_shown[enclosure_probe(param, param_1)])[3u] & 1u) != 0u;
-        bool _1018;
-        if (_1004)
+        uint param_1 = uint(_348.u_first.w);
+        bool _1012 = (((device uint*)&_1001.u_shown[enclosure_probe(param, param_1)])[3u] & 1u) != 0u;
+        bool _1026;
+        if (_1012)
         {
             int3 param_2 = p;
             float3 param_3 = from;
             float3 param_4 = enclosure_probe_at(param_2);
-            uint param_5 = uint(_343.u_first.w);
-            _1018 = enclosure_clear(param_3, param_4, param_5, _82);
+            uint param_5 = uint(_348.u_first.w);
+            _1026 = enclosure_clear(param_3, param_4, param_5, _87);
         }
         else
         {
-            _1018 = _1004;
+            _1026 = _1012;
         }
-        if (_1018)
+        if (_1026)
         {
             int3 param_6 = p;
             uint param_7 = 0u;
-            uint param_8 = _1024.u_before[(enclosure_probe(param_6, param_7) * 12u) + face];
+            uint param_8 = _1032.u_before[(enclosure_probe(param_6, param_7) * 12u) + face];
             return glow_unpack(param_8);
         }
     }
@@ -485,26 +497,26 @@ uint glow_pack(thread float3& c)
     return ((m.x | (m.y << 9u)) | (m.z << 18u)) | (uint(e + 15) << 27u);
 }
 
-kernel void cs(device EnclosureBlocks& _82 [[buffer(6)]], constant EnclosureBounceParams& _343 [[buffer(2)]], device EnclosureTones& _853 [[buffer(7)]], device EnclosureShown& _993 [[buffer(8)]], device EnclosureBefore& _1024 [[buffer(9)]], device EnclosureAfter& _1118 [[buffer(10)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(device EnclosureBlocks& _87 [[buffer(6)]], constant EnclosureBounceParams& _348 [[buffer(2)]], device EnclosureTones& _861 [[buffer(7)]], device EnclosureShown& _1001 [[buffer(8)]], device EnclosureBefore& _1032 [[buffer(9)]], device EnclosureAfter& _1126 [[buffer(10)]], device EnclosureLamps& _1476 [[buffer(11)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     int i = int(gl_GlobalInvocationID.x);
-    if (i >= _343.u_batch.x)
+    if (i >= _348.u_batch.x)
     {
         return;
     }
-    i += _343.u_region.w;
-    int3 size = _343.u_region.xyz;
-    int3 p = _343.u_first.xyz + int3(spvSMod(i, size.x), spvSMod(i / size.x, size.y), i / (size.x * size.y));
+    i += _348.u_region.w;
+    int3 size = _348.u_region.xyz;
+    int3 p = _348.u_first.xyz + int3(spvSMod(i, size.x), spvSMod(i / size.x, size.y), i / (size.x * size.y));
     int3 param = p;
     uint param_1 = 0u;
     uint row = enclosure_probe(param, param_1) * 12u;
     int3 param_2 = p;
-    uint param_3 = uint(_343.u_first.w);
-    if ((((device uint*)&_993.u_shown[enclosure_probe(param_2, param_3)])[3u] & 1u) == 0u)
+    uint param_3 = uint(_348.u_first.w);
+    if ((((device uint*)&_1001.u_shown[enclosure_probe(param_2, param_3)])[3u] & 1u) == 0u)
     {
         for (uint k = 0u; k < 12u; k++)
         {
-            _1118.u_after[row + k] = 0u;
+            _1126.u_after[row + k] = 0u;
         }
         return;
     }
@@ -512,17 +524,19 @@ kernel void cs(device EnclosureBlocks& _82 [[buffer(6)]], constant EnclosureBoun
     float3 at = enclosure_probe_at(param_4);
     int3 cell = int3(at);
     spvUnsafeArray<float3, 6> own = spvUnsafeArray<float3, 6>({ float3(0.0), float3(0.0), float3(0.0), float3(0.0), float3(0.0), float3(0.0) });
+    spvUnsafeArray<float3, 6> lamps = own;
     spvUnsafeArray<float3, 6> back = own;
+    bool kept = _348.u_key.w > 0.5;
     float3 weightUp = float3(0.0);
     float3 weightDown = float3(0.0);
-    int rays = _343.u_batch.w;
-    float _all = float(rays * _343.u_batch.z);
+    int rays = _348.u_batch.w;
+    float _all = float(rays * _348.u_batch.z);
     float param_9;
     float3 param_10;
     int3 param_11;
     for (int r = 0; r < rays; r++)
     {
-        float k_1 = float((r * _343.u_batch.z) + _343.u_batch.y);
+        float k_1 = float((r * _348.u_batch.z) + _348.u_batch.y);
         float y = 1.0 - (((2.0 * k_1) + 1.0) / _all);
         float s = sqrt(fast::max(1.0 - (y * y), 0.0));
         float a = 6.283185482025146484375 * fract((k_1 * 0.61803400516510009765625) + 0.12999999523162841796875);
@@ -533,61 +547,89 @@ kernel void cs(device EnclosureBlocks& _82 [[buffer(6)]], constant EnclosureBoun
         weightDown += down;
         float3 param_5 = at;
         int3 param_6 = cell;
-        float3 param_7 = d / _343.u_voxel.xyz;
+        float3 param_7 = d / _348.u_voxel.xyz;
         float param_8 = 1000000.0;
-        bool _1233 = march(param_5, param_6, param_7, param_8, param_9, param_10, param_11, _82, _343);
+        bool _1248 = march(param_5, param_6, param_7, param_8, param_9, param_10, param_11, _87, _348);
         float t = param_9;
         float3 n = param_10;
         int3 open = param_11;
-        if (!_1233)
+        if (!_1248)
         {
             continue;
         }
-        float3 hit = at + ((d / _343.u_voxel.xyz) * t);
+        float3 hit = at + ((d / _348.u_voxel.xyz) * t);
         int3 param_12 = int3(floor(hit - (n * 0.5)));
-        float3 tone = tone_at(param_12, _343, _853);
+        float3 tone = tone_at(param_12, _348, _861);
         float3 param_13 = hit;
         float3 param_14 = n;
         int3 param_15 = open;
-        float3 lit = tone * direct(param_13, param_14, param_15, _82, _343);
-        float3 param_16 = hit;
-        float3 param_17 = n;
-        float3 again = tone * bounced(param_16, param_17, _82, _343, _993, _1024);
+        float3 lit = (tone * direct_key(param_13, param_14, param_15, _87, _348)) / float3(3.1415927410125732421875);
+        float3 lamp = float3(0.0);
+        if (!kept)
+        {
+            float3 param_16 = hit;
+            float3 param_17 = n;
+            int3 param_18 = open;
+            lamp = (tone * direct_lamps(param_16, param_17, param_18, _87, _348)) / float3(3.1415927410125732421875);
+        }
+        float3 param_19 = hit;
+        float3 param_20 = n;
+        float3 again = tone * bounced(param_19, param_20, _87, _348, _1001, _1032);
         for (int c = 0; c < 3; c++)
         {
             own[c] += (lit * up[c]);
-            int _1297 = c + 3;
-            own[_1297] += (lit * down[c]);
+            int _1331 = c + 3;
+            own[_1331] += (lit * down[c]);
+            lamps[c] += (lamp * up[c]);
+            int _1352 = c + 3;
+            lamps[_1352] += (lamp * down[c]);
             back[c] += (again * up[c]);
-            int _1318 = c + 3;
-            back[_1318] += (again * down[c]);
+            int _1373 = c + 3;
+            back[_1373] += (again * down[c]);
         }
     }
-    float share = 1.0 / float(_343.u_batch.y + 1);
-    float _1349;
+    float share = 1.0 / float(_348.u_batch.y + 1);
+    int3 param_21 = p;
+    uint param_22 = uint(_348.u_first.w);
+    uint keep = ((enclosure_probe(param_21, param_22) * uint(_348.u_batch.z)) + uint(_348.u_batch.y)) * 6u;
+    float _1421;
     for (uint f = 0u; f < 6u; f++)
     {
         if (f < 3u)
         {
-            _1349 = weightUp[f];
+            _1421 = weightUp[f];
         }
         else
         {
-            _1349 = weightDown[f - 3u];
+            _1421 = weightDown[f - 3u];
         }
-        float weight = _1349;
+        float weight = _1421;
         float3 mean = own[f] / float3(weight);
-        if (_343.u_batch.y > 0)
+        float3 lamp_1 = lamps[f] / float3(weight);
+        if (_348.u_batch.y > 0)
         {
-            uint param_18 = _1024.u_before[(row + 6u) + f];
-            mean = mix(glow_unpack(param_18), mean, float3(share));
+            uint param_23 = _1032.u_before[(row + 6u) + f];
+            mean = mix(glow_unpack(param_23), mean, float3(share));
         }
-        float3 param_19 = mean + (back[f] / float3(weight));
-        uint _1397 = glow_pack(param_19);
-        _1118.u_after[row + f] = _1397;
-        float3 param_20 = mean;
-        uint _1405 = glow_pack(param_20);
-        _1118.u_after[(row + 6u) + f] = _1405;
+        if (!kept)
+        {
+            if (_348.u_batch.y > 0)
+            {
+                uint param_24 = _1476.u_kept[(keep - 6u) + f];
+                lamp_1 = mix(glow_unpack(param_24), lamp_1, float3(share));
+            }
+            float3 param_25 = lamp_1;
+            uint _1494 = glow_pack(param_25);
+            _1476.u_kept[keep + f] = _1494;
+        }
+        uint param_26 = _1476.u_kept[keep + f];
+        lamp_1 = glow_unpack(param_26);
+        float3 param_27 = (mean + lamp_1) + (back[f] / float3(weight));
+        uint _1517 = glow_pack(param_27);
+        _1126.u_after[row + f] = _1517;
+        float3 param_28 = mean;
+        uint _1525 = glow_pack(param_28);
+        _1126.u_after[(row + 6u) + f] = _1525;
     }
 }
 

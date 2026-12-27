@@ -5,7 +5,7 @@
 
 use visu::asset::{CubeLut, encodeLut, parseCube};
 use visu::graphics::{ColorGrade, GRADE_SIZE, ToneCurve, gradeKnobs, gradeUniforms};
-use visu::math::{Vec3, equal};
+use visu::math::{Vec3, Vec4, equal};
 
 /**
  * A two step cube that swaps red and blue, with everything a real file carries.
@@ -91,4 +91,40 @@ test graded_programs_are_named_like_their_variants
     assert(ToneCurve::aces->program(false, graded: true) == 'tonemap+grade');
     assert(ToneCurve::filmic->program(true) == 'tonemap+filmic_local');
     assert(ToneCurve::filmic->program(true, graded: true) == 'tonemap+filmic_local_grade');
+}
+
+/**
+ * How far a colour stands from its own grey.
+ */
+function gradeSpread(Vec3 $c) : float32
+{
+    return std::math::max($c->x, std::math::max($c->y, $c->z)) - std::math::min($c->x, std::math::min($c->y, $c->z));
+}
+
+test vibrance_lifts_dull_colours_and_leaves_grey_and_skin
+{
+    ColorGrade $g = ColorGrade();
+    $g->vibrance = 0.5f;
+    assert(!gradeUniforms($g)->neutral());
+    assert(equal(gradeKnobs($g, Vec3(0.5f)), Vec3(0.5f)), 'grey stays grey');
+
+    Vec3 $olive = Vec3(0.42f, 0.46f, 0.32f);
+    Vec3 $lawn = Vec3(0.3f, 0.9f, 0.1f);
+    Vec3 $skin = Vec3(0.78f, 0.60f, 0.47f);
+    float32 $dull = gradeSpread(gradeKnobs($g, $olive)) / gradeSpread($olive);
+    float32 $vivid = gradeSpread(gradeKnobs($g, $lawn)) / gradeSpread($lawn);
+    float32 $face = gradeSpread(gradeKnobs($g, $skin)) / gradeSpread($skin);
+    assert($dull > 1.2f, 'dull gains');
+    assert($vivid < 1.05f, 'vivid hardly');
+    assert($face > 1.0f && $face < 1.12f, 'skin a little');
+}
+
+test corners_cost_nothing_until_somebody_wants_them
+{
+    ColorGrade $g = ColorGrade();
+    assert($g->vignette->pass(0.15f, true) == Vec4(0.15f, 0.0f, 0.0f, 0.0f), 'none by default');
+    $g->vignette->strength = 0.3f;
+    assert($g->vignette->pass(0.15f, false) == Vec4(0.15f, 0.0f, 0.0f, 0.0f), 'nor with the grade off');
+    Vec4 $on = $g->vignette->pass(0.0f, true);
+    assert($on->y == 0.3f && $on->w > $on->z);
 }

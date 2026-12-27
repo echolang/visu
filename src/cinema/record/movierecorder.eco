@@ -1,15 +1,15 @@
 /**
  * Takes the finished picture of every frame somebody says belongs to the film and hands it to a
- * `FrameSink`. On the `Host`, after present.
+ * `FrameSink`. On the `Host`, between the scene and present.
  *
- * It waits for the GPU at every picture. That is for a recording, which runs on a pinned clock and takes
- * the time it takes; it has no place in play.
+ * Nothing waits for the GPU: a picture is copied into a buffer on its own frame's commands and read when
+ * that frame slot comes round again, so the machine draws the next ones meanwhile.
  */
 
 namespace visu::cinema;
 
-use visu::app::{HostPassData, info};
-use visu::graphics::{Frame, PixelFormat, Pool, Texture};
+use visu::app::info;
+use visu::graphics::{BUFFER_READBACK, Buffer, BufferDesc, Device, FRAMES_IN_FLIGHT, PixelFormat, Pool, Texture, TextureRef, mipByteCount};
 
 public class MovieRecorder
 {
@@ -17,6 +17,16 @@ public class MovieRecorder
     private function<bool()>? $rolling = null;
     private int32 $width = 0;
     private int32 $height = 0;
+    private PixelFormat $format = PixelFormat::rgba8;
+
+    /**
+     * Pictures on their way from the GPU, one buffer a frame in flight: `$count` were copied into them,
+     * `$written` have been handed on, always in order.
+     */
+    private array<Buffer> $slots = array<Buffer>();
+    private int32 $written = 0;
+    private array<uint8> $bytes = array<uint8>();
+    private Device? $device = null;
 
     /**
      * Pictures taken.
@@ -48,19 +58,32 @@ public class MovieRecorder
         $this->width = 0;
         $this->height = 0;
         $this->count = 0;
+        $this->written = 0;
         $this->error = null;
     }
 
     /**
-     * End the film and wait until it is written. Whether it is whole.
+     * End the film and wait until it is written. Whether it is whole. Outside a frame only.
      */
     public function stop() : bool
     {
         FrameSink $sink = guard $this->sink else {
             return $this->error == null;
         }
+        if ($this->error == null && $this->written < $this->count) {
+            $this->device?->waitIdle();
+            while ($this->written < $this->count && $this->error == null) {
+                $this->hand($sink);
+            }
+        }
+
         $this->sink = null;
         $this->rolling = null;
+        foreach ($this->slots as $slot) {
+            $slot->destroy();
+        }
+
+        $this->slots->clear();
         status<RecordError> $end = $sink->close();
         if ($end->failed()) {
             $this->fail($end->failure());
@@ -69,9 +92,12 @@ public class MovieRecorder
         return $this->error == null;
     }
 
-    public function afterPresent(Frame $frame, Pool $pool) : void
+    /**
+     * The scene is drawn into `$picture` and its frame still open.
+     */
+    public function afterScene(TextureRef $picture, Pool $pool) : void
     {
-        if ($this->sink == null) {
+        if ($this->sink == null || $this->error != null) {
             return;
         }
 
@@ -81,41 +107,77 @@ public class MovieRecorder
             return;
         }
 
-        status<RecordError> $taken = $this->take($sink, $frame, $pool);
+        visu::profile::begin('movie');
+        status<RecordError> $taken = $this->take($sink, $picture, $pool);
         if ($taken->failed()) {
             $this->fail($taken->failure());
-            $this->stop();
         }
+
+        visu::profile::end();
     }
 
-    private function take(FrameSink $sink, Frame $frame, Pool $pool) : status<RecordError>
+    private function take(FrameSink $sink, TextureRef $ref, Pool $pool) : status<RecordError>
     {
-        HostPassData $host = guard $frame->find<HostPassData>() else {
-            return .error(.nothing('nothing was drawn'));
-        }
-        Texture $picture = guard $pool->getTexture($host->outputTexture) else {
+        Texture $picture = guard $pool->getTexture($ref) else {
             return .error(.nothing('it is gone'));
         }
         int32 $w = $picture->desc->width;
         int32 $h = $picture->desc->height;
         if ($this->width == 0) {
-            guard $sink->open($w, $h, $picture->desc->format) else ($e) {
-                return .error($e);
-            }
-            $this->width = $w;
-            $this->height = $h;
+            try $this->begin($sink, $picture, $pool->device);
         } else if ($w != $this->width || $h != $this->height) {
             return .error(.changed);
         }
 
-        array<uint8> $bytes = guard $pool->device->readbackTexture($picture, 0, 0) else ($e) {
-            return .error(.nothing("{$e}"));
+        // the slot this picture goes into holds one FRAMES_IN_FLIGHT frames old at least, which is done
+        if ($this->count - $this->written >= FRAMES_IN_FLIGHT as int32) {
+            $this->hand($sink);
         }
-        guard $sink->frame($bytes) else ($e) {
-            return .error($e);
-        }
+
+        $pool->device->copyTextureToBuffer($picture, $this->slots[($this->count % (FRAMES_IN_FLIGHT as int32)) as usize]);
         $this->count = $this->count + 1;
         return .ok;
+    }
+
+    private function begin(FrameSink $sink, Texture $picture, Device $device) : status<RecordError>
+    {
+        int32 $w = $picture->desc->width;
+        int32 $h = $picture->desc->height;
+        try $sink->open($w, $h, $picture->desc->format);
+        uint64 $size = mipByteCount($picture->desc->format, $w, $h);
+        $this->width = $w;
+        $this->height = $h;
+        $this->format = $picture->desc->format;
+        $this->device = $device;
+        $this->bytes = arr::room<uint8>($size as usize);
+        for (int32 $i = 0; $i < FRAMES_IN_FLIGHT as int32; $i++) {
+            $this->slots[] = Buffer($device, BufferDesc(BUFFER_READBACK, $size, 'movie.picture'));
+        }
+
+        return .ok;
+    }
+
+    /**
+     * The oldest picture under way, to the sink.
+     */
+    private function hand(FrameSink $sink) : void
+    {
+        Device $device = guard $this->device;
+        Buffer $slot = $this->slots[($this->written % (FRAMES_IN_FLIGHT as int32)) as usize];
+        uint64 $size = mipByteCount($this->format, $this->width, $this->height);
+        $this->bytes->clear();
+        ptr<uint8> $dst = $this->bytes->spare();
+        if ($dst:$ == null) {
+            return;
+        }
+
+        $device->readMapped($slot, $dst, $size);
+        $this->bytes->commit($size as usize);
+        $this->written = $this->written + 1;
+        status<RecordError> $done = $sink->frame($this->bytes);
+        if ($done->failed()) {
+            $this->fail($done->failure());
+        }
     }
 
     private function fail(RecordError $e) : void

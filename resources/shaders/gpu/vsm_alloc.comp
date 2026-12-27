@@ -3,7 +3,9 @@
 // visu::graphics::ShadowAtlas, allocation: miss k (coarse mips first) takes candidate k (never
 // used, then stale, then last frame's), up to the frame's dirty budget. The pages a caster moved
 // through share that budget: they are redrawn where they are, light by light in turns when there
-// are more than fit, and neither kind can hold the other below half. A page taken from
+// are more than fit, and neither kind can hold the other below half. One that only a mover changed
+// draws what moves alone, over the kept depths of what rests; the first time it draws those too, in a
+// draw of their own. A page taken from
 // another owner leaves that owner's entry empty (only if it still points here). The page's
 // entry, its dirty record, the six planes the scene culls its casters with, the ball round the
 // light that holds the page's frustum (the scene's local cull walks only the grid cells round
@@ -38,7 +40,7 @@ layout(std430, set = 2, binding = 5) buffer PageTable {
 };
 
 layout(std430, set = 2, binding = 6) writeonly buffer Dirty {
-    // physical page, light slot, page index
+    // physical page, light slot, page index, what the draw holds (VSM_DRAW_*)
     uvec4 dirty[];
 };
 
@@ -83,9 +85,13 @@ void main()
         candTotal += words[state_at(VSM_STATE_CANDIDATES + l)];
     }
     uint changed = words[state_at(VSM_STATE_LISTED)];
-    uint fresh = min(min(missTotal, candTotal), max(budget - min(changed, budget), budget / 2u));
-    uint again = min(changed, budget - fresh);
-    uint taken = fresh + again;
+    uint paired = words[state_at(VSM_STATE_PAIRED)];
+    uint fresh = min(min(missTotal, candTotal), max(budget - min(changed + 2u * paired, budget), budget / 2u));
+    uint room = budget - fresh;
+    // two draws each for a quarter of the room at least, for all of what the others leave
+    uint pairs = min(paired, max(room / 4u, (room - min(changed, room)) / 2u));
+    uint again = min(changed, room - 2u * pairs);
+    uint taken = fresh + again + 2u * pairs;
     if (k == 0u) {
         // keep the pool's demand (pages kept this frame plus the misses) near 60 to 90% of it
         uint demand = (VSM_PAGES - candTotal) + missTotal;
@@ -138,15 +144,28 @@ void main()
         rest -= count;
     }
 
-    if (k >= fresh) {
-        // a changed page keeps its physical one; a new window of the list each frame gives every
-        // page its turn when even these lights' are too many
+    // a changed page keeps its physical one; a new window of its list each frame gives every
+    // page its turn when even these lights' are too many
+    uint draws = VSM_DRAW_ALL;
+    uint layered = 0u;
+    if (k >= fresh + again) {
+        uint pair = k - fresh - again;
+        key = misses[VSM_PAIRED_LIST + (pair / 2u + u_vsm_counts.y * pairs) % paired];
+        p = table[key] & VSM_ENTRY_PAGE;
+        draws = (pair & 1u) == 0u ? VSM_DRAW_RESTING : VSM_DRAW_OVER;
+        layered = VSM_OWNER_LAYERED;
+    } else if (k >= fresh) {
         key = misses[VSM_CHANGED_LIST + (k - fresh + u_vsm_counts.y * again) % changed];
         p = table[key] & VSM_ENTRY_PAGE;
+        if ((phys[p].x & VSM_OWNER_STALE) == 0u) {
+            draws = VSM_DRAW_MOVING;
+            layered = VSM_OWNER_LAYERED;
+        }
     }
 
     uint owner = phys[p].x;
     if (owner != VSM_NONE && k < fresh) {
+        owner &= VSM_OWNER_KEY;
         uint entry = table[owner];
         if (entry != VSM_NONE && (entry & VSM_ENTRY_PAGE) == p) {
             atomicCompSwap(table[owner], entry, VSM_NONE);
@@ -155,9 +174,9 @@ void main()
 
     uint slot = key / VSM_LIGHT_PAGES;
     uint page = key - slot * VSM_LIGHT_PAGES;
-    phys[p] = uvec2(key, u_vsm_counts.y);
+    phys[p] = uvec2(key | layered, u_vsm_counts.y);
     table[key] = ((gens[slot] & VSM_GEN_MASK) << 16u) | p;
-    dirty[k] = uvec4(p, slot, page, 0u);
+    dirty[k] = uvec4(p, slot, page, draws);
 
     // the page's frustum, guard included: four sides through the light, near and far
     uint face;
@@ -182,8 +201,8 @@ void main()
     write_plane(k, 4u, n, -dot(n, L) - VSM_NEAR);
     write_plane(k, 5u, -n, dot(n, L) + pr.w);
     words[k * SCENE_VIEW_WORDS + SCENE_VIEW_META] = 0u;
-    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_META + 1u] = 0u;
-    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_META + 2u] = SCENE_VIEW_SPHERE | SCENE_VIEW_LAMP;
+    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_META + 1u] = (draws & 1u) != 0u ? SCENE_INSTANCE_ACTIVE : 0u;
+    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_META + 2u] = SCENE_VIEW_SPHERE | SCENE_VIEW_LAMP | (draws == VSM_DRAW_RESTING ? SCENE_VIEW_RESTING : 0u);
     words[k * SCENE_VIEW_WORDS + SCENE_VIEW_META + 3u] = 0u;
     words[k * SCENE_VIEW_WORDS + SCENE_VIEW_SPHERE_WORD] = floatBitsToUint(L.x);
     words[k * SCENE_VIEW_WORDS + SCENE_VIEW_SPHERE_WORD + 1u] = floatBitsToUint(L.y);

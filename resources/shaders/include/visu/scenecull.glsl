@@ -19,7 +19,8 @@
  *  - meshlets (scene_meshlets): every kept pair's meshlets flattened (their counts scanned), 64
  *    a workgroup; the ones that pass become draw items in that order, pair after pair, so every
  *    segment's items are contiguous too;
- *  - triangles (scene_triangles, G-buffer sets only): every item's triangles as indices.
+ *  - triangles (scene_triangles of a G-buffer set, scene_indices of an indexed depth set): every
+ *    item's triangles as indices.
  * scene_args turns each stage's totals into the next stage's dispatch, and at the end into one
  * indirect draw per segment.
  */
@@ -41,7 +42,8 @@ layout(std140, set = 0, binding = 0) uniform SceneCullParams {
     // depth bins of a G-buffer set (0 for a depth set), w passes
     uvec4 u_mode;
     // x the debug view (SCENE_DEBUG_*), y how hard the wind blows and z the metres the farthest
-    // leaning row reaches past its box in it (float bits, 0: nothing sways), w unused
+    // leaning row reaches past its box in it (float bits, 0: nothing sways), w whether a depth set
+    // draws by triangle indices too (scene_indexed)
     uvec4 u_debug;
     // the chunk grid: x the world x of its west edge, y the z of its north edge, z metres a
     // cell, w how far a local window reaches past a view's sphere (the chunks' overhang)
@@ -91,6 +93,15 @@ uint scene_draw_keys()
         return u_counts.w;
     }
     return u_counts.w / u_mode.z;
+}
+
+// whether the set's draws read triangle indices: every G-buffer set, and a depth set that asks.
+// An indexed depth set's items carry the row's lean in z, where the others name the view, and their
+// first triangle in w. When its triangles pass the index buffer, every segment draws its items whole instead,
+// from a second row of draws behind the first, so nothing is lost
+bool scene_indexed()
+{
+    return u_mode.z != 0u || u_debug.w != 0u;
 }
 
 // the active set's blocks of SCENE_ACTIVE_BLOCK_ROWS rows, each one chunk stage candidate

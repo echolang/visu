@@ -8,6 +8,9 @@
  * walls under the same lights give the same light. A sun that moves on meanwhile waits for the
  * next solve; an edit starts this one over. The light shown fades to the new one. With nothing
  * changed it adds no pass.
+ *
+ * What the lamps put on the walls themselves is kept from solve to solve, sweep by sweep, so a sun that
+ * moves on costs no walk to a lamp and finds to the bit what a solve of everything would.
  */
 
 namespace visu::graphics;
@@ -87,6 +90,16 @@ internal class EnclosureGlow
      * The light shown, null before the first solve.
      */
     public Buffer? $shown = null;
+
+    /**
+     * The lamps' part of each building's last whole solve, `GLOW_SHOWN_WORDS` a sweep of each probe.
+     */
+    private Buffer? $lamps = null;
+
+    /**
+     * The solve under way takes the lamps' part from there: neither a wall nor a lamp is another one.
+     */
+    private bool $keeps = false;
 
     /**
      * The solve under way: whose, of which edit, how far. `turn` is the slot asked first next.
@@ -283,6 +296,7 @@ internal class EnclosureGlow
         $this->sweep = 0;
         $this->at = 0;
         $this->faded = 0;
+        $this->keeps = $e->glow->solved == $this->edit && sameLamps($e->glow->lights, $this->lights);
         $e->glow->solved = $this->edit;
         $e->glow->lights = $this->lights;
         foreach ($e->grid->toneDirty as $row) {
@@ -300,6 +314,10 @@ internal class EnclosureGlow
         $p->batch[1] = $this->sweep;
         $p->batch[2] = GLOW_SWEEPS;
         $p->batch[3] = GLOW_RAYS;
+        if ($this->keeps) {
+            $p->key->w = 1.0f;
+        }
+
         $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'enclosure_bounce'));
         $enc->upload($p, slot: 0);
         $enc->bindStorage(0, $blocks);
@@ -307,6 +325,8 @@ internal class EnclosureGlow
         $enc->bindStorage(2, $probes);
         $enc->bindStorage(3, $this->work[(($this->sweep + 1) % 2) as usize]);
         $enc->bindStorage(4, $this->work[($this->sweep % 2) as usize]);
+        Buffer $lamps = guard $this->lamps;
+        $enc->bindStorage(5, $lamps);
         $enc->dispatch($n as uint32);
         $enc->barrier();
     }
@@ -360,7 +380,7 @@ internal class EnclosureGlow
     }
 
     /**
-     * The buffers, with the first building that is lit: about 20 MB.
+     * The buffers, with the first building that is lit: about 50 MB.
      */
     private function ready() : void
     {
@@ -371,6 +391,7 @@ internal class EnclosureGlow
         $this->tones->reserve(ENCLOSURE_SLOTS * TONE_ROWS);
         uint64 $words = (ENCLOSURE_PROBES as uint64) * 4;
         $this->shown = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $words * ((ENCLOSURE_SLOTS * GLOW_SHOWN_WORDS) as uint64), 'enclosure.glow'));
+        $this->lamps = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $words * ((ENCLOSURE_SLOTS * GLOW_SHOWN_WORDS * GLOW_SWEEPS) as uint64), 'enclosure.lamps'));
         for (int32 $i = 0; $i < 2; $i++) {
             $this->work[] = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $words * (GLOW_WORK_WORDS as uint64), 'enclosure.bounce'));
         }
@@ -382,6 +403,8 @@ internal class EnclosureGlow
         $this->tones->clear();
         $this->shown?->destroy();
         $this->shown = null;
+        $this->lamps?->destroy();
+        $this->lamps = null;
         foreach ($this->work as $buffer) {
             $buffer->destroy();
         }

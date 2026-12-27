@@ -67,18 +67,19 @@ fragment fs_out fs(fs_in in [[stage_in]], constant Dof& _74 [[buffer(2)]], const
     float mine = disk(param_1, _74);
     float3 sum = scene_color.sample(scene_colorSmplr, in.v_uv, level(0.0)).xyz;
     float count = 1.0;
+    float over = 0.0;
     float turn = (_74.u_dof.z * _74.u_dof.z) * 0.5;
-    float widen = fast::max(fast::min(2.7000000476837158203125, turn / 28.0), turn / 320.0);
-    float _146;
+    float widen = fast::max(fast::min(2.7000000476837158203125, turn / 28.0), turn / 200.0);
+    float _147;
     if (widen < 2.7000000476837158203125)
     {
-        _146 = sqrt(widen);
+        _147 = sqrt(widen);
     }
     else
     {
-        _146 = fast::max(0.89999997615814208984375, sqrt(widen) * 0.540000021457672119140625);
+        _147 = fast::max(0.89999997615814208984375, sqrt(widen) * 0.540000021457672119140625);
     }
-    float r = _146;
+    float r = _147;
     for (float a = 0.0; r < _74.u_dof.z; a += 2.3999631404876708984375)
     {
         float2 uv = in.v_uv + ((float2(cos(a), sin(a)) * texel) * r);
@@ -91,11 +92,13 @@ fragment fs_out fs(fs_in in [[stage_in]], constant Dof& _74 [[buffer(2)]], const
             reach = fast::min(reach, mine * 2.0);
         }
         float3 color = scene_color.sample(scene_colorSmplr, uv, level(0.0)).xyz;
-        sum += mix(sum / float3(count), color, float3(smoothstep(r - 0.5, r + 0.5, reach)));
+        float takes = smoothstep(r - 0.5, r + 0.5, reach);
+        sum += mix(sum / float3(count), color, float3(takes));
+        over += ((there < (here * 0.980000019073486328125)) ? takes : 0.0);
         count += 1.0;
         r += (widen / r);
     }
-    out.fragment_color = float4(sum / float3(count), 1.0);
+    out.fragment_color = float4(sum / float3(count), over / count);
     return out;
 }
 

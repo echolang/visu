@@ -61,6 +61,16 @@ internal class PersonShadowPass : Pass
      */
     private function layer(Device $device, Texture $map, int32 $layer, int32 $first, int32 $end) : void
     {
+        bool $any = false;
+        for (int32 $k = $first; $k < $end; $k++) {
+            $any = $any || $this->shadows->view($k)->slot >= 0;
+        }
+
+        // nobody reads what an earlier frame left there
+        if (!$any) {
+            return;
+        }
+
         DepthTarget $depth = DepthTarget($map, face: $layer);
         $depth->load = .clear;
         $depth->store = .store;
@@ -71,11 +81,16 @@ internal class PersonShadowPass : Pass
         int32 $i = $first;
         while ($i < $end) {
             PersonShadowView $view = $this->shadows->view($i);
+            if ($view->slot < 0) {
+                $i = $i + 1;
+                continue;
+            }
+
             Vec4 $rect = personShadowRect($i, $this->shadows->resolution);
             $enc->setViewport($rect->x as int32, $rect->y as int32, $rect->z as int32, $rect->w as int32);
             $enc->setScissor($rect->x as int32, $rect->y as int32, $rect->z as int32, $rect->w as int32);
             $enc->upload($view->camera, slot: 1);
-            $this->scene->drawPerson($enc, $i);
+            $this->scene->drawPerson($enc, $view->slot);
             $i = $i + 1;
         }
 

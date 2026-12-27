@@ -1,0 +1,47 @@
+#version 450
+
+// visu::graphics::GpuScene, the triangle stage of an indexed depth set: one workgroup per draw item
+// writes its meshlet's triangles as indices from the item's first triangle on. An index names the
+// item and a meshlet-local vertex, `(item << 6) | local`, so a depth draw places each vertex of a
+// meshlet once, and only the triangles it has
+layout(local_size_x = 64) in;
+
+#include "visu/scenecull.glsl"
+
+layout(std430, set = 2, binding = 0) readonly buffer Items {
+    uvec4 items[];
+};
+
+layout(std430, set = 2, binding = 1) readonly buffer Meshlets {
+    SceneMeshlet meshlets[];
+};
+
+layout(std430, set = 2, binding = 2) readonly buffer Detail {
+    uint detail[];
+};
+
+layout(std430, set = 2, binding = 3) writeonly buffer Indices {
+    uint indices[];
+};
+
+void main()
+{
+    uint i = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uvec4 item = items[i];
+    uvec4 range = meshlets[item.x].range;
+    if (t >= range.z) {
+        return;
+    }
+
+    uint at = item.w + t;
+    if (at >= u_caps.w) {
+        return;
+    }
+
+    uint tri = detail[range.y + t];
+    uint name = i << 6u;
+    indices[at * 3u] = name | (tri & 0xFFu);
+    indices[at * 3u + 1u] = name | ((tri >> 8u) & 0xFFu);
+    indices[at * 3u + 2u] = name | ((tri >> 16u) & 0xFFu);
+}

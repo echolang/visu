@@ -6,7 +6,8 @@
 // changed (a mover's last and new box, a placed or removed static) marks only the entries of
 // the pages it projects onto, face by face and level by level, so a car driving past a torch
 // redraws the few pages it crosses and the rest stay cached. A marked page is read until its
-// redraw: dropping it would take the shadows of everything that stood still with it
+// redraw: dropping it would take the shadows of everything that stood still with it. A box where
+// something that rests changed says so on the physical page too: the depths kept of it are old
 layout(local_size_x = 64) in;
 
 #include "visu/vsmcull.glsl"
@@ -20,7 +21,7 @@ layout(std430, set = 2, binding = 1) buffer Generations {
 };
 
 layout(std430, set = 2, binding = 2) readonly buffer Boxes {
-    // lo then hi of each box
+    // lo then hi of each box, lo.w 1 where something changed that rests, 0 for a mover
     vec4 boxes[];
 };
 
@@ -32,8 +33,13 @@ layout(std430, set = 2, binding = 4) readonly buffer ChangedLights {
     uint changedSlots[];
 };
 
+layout(std430, set = 2, binding = 5) buffer Physical {
+    // owner word, last frame used
+    uvec2 phys[];
+};
+
 // mark this light's entries of `face` under the face-ndc rect `r` (xy min, zw max), every level
-void mark_rect(uint slot, uint face, vec4 r)
+void mark_rect(uint slot, uint face, vec4 r, bool rests)
 {
     for (uint m = 0u; m < VSM_MIPS; m++) {
         uvec2 lo = vsm_page_xy(r.xy, m);
@@ -44,6 +50,9 @@ void mark_rect(uint slot, uint face, vec4 r)
                 uint entry = table[key];
                 if (entry != VSM_NONE) {
                     table[key] = entry | VSM_CHANGED;
+                    if (rests) {
+                        phys[entry & VSM_ENTRY_PAGE].x |= VSM_OWNER_STALE;
+                    }
                 }
             }
         }
@@ -74,6 +83,7 @@ void main()
     for (uint b = 0u; b < u_vsm_counts.w; b++) {
         vec3 lo = boxes[b * 2u].xyz;
         vec3 hi = boxes[b * 2u + 1u].xyz;
+        bool rests = boxes[b * 2u].w > 0.5;
         vec3 closest = clamp(pr.xyz, lo, hi);
         vec3 d = closest - pr.xyz;
         if (dot(d, d) > pr.w * pr.w) {
@@ -83,7 +93,7 @@ void main()
         // the light inside the box: every page of every face may see it
         if (all(greaterThanEqual(pr.xyz, lo)) && all(lessThanEqual(pr.xyz, hi))) {
             for (uint face = 0u; face < 6u; face++) {
-                mark_rect(slot, face, vec4(-1.0, -1.0, 1.0, 1.0));
+                mark_rect(slot, face, vec4(-1.0, -1.0, 1.0, 1.0), rests);
             }
             continue;
         }
@@ -114,7 +124,7 @@ void main()
             if (r.x > 1.0 || r.y > 1.0 || r.z < -1.0 || r.w < -1.0) {
                 continue;
             }
-            mark_rect(slot, face, clamp(r, vec4(-1.0), vec4(1.0)));
+            mark_rect(slot, face, clamp(r, vec4(-1.0), vec4(1.0)), rests);
         }
     }
 }

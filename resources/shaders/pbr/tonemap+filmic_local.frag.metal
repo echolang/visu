@@ -85,6 +85,12 @@ fragment fs_out fs(constant ToneMapUniforms& _52 [[buffer(2)]], texture2d<float>
         color = mix(color, u_bloom.sample(u_bloomSmplr, (gl_FragCoord.xy / _52.u_tm_size.zw), level(0.0)).xyz, float3(_52.u_tm_pass.x));
     }
     color *= exp2(ev);
+    if (_52.u_tm_pass.y > 0.0)
+    {
+        float2 half_size = _52.u_tm_size.zw * 0.5;
+        float out_there = length(gl_FragCoord.xy - half_size) / length(half_size);
+        color *= (1.0 - (_52.u_tm_pass.y * smoothstep(_52.u_tm_pass.z, _52.u_tm_pass.w, out_there)));
+    }
     float level0 = log2(fast::max(dot(fast::max(color, float3(0.0)), float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)), 9.9999999747524270787835121154785e-07));
     float2 uv = gl_FragCoord.xy / _52.u_tm_size.zw;
     float gaussian = u_base.sample(u_baseSmplr, uv).x + ev;
@@ -92,16 +98,16 @@ fragment fs_out fs(constant ToneMapUniforms& _52 [[buffer(2)]], texture2d<float>
     float param_1 = level0;
     float base = mix(gaussian, grid_base(param, param_1, _52, u_grid, u_gridSmplr), _52.u_tm_grid.x);
     float mid = _52.u_tm_local.x;
-    float _300;
+    float _331;
     if (base > mid)
     {
-        _300 = _52.u_tm_local.y;
+        _331 = _52.u_tm_local.y;
     }
     else
     {
-        _300 = _52.u_tm_local.z;
+        _331 = _52.u_tm_local.z;
     }
-    float contrast = _300;
+    float contrast = _331;
     float target = ((contrast * (base - mid)) + (_52.u_tm_local.w * (level0 - base))) + mid;
     color *= exp2(target - level0);
     color *= _52.u_tm_exposure.w;

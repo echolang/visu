@@ -168,7 +168,8 @@ public class LightPass : Pass
         if (!$mirror && !$people) {
             $rayShadow = $ctx->frame->find<RayShadowData>();
         }
-        ShaderProgram $program = guard lightProgram($this->gpu, $mode, frameSpots($ctx->frame->find<LightClusterData>()), $rayShadow != null, $people) else ($e) {
+        bool $spots = frameSpots($ctx->frame->find<LightClusterData>());
+        ShaderProgram $program = guard lightProgram($this->gpu, $mode, $spots, $rayShadow != null, $people) else ($e) {
             return .error(.shader($e));
         }
 
@@ -181,6 +182,15 @@ public class LightPass : Pass
             return .error($e);
         }
         Mesh $mesh = $this->gpu->quad;
+        // bound for its pipeline alone, while the scene is new
+        if ($this->gpu->firstLight($program)) {
+            ShaderProgram $twin = guard lightProgram($this->gpu, $mode, !$spots, $rayShadow != null, $people) else ($e) {
+                $enc->endRender();
+                return .error(.shader($e));
+            }
+            $this->gpu->quadPass($twin, Raster::none())->bind($enc);
+        }
+
         GpuPass $pass = $this->gpu->quadPass($program, Raster::none());
         $pass->bind($enc);
         if ($mirror) {

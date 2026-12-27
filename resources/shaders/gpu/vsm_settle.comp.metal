@@ -35,9 +35,14 @@ struct PageTable
     uint table[1];
 };
 
+struct Physical
+{
+    uint2 phys[1];
+};
+
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
 
-kernel void cs(constant VsmParams& _81 [[buffer(2)]], device Dirty& _107 [[buffer(6)]], device PageTable& _122 [[buffer(7)]], device State& _20 [[buffer(8)]], device Counters& _33 [[buffer(9)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(constant VsmParams& _81 [[buffer(2)]], device Dirty& _107 [[buffer(6)]], device PageTable& _122 [[buffer(7)]], device State& _20 [[buffer(8)]], device Counters& _33 [[buffer(9)]], device Physical& _150 [[buffer(10)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     uint k = gl_GlobalInvocationID.x;
     uint taken = _20.state[12];
@@ -85,6 +90,7 @@ kernel void cs(constant VsmParams& _81 [[buffer(2)]], device Dirty& _107 [[buffe
     if (_138)
     {
         _122.table[key] = entry | 32768u;
+        ((device uint*)&_150.phys[((device uint*)&_107.dirty[k])[0u]])[0u] = key | 2147483648u;
     }
 }
 

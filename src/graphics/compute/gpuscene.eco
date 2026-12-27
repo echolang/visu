@@ -388,7 +388,11 @@ internal struct SceneCullParams
      */
     public float32 $windForce = 0.0f;
     public float32 $windReach = 0.0f;
-    public uint32 $debugPad2 = 0;
+
+    /**
+     * 1 for a depth set that draws by triangle indices (`SceneCullSet.indexed`).
+     */
+    public uint32 $indexed = 0;
 
     /**
      * The chunk grid: its west x, north z, metres a cell, and the chunks' overhang.
@@ -482,11 +486,18 @@ public class GpuScene
     public TransientSlice? $palette;
 
     /**
-     * World boxes where casters changed this frame: statics placed, moved or removed, movers
-     * that moved. The shadow atlas drops the pages of every light these reach. Past
-     * `SCENE_CHANGED_MAX` the rest fold into the last box, which stays conservative.
+     * World boxes where casters changed this frame that rest, or did until now: statics placed, moved
+     * or removed, a row that joined or left the active set. The shadow atlas draws the pages of every
+     * light these reach anew. Past `SCENE_CHANGED_MAX` the rest fold into the last box, which stays
+     * conservative.
      */
     public array<AABB> $changed;
+
+    /**
+     * World boxes where only rows of the active set moved: the atlas lays those over what it keeps of
+     * the rest. Folded like `changed`.
+     */
+    public array<AABB> $moved;
 
     /**
      * The sun cascades' set, the shadow atlas pages' set and the main views' set.
@@ -649,6 +660,8 @@ public class GpuScene
     private bool $prepared;
     private GpuPass? $opaque;
     private GpuPass? $alpha;
+    private GpuPass? $opaqueIndexed;
+    private GpuPass? $alphaIndexed;
     private GpuScan? $scan;
     private array<SceneCullJob> $jobs;
 
@@ -692,9 +705,10 @@ public class GpuScene
         $this->lodBias = 1.0f;
         $this->palette = null;
         $this->changed = arr::room<AABB>(SCENE_CHANGED_MAX as usize);
-        $this->cascades = SceneCullSet('scene.cascades', false, 16384, 262144, 1048576, 0, SHADOW_CASCADES, SCENE_SHADOW_BUCKETS, 0);
+        $this->moved = arr::room<AABB>(SCENE_CHANGED_MAX as usize);
+        $this->cascades = SceneCullSet('scene.cascades', false, 16384, 262144, 1048576, 1048576, SHADOW_CASCADES, SCENE_SHADOW_BUCKETS, 0);
         $this->pages = SceneCullSet('scene.pages', false, 8192, 65536, 524288, 0, 1, SCENE_SHADOW_BUCKETS, 0);
-        $this->persons = SceneCullSet('scene.persons', false, 256, 4096, 65536, 0, PERSON_SHADOW_TILES, SCENE_SHADOW_BUCKETS, 0);
+        $this->persons = SceneCullSet('scene.persons', false, 256, 4096, 65536, 1048576, PERSON_SHADOW_TILES, SCENE_SHADOW_BUCKETS, 0);
         $this->people = arr::room<Frustum>(PERSON_SHADOW_TILES as usize);
         $this->pageWindow = 0;
         $this->moverRoom = 0;
@@ -733,6 +747,8 @@ public class GpuScene
         $this->preparedFrame = 0;
         $this->prepared = false;
         $this->opaque = null;
+        $this->opaqueIndexed = null;
+        $this->alphaIndexed = null;
         $this->alpha = null;
         $this->scan = null;
         $this->jobs = arr::room<SceneCullJob>(4);
@@ -938,7 +954,7 @@ public class GpuScene
         int32 $near = std::math::min($all, SCENE_CASCADE_ROWS);
         // past that many rows a country is wide, not dense: most of it casts under a texel
         int32 $cast = $near + ($all - $near) / 8;
-        $this->cascades->fit(sceneCap($cast, SCENE_CASCADE_PAIRS_PER_ROW), sceneCap($cast, SCENE_CASCADE_ITEMS_PER_ROW), 0);
+        $this->cascades->fit(sceneCap($cast, SCENE_CASCADE_PAIRS_PER_ROW), sceneCap($cast, SCENE_CASCADE_ITEMS_PER_ROW), std::math::min(sceneCap($cast, SCENE_CASCADE_TRIANGLES_PER_ROW), SCENE_CASCADE_TRIANGLES_MAX));
     }
 
     /**
@@ -1134,11 +1150,20 @@ public class GpuScene
     }
 
     /**
-     * Casters changed inside `$box` this frame.
+     * Casters changed inside `$box` this frame. Whatever is not `move` is this, a row that comes to
+     * rest or starts to move included.
      */
     public function change(const AABB& $box) : void
     {
         foldBox($this->changed, $box, SCENE_CHANGED_MAX);
+    }
+
+    /**
+     * A caster that was in the active set, and still is, moved inside `$box`.
+     */
+    public function move(const AABB& $box) : void
+    {
+        foldBox($this->moved, $box, SCENE_CHANGED_MAX);
     }
 
     /**
@@ -1171,6 +1196,7 @@ public class GpuScene
         $this->pinnedTo->clear();
         $this->transitions = 0;
         $this->changed->clear();
+        $this->moved->clear();
         $this->cascades->culled = false;
         $this->pages->culled = false;
         $this->persons->culled = false;
@@ -1389,14 +1415,7 @@ public class GpuScene
      */
     public function drawCascade(RenderEncoder $enc, int32 $pass) : void
     {
-        $this->ensurePasses();
-        GpuPass $opaque = guard $this->opaque else {
-            return;
-        }
-        GpuPass $alpha = guard $this->alpha else {
-            return;
-        }
-        $this->draw($enc, $this->cascades, $pass, $opaque, $alpha);
+        $this->drawIndexed($enc, $this->cascades, $pass);
     }
 
     /**
@@ -1405,6 +1424,16 @@ public class GpuScene
      */
     internal function drawPerson(RenderEncoder $enc, int32 $pass) : void
     {
+        $this->drawIndexed($enc, $this->persons, $pass);
+    }
+
+    /**
+     * Record pass `$pass` of a depth set that draws by index, both buckets. The cull gives either
+     * these draws their triangles or, when those pass the index buffer, the ones behind them
+     * their whole items.
+     */
+    private function drawIndexed(RenderEncoder $enc, SceneCullSet $set, int32 $pass) : void
+    {
         $this->ensurePasses();
         GpuPass $opaque = guard $this->opaque else {
             return;
@@ -1412,7 +1441,34 @@ public class GpuScene
         GpuPass $alpha = guard $this->alpha else {
             return;
         }
-        $this->draw($enc, $this->persons, $pass, $opaque, $alpha);
+        GpuPass $opaqueIndexed = guard $this->opaqueIndexed else {
+            return;
+        }
+        GpuPass $alphaIndexed = guard $this->alphaIndexed else {
+            return;
+        }
+        ModelBank $bank = guard $this->bank else {
+            return;
+        }
+        if (!$set->culled || $pass < 0 || $pass >= $set->passes) {
+            return;
+        }
+
+        Buffer $args = sceneHeld($set->args);
+        int32 $solid = $pass * $set->keys + (SCENE_BUCKET_OPAQUE as int32);
+        int32 $cut = $pass * $set->keys + (SCENE_BUCKET_ALPHA as int32);
+        int32 $whole = $set->passes * $set->keys;
+        $opaqueIndexed->bind($enc);
+        $this->bindPulled($enc, $set, $bank);
+        $enc->setIndexBuffer(sceneHeld($set->indices), IndexType::uint32);
+        $enc->drawIndexedIndirect($args, $set->drawOffset($solid));
+        $opaque->bind($enc);
+        $enc->drawIndirect($args, $set->drawOffset($whole + $solid));
+        $alphaIndexed->bind($enc);
+        $this->bindTable($enc, $bank);
+        $enc->drawIndexedIndirect($args, $set->drawOffset($cut));
+        $alpha->bind($enc);
+        $enc->drawIndirect($args, $set->drawOffset($whole + $cut));
     }
 
     /**
@@ -1532,7 +1588,7 @@ public class GpuScene
         uint32 $d2 = sceneWord($c, SCENE_COUNTER_DROPPED_ITEMS);
         uint32 $d3 = sceneWord($c, SCENE_COUNTER_DROPPED_TRIANGLES);
         string $out = "{$set->label}: chunk pairs {$chunkPairs}/{$set->chunkPairCap} pairs {$pairs}/{$set->pairCap} items {$items}/{$set->itemCap}";
-        if ($set->gbuffer) {
+        if ($set->indexed) {
             $out->append(" triangles {$tris}/{$set->triangleCap}");
         }
 
@@ -1553,6 +1609,25 @@ public class GpuScene
                 }
 
                 $out->append(" pass{$p} {$tris} tris");
+                $p = $p + 1;
+            }
+        }
+
+        if (!$set->gbuffer && $set->indexed) {
+            // what each pass draws, solid and cut-out together
+            array<uint8> $a = guard $this->device->readbackBuffer(sceneHeld($set->args), 0 as uint64, ((SCENE_ARGS_DRAW_BASE + $set->passes * $set->keys * SCENE_DRAW_WORDS) * 4) as uint64) else ($e) {
+                return $out;
+            }
+            int32 $p = 0;
+            while ($p < $set->passes) {
+                uint32 $drawn = 0;
+                int32 $k = 0;
+                while ($k < $set->keys) {
+                    $drawn = $drawn + sceneWord($a, SCENE_ARGS_DRAW_BASE + ($p * $set->keys + $k) * SCENE_DRAW_WORDS) / 3;
+                    $k = $k + 1;
+                }
+
+                $out->append(" pass{$p} {$drawn} tris");
                 $p = $p + 1;
             }
         }
@@ -1739,6 +1814,8 @@ public class GpuScene
 
         if ($set->gbuffer) {
             $params->blending = $this->blending;
+        } else if ($set->indexed) {
+            $params->indexed = 1;
         }
 
         // lamp shadow pages are kept from frame to frame, so nothing sways in them
@@ -1782,6 +1859,7 @@ public class GpuScene
         ComputeProgram $meshletKernel = sceneKernel($this->device, $shaders, 'scene_meshlets');
         ComputeProgram $argsKernel = sceneKernel($this->device, $shaders, 'scene_args');
         ComputeProgram $triangleKernel = sceneKernel($this->device, $shaders, 'scene_triangles');
+        ComputeProgram $indexKernel = sceneKernel($this->device, $shaders, 'scene_indices');
         GpuScan $scan = $this->ensureScan();
         Buffer $chunkTable = $this->chunks->table->buffer();
         Buffer $lists = $this->chunks->list->buffer();
@@ -1851,7 +1929,7 @@ public class GpuScene
             uint32 $groups = ($set->walkGroups() + 1) as uint32;
             $scan->scanIndirect($enc, sceneHeld($set->walkItems), 0, sceneHeld($set->counters), SCENE_COUNTER_WALK_SCAN as uint32, $groups);
             $enc->barrier();
-            if ($set->gbuffer) {
+            if ($set->indexed) {
                 $scan->scanIndirect($enc, sceneHeld($set->walkTriangles), 0, sceneHeld($set->counters), SCENE_COUNTER_WALK_SCAN as uint32, $groups);
                 $enc->barrier();
             }
@@ -1865,20 +1943,30 @@ public class GpuScene
             $this->argsStage($enc, $argsKernel, $job, 2);
         }
 
-        // the triangle stage of every G-buffer set
+        // the triangle stage of every set that draws by index
         $enc = $this->stage($ctx, $enc, 'triangles');
         foreach ($this->jobs as $job) {
             SceneCullSet $set = $job->set;
-            if (!$set->gbuffer) {
+            if (!$set->indexed) {
                 continue;
             }
 
-            $enc->setKernel($triangleKernel);
+            if ($set->gbuffer) {
+                $enc->setKernel($triangleKernel);
+            } else {
+                $enc->setKernel($indexKernel);
+            }
+
             $enc->upload($job->params, slot: 0);
             $enc->bindStorage(0, sceneHeld($set->items));
             $enc->bindStorage(1, $bank->arena->meshletBuffer());
             $enc->bindStorage(2, $bank->arena->detailBuffer());
             $enc->bindStorage(3, sceneHeld($set->indices));
+            if (!$set->gbuffer) {
+                $enc->dispatchIndirect(sceneHeld($set->args), (SCENE_ARGS_TRIANGLES * 4) as uint64);
+                continue;
+            }
+
             $enc->bindStorage(4, $this->instances->buffer());
             $enc->bindStorage(5, sceneHeld($set->drawItems));
             $enc->bindStorage(6, $this->poses->buffer());
@@ -2177,6 +2265,8 @@ public class GpuScene
 
         $this->opaque = depthPullPass($this->device, 'depth_pull');
         $this->alpha = depthPullPass($this->device, 'depth_pull+alpha');
+        $this->opaqueIndexed = depthPullPass($this->device, 'depth_pull+indexed');
+        $this->alphaIndexed = depthPullPass($this->device, 'depth_pull+indexed_alpha');
     }
 }
 
@@ -2234,6 +2324,15 @@ internal const float32 SCENE_MAIN_TRIANGLES_PER_ROW = 12.0f;
 internal const float32 SCENE_CASCADE_PAIRS_PER_ROW = 2.0f;
 internal const float32 SCENE_CASCADE_ITEMS_PER_ROW = 4.0f;
 internal const int32 SCENE_CAP_MAX = 8388608;
+
+/**
+ * Triangles a cascade set takes index room for (12 bytes each), and the most of any. Measured on
+ * 8 km with 1.2 million plants: 7.3 million on the frames that draw the fourth cascade with
+ * a lake in view, 1 to 3.6 million on the others. A frame past the room draws its meshlets whole,
+ * slower and with nothing missing.
+ */
+internal const float32 SCENE_CASCADE_TRIANGLES_PER_ROW = 8.0f;
+internal const int32 SCENE_CASCADE_TRIANGLES_MAX = 8388608;
 
 /**
  * Rows the cascades take full room for; of those past it an eighth. Measured on 8 km with 1.3

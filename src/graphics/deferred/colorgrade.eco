@@ -65,6 +65,12 @@ public struct ColorGrade
     public float32 $saturation = 1.0f;
 
     /**
+     * Colour for what has little of it, -1 to 1: dull greens and a pale sky gain, what is vivid
+     * already stays, and so does skin, nearly.
+     */
+    public float32 $vibrance = 0.0f;
+
+    /**
      * The usual three wheels: `lift` moves the blacks, `gamma` bends the middle, `gain` scales
      * the whites.
      */
@@ -77,6 +83,11 @@ public struct ColorGrade
      */
     public Vec3 $shadows = Vec3(0.0f);
     public Vec3 $highlights = Vec3(0.0f);
+
+    /**
+     * Darker corners. The one part of a grade that is not in the table, as it knows where a pixel is.
+     */
+    public Vignette $vignette = Vignette();
 
     public constructor()
     {
@@ -108,7 +119,7 @@ public struct ColorGrade
 internal struct GradeUniforms
 {
     /**
-     * x strength, y contrast, z saturation.
+     * x strength, y contrast, z saturation, w vibrance.
      */
     public Vec4 $params;
 
@@ -178,7 +189,7 @@ internal function gradeUniforms(const ColorGrade& $grade) : GradeUniforms
     Vec3 $warm = Vec3(1.0f + 0.25f * $grade->temperature, 1.0f - 0.1f * $grade->tint, 1.0f - 0.25f * $grade->temperature);
     $warm = $warm * (1.0f / luminance($warm));
     GradeUniforms $u;
-    $u->params = Vec4(math::clamp($grade->strength, 0.0f, 1.0f), $grade->contrast, $grade->saturation, 0.0f);
+    $u->params = Vec4(math::clamp($grade->strength, 0.0f, 1.0f), $grade->contrast, $grade->saturation, $grade->vibrance);
     $u->weights = Vec4($share[0], $share[1], $share[2], $share[3]);
     $u->balance = Vec4($warm, 0.0f);
     $u->lift = Vec4($grade->lift, 0.0f);
@@ -203,10 +214,29 @@ public function gradeKnobs(const ColorGrade& $grade, Vec3 $c) : Vec3
     );
     float32 $luma = luminance($d);
     $d = Vec3($luma) + ($d - Vec3($luma)) * $u->params->z;
+    $d = $d + ($d - Vec3($luma)) * ($u->params->w * vibranceShare($d));
     float32 $l = math::clamp($luma, 0.0f, 1.0f);
     $d = $d + Vec3($u->shadows->x, $u->shadows->y, $u->shadows->z) * ((1.0f - $l) * (1.0f - $l));
     $d = $d + Vec3($u->highlights->x, $u->highlights->y, $u->highlights->z) * ($l * $l);
     return clamp($d, 0.0f, 1.0f);
+}
+
+/**
+ * How much of the vibrance `$d` takes: less the more colour it has, and little on the oranges between
+ * red and yellow, where skin is.
+ */
+private function vibranceShare(Vec3 $d) : float32
+{
+    float32 $most = math::max($d->x, math::max($d->y, $d->z));
+    float32 $least = math::min($d->x, math::min($d->y, $d->z));
+    float32 $colour = $most - $least;
+    float32 $dull = 1.0f - math::clamp($colour, 0.0f, 1.0f);
+    float32 $skin = 0.0f;
+    if ($colour > 0.0001f && $d->x >= $d->y && $d->y >= $d->z) {
+        float32 $hue = ($d->y - $d->z) / $colour;
+        $skin = math::max(1.0f - math::abs($hue - 0.45f) / 0.35f, 0.0f);
+    }
+    return $dull * $dull * (1.0f - 0.75f * $skin);
 }
 
 /**

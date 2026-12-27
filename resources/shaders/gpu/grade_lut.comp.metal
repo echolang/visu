@@ -35,17 +35,52 @@ float3 gamma_correct(thread const float3& color)
 }
 
 static inline __attribute__((always_inline))
-float3 grade_knobs(thread const float3& c, constant GradeUniforms& _105)
+float vibrance_share(thread const float3& d)
 {
-    float3 param = _105.u_balance.xyz;
+    float colour = fast::max(d.x, fast::max(d.y, d.z)) - fast::min(d.x, fast::min(d.y, d.z));
+    float dull = 1.0 - fast::clamp(colour, 0.0, 1.0);
+    float skin = 0.0;
+    bool _131 = colour > 9.9999997473787516355514526367188e-05;
+    bool _139;
+    if (_131)
+    {
+        _139 = d.x >= d.y;
+    }
+    else
+    {
+        _139 = _131;
+    }
+    bool _147;
+    if (_139)
+    {
+        _147 = d.y >= d.z;
+    }
+    else
+    {
+        _147 = _139;
+    }
+    if (_147)
+    {
+        float hue = (d.y - d.z) / colour;
+        skin = fast::max(1.0 - (abs(hue - 0.449999988079071044921875) / 0.3499999940395355224609375), 0.0);
+    }
+    return (dull * dull) * (1.0 - (0.75 * skin));
+}
+
+static inline __attribute__((always_inline))
+float3 grade_knobs(thread const float3& c, constant GradeUniforms& _180)
+{
+    float3 param = _180.u_balance.xyz;
     float3 d = c * gamma_correct(param);
-    d = fast::max((_105.u_gain.xyz * d) + (_105.u_lift.xyz * (float3(1.0) - d)), float3(0.0));
-    d = powr(d, float3(1.0) / _105.u_gamma.xyz);
-    d = float3(0.449999988079071044921875) + ((d - float3(0.449999988079071044921875)) * _105.u_params.y);
+    d = fast::max((_180.u_gain.xyz * d) + (_180.u_lift.xyz * (float3(1.0) - d)), float3(0.0));
+    d = powr(d, float3(1.0) / _180.u_gamma.xyz);
+    d = float3(0.449999988079071044921875) + ((d - float3(0.449999988079071044921875)) * _180.u_params.y);
     float luma = dot(d, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
-    d = float3(luma) + ((d - float3(luma)) * _105.u_params.z);
+    d = float3(luma) + ((d - float3(luma)) * _180.u_params.z);
+    float3 param_1 = d;
+    d += ((d - float3(luma)) * (_180.u_params.w * vibrance_share(param_1)));
     float l = fast::clamp(luma, 0.0, 1.0);
-    d += (((_105.u_shadows.xyz * (1.0 - l)) * (1.0 - l)) + ((_105.u_highlights.xyz * l) * l));
+    d += (((_180.u_shadows.xyz * (1.0 - l)) * (1.0 - l)) + ((_180.u_highlights.xyz * l) * l));
     return fast::clamp(d, float3(0.0), float3(1.0));
 }
 
@@ -62,48 +97,48 @@ float3 grade_lookup(texture2d<float> table, sampler tableSmplr, thread const flo
     return mix(a, b, float3(at.z - low));
 }
 
-kernel void cs(constant GradeUniforms& _105 [[buffer(2)]], texture2d<float> u_look0 [[texture(0)]], texture2d<float> u_look1 [[texture(1)]], texture2d<float> u_look2 [[texture(2)]], texture2d<float> u_look3 [[texture(3)]], texture2d<float, access::write> u_to [[texture(16)]], sampler u_look0Smplr [[sampler(0)]], sampler u_look1Smplr [[sampler(1)]], sampler u_look2Smplr [[sampler(2)]], sampler u_look3Smplr [[sampler(3)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(constant GradeUniforms& _180 [[buffer(2)]], texture2d<float> u_look0 [[texture(0)]], texture2d<float> u_look1 [[texture(1)]], texture2d<float> u_look2 [[texture(2)]], texture2d<float> u_look3 [[texture(3)]], texture2d<float, access::write> u_to [[texture(16)]], sampler u_look0Smplr [[sampler(0)]], sampler u_look1Smplr [[sampler(1)]], sampler u_look2Smplr [[sampler(2)]], sampler u_look3Smplr [[sampler(3)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     int2 p = int2(gl_GlobalInvocationID.xy);
     int size = 32;
-    bool _217 = p.x >= (size * size);
-    bool _225;
-    if (!_217)
+    bool _304 = p.x >= (size * size);
+    bool _312;
+    if (!_304)
     {
-        _225 = p.y >= size;
+        _312 = p.y >= size;
     }
     else
     {
-        _225 = _217;
+        _312 = _304;
     }
-    if (_225)
+    if (_312)
     {
         return;
     }
     float3 plain = float3(float(spvSMod(p.x, size)), float(p.y), float(p.x / size)) / float3(31.0);
     float3 param = plain;
-    float3 c = grade_knobs(param, _105);
-    float3 graded = c * (1.0 - fast::min(dot(_105.u_weights, float4(1.0)), 1.0));
-    if (_105.u_weights.x > 0.0)
+    float3 c = grade_knobs(param, _180);
+    float3 graded = c * (1.0 - fast::min(dot(_180.u_weights, float4(1.0)), 1.0));
+    if (_180.u_weights.x > 0.0)
     {
         float3 param_1 = c;
-        graded += (grade_lookup(u_look0, u_look0Smplr, param_1) * _105.u_weights.x);
+        graded += (grade_lookup(u_look0, u_look0Smplr, param_1) * _180.u_weights.x);
     }
-    if (_105.u_weights.y > 0.0)
+    if (_180.u_weights.y > 0.0)
     {
         float3 param_2 = c;
-        graded += (grade_lookup(u_look1, u_look1Smplr, param_2) * _105.u_weights.y);
+        graded += (grade_lookup(u_look1, u_look1Smplr, param_2) * _180.u_weights.y);
     }
-    if (_105.u_weights.z > 0.0)
+    if (_180.u_weights.z > 0.0)
     {
         float3 param_3 = c;
-        graded += (grade_lookup(u_look2, u_look2Smplr, param_3) * _105.u_weights.z);
+        graded += (grade_lookup(u_look2, u_look2Smplr, param_3) * _180.u_weights.z);
     }
-    if (_105.u_weights.w > 0.0)
+    if (_180.u_weights.w > 0.0)
     {
         float3 param_4 = c;
-        graded += (grade_lookup(u_look3, u_look3Smplr, param_4) * _105.u_weights.w);
+        graded += (grade_lookup(u_look3, u_look3Smplr, param_4) * _180.u_weights.w);
     }
-    u_to.write(float4(mix(plain, fast::clamp(graded, float3(0.0), float3(1.0)), float3(_105.u_params.x)), 1.0), uint2(p));
+    u_to.write(float4(mix(plain, fast::clamp(graded, float3(0.0), float3(1.0)), float3(_180.u_params.x)), 1.0), uint2(p));
 }
 

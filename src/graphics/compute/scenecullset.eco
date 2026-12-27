@@ -15,10 +15,17 @@ public class SceneCullSet
     public string $label;
 
     /**
-     * A G-buffer set sorts by class, tests normal cones and expands triangles into indices for an
-     * indexed draw; a depth set sorts by shadow bucket and draws items as they are.
+     * A G-buffer set sorts by class, tests normal cones and draws by triangle indices; a depth set
+     * sorts by shadow bucket.
      */
     public const bool $gbuffer;
+
+    /**
+     * Whether every item's triangles are written out as indices: a G-buffer set, and a depth set
+     * given room for triangles. The other depth sets draw items as they are, the vertices of a
+     * full meshlet each whatever it holds, which is mostly nothing.
+     */
+    public const bool $indexed;
     public int32 $chunkPairCap;
     public int32 $pairCap;
     public int32 $itemCap;
@@ -42,7 +49,7 @@ public class SceneCullSet
 
     /**
      * A G-buffer set's per-item record for the vertex programs (`SceneDrawItem`, 48 bytes) and
-     * its triangle indices.
+     * the triangle indices of an indexed set.
      */
     public Buffer? $drawItems;
     public Buffer? $indices;
@@ -92,8 +99,10 @@ public class SceneCullSet
     )
     {
         assert($passes * $keys <= SCENE_SEGMENTS_MAX, 'scene cull set: more draws than the args hold');
+        assert($gbuffer || $passes * $keys * 2 <= SCENE_SEGMENTS_MAX, 'scene cull set: a depth set has every draw twice');
         $this->label = $label;
         $this->gbuffer = $gbuffer;
+        $this->indexed = $gbuffer || $triangles > 0;
         $this->chunkPairCap = $chunkPairs;
         $this->pairCap = $pairs;
         $this->itemCap = $items;
@@ -127,7 +136,7 @@ public class SceneCullSet
     }
 
     /**
-     * Raise the pair, item and (a G-buffer set's) triangle caps to at least `$pairs`, `$items`
+     * Raise the pair, item and (an indexed set's) triangle caps to at least `$pairs`, `$items`
      * and `$triangles`, for a scene reserved for
      * that many rows: a set sized for a few thousand instances drops whole chunks of a scatter of
      * hundreds of thousands. Never lowers a cap. A set already allocated is dropped and comes
@@ -136,7 +145,7 @@ public class SceneCullSet
     public function fit(int32 $pairs, int32 $items, int32 $triangles) : void
     {
         bool $grew = false;
-        if ($this->gbuffer && $triangles > $this->triangleCap) {
+        if ($this->indexed && $triangles > $this->triangleCap) {
             $this->triangleCap = $triangles;
             $grew = true;
         }
@@ -239,9 +248,9 @@ public class SceneCullSet
         $this->matrix = Buffer($device, BufferDesc(BUFFER_STORAGE, ($this->matrixWords($this->matrixKeys) * 4) as uint64, "{$l}.matrix"));
         $this->pairs = Buffer($device, BufferDesc(BUFFER_STORAGE, ($this->pairCap * 16) as uint64, "{$l}.pairs"));
         $this->pairItems = Buffer($device, BufferDesc(BUFFER_STORAGE, (($this->pairCap + 1) * 4) as uint64, "{$l}.pairitems"));
-        // a depth set never reads the triangle counts, but the kernels bind them
+        // a set without indices never reads the triangle counts, but the kernels bind them
         int32 $triangleWords = 1;
-        if ($this->gbuffer) {
+        if ($this->indexed) {
             $triangleWords = $this->pairCap + 1;
         }
 
@@ -249,7 +258,7 @@ public class SceneCullSet
         $this->pairWalk = Buffer($device, BufferDesc(BUFFER_STORAGE, (($this->pairCap + 1) * 4) as uint64, "{$l}.pairwalk"));
         $this->walkItems = Buffer($device, BufferDesc(BUFFER_STORAGE, ($this->walkGroups() + 1) as uint64 * 4, "{$l}.walkitems"));
         int32 $walkTriangleWords = 1;
-        if ($this->gbuffer) {
+        if ($this->indexed) {
             $walkTriangleWords = $this->walkGroups() + 1;
         }
 
@@ -257,6 +266,9 @@ public class SceneCullSet
         $this->items = Buffer($device, BufferDesc(BUFFER_STORAGE, ($this->itemCap * 16) as uint64, "{$l}.items"));
         if ($this->gbuffer) {
             $this->drawItems = Buffer($device, BufferDesc(BUFFER_STORAGE, ($this->itemCap * 48) as uint64, "{$l}.drawitems"));
+        }
+
+        if ($this->indexed) {
             $this->indices = Buffer($device, BufferDesc(BUFFER_STORAGE | BUFFER_INDEX, (($this->triangleCap as uint64) * 12), "{$l}.indices"));
         }
     }
@@ -280,7 +292,11 @@ public class SceneCullSet
         $n = $n + ($this->pairCap as int64) * 16 + (($this->pairCap + 1) as int64) * 8 + ($this->itemCap as int64) * 16;
         $n = $n + (($this->walkGroups() + 1) as int64) * 8;
         if ($this->gbuffer) {
-            $n = $n + (($this->pairCap + 1) as int64) * 4 + ($this->itemCap as int64) * 48 + ($this->triangleCap as int64) * 12;
+            $n = $n + ($this->itemCap as int64) * 48;
+        }
+
+        if ($this->indexed) {
+            $n = $n + (($this->pairCap + 1) as int64) * 4 + ($this->triangleCap as int64) * 12;
         }
 
         return $n;

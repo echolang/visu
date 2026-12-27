@@ -92,6 +92,12 @@ fragment fs_out fs(constant ToneMapUniforms& _58 [[buffer(2)]], texture2d<float>
         color = mix(color, u_bloom.sample(u_bloomSmplr, (gl_FragCoord.xy / _58.u_tm_size.zw), level(0.0)).xyz, float3(_58.u_tm_pass.x));
     }
     color *= exp2(ev);
+    if (_58.u_tm_pass.y > 0.0)
+    {
+        float2 half_size = _58.u_tm_size.zw * 0.5;
+        float out_there = length(gl_FragCoord.xy - half_size) / length(half_size);
+        color *= (1.0 - (_58.u_tm_pass.y * smoothstep(_58.u_tm_pass.z, _58.u_tm_pass.w, out_there)));
+    }
     color *= _58.u_tm_exposure.w;
     float4 param = _58.u_tm_in[0];
     float4 param_1 = _58.u_tm_in[1];

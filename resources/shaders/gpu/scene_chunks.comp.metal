@@ -239,7 +239,7 @@ bool scene_too_small(thread const SceneView& v, thread const float3& lo, thread 
     return r < (v.eye.w * length(fast::clamp(e, lo, hi) - e));
 }
 
-kernel void cs(constant SceneCullParams& _229 [[buffer(2)]], device Chunks& _481 [[buffer(6)]], device Views& _332 [[buffer(7)]], device Occupied& _458 [[buffer(8)]], device ChunkPairs& _638 [[buffer(9)]], device Tiles& _355 [[buffer(10)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
+kernel void cs(constant SceneCullParams& _229 [[buffer(2)]], device Chunks& _481 [[buffer(6)]], device Views& _332 [[buffer(7)]], device Occupied& _458 [[buffer(8)]], device ChunkPairs& _643 [[buffer(9)]], device Tiles& _355 [[buffer(10)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
 {
     threadgroup spvUnsafeArray<uint, 256> s_scan;
     uint t = gl_LocalInvocationID.x;
@@ -383,7 +383,7 @@ kernel void cs(constant SceneCullParams& _229 [[buffer(2)]], device Chunks& _481
         {
             if (!spatialCandidate)
             {
-                keep = true;
+                keep = (view.meta.z & 32u) == 0u;
             }
         }
     }
@@ -414,7 +414,7 @@ kernel void cs(constant SceneCullParams& _229 [[buffer(2)]], device Chunks& _481
         uint at = (_355.tiles[g] + s_scan[t]) - own;
         if (at < _229.u_caps.x)
         {
-            _638.chunkPairs[at] = uint2(name, v);
+            _643.chunkPairs[at] = uint2(name, v);
         }
     }
 }

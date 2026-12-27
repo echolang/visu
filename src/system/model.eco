@@ -1170,6 +1170,15 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
     }
 
     /**
+     * Have the model just attached to `$e` drawn with the next frame, whatever else still waits: it
+     * takes the place of one that is on screen.
+     */
+    public function hasten(Entity $e) : void
+    {
+        $this->urgent[] = $e;
+    }
+
+    /**
      * Models that were placed and are not drawn yet: they come in over the next frames.
      */
     public const function waiting() : int32
@@ -1248,10 +1257,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
 
             int32 $row = $this->scene->acquire();
             ModelRecord $rec = ModelRecord($row, $handles, ModelKind::statics, $slot, 0, false, true, 0, $this->outlineOf($e));
-            SceneRow $shown = $this->rowFor($rec, $bounds, $static->lodBias, $static->tint, 0.0f, $h->anyCast, false, true);
-            $shown->surface = $static->surface;
-            $shown->wear = $this->wearCode($static->wear);
-            $shown->main = $static->shown;
+            SceneRow $shown = $this->staticRow($rec, $static, $bounds, $h->anyCast);
             $this->scene->write($row, $shown, $world);
             $this->scene->change($bounds);
             $this->records->attach($e, $rec);
@@ -1364,10 +1370,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             $slot = $views->statics->place($e, $rec->handles, $world, $bounds, $static->tint, $static->lodBias);
         }
 
-        SceneRow $shown = $this->rowFor($rec, $bounds, $static->lodBias, $static->tint, 0.0f, $h->anyCast, false, true);
-        $shown->surface = $static->surface;
-        $shown->wear = $this->wearCode($static->wear);
-        $shown->main = $static->shown;
+        SceneRow $shown = $this->staticRow($rec, $static, $bounds, $h->anyCast);
         $this->scene->write($rec->row, $shown, $world);
         // one that only looks different throws the shadow it threw
         if ($old->min != $bounds->min || $old->max != $bounds->max) {
@@ -1376,6 +1379,8 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         }
         ModelRecord& $held = $this->records->get($e);
         $held->slot = $slot;
+        $this->leaveMovingList($e);
+        $this->forgetMover($e);
     }
 
     private function refreshDynamic(Entities $entities, Entity $e) : void
@@ -1484,6 +1489,11 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         }
 
         ModelRecord& $rec = $this->records->get($e);
+        if ($rec->kind == ModelKind::statics && $rec->movedIn != $update) {
+            $this->moveStatic($entities, $e, $update, $eye);
+            return $rec->linked;
+        }
+
         if ($rec->kind != ModelKind::dynamic || $rec->movedIn == $update) {
             return $rec->linked;
         }
@@ -1519,16 +1529,73 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             $this->noteMover($e, $bounds, $h->anyCast, $eye);
         }
 
-        if (!$rec->moving) {
-            $rec->moving = true;
-            $rec->movingAt = $this->movingRecords->count() as int32;
-            $this->movingRecords[] = $e;
-            $this->movingUpdates[] = $update;
-        } else {
+        $this->keepMoving($e, $rec, $update);
+        return $rec->linked;
+    }
+
+    /**
+     * Keep `$e` on the moving list for `$update`.
+     */
+    private function keepMoving(Entity $e, ModelRecord& $rec, uint32 $update) : void
+    {
+        if ($rec->moving) {
             $this->movingUpdates[$rec->movingAt as usize] = $update;
+            return;
         }
 
-        return $rec->linked;
+        $rec->moving = true;
+        $rec->movingAt = $this->movingRecords->count() as int32;
+        $this->movingRecords[] = $e;
+        $this->movingUpdates[] = $update;
+    }
+
+    /**
+     * A placed model that is knocked over or carried off, moved through `Entities.move`: its row takes
+     * the two poses as a dynamic's does, in the look it was placed with, until an update leaves it
+     * alone. The CPU views know statics by their octree and place it anew each time.
+     */
+    private function moveStatic(Entities $entities, Entity $e, uint32 $update, Vec3 $eye) : void
+    {
+        ModelRecord& $rec = $this->records->get($e);
+        $rec->movedIn = $update;
+        if ($this->cpu != null) {
+            $this->refreshStatic($entities, $e);
+            return;
+        }
+
+        StaticModel& $static = $entities->get<StaticModel>($e);
+        ModelHandles $h = $this->tables->models[$rec->handles as usize];
+        if (!$h->model->id->equals($static->model)) {
+            // the queued refresh takes the new model first
+            return;
+        }
+
+        if (!$rec->moving) {
+            // the shadow it threw where it stood goes
+            $this->scene->change($this->scene->homeBox($rec->row));
+        }
+
+        Transform& $t = $entities->get<Transform>($e);
+        Mat4 $was = $t->world($entities, 0.0f);
+        Mat4 $now = $t->world($entities);
+        AABB $bounds = $h->model->bounds->transformed($was);
+        $bounds->extend($h->model->bounds->transformed($now));
+        SceneRow $row = $this->staticRow($rec, $static, $bounds, $h->anyCast);
+        $this->scene->write($rec->row, $row, moving: decomposePose($was), decomposePose($now));
+        $this->noteMover($e, $bounds, $h->anyCast, $eye);
+        $this->keepMoving($e, $rec, $update);
+    }
+
+    /**
+     * The row of a placed model in `$bounds`, look included.
+     */
+    private const function staticRow(const ModelRecord& $rec, const StaticModel& $static, const AABB& $bounds, bool $casts) : SceneRow
+    {
+        SceneRow $row = $this->rowFor($rec, $bounds, $static->lodBias, $static->tint, 0.0f, $casts, false, true);
+        $row->surface = $static->surface;
+        $row->wear = $this->wearCode($static->wear);
+        $row->main = $static->shown;
+        return $row;
     }
 
     /**
@@ -1541,6 +1608,12 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         ModelHandles $h = $this->tables->models[$rec->handles as usize];
         Mat4 $world = $entities->get<Transform>($e)->world($entities);
         AABB $bounds = $h->model->bounds->transformed($world);
+        if ($rec->kind == ModelKind::statics) {
+            $this->scene->write($rec->row, $this->staticRow($rec, $entities->get<StaticModel>($e), $bounds, $h->anyCast), $world);
+            $this->settleMover($e, $bounds, $h->anyCast);
+            return;
+        }
+
         DynamicDraw& $draw = $this->tables->dynamics->at($rec->slot as usize);
         $draw->world = $world;
         $draw->bounds = $bounds;
@@ -1758,7 +1831,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         bool $turn = (($this->moverFrame + ($e->fold() as int32)) % MOVER_SHADOW_EVERY) == 0;
         bool $near = length($bounds->center() - $eye) < MOVER_SHADOW_NEAR;
         if ($turn || ($near && $track->strayed($bounds, $this->scene->still))) {
-            $this->scene->change($track->swept);
+            $this->scene->move($track->swept);
             $track->drawn = $bounds;
             $track->swept = $bounds;
             $track->moved = false;

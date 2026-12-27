@@ -7,7 +7,9 @@
  * CPU. A light that was added, moved or removed is retired (its generation moves); a box where
  * casters changed marks only the pages it reaches, and a marked page is read as it is until its
  * redraw, light by light in turns when more wait than fit: what stood still keeps its shadow while something
- * walks by. A moving light's shadow cannot be cached,
+ * walks by. A page that only movers change keeps the depths of what rests by themselves (`resting`)
+ * and draws what moves over them, so somebody in a furnished room costs their own triangles and not
+ * the room's. A moving light's shadow cannot be cached,
  * so while it moves it asks for pages `movingBias` levels coarser: fewer pages to cull and
  * draw, the same lookup. `PointLightSystem` owns one on the clustered path; the page math lives
  * in `visu/vsm.glsl`, which these constants mirror.
@@ -47,7 +49,7 @@ public const int32 VSM_MAX_DIRTY = 256;
 public const int32 VSM_REQUEST_STEP = 4;
 
 /**
- * Change boxes one frame keeps; the rest fold into the last.
+ * Change boxes one frame keeps of each kind, of what rests and of movers; the rest fold into the last.
  */
 public const int32 VSM_BOXES_MAX = 64;
 
@@ -55,9 +57,9 @@ public const int32 VSM_BOXES_MAX = 64;
  * The state words after the views in `viewsState`, as `visu/vsmcull.glsl` lays them out: the
  * clear draw, misses per level, free candidates per list, dirty pages, misses dropped, the
  * pool's level bias (1/256) and how many turns the lights with changed pages take, both
- * carried from frame to frame, the copy dispatch, and the requested pages waiting for a redraw in
- * place, all of them and those whose light has its turn, and the most pages a frame draws while the
- * scene has no room for more (0: no limit).
+ * carried from frame to frame, the copy dispatch, the draws the requested pages waiting for a redraw
+ * in place want, those pages whose light has its turn and that take one draw, the most pages a frame
+ * draws while the scene has no room for more (0: no limit), and the pages that take two.
  */
 internal const int32 VSM_STATE_MISSES = 4;
 internal const int32 VSM_STATE_CANDIDATES = 9;
@@ -68,6 +70,7 @@ internal const int32 VSM_STATE_TURNS = 15;
 internal const int32 VSM_STATE_COPY = 16;
 internal const int32 VSM_STATE_CHANGED = 19;
 internal const int32 VSM_STATE_LIMIT = 21;
+internal const int32 VSM_STATE_PAIRED = 22;
 internal const int32 VSM_STATE_WORDS = 24;
 
 /**
@@ -147,6 +150,11 @@ public class ShadowAtlas
      * Every physical page's depths, `VSM_CELL_TEXELS` floats a cell.
      */
     public Buffer? $atlas;
+
+    /**
+     * The depths of what rests, by themselves, in every page a mover changed; as large as the atlas.
+     */
+    private Buffer? $resting;
     private Texture? $scratch;
 
     /**
@@ -165,6 +173,11 @@ public class ShadowAtlas
     private int32 $rowCapacity;
     private uint32 $frame;
     private array<AABB> $boxes;
+
+    /**
+     * Where only what is in the scene's active set moved.
+     */
+    private array<AABB> $moved;
 
     /**
      * Slots of lights that changed this frame, for the invalidation kernel.
@@ -203,6 +216,7 @@ public class ShadowAtlas
         $this->shadowDistance = $settings->shadowDistance;
         $this->debug = $settings->debug;
         $this->atlas = null;
+        $this->resting = null;
         $this->scratch = null;
         $this->scratchB = null;
         $this->gens = null;
@@ -216,9 +230,10 @@ public class ShadowAtlas
         $this->rowCapacity = 0;
         $this->frame = 0;
         $this->boxes = arr::room<AABB>(VSM_BOXES_MAX as usize);
+        $this->moved = arr::room<AABB>(VSM_BOXES_MAX as usize);
         $this->slots = arr::room<uint32>(VSM_BOXES_MAX as usize);
         $this->scene = null;
-        $this->boxWords = arr::room<Vec4>((VSM_BOXES_MAX * 2) as usize);
+        $this->boxWords = arr::room<Vec4>((VSM_BOXES_MAX * 4) as usize);
         $this->opaquePass = null;
         $this->alphaPass = null;
         $this->readbacks = array<Buffer>();
@@ -288,6 +303,7 @@ public class ShadowAtlas
         // every counter clears; the bias and the turns carry over
         $this->device->fillBuffer($viewsState, $stateOffset, (VSM_STATE_BIAS * 4) as uint64, 0 as uint32);
         $this->device->fillBuffer($viewsState, $stateOffset + (VSM_STATE_CHANGED * 4) as uint64, 8, 0 as uint32);
+        $this->device->fillBuffer($viewsState, $stateOffset + (VSM_STATE_PAIRED * 4) as uint64, 4, 0 as uint32);
         TransientSlice $boxes = $this->uploadBoxes();
         LightCull $main = $clusters->main;
         VsmParams $params = VsmParams(
@@ -299,12 +315,12 @@ public class ShadowAtlas
             $rows: $rows,
             $frame: $this->frame,
             $budget: $this->budget(),
-            $boxes: $this->boxes->count() as uint32,
+            $boxes: ($this->boxes->count() + $this->moved->count()) as uint32,
             $shadow: Vec4($this->shadowDistance, $this->slots->count() as float32, $this->movingBias, 0.0f)
         );
 
         ComputeEncoder $enc = $ctx->beginCompute();
-        if ($this->boxes->count() > 0 || $this->slots->count() > 0) {
+        if ($params->boxes > 0 || $this->slots->count() > 0) {
             TransientSlice $changed = $this->uploadSlots();
             $enc->setKernel($invalidate);
             $enc->upload($params, slot: 0);
@@ -313,6 +329,7 @@ public class ShadowAtlas
             $enc->bindStorage(2, transient: $boxes);
             $enc->bindStorage(3, $table);
             $enc->bindStorage(4, transient: $changed);
+            $enc->bindStorage(5, $phys);
             $enc->dispatch($rows);
             $enc->barrier();
         }
@@ -397,6 +414,7 @@ public class ShadowAtlas
         }
         Buffer $dirty = guard $this->dirty;
         Buffer $table = guard $this->table;
+        Buffer $phys = guard $this->phys;
         Buffer $viewsState = guard $this->viewsState;
         ComputeEncoder $enc = $ctx->beginCompute();
         $enc->setKernel($settle);
@@ -405,6 +423,7 @@ public class ShadowAtlas
         $enc->bindStorage(1, $table);
         $enc->bindStorage(2, $viewsState, $this->stateOffset());
         $enc->bindStorage(3, $counters);
+        $enc->bindStorage(4, $phys);
         $enc->dispatch(VSM_MAX_DIRTY as uint32);
         $enc->endCompute();
     }
@@ -416,13 +435,8 @@ public class ShadowAtlas
     private function decide(const CameraData& $camera) : bool
     {
         // a change only matters where a shadowed light can see it: near enough to the eye
-        bool $busy = $this->slots->count() > 0 || $camera->view != $this->lastView;
-        float32 $reach = $this->shadowDistance + VSM_LIGHT_REACH;
-        foreach ($this->boxes as $box) {
-            if (visu::math::length($box->closest($camera->position) - $camera->position) <= $reach) {
-                $busy = true;
-            }
-        }
+        bool $busy = $this->slots->count() > 0 || $camera->view != $this->lastView
+            || $this->near($this->boxes, $camera->position) || $this->near($this->moved, $camera->position);
 
         $this->lastView = $camera->view;
         uint32 $slot = $this->device->frameSlot();
@@ -453,6 +467,18 @@ public class ShadowAtlas
 
         $this->quiet = $this->quiet + 1;
         return $this->quiet < VSM_QUIET_FRAMES;
+    }
+
+    private const function near(const array<AABB>& $boxes, Vec3 $eye) : bool
+    {
+        float32 $reach = $this->shadowDistance + VSM_LIGHT_REACH;
+        foreach ($boxes as const &$box) {
+            if (visu::math::length($box->closest($eye) - $eye) <= $reach) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private const function budget() : uint32
@@ -509,6 +535,7 @@ public class ShadowAtlas
         Buffer $dirty = guard $this->dirty;
         Buffer $viewsState = guard $this->viewsState;
         Buffer $atlas = guard $this->atlas;
+        Buffer $resting = guard $this->resting;
         DepthTarget $depth = DepthTarget($scratch);
         $depth->load = .clear;
         $depth->store = .store;
@@ -527,6 +554,7 @@ public class ShadowAtlas
         $cmp->bindTexture(0, $scratch, $this->pointSampler());
         $cmp->bindStorage(0, $dirty);
         $cmp->bindStorage(1, $atlas);
+        $cmp->bindStorage(2, $resting);
         $cmp->dispatchIndirect($viewsState, $this->stateOffset() + (VSM_STATE_COPY * 4) as uint64);
         $cmp->endCompute();
     }
@@ -585,9 +613,10 @@ public class ShadowAtlas
             return "vsm: {$e->message()}";
         }
         int32 $boxCount = $this->boxes->count() as int32;
+        int32 $moverBoxes = $this->moved->count() as int32;
         int32 $moverCount = $scene->moverCount();
         int32 $moved = $this->slots->count() as int32;
-        string $out = "vsm: frame {$this->frame} moved {$moved} (bias {$this->movingBias}) movers {$moverCount} boxes {$boxCount} misses";
+        string $out = "vsm: frame {$this->frame} moved {$moved} (bias {$this->movingBias}) movers {$moverCount} boxes {$boxCount} resting {$moverBoxes} moving misses";
         int32 $m = 0;
         while ($m < VSM_MIPS) {
             uint32 $miss = vsmWord($bytes, VSM_STATE_MISSES + $m);
@@ -619,6 +648,7 @@ public class ShadowAtlas
         $this->scratch = dropTexture($this->scratch);
         $this->scratchB = dropTexture($this->scratchB);
         $this->atlas = dropBuffer($this->atlas);
+        $this->resting = dropBuffer($this->resting);
         $this->dropLightBuffers();
         $this->phys = dropBuffer($this->phys);
         $this->misses = dropBuffer($this->misses);
@@ -655,7 +685,9 @@ public class ShadowAtlas
             $desc->label = 'vsm.scratch.b';
             $this->scratchB = Texture($device, 'vsm.scratch.b', $desc);
             // a cell is only read once its entry is mapped, which is after it was written
-            $this->atlas = Buffer($device, BufferDesc(BUFFER_STORAGE, ((VSM_PAGES as uint64) * (VSM_CELL_TEXELS as uint64)) * 4, 'vsm.atlas'));
+            uint64 $depths = (VSM_PAGES as uint64) * (VSM_CELL_TEXELS as uint64) * 4;
+            $this->atlas = Buffer($device, BufferDesc(BUFFER_STORAGE, $depths, 'vsm.atlas'));
+            $this->resting = Buffer($device, BufferDesc(BUFFER_STORAGE, $depths, 'vsm.resting'));
             $this->phys = Buffer($device, BufferDesc(BUFFER_STORAGE, (VSM_PAGES * 8) as uint64, 'vsm.phys'));
             $this->misses = Buffer($device, BufferDesc(BUFFER_STORAGE, ((VSM_MIPS + 1) * VSM_MISS_MAX * 4) as uint64, 'vsm.misses'));
             $this->candidates = Buffer($device, BufferDesc(BUFFER_STORAGE, (3 * VSM_PAGES * 4) as uint64, 'vsm.candidates'));
@@ -703,6 +735,7 @@ public class ShadowAtlas
     private function gather(LightTable $lights, GpuScene $scene) : void
     {
         $this->boxes->clear();
+        $this->moved->clear();
         $this->slots->clear();
         foreach ($lights->changed as $slot) {
             if (($this->slots->count() as int32) < VSM_BOXES_MAX) {
@@ -714,12 +747,17 @@ public class ShadowAtlas
             }
         }
 
-        foreach ($scene->changed as $box) {
+        foreach ($scene->changed as const &$box) {
             $this->fold($box);
+        }
+
+        foreach ($scene->moved as const &$box) {
+            foldBox($this->moved, $box, VSM_BOXES_MAX);
         }
 
         $lights->changed->clear();
         $scene->changed->clear();
+        $scene->moved->clear();
     }
 
     private function fold(const AABB& $box) : void
@@ -730,7 +768,12 @@ public class ShadowAtlas
     private function uploadBoxes() : TransientSlice
     {
         $this->boxWords->clear();
-        foreach ($this->boxes as $b) {
+        foreach ($this->boxes as const &$b) {
+            $this->boxWords[] = Vec4($b->min, 1.0f);
+            $this->boxWords[] = Vec4($b->max, 0.0f);
+        }
+
+        foreach ($this->moved as const &$b) {
             $this->boxWords[] = Vec4($b->min, 0.0f);
             $this->boxWords[] = Vec4($b->max, 0.0f);
         }

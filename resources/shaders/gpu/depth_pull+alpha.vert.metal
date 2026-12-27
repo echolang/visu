@@ -44,6 +44,11 @@ struct Meshlets
     SceneMeshlet_1 meshlets[1];
 };
 
+struct Detail
+{
+    uint detail[1];
+};
+
 struct SceneInstance
 {
     float4 lo;
@@ -63,11 +68,6 @@ struct SceneInstance_1
 struct Instances
 {
     SceneInstance_1 instances[1];
-};
-
-struct Detail
-{
-    uint detail[1];
 };
 
 struct Words
@@ -142,7 +142,7 @@ float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, t
     return float4x4(float4(float4(r0.x, r1.x, r2.x, 0.0)), float4(float4(r0.y, r1.y, r2.y, 0.0)), float4(float4(r0.z, r1.z, r2.z, 0.0)), float4(float4(r0.w, r1.w, r2.w, 1.0)));
 }
 
-vertex vs_out vs(const device Words& _402 [[buffer(6)]], const device Detail& _376 [[buffer(7)]], constant CameraUniforms& _507 [[buffer(3)]], const device Meshlets& _329 [[buffer(8)]], const device Instances& _365 [[buffer(9)]], const device Poses& _439 [[buffer(10)]], const device Items& _312 [[buffer(11)]], const device SkinPalette& _51 [[buffer(15)]], uint gl_VertexIndex [[vertex_id]])
+vertex vs_out vs(const device Words& _402 [[buffer(6)]], const device Detail& _362 [[buffer(7)]], constant CameraUniforms& _509 [[buffer(3)]], const device Meshlets& _329 [[buffer(8)]], const device Instances& _390 [[buffer(9)]], const device Poses& _442 [[buffer(10)]], const device Items& _312 [[buffer(11)]], const device SkinPalette& _51 [[buffer(15)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint vertex0 = uint(int(gl_VertexIndex));
@@ -161,24 +161,25 @@ vertex vs_out vs(const device Words& _402 [[buffer(6)]], const device Detail& _3
         out.gl_Position = float4(2.0, 2.0, 2.0, 1.0);
         return out;
     }
-    SceneInstance _371;
-    _371.lo = _365.instances[item.y].lo;
-    _371.hi = _365.instances[item.y].hi;
-    _371.meta = _365.instances[item.y].meta;
-    _371.extra = _365.instances[item.y].extra;
-    SceneInstance inst = _371;
-    uint at = _376.detail[c.range.x + ((_376.detail[c.range.y + (corner / 3u)] >> (8u * (corner % 3u))) & 255u)];
+    uint at = _362.detail[c.range.x + ((_362.detail[c.range.y + (corner / 3u)] >> (8u * (corner % 3u))) & 255u)];
+    SceneInstance _396;
+    _396.lo = _390.instances[item.y].lo;
+    _396.hi = _390.instances[item.y].hi;
+    _396.meta = _390.instances[item.y].meta;
+    _396.extra = _390.instances[item.y].extra;
+    SceneInstance inst = _396;
     float3 position = float3(as_type<float>(_402.words[at]), as_type<float>(_402.words[at + 1u]), as_type<float>(_402.words[at + 2u]));
     out.v_uv = float2(as_type<float>(_402.words[at + 3u]), as_type<float>(_402.words[(at + 3u) + 1u]));
     out.v_material = c.material.y;
-    ScenePose _449;
-    _449.r0 = _439.poses[inst.meta.z].r0;
-    _449.r1 = _439.poses[inst.meta.z].r1;
-    _449.r2 = _439.poses[inst.meta.z].r2;
-    ScenePose param = _449;
-    float2 param_1 = float2(as_type<half2>(item.w));
-    ScenePose _451 = scene_lean(param, param_1);
-    ScenePose param_2 = _451;
+    uint leans = item.z;
+    ScenePose _451;
+    _451.r0 = _442.poses[inst.meta.z].r0;
+    _451.r1 = _442.poses[inst.meta.z].r1;
+    _451.r2 = _442.poses[inst.meta.z].r2;
+    ScenePose param = _451;
+    float2 param_1 = float2(as_type<half2>(leans));
+    ScenePose _453 = scene_lean(param, param_1);
+    ScenePose param_2 = _453;
     float4x4 model = scene_world(param_2);
     if ((c.range.w & 1u) != 0u)
     {
@@ -191,7 +192,7 @@ vertex vs_out vs(const device Words& _402 [[buffer(6)]], const device Detail& _3
         model = model * skin_matrix(param_3, param_4, param_5, _51);
     }
     float4 world = model * float4(position, 1.0);
-    out.gl_Position = _507.u_projection_view * world;
+    out.gl_Position = _509.u_projection_view * world;
     return out;
 }
 

@@ -122,8 +122,12 @@ void main()
     uint groups = (counters[SCENE_COUNTER_WALK] + 63u) / 64u;
     uint itemsTotal = min(walkItems[groups], u_caps.z);
     uint trianglesTotal = 0u;
-    if (u_mode.z != 0u) {
+    bool indexed = scene_indexed();
+    // a depth set whose triangles pass the index buffer draws whole items this frame
+    bool whole = false;
+    if (indexed) {
         trianglesTotal = min(walkTriangles[groups], u_caps.w);
+        whole = u_mode.z == 0u && walkTriangles[groups] > u_caps.w;
     }
 
     if (t == 0u) {
@@ -132,14 +136,14 @@ void main()
         counters[SCENE_COUNTER_ITEMS] = kept;
         counters[SCENE_COUNTER_DROPPED_ITEMS] += total - kept;
         uint triangles = 0u;
-        if (u_mode.z != 0u) {
+        if (indexed) {
             triangles = walkTriangles[groups];
             uint tkept = min(triangles, u_caps.w);
             counters[SCENE_COUNTER_TRIANGLES] = tkept;
             counters[SCENE_COUNTER_DROPPED_TRIANGLES] = triangles - tkept;
         }
 
-        dispatch_args(SCENE_ARGS_TRIANGLES, kept);
+        dispatch_args(SCENE_ARGS_TRIANGLES, whole ? 0u : kept);
     }
 
     // one draw per (pass, draw key): a G-buffer class spans its depth bins
@@ -162,18 +166,21 @@ void main()
         uint i0 = in0 ? pairItems[p0] : itemsTotal;
         uint i1 = in1 ? pairItems[p1] : itemsTotal;
         uint at = SCENE_ARGS_DRAW_BASE + s * SCENE_DRAW_WORDS;
-        if (u_mode.z != 0u) {
+        if (indexed) {
             uint t0 = in0 ? pairTriangles[p0] : trianglesTotal;
             uint t1 = in1 ? pairTriangles[p1] : trianglesTotal;
             // drawIndexedIndirect: index count, instances, first index, base vertex, first instance
-            args[at] = (t1 - t0) * 3u;
+            args[at] = whole ? 0u : (t1 - t0) * 3u;
             args[at + 1u] = 1u;
             args[at + 2u] = t0 * 3u;
             args[at + 3u] = 0u;
             args[at + 4u] = 0u;
-        } else {
+            at += draws * SCENE_DRAW_WORDS;
+        }
+
+        if (u_mode.z == 0u) {
             // drawIndirect: vertex count, instances, first vertex, first instance
-            args[at] = (i1 - i0) * SCENE_ITEM_VERTICES;
+            args[at] = indexed && !whole ? 0u : (i1 - i0) * SCENE_ITEM_VERTICES;
             args[at + 1u] = 1u;
             args[at + 2u] = i0 * SCENE_ITEM_VERTICES;
             args[at + 3u] = 0u;

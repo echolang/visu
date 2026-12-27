@@ -36,12 +36,14 @@ layout(std140, set = 0, binding = 0) uniform VsmParams {
 #define VSM_STATE_TURNS 15u
 // the copy dispatch: one workgroup per dirty page
 #define VSM_STATE_COPY 16u
-// requested pages a caster moved through, and those of the lights whose turn it is
+// the draws the requested pages want that a caster changed; of the lights whose turn it is the pages
+// that take one draw (VSM_STATE_LISTED) and those that take two (VSM_STATE_PAIRED)
 #define VSM_STATE_CHANGED 19u
 #define VSM_STATE_LISTED 20u
 // most pages a frame draws, 0 for all it may: quartered when the scene could not hold what they
 // show, doubled again when it could. Carried like the bias
 #define VSM_STATE_LIMIT 21u
+#define VSM_STATE_PAIRED 22u
 #define VSM_STATE_WORDS 24u
 // levels from this one on are coarse: their texels are wider than what the eye sees of a caster
 #define VSM_COARSE_FROM 2u
@@ -51,8 +53,23 @@ layout(std140, set = 0, binding = 0) uniform VsmParams {
 #define VSM_LIMIT_LEAST 8u
 
 #define VSM_MISS_MAX 16384u
-// the list of changed pages, after the misses of every mip
+// the changed pages that take one draw, after the misses of every mip, and those that take two
 #define VSM_CHANGED_LIST (VSM_MIPS * VSM_MISS_MAX)
+#define VSM_PAIRED_LIST (VSM_CHANGED_LIST + VSM_MISS_MAX / 2u)
+
+// what a physical page's owner word says beside the page's key. LAYERED: the depths of what rests
+// are kept by themselves, so when a mover changed it only what moves is drawn over them.
+// STALE: something that rests came, went or changed, so all of it has to be drawn again
+#define VSM_OWNER_KEY 0x3FFFFFFFu
+#define VSM_OWNER_LAYERED 0x40000000u
+#define VSM_OWNER_STALE 0x80000000u
+
+// what a dirty page's draw holds, and so what the copy makes of it: all its casters; what moves, over
+// the kept depths of what rests; what rests, to keep; what moves, over the draw before this one
+#define VSM_DRAW_ALL 0u
+#define VSM_DRAW_MOVING 1u
+#define VSM_DRAW_RESTING 2u
+#define VSM_DRAW_OVER 3u
 
 #define VSM_TURNS_MAX 8u
 

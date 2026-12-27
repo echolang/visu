@@ -11,7 +11,8 @@
 // scanned into offsets, writes the draw items (meshlet, instance, view, first triangle) in the
 // flat order, and the thread of each pair's first meshlet records where the pair's items and
 // triangles start (`pairItems`, `pairTriangles`, which the draws read). A row that sways in the wind is
-// tested where it leans to, and a depth set's item carries the lean in its fourth word
+// tested where it leans to, and a depth set's item carries the lean, in its third word when the set
+// draws by index and in its fourth when it does not
 layout(local_size_x = 64) in;
 
 #include "visu/scenecull.glsl"
@@ -95,8 +96,8 @@ void main()
     uint pairCount = counters[SCENE_COUNTER_PAIRS];
     uint walk = counters[SCENE_COUNTER_WALK];
     bool writing = u_mode.x == 1u;
-    // a depth set's triangle counts are one stand-in word: only a G-buffer set has them
-    bool counted = u_mode.z != 0u;
+    // the triangle counts of a set that draws no indices are one stand-in word
+    bool counted = scene_indexed();
 
     bool keep = false;
     uint n = 0u;
@@ -123,7 +124,7 @@ void main()
             float sz = length(world[2].xyz);
             float scale = max(sx, max(sy, sz));
             bool even = min(sx, min(sy, sz)) * 1.01 >= scale;
-            bool cones = counted && (view.meta.z & SCENE_VIEW_CONE) != 0u && even && leaning <= 0.0;
+            bool cones = u_mode.z != 0u && (view.meta.z & SCENE_VIEW_CONE) != 0u && even && leaning <= 0.0;
             vec3 centre = (world * vec4(c.sphere.xyz, 1.0)).xyz;
             centre.xz += lean * (centre.y - pose.r1.w);
             float radius = c.sphere.w * scale * (1.001 + leaning) + 0.001;
@@ -171,8 +172,9 @@ void main()
     }
 
     uint at = walkItems[w] + s_keep[t] - own;
-    // a depth set has no triangles to count: the word says how the row leans
-    uint tri = packHalf2x16(lean);
+    // a set without triangles to count says there how the row leans
+    uint leans = packHalf2x16(lean);
+    uint tri = leans;
     if (counted) {
         tri = walkTriangles[w] + s_tris[t] - n;
     }
@@ -186,6 +188,6 @@ void main()
     }
 
     if (keep && at < u_caps.z) {
-        items[at] = uvec4(meshlet, pair.x, pair.y, tri);
+        items[at] = uvec4(meshlet, pair.x, u_debug.w != 0u ? leans : pair.y, tri);
     }
 }

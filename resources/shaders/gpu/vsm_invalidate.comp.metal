@@ -11,6 +11,11 @@ struct PageTable
     uint table[1];
 };
 
+struct Physical
+{
+    uint2 phys[1];
+};
+
 struct VsmParams
 {
     float4x4 u_vsm_view;
@@ -99,7 +104,7 @@ uint vsm_page_index(thread const uint& face, thread const uint& mip, thread cons
 }
 
 static inline __attribute__((always_inline))
-void mark_rect(thread const uint& slot, thread const uint& face, thread const float4& r, device PageTable& _257)
+void mark_rect(thread const uint& slot, thread const uint& face, thread const float4& r, thread const bool& rests, device PageTable& _259, device Physical& _282)
 {
     for (uint m = 0u; m < 5u; m++)
     {
@@ -117,10 +122,15 @@ void mark_rect(thread const uint& slot, thread const uint& face, thread const fl
                 uint param_5 = m;
                 uint2 param_6 = uint2(x, y);
                 uint key = (slot * 2046u) + vsm_page_index(param_4, param_5, param_6);
-                uint entry = _257.table[key];
+                uint entry = _259.table[key];
                 if (entry != 4294967295u)
                 {
-                    _257.table[key] = entry | 32768u;
+                    _259.table[key] = entry | 32768u;
+                    if (rests)
+                    {
+                        uint _285 = entry & 32767u;
+                        ((device uint*)&_282.phys[_285])[0u] |= 2147483648u;
+                    }
                 }
             }
         }
@@ -194,59 +204,61 @@ float3 vsm_view(thread const uint& face, thread const float3& d)
     return float3(dot(d, r), dot(d, u), dot(d, n));
 }
 
-kernel void cs(constant VsmParams& _293 [[buffer(2)]], device LightTableBuffer& _358 [[buffer(6)]], device Generations& _333 [[buffer(7)]], device Boxes& _384 [[buffer(8)]], device PageTable& _257 [[buffer(9)]], device ChangedLights& _321 [[buffer(10)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(constant VsmParams& _310 [[buffer(2)]], device LightTableBuffer& _374 [[buffer(6)]], device Generations& _350 [[buffer(7)]], device Boxes& _400 [[buffer(8)]], device PageTable& _259 [[buffer(9)]], device ChangedLights& _338 [[buffer(10)]], device Physical& _282 [[buffer(11)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     uint slot = gl_GlobalInvocationID.x;
-    if (slot >= _293.u_vsm_counts.x)
+    if (slot >= _310.u_vsm_counts.x)
     {
         return;
     }
-    uint changed = uint(_293.u_vsm_shadow.y + 0.5);
+    uint changed = uint(_310.u_vsm_shadow.y + 0.5);
     for (uint i = 0u; i < changed; i++)
     {
-        if (_321.changedSlots[i] == slot)
+        if (_338.changedSlots[i] == slot)
         {
-            uint gen = ((_333.gens[slot] & 32767u) + 1u) & 32767u;
-            _333.gens[slot] = gen | ((_293.u_vsm_counts.y & 65535u) << 16u);
+            uint gen = ((_350.gens[slot] & 32767u) + 1u) & 32767u;
+            _350.gens[slot] = gen | ((_310.u_vsm_counts.y & 65535u) << 16u);
             return;
         }
     }
-    float4 pr = _358.lights[slot].position_radius;
+    float4 pr = _374.lights[slot].position_radius;
     if (pr.w <= 0.0)
     {
         return;
     }
-    float _484;
-    float _496;
     float _508;
-    for (uint b = 0u; b < _293.u_vsm_counts.w; b++)
+    float _520;
+    float _532;
+    for (uint b = 0u; b < _310.u_vsm_counts.w; b++)
     {
-        float3 lo = _384.boxes[b * 2u].xyz;
-        float3 hi = _384.boxes[(b * 2u) + 1u].xyz;
+        float3 lo = _400.boxes[b * 2u].xyz;
+        float3 hi = _400.boxes[(b * 2u) + 1u].xyz;
+        bool rests = ((device float*)&_400.boxes[b * 2u])[3u] > 0.5;
         float3 closest = fast::clamp(pr.xyz, lo, hi);
         float3 d = closest - pr.xyz;
         if (dot(d, d) > (pr.w * pr.w))
         {
             continue;
         }
-        bool _425 = all(pr.xyz >= lo);
-        bool _433;
-        if (_425)
+        bool _448 = all(pr.xyz >= lo);
+        bool _456;
+        if (_448)
         {
-            _433 = all(pr.xyz <= hi);
+            _456 = all(pr.xyz <= hi);
         }
         else
         {
-            _433 = _425;
+            _456 = _448;
         }
-        if (_433)
+        if (_456)
         {
             for (uint face = 0u; face < 6u; face++)
             {
                 uint param = slot;
                 uint param_1 = face;
                 float4 param_2 = float4(-1.0, -1.0, 1.0, 1.0);
-                mark_rect(param, param_1, param_2, _257);
+                bool param_3 = rests;
+                mark_rect(param, param_1, param_2, param_3, _259, _282);
             }
             continue;
         }
@@ -259,32 +271,32 @@ kernel void cs(constant VsmParams& _293 [[buffer(2)]], device LightTableBuffer& 
             {
                 if ((c & 1u) != 0u)
                 {
-                    _484 = hi.x;
+                    _508 = hi.x;
                 }
                 else
                 {
-                    _484 = lo.x;
+                    _508 = lo.x;
                 }
                 if ((c & 2u) != 0u)
                 {
-                    _496 = hi.y;
+                    _520 = hi.y;
                 }
                 else
                 {
-                    _496 = lo.y;
+                    _520 = lo.y;
                 }
                 if ((c & 4u) != 0u)
                 {
-                    _508 = hi.z;
+                    _532 = hi.z;
                 }
                 else
                 {
-                    _508 = lo.z;
+                    _532 = lo.z;
                 }
-                float3 corner = float3(_484, _496, _508);
-                uint param_3 = face_1;
-                float3 param_4 = corner - pr.xyz;
-                float3 v = vsm_view(param_3, param_4);
+                float3 corner = float3(_508, _520, _532);
+                uint param_4 = face_1;
+                float3 param_5 = corner - pr.xyz;
+                float3 v = vsm_view(param_4, param_5);
                 if (v.z <= 0.0500000007450580596923828125)
                 {
                     behind = true;
@@ -292,14 +304,14 @@ kernel void cs(constant VsmParams& _293 [[buffer(2)]], device LightTableBuffer& 
                 }
                 front = true;
                 float2 f = v.xy / float2(v.z);
-                float4 _542 = r;
-                float2 _545 = fast::min(_542.xy, f);
-                r.x = _545.x;
-                r.y = _545.y;
-                float4 _550 = r;
-                float2 _553 = fast::max(_550.zw, f);
-                r.z = _553.x;
-                r.w = _553.y;
+                float4 _566 = r;
+                float2 _569 = fast::min(_566.xy, f);
+                r.x = _569.x;
+                r.y = _569.y;
+                float4 _574 = r;
+                float2 _577 = fast::max(_574.zw, f);
+                r.z = _577.x;
+                r.w = _577.y;
             }
             if (!front)
             {
@@ -309,42 +321,43 @@ kernel void cs(constant VsmParams& _293 [[buffer(2)]], device LightTableBuffer& 
             {
                 r = float4(-1.0, -1.0, 1.0, 1.0);
             }
-            bool _570 = r.x > 1.0;
-            bool _577;
-            if (!_570)
+            bool _594 = r.x > 1.0;
+            bool _601;
+            if (!_594)
             {
-                _577 = r.y > 1.0;
+                _601 = r.y > 1.0;
             }
             else
             {
-                _577 = _570;
+                _601 = _594;
             }
-            bool _584;
-            if (!_577)
+            bool _608;
+            if (!_601)
             {
-                _584 = r.z < (-1.0);
+                _608 = r.z < (-1.0);
             }
             else
             {
-                _584 = _577;
+                _608 = _601;
             }
-            bool _591;
-            if (!_584)
+            bool _615;
+            if (!_608)
             {
-                _591 = r.w < (-1.0);
+                _615 = r.w < (-1.0);
             }
             else
             {
-                _591 = _584;
+                _615 = _608;
             }
-            if (_591)
+            if (_615)
             {
                 continue;
             }
-            uint param_5 = slot;
-            uint param_6 = face_1;
-            float4 param_7 = fast::clamp(r, float4(-1.0), float4(1.0));
-            mark_rect(param_5, param_6, param_7, _257);
+            uint param_6 = slot;
+            uint param_7 = face_1;
+            float4 param_8 = fast::clamp(r, float4(-1.0), float4(1.0));
+            bool param_9 = rests;
+            mark_rect(param_6, param_7, param_8, param_9, _259, _282);
         }
     }
 }
