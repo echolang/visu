@@ -5,6 +5,13 @@
 
 namespace visu::graphics;
 
+/**
+ * Pixels between two neighbours dof.frag takes from a disk, and the share of a wide disk that is.
+ */
+private const float32 DOF_NEAR = 3.0f;
+private const float32 DOF_GAP = 0.075f;
+private const float32 DOF_WIDEST = 96.0f;
+
 public struct DepthOfField
 {
     public bool $enabled = false;
@@ -20,4 +27,49 @@ public struct DepthOfField
      */
     public float32 $strength = 0.9f;
     public float32 $widest = 22.0f;
+
+    /**
+     * Spread every point over the room between two neighbours first (`deferred.dof.fill`), so that a
+     * glint a pixel wide becomes an even disk and not a pattern.
+     */
+    public bool $even = false;
+
+    /**
+     * As a lens of `$mm` millimetres on 36 x 24 film, open to f/`$stop` and focused at `$focus` metres,
+     * draws it. Disks end at DOF_WIDEST: past it a picture is fog.
+     */
+    public function open(mm: float32 $mm, stop: float32 $stop, focus: float32 $focus) : void
+    {
+        float32 $f = $mm * 0.001f;
+        float32 $s = std::math::max($focus, $f * 4.0f);
+        // the disk of what is endlessly far, its radius in lines of a frame 1440 high
+        float32 $far = $f * $f / (std::math::max($stop, 0.5f) * ($s - $f)) * 0.5f / 0.024f * 1440.0f;
+        $this->enabled = true;
+        $this->even = true;
+        $this->focus = $s;
+        $this->margin = $s * 0.004f;
+        $this->widest = std::math::clamp($far, 1.0f, DOF_WIDEST);
+        $this->strength = $far / $this->widest;
+    }
+
+    /**
+     * The widest disk on a frame `$height` lines high, in its pixels.
+     */
+    public const function radius(int32 $height) : float32
+    {
+        return $this->widest * ($height as float32) / 1440.0f;
+    }
+
+    /**
+     * How far every point is spread first, in pixels, or 0 when it is not `even`.
+     */
+    public const function fill(int32 $height) : float32
+    {
+        float32 $wide = $this->radius($height);
+        if (!$this->even) {
+            return 0.0f;
+        }
+
+        return std::math::min(std::math::max($wide * DOF_GAP, DOF_NEAR), $wide);
+    }
 }

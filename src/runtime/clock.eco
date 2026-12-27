@@ -27,6 +27,13 @@ internal class PinnedClock
 {
     public static bool $pinned = false;
     public static int64 $ns = 0;
+
+    /**
+     * Displayed frames a second of the pinned clock, 0 for one update each; counted from `$from`.
+     */
+    public static int32 $rate = 0;
+    public static int64 $from = 0;
+    public static int64 $steps = 0;
 }
 
 public function seconds() : float64
@@ -73,6 +80,40 @@ public function stepClock(int64 $ns) : void
     }
 
     PinnedClock::$ns = PinnedClock::$ns + $ns;
+}
+
+/**
+ * How many frames a pinned clock shows in a second: 240 gives a film of 60 four pictures to blend into
+ * each. Updates keep their own pace, so most of those frames have none. 0 is one update a frame.
+ */
+public function clockRate(int32 $framesPerSecond) : void
+{
+    PinnedClock::$rate = $framesPerSecond;
+    PinnedClock::$from = PinnedClock::$ns;
+    PinnedClock::$steps = 0;
+}
+
+/**
+ * One displayed frame on: `$timestepNs`, or what `clockRate` asks for, added up without drift.
+ */
+public function stepFrame(int64 $timestepNs) : void
+{
+    if (PinnedClock::$rate <= 0) {
+        stepClock($timestepNs);
+        return;
+    }
+
+    PinnedClock::$steps = PinnedClock::$steps + 1;
+    PinnedClock::$ns = pinnedAt(PinnedClock::$from, PinnedClock::$steps, PinnedClock::$rate);
+}
+
+/**
+ * `$steps` frames of a second cut in `$rate` after `$from`, to the nanosecond however many there are.
+ */
+internal function pinnedAt(int64 $from, int64 $steps, int32 $rate) : int64
+{
+    int64 $per = $rate as int64;
+    return $from + ($steps / $per) * 1000000000 + (($steps % $per) * 1000000000 + $per / 2) / $per;
 }
 
 /**

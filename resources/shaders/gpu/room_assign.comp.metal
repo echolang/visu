@@ -24,7 +24,7 @@ struct RoomAssignParams
     int4 u_first;
     int4 u_region;
     int4 u_batch;
-    float4 u_eyes[12];
+    float4 u_eyes[24];
 };
 
 struct EnclosureShown

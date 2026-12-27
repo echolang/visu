@@ -76,7 +76,7 @@ float cloud_density(thread const float& depth, thread const float& h, constant C
 }
 
 static inline __attribute__((always_inline))
-float through(thread const float2& foot, thread const float2& slope, texture2d<float> u_cloud_map, sampler u_cloud_mapSmplr, constant CloudUniforms& _91, texture2d_array<float> u_cloud_lumps, sampler u_cloud_lumpsSmplr)
+float2 through(thread const float2& foot, thread const float2& slope, texture2d<float> u_cloud_map, sampler u_cloud_mapSmplr, constant CloudUniforms& _91, texture2d_array<float> u_cloud_lumps, sampler u_cloud_lumpsSmplr)
 {
     float steps = fast::clamp(ceil((length(slope) * _91.u_cloud_layer.y) / 60.0), 14.0, 72.0);
     float step_up = 1.0 / steps;
@@ -100,7 +100,7 @@ float through(thread const float2& foot, thread const float2& slope, texture2d<f
         }
     }
     float metres = (_91.u_cloud_layer.y * step_up) * sqrt(1.0 + dot(slope, slope));
-    return exp((((-sum) * metres) * _91.u_cloud_shape.x) * 0.3499999940395355224609375);
+    return float2(exp((((-sum) * metres) * _91.u_cloud_shape.x) * 0.3499999940395355224609375), sum * step_up);
 }
 
 fragment fs_out fs(fs_in in [[stage_in]], constant CloudUniforms& _91 [[buffer(2)]], texture2d<float> u_cloud_map [[texture(0)]], texture2d_array<float> u_cloud_lumps [[texture(1)]], sampler u_cloud_mapSmplr [[sampler(0)]], sampler u_cloud_lumpsSmplr [[sampler(1)]])
@@ -111,7 +111,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant CloudUniforms& _91 [[buffer(2
     float2 param_1 = _91.u_cloud_drift.xy;
     float2 param_2 = foot;
     float2 param_3 = float2(0.0);
-    out.fragment_color = float4(through(param, param_1, u_cloud_map, u_cloud_mapSmplr, _91, u_cloud_lumps, u_cloud_lumpsSmplr), through(param_2, param_3, u_cloud_map, u_cloud_mapSmplr, _91, u_cloud_lumps, u_cloud_lumpsSmplr), 0.0, 1.0);
+    out.fragment_color = float4(through(param, param_1, u_cloud_map, u_cloud_mapSmplr, _91, u_cloud_lumps, u_cloud_lumpsSmplr).x, through(param_2, param_3, u_cloud_map, u_cloud_mapSmplr, _91, u_cloud_lumps, u_cloud_lumpsSmplr), 1.0);
     return out;
 }
 

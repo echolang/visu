@@ -250,7 +250,7 @@ Read it three ways:
 - **F1** shows the compact line: `RT` is the CPU time of the render call (encoding), `GPU` the whole-submit GPU time of the last completed profile frame; the GPU number is the one that bounds a GPU-heavy frame.
 - **F2** expands the overlay; the `graph` tab is the tree (guide lines in the panel, `|-` / `` `- `` connectors on the console) with CPU (green) and GPU (blue) bars, rolling per-frame averages over 120 frames (a frame a scope did not run in counts as 0); rows stay while the scope was seen inside that window and siblings sort by average. GPU averages are per frame as well, so a probe bake that costs 27 ms once reads as 27 / 120 ms with the spike kept in `max` (`profile` prints it). `-` / `=` change the shown depth (`metrics depth <n>` does the same); the wheel scrolls a body taller than the window.
 - **`profile`** on the debug console prints the tree with avg / max per row; `profile depth <n>`, `profile dump [path]`, `profile reset`, `profile gpu`.
-- **Screenshots by hand** `--flag shots=<context>`: P writes the shown frame to `var/shots/<context>/001.png` and on, with camera and `Host.shots.facts` in `shots.jsonl`. Console: `shot [remark]`, `shot into <context>`, `shot off`.
+- **Screenshots by hand** `--flag shots=<context>`: P writes the shown frame to `var/shots/<context>/001.png` and on, with camera and `Host.shots.facts` in `shots.jsonl`, then asks for a comment (Enter saves it as `remark`, Escape skips). On exit the terminal says how many were taken and the full path of their folder. Console: `shot [remark]`, `shot into <context>`, `shot off`.
 - **dcapture** `{"frame": 40, "profile": true}` writes `var/dcapture/profile.f40.json` once the frame's GPU spans arrived and lists it under `profiles` in `manifest.json`. Each node is `{name, path, depth, calls, cpu: {last, avg, max}, gpu: {last, avg, max, known}, draws, triangles, children}`.
 
 `--define VISU_RELEASE` compiles every measuring body to nothing: no tree, no timestamps, no sample buffers. Call sites stay as they are; the graph tab reads `profiling compiled out (VISU_RELEASE)`.
@@ -375,6 +375,21 @@ top-left plus depth, null behind the eye. Hand that point to FlyUI's
 float leaves the flow, keeps inside the frame, and draws under the screen's
 panels in call order (sort far to near). `beginCard(..., solid: false)` lets
 the pointer through a card so it never blocks the click on what it labels.
+
+## Films
+
+Cutscenes and trailers are JSON films: shots with a camera way, a lens, and tracks that drive the hour, the wind or whatever the app declares.
+
+```json
+{ "title": "Balls",
+  "tracks": { "wind.strength": [[0, 0.2], [6, 1]] },
+  "shots": [
+    { "name": "along", "seconds": 3, "in": { "fade": 0.6 },
+      "move": { "rail": [[-12, 1.2, 9], [-4, 1.6, 7.5], [6, 3, 9]], "ride": "smooth" },
+      "aim": { "at": [0, 0, 0] }, "lens": { "mm": 35 } }] }
+```
+
+`parseFilm` reads one, `Reel::seat` puts it into a place, `CinematicSystem.play` shows it and `Host.movie` writes it to an mp4 through `ffmpeg`. `examples/cinema` does all four; `AGENTS.md`, Cinema, has the rules.
 
 ## Deferred PBR
 

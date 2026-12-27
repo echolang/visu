@@ -2,7 +2,9 @@
  * Screenshots by hand. `--flag shots=<context>` (or `shot into <context>`) opens a folder,
  * `var/shots/<context>`, and P writes the frame that is shown into it: 001.png, 002.png, and on, over
  * as many runs as use the context. `shots.jsonl` beside them has a line for each: the camera, as a
- * dcapture step takes it, what the app adds about itself, and a remark.
+ * dcapture step takes it, the size, what every witness says of the moment (`witness`), so that it can
+ * be stood up again, and a remark. After P the remark is asked
+ * for (`ShotNote`); the picture and its line are written before that, so nothing is lost meanwhile.
  * Without a context nothing listens to the key.
  */
 
@@ -13,7 +15,7 @@ use visu::app::{HostPassData, info};
 use visu::graphics::{CameraData, Frame, Pool, Texture};
 use visu::math::Vec4;
 use visu::os::input;
-use visu::os::input::KeyPhase;
+use visu::os::input::{InputHub, KeyPhase};
 use visu::signal::{Dispatcher, Flow, KeySignal};
 
 /**
@@ -39,9 +41,9 @@ public class Shots
     public int32 $count;
 
     /**
-     * What the app knows about the moment, by name: the map, the hour.
+     * Who knows something about the moment, by name.
      */
-    public function<map<string, string>()>? $facts;
+    private ordered_map<string, function<json::Value(CameraData?)>> $witnesses;
 
     /**
      * Told what became of a picture, to show it.
@@ -52,6 +54,17 @@ public class Shots
      * True while somebody types, when P is a letter.
      */
     public function<bool()>? $typing;
+
+    /**
+     * Asks for a remark after P. Null where nobody could see it, and then P only takes the picture.
+     */
+    public ShotNote? $note;
+    private bool $asking;
+
+    /**
+     * Pictures taken by this run, by folder.
+     */
+    private map<string, int32> $taken;
     private bool $wanted;
     private string $remark;
 
@@ -60,11 +73,32 @@ public class Shots
         $this->root = $root;
         $this->context = '';
         $this->count = 0;
-        $this->facts = null;
+        $this->witnesses = ordered_map<string, function<json::Value(CameraData?)>>();
         $this->said = null;
         $this->typing = null;
+        $this->note = null;
+        $this->asking = false;
+        $this->taken = map<string, int32>();
         $this->wanted = false;
         $this->remark = '';
+    }
+
+    /**
+     * Ask `$tell` at every picture. The object it answers goes into the line, key by key; the camera is
+     * the one the picture was seen through, null where there is none. A second one of the same name
+     * takes the place of the first.
+     */
+    public function witness(string $name, function<json::Value(CameraData?)> $tell) : void
+    {
+        $this->witnesses[$name] = $tell;
+    }
+
+    /**
+     * No longer ask the witness of this name, before what it reads is gone.
+     */
+    public function dismiss(const string& $name) : void
+    {
+        $this->witnesses->remove($name);
     }
 
     public const function folder() : string
@@ -94,6 +128,19 @@ public class Shots
     }
 
     /**
+     * Ask for a remark after every P from now on.
+     */
+    public function askRemarks(InputHub $hub, Dispatcher $dispatcher) : void
+    {
+        Shots $shots = $this;
+        ShotNote $note = ShotNote($hub, function(string $picture, string $text) : void {
+            $shots->noted($picture, $text);
+        });
+        $note->listen($dispatcher);
+        $this->note = $note;
+    }
+
+    /**
      * Take a picture of the next frame shown. False without a context.
      */
     public function take(const string& $remark) : bool
@@ -117,6 +164,8 @@ public class Shots
         }
 
         $this->wanted = false;
+        bool $asking = $this->asking;
+        $this->asking = false;
         string $name = "{$this->numbered($this->count + 1)}.png";
         guard $this->write($frame, $pool, $name) else ($e) {
             info("shots: {$e->message()}");
@@ -124,9 +173,64 @@ public class Shots
             return;
         }
         $this->count = $this->count + 1;
+        $this->tally();
         $ds = std::fs::DS;
         info("shots: wrote {$this->folder()}{$ds}{$name}");
+        ShotNote? $note = $this->note;
+        if ($asking && $note != null) {
+            $note?->ask($name, "{$this->context} / {$name}");
+            return;
+        }
+
         $this->tell("{$this->context} / {$name}");
+    }
+
+    internal function tally() : void
+    {
+        string $folder = $this->folder();
+        int32 $before = 0;
+        if ($this->taken->has($folder)) {
+            $before = $this->taken[$folder];
+        }
+
+        $this->taken[$folder] = $before + 1;
+    }
+
+    /**
+     * Where this run's pictures lie, a line for each folder. None when it took none.
+     */
+    public const function report() : array<string>
+    {
+        array<string> $lines = array<string>();
+        foreach ($this->taken as $folder => $count) {
+            string $what = 'pictures';
+            if ($count == 1) {
+                $what = 'picture';
+            }
+
+            $lines[] = "shots: {$count} {$what} in {$folder}";
+        }
+
+        return $lines;
+    }
+
+    /**
+     * What was typed about `$picture`; empty for nothing.
+     */
+    internal function noted(const string& $picture, const string& $text) : void
+    {
+        if ($text->empty()) {
+            $this->tell("{$this->context} / {$picture}");
+            return;
+        }
+
+        $ds = std::fs::DS;
+        guard remarkShot("{$this->folder()}{$ds}shots.jsonl", $picture, $text) else ($e) {
+            info("shots: {$e->message()}");
+            $this->tell("Comment not saved: {$e->message()}");
+            return;
+        }
+        $this->tell("{$this->context} / {$picture}: comment saved");
     }
 
     internal function handle(const KeySignal& $key) : Flow
@@ -148,7 +252,7 @@ public class Shots
         }
 
         if ($key->phase == KeyPhase::press) {
-            $this->take('');
+            $this->asking = $this->take('');
         }
 
         return .stop;
@@ -175,10 +279,18 @@ public class Shots
         guard $picture->dump("{$this->folder()}{$ds}{$name}", face: 0, 0, dump: .color) else ($e) {
             return .error(.io($name, $e->message()));
         }
-        return $this->log($frame, $name);
+        json::Value $size = json::arr();
+        $size[] = json::int($picture->desc->width as int64);
+        $size[] = json::int($picture->desc->height as int64);
+        json::Value $line = $this->line($frame->find<CameraData>(), $name);
+        $line['size'] = $size;
+        return $this->log($line);
     }
 
-    private function log(Frame $frame, const string& $name) : status<DCaptureError>
+    /**
+     * What is written down about a picture seen through `$seen`.
+     */
+    internal function line(CameraData? $seen, const string& $name) : json::Value
     {
         json::Value $line = json::object();
         $line['file'] = json::str($name);
@@ -186,20 +298,26 @@ public class Shots
             $line['remark'] = json::str($this->remark);
         }
 
-        $asked = $this->facts;
-        if ($asked != null) {
-            $facts = guard $asked;
-            foreach ($facts() as $key => $value) {
-                $line[$key] = json::str($value);
+        foreach ($this->witnesses as $who => $tell) {
+            json::Value $said = $tell($seen);
+            ordered_map<string, json::Value> $facts = guard $said->asObject() else {
+                continue;
+            }
+            foreach ($facts as $key => const &$value) {
+                $line[$key] = $value;
             }
         }
 
-        CameraData? $seen = $frame->find<CameraData>();
         if ($seen != null) {
             CameraData $camera = guard $seen;
             $line['camera'] = shotCamera($camera);
         }
 
+        return $line;
+    }
+
+    private const function log(const json::Value& $line) : status<DCaptureError>
+    {
         $ds = std::fs::DS;
         string $path = "{$this->folder()}{$ds}shots.jsonl";
         io::file $file = guard std::fs::append($path) else ($e) {
@@ -240,7 +358,10 @@ internal function shotCamera(CameraData $camera) : json::Value
     return $out;
 }
 
-private function shotPoint(float32 $x, float32 $y, float32 $z) : json::Value
+/**
+ * A place as a shot's line has it: metres, to the millimetre.
+ */
+public function shotPoint(float32 $x, float32 $y, float32 $z) : json::Value
 {
     json::Value $out = json::arr();
     $out[] = json::float(shotRound($x));
@@ -249,9 +370,68 @@ private function shotPoint(float32 $x, float32 $y, float32 $z) : json::Value
     return $out;
 }
 
-private function shotRound(float32 $v) : float64
+public function shotRound(float32 $v) : float64
 {
     return std::math::round($v as float64 * 1000.0) / 1000.0;
+}
+
+/**
+ * Give the line of `$picture` in the list at `$path` a remark. The other lines stay as they are.
+ */
+internal function remarkShot(const string& $path, const string& $picture, const string& $remark) : status<DCaptureError>
+{
+    string $text = guard std::fs::readfile($path) else ($e) {
+        return .error(.io($path, $e->message()));
+    }
+    string $out = '';
+    bool $found = false;
+    foreach (str::split($text, "\n")->owned() as const &$row) {
+        if ($row->empty()) {
+            continue;
+        }
+
+        string $kept = $row;
+        string $line = remarkedRow($row, $picture, $remark);
+        if (!$line->empty()) {
+            $kept = $line;
+            $found = true;
+        }
+
+        $out->append($kept);
+        $out->append(io::NEWLINE);
+    }
+
+    if (!$found) {
+        return .error(.io($path, "no line for {$picture}"));
+    }
+
+    guard std::fs::writefile($path, $out) else ($e) {
+        return .error(.io($path, $e->message()));
+    }
+    return .ok;
+}
+
+/**
+ * `$row` with the remark in it when it is the line of `$picture`, else empty.
+ */
+private function remarkedRow(const string& $row, const string& $picture, const string& $remark) : string
+{
+    // a row nobody can read is somebody's all the same, and stays
+    json::Value $shot = guard json::parse($row) else {
+        return '';
+    }
+    json::Value $file = guard $shot->get('file') else {
+        return '';
+    }
+    string $name = guard $file->asStr() else {
+        return '';
+    }
+    if ($name != $picture) {
+        return '';
+    }
+
+    $shot['remark'] = json::str($remark);
+    return json::dump($shot);
 }
 
 /**

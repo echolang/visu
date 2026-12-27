@@ -1,0 +1,306 @@
+/**
+ * A film as JSON that `parseFilm` reads back the same. What is as it is without being written is left out.
+ */
+
+namespace visu::cinema;
+
+use visu::math::{Vec3, Vec4};
+
+public function writeFilm(Film $film) : string
+{
+    json::Value $root = json::object();
+    $root['title'] = json::str($film->title);
+    if (!$film->scene->empty()) {
+        $root['scene'] = json::str($film->scene);
+    }
+
+    if ($film->aspect > 0.0f) {
+        $root['aspect'] = numeral($film->aspect);
+    }
+
+    if (!$film->music->file->empty()) {
+        json::Value $m = json::object();
+        $m['file'] = json::str($film->music->file);
+        $m['from'] = numeral($film->music->from);
+        $m['fadeIn'] = numeral($film->music->fadeIn);
+        $m['fadeOut'] = numeral($film->music->fadeOut);
+        $root['music'] = $m;
+    }
+
+    writeTracks($root, $film->tracks);
+    json::Value $shots = json::arr();
+    foreach ($film->shots as $shot) {
+        $shots[] = writeShot($shot);
+    }
+
+    $root['shots'] = $shots;
+    string $out = laid($root, 0, 'film');
+    $out->append("\n");
+    return $out;
+}
+
+private function writeShot(Shot $shot) : json::Value
+{
+    json::Value $o = json::object();
+    if (!$shot->name->empty()) {
+        $o['name'] = json::str($shot->name);
+    }
+
+    $o['seconds'] = numeral($shot->seconds);
+    $o['move'] = writePath($shot->move);
+    $o['aim'] = writePath($shot->aim);
+    LensPlan $plain = LensPlan();
+    json::Value $lens = json::object();
+    $lens['mm'] = writeCurve($shot->lens->mm);
+    if (!same($shot->lens->stop, $plain->stop)) {
+        $lens['stop'] = writeCurve($shot->lens->stop);
+    }
+
+    if (!$shot->lens->focus->empty()) {
+        $lens['focus'] = writeCurve($shot->lens->focus);
+    }
+
+    if (!same($shot->lens->roll, $plain->roll)) {
+        $lens['roll'] = writeCurve($shot->lens->roll);
+    }
+
+    if ($shot->lens->sway > 0.0f) {
+        $lens['sway'] = numeral($shot->lens->sway);
+    }
+
+    $o['lens'] = $lens;
+    writeJoin($o, 'in', $shot->in);
+    writeJoin($o, 'out', $shot->out);
+    writeTracks($o, $shot->tracks);
+    if (!$shot->cues->empty()) {
+        json::Value $cues = json::arr();
+        foreach ($shot->cues as const &$cue) {
+            json::Value $c = json::object();
+            $c['at'] = numeral($cue->at);
+            $c['say'] = json::str($cue->word);
+            if ($cue->always) {
+                $c['always'] = json::bool(true);
+            }
+
+            $cues[] = $c;
+        }
+
+        $o['cues'] = $cues;
+    }
+
+    if (!$shot->titles->empty()) {
+        json::Value $titles = json::arr();
+        foreach ($shot->titles as const &$t) {
+            json::Value $w = json::object();
+            $w['text'] = json::str($t->text);
+            $w['at'] = numeral($t->at);
+            $w['seconds'] = numeral($t->seconds);
+            $w['fade'] = numeral($t->fade);
+            $w['x'] = numeral($t->x);
+            $w['y'] = numeral($t->y);
+            $w['size'] = numeral($t->size);
+            $titles[] = $w;
+        }
+
+        $o['titles'] = $titles;
+    }
+
+    return $o;
+}
+
+private function writePath(const CameraPath& $path) : json::Value
+{
+    json::Value $o = json::object();
+    string $word = $path->kind->word();
+    if ($path->kind == PathKind::still || $path->kind == PathKind::orbit) {
+        $o[$word] = writePoint($path->points[0]);
+    } else if ($path->kind == PathKind::rail) {
+        json::Value $points = json::arr();
+        foreach ($path->points as const &$p) {
+            $points[] = writePoint($p);
+        }
+
+        $o[$word] = $points;
+    } else if ($path->kind == PathKind::keys) {
+        $o[$word] = writeCurve($path->keys);
+    } else if ($path->kind == PathKind::along) {
+        $o[$word] = numeral($path->ahead);
+    } else {
+        $o[$word] = json::str($path->mark);
+        if (!$path->points->empty()) {
+            $o['lift'] = writePoint($path->points[0]);
+        }
+    }
+
+    if (!$path->over->empty()) {
+        $o['over'] = json::str($path->over);
+    }
+
+    if ($path->kind == PathKind::orbit) {
+        $o['from'] = writePoint($path->from);
+        $o['to'] = writePoint($path->to);
+    }
+
+    if ($path->kind == PathKind::rail || $path->kind == PathKind::orbit) {
+        $o['ride'] = writeRide($path->ride);
+    }
+
+    return $o;
+}
+
+private function writeRide(const Curve& $ride) : json::Value
+{
+    array<Ease> $all = [.smooth, .linear, .glide, .in, .out, .hold];
+    foreach ($all as $ease) {
+        if (same($ride, Curve(ride: $ease))) {
+            return json::str($ease->word());
+        }
+    }
+
+    return writeCurve($ride);
+}
+
+private function writeJoin(json::Value $o, const string& $key, const Join& $join) : void
+{
+    if ($join->kind == JoinKind::cut) {
+        return;
+    }
+
+    json::Value $j = json::object();
+    if ($join->kind == JoinKind::fade) {
+        $j['fade'] = numeral($join->seconds);
+    } else {
+        $j['ease'] = numeral($join->seconds);
+    }
+
+    $o[$key] = $j;
+}
+
+private function writeTracks(json::Value $o, const array<FilmTrack>& $tracks) : void
+{
+    if ($tracks->empty()) {
+        return;
+    }
+
+    json::Value $named = json::object();
+    foreach ($tracks as const &$t) {
+        $named[$t->channel] = writeCurve($t->curve);
+    }
+
+    $o['tracks'] = $named;
+}
+
+private function writeCurve(const Curve& $curve) : json::Value
+{
+    if ($curve->size == 1 && $curve->keys->count() == 1 && $curve->keys[0]->at == 0.0f) {
+        return numeral($curve->keys[0]->value->x);
+    }
+
+    json::Value $out = json::arr();
+    foreach ($curve->keys as const &$k) {
+        json::Value $row = json::arr();
+        $row[] = numeral($k->at);
+        fixed_array<float32, 4> $n = [$k->value->x, $k->value->y, $k->value->z, $k->value->w];
+        for (int32 $i = 0; $i < $curve->size; $i++) {
+            $row[] = numeral($n[$i as usize]);
+        }
+
+        if ($k->ease != Ease::smooth) {
+            $row[] = json::str($k->ease->word());
+        }
+
+        $out[] = $row;
+    }
+
+    return $out;
+}
+
+private function writePoint(Vec3 $p) : json::Value
+{
+    json::Value $out = json::arr();
+    $out[] = numeral($p->x);
+    $out[] = numeral($p->y);
+    $out[] = numeral($p->z);
+    return $out;
+}
+
+/**
+ * A millimetre and a thousandth are as fine as anybody writes.
+ */
+private function numeral(float32 $x) : json::Value
+{
+    float64 $n = std::math::round($x as float64 * 10000.0) / 10000.0;
+    if ($n == std::math::round($n)) {
+        return json::int($n as int64);
+    }
+
+    return json::float($n);
+}
+
+private function same(const Curve& $a, const Curve& $b) : bool
+{
+    if ($a->size != $b->size || $a->keys->count() != $b->keys->count()) {
+        return false;
+    }
+
+    foreach ($a->keys as $i => const &$k) {
+        const Key& $o = $b->keys[$i];
+        if ($k->at != $o->at || $k->value != $o->value || $k->ease != $o->ease) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
+ * JSON with a line for each field of the film and of a shot, and what is under those on one line: a list
+ * of points one can read down.
+ */
+private function laid(json::Value $v, int32 $deep, const string& $what) : string
+{
+    if ($what == 'inline' || !($v->isObject() || $what == 'shots' || $what == 'tracks')) {
+        return json::dump($v);
+    }
+
+    string $pad = str::repeat('    ', ($deep + 1) as usize);
+    string $back = str::repeat('    ', $deep as usize);
+    string $out = '';
+    if ($v->isObject()) {
+        ordered_map<string, json::Value> $fields = guard $v->asObject();
+        array<string> $names = $fields->keys();
+        foreach ($names as $i => const &$name) {
+            string $under = 'inline';
+            if ($name == 'shots' || $name == 'tracks') {
+                $under = $name;
+            }
+
+            if ($i > 0) {
+                $out->append(",\n");
+            }
+
+            string $label = json::dump(json::str($name));
+            string $body = laid($fields->get($name), $deep + 1, $under);
+            $out->append("{$pad}{$label}: {$body}");
+        }
+
+        return wrapped('{', $out, $back, '}');
+    }
+
+    array<json::Value> $items = guard $v->asArray();
+    foreach ($items as $i => const &$item) {
+        if ($i > 0) {
+            $out->append(",\n");
+        }
+
+        $out->append($pad);
+        $out->append(laid($item, $deep + 1, 'shot'));
+    }
+
+    return wrapped('[', $out, $back, ']');
+}
+
+private function wrapped(const string& $open, const string& $inside, const string& $pad, const string& $close) : string
+{
+    return "{$open}\n{$inside}\n{$pad}{$close}";
+}

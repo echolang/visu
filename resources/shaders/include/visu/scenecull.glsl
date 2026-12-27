@@ -27,6 +27,7 @@
 #define VISU_SCENECULL_GLSL
 
 #include "visu/scene.glsl"
+#include "visu/scenecull_counters.glsl"
 
 layout(std140, set = 0, binding = 0) uniform SceneCullParams {
     // xyz the play eye every lod is picked from, w the global lod bias
@@ -61,29 +62,6 @@ layout(std140, set = 0, binding = 0) uniform SceneCullParams {
 #define SCENE_DEBUG_MESHLETS 1u
 // and each fading row, its new level green and its old one red
 #define SCENE_DEBUG_FADES 2u
-
-// counters: the stage totals as kept, what each stage dropped, then one count per view
-#define SCENE_COUNTER_CHUNK_PAIRS 0u
-#define SCENE_COUNTER_PAIRS 1u
-#define SCENE_COUNTER_ITEMS 2u
-#define SCENE_COUNTER_TRIANGLES 3u
-#define SCENE_COUNTER_DROPPED_CHUNK_PAIRS 4u
-#define SCENE_COUNTER_DROPPED_PAIRS 5u
-#define SCENE_COUNTER_DROPPED_ITEMS 6u
-#define SCENE_COUNTER_DROPPED_TRIANGLES 7u
-#define SCENE_COUNTER_VIEW_BASE 8u
-#define SCENE_VIEWS_MAX 256u
-// each pass's first chunk pair, then the total, past the views (scene_args step 0)
-#define SCENE_COUNTER_PASS_BASE (SCENE_COUNTER_VIEW_BASE + SCENE_VIEWS_MAX + 1u)
-// the lengths the matrix and the pair count scans run over, written on the GPU
-#define SCENE_COUNTER_MATRIX_SCAN (SCENE_COUNTER_PASS_BASE + 6u)
-#define SCENE_COUNTER_PAIR_SCAN (SCENE_COUNTER_MATRIX_SCAN + 1u)
-// the meshlets the meshlet stage walks (every kept pair's, flattened) and the length of the
-// per-workgroup count scans that follow
-#define SCENE_COUNTER_WALK (SCENE_COUNTER_PAIR_SCAN + 1u)
-#define SCENE_COUNTER_WALK_SCAN (SCENE_COUNTER_WALK + 1u)
-// meshlets a set may walk per item it holds (GpuScene SCENE_WALK_PER_ITEM)
-#define SCENE_WALK_PER_ITEM 2u
 
 // args: the members, meshlets and triangles dispatches, then one draw per segment
 #define SCENE_ARGS_MEMBERS 0u

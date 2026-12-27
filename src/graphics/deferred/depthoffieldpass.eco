@@ -23,20 +23,27 @@ internal class DepthOfFieldPass : Pass
     private const DepthOfField $lens;
     private TextureRef $source;
     private TargetRef $target;
+    private bool $fill;
 
     /**
-     * `$target` holds the blurred frame when it has run.
+     * `$target` holds the blurred frame when it has run. With `$fill` it only spreads each point over
+     * the room the neighbours of a wide disk leave (`DepthOfField.fill`), for the pass after it.
      */
-    public constructor(DeferredGpu $gpu, const DepthOfField& $lens, TextureRef $source, TargetRef $target)
+    public constructor(DeferredGpu $gpu, const DepthOfField& $lens, TextureRef $source, TargetRef $target, fill: bool $fill = false)
     {
         $this->gpu = $gpu;
         $this->lens = $lens;
         $this->source = $source;
         $this->target = $target;
+        $this->fill = $fill;
     }
 
     public function name() : string
     {
+        if ($this->fill) {
+            return 'deferred.dof.fill';
+        }
+
         return 'deferred.dof';
     }
 
@@ -57,8 +64,16 @@ internal class DepthOfFieldPass : Pass
         }
         $this->gpu->quadPass($program, Raster::none())->bind($enc);
         $this->gpu->camera->bind($enc);
-        float32 $lines = ($this->target->height as float32) / 1440.0f;
-        $enc->upload(DepthOfFieldUniforms(Vec4($this->lens->focus, $this->lens->strength, $this->lens->widest * $lines, $this->lens->margin)), slot: 0);
+        float32 $wide = $this->lens->radius($this->target->height);
+        float32 $strength = $this->lens->strength;
+        if ($this->fill) {
+            // the same disks, ended at the gap
+            float32 $gap = $this->lens->fill($this->target->height);
+            $strength = $strength * $wide / $gap;
+            $wide = $gap;
+        }
+
+        $enc->upload(DepthOfFieldUniforms(Vec4($this->lens->focus, $strength, $wide, $this->lens->margin)), slot: 0);
         guard $this->bindInputs($ctx, $enc) else ($e) {
             $enc->endRender();
             return .error($e);

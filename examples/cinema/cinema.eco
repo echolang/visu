@@ -1,0 +1,200 @@
+/*
+ * A film in an app that is no game: a rail, an orbit, a title and one channel of the app's own. It plays
+ * over and over, or is written to a file.
+ *
+ *   echoc run -m examples --target cinema
+ *   echoc run -m examples --target cinema -- --flag film.record=var/cinema.mp4
+ */
+
+use visu::app::{Paths, Services, bootstrap, flags, info};
+use visu::asset::Kitchen;
+use visu::cinema::{Channels, CinematicPlayer, CinematicSystem, FfmpegSink, Film, FilmEnded, Reel, Stage, paintFilm, parseFilm, rendererChannels};
+use visu::components::StaticModel;
+use visu::ecs::{Entities, Entity};
+use visu::geo::{AABB, Pose, Transform};
+use visu::graphics::{Camera, DeferredRenderer, ModelBank};
+use visu::math::{Vec3, Vec4};
+use visu::components::ActiveCamera;
+use visu::quickstart::{App, Options, Quickstart};
+use visu::signal::Flow;
+use visu::system::{CameraSystem, ModelSystem, RendererSystem};
+use visu::ui::Ui;
+
+const string FILM_PROP = 'props/ball/ball';
+const string FILM = '{
+    "title": "Balls",
+    "aspect": 2.35,
+    "tracks": { "sun.high": [[0, 0.15], [6, 0.9]] },
+    "shots": [
+        { "name": "along", "seconds": 3, "in": { "fade": 0.6 },
+          "move": { "rail": [[-12, 1.2, 9], [-4, 1.6, 7.5], [6, 3, 9]], "ride": "smooth" },
+          "aim": { "mark": "middle" }, "lens": { "mm": 35 },
+          "titles": [{ "text": "visu", "at": 0.6, "seconds": 2, "y": 0.3, "size": 0.12 }] },
+        { "name": "round", "seconds": 3, "out": { "fade": 0.8 },
+          "move": { "orbit": [0, 0, 0], "from": [16, 9, 20], "to": [13, 6, 70], "ride": "glide" },
+          "aim": { "at": [0, 0, 0] }, "lens": { "mm": 50, "roll": [[0, 0], [1, 3]] } }
+    ]
+}';
+
+/**
+ * What a film asks of the place it plays in: here a flat floor with one named spot, always whole.
+ */
+public class Floor : Stage
+{
+    public constructor()
+    {
+    }
+
+    public const function ground(float32 $x, float32 $z) : float32?
+    {
+        return 0.0f;
+    }
+
+    public function mark(const string& $name) : Pose?
+    {
+        if ($name != 'middle') {
+            return null;
+        }
+        return Transform()->pose();
+    }
+
+    public function ready() : bool
+    {
+        return true;
+    }
+}
+
+public class CinemaScene
+{
+    public DeferredRenderer $renderer;
+    public ModelBank $bank;
+    public CinematicSystem $cinema;
+    public Reel $reel;
+
+    public constructor(DeferredRenderer $renderer, ModelBank $bank, CinematicSystem $cinema, Reel $reel)
+    {
+        $this->renderer = $renderer;
+        $this->bank = $bank;
+        $this->cinema = $cinema;
+        $this->reel = $reel;
+    }
+}
+
+Quickstart $qs = Quickstart(function(Options $opt) : void
+{
+    $opt->windowTitle = 'visu cinema';
+    $opt->windowWidth = 1280;
+    $opt->windowHeight = 720;
+    $opt->services = bootstrap(Paths(root: cinemaRoot()), function(Services $s) : void {
+    });
+
+    $opt->ready = function(App $app) : void {
+        DeferredRenderer $renderer = DeferredRenderer($app->device, visu::app::rendererSettings(flags()));
+        guard $renderer->load() else ($e) {
+            die($e->message());
+        }
+        ModelBank $bank = ModelBank($app->device, $app->host->assets);
+        ModelSystem $models = ModelSystem($bank, $renderer, AABB(Vec3(-20.0f), Vec3(20.0f)));
+        CameraSystem $cameras = CameraSystem();
+        CinematicSystem $cinema = CinematicSystem(CinematicPlayer($app->dispatcher), $cameras);
+        $cinema->renderer = $renderer;
+        // before the camera system, which publishes what the film sees
+        $app->systems->bind($cinema);
+        $app->systems->bind($cameras);
+        $app->systems->bind($models);
+        $renderer->attach($models);
+        $app->systems->bind(RendererSystem($renderer));
+
+        // the renderer's own, and whatever an app wants a film to drive
+        Channels $channels = Channels();
+        rendererChannels($channels, $renderer);
+        $channels->number('sun.high', () => $renderer->sun->direction->y, function(float32 $x) : void {
+            $renderer->sun->direction = visu::math::normalize(Vec3(0.6f, $x, 0.4f));
+        });
+        Film $film = guard parseFilm('balls', FILM) else ($e) {
+            die($e->message());
+        }
+        Reel $reel = guard Reel::seat($film, Floor(), $channels) else ($e) {
+            die($e->message());
+        }
+        $app->services->set(CinemaScene($renderer, $bank, $cinema, $reel));
+    };
+
+    $opt->initializeScene = function(App $app) : void {
+        Entity $cam = Camera::spawn($app->entities, Vec3(0.0f, 2.0f, 12.0f));
+        ActiveCamera::activate($app->entities, $cam);
+        for (int32 $i = 0; $i < 49; $i++) {
+            Entity $e = $app->entities->create();
+            Transform $t = Transform();
+            $t->position = Vec3((($i % 7 - 3) * 3) as float32, 0.0f, (($i / 7 - 3) * 3) as float32);
+            $app->entities->attach($e, $t);
+            $app->entities->attach($e, StaticModel(FILM_PROP));
+        }
+
+        CinemaScene $scene = $app->services->get<CinemaScene>();
+        string $file = flags()->str('film.record', '');
+        if (!$file->empty()) {
+            CinematicPlayer $player = $scene->cinema->player;
+            $player->settle = 60;
+            visu::runtime::pinClock();
+            visu::runtime::clockRate(60 * 4);
+            $app->host->movie->start(FfmpegSink($file, 60, 4, $scene->reel->seconds, $scene->reel->film->music), () => $player->rolling);
+        }
+
+        $scene->cinema->play($app->entities, $scene->reel, Floor());
+        $app->dispatcher->register<FilmEnded>(function(const FilmEnded& $end) : Flow {
+            if (!$file->empty()) {
+                info("cinema: {$app->host->movie->count} pictures in {$file}");
+                visu::os::requestStop();
+            }
+            return .proceed;
+        });
+    };
+
+    $opt->update = function(App $app) : void {
+        CinemaScene $scene = $app->services->get<CinemaScene>();
+        if (!$scene->cinema->player->playing() && flags()->str('film.record', '')->empty()) {
+            $scene->cinema->play($app->entities, $scene->reel, Floor());
+        }
+    };
+
+    $opt->ui = function(App $app, Ui $ui) : void {
+        paintFilm($ui, $app->services->get<CinemaScene>()->cinema->player);
+    };
+
+    $opt->teardown = function(App $app) : void {
+        CinemaScene $scene = $app->services->get<CinemaScene>();
+        $app->device->waitIdle();
+        $scene->bank->destroy();
+        $scene->renderer->destroy();
+    };
+});
+cookBall();
+$qs->run();
+
+/**
+ * The ball is the models example's.
+ */
+internal function cinemaRoot() : string
+{
+    if (std::fs::exists('models/assets/cook/props/ball/ball.glb')->or(false)) {
+        return 'models';
+    }
+    return 'examples/models';
+}
+
+internal function cookBall() : void
+{
+    Paths $paths = Paths(root: cinemaRoot());
+    string $root = $paths->root;
+    string $ds = std::fs::DS;
+    guard Paths::ensureDir("{$root}{$ds}var") else ($e) {
+        die($e->message());
+    }
+    guard Paths::ensureDir($paths->cache) else ($e) {
+        die($e->message());
+    }
+    guard Kitchen::defaults()->cook($paths->assetsCook, "{$paths->cache}{$ds}asset") else ($e) {
+        die($e->message());
+    }
+}

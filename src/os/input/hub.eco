@@ -55,6 +55,7 @@ public class InputHub : WindowEventHandler
      * one, so `mods()` answers without a lookup per key.
      */
     private int32 $modKeys;
+    private bool $diverted;
     private map<int32, bool> $keyHeld;
     private map<int32, bool> $keyPress;
     private map<int32, bool> $keyRelease;
@@ -99,6 +100,7 @@ public class InputHub : WindowEventHandler
         $this->pointerReleaseFrame = false;
         $this->pointerMods = 0;
         $this->modKeys = 0;
+        $this->diverted = false;
         $this->keyHeld = map<int32, bool>();
         $this->keyPress = map<int32, bool>();
         $this->keyRelease = map<int32, bool>();
@@ -468,6 +470,15 @@ public class InputHub : WindowEventHandler
     }
 
     /**
+     * Keys and letters go to the listeners of `KeySignal` and `CharSignal` alone: whoever polls sees
+     * none pressed, Escape included. For a text field over an app that knows nothing of it.
+     */
+    public function divertKeys(bool $on) : void
+    {
+        $this->diverted = $on;
+    }
+
+    /**
      * Nothing holds the input. World pointer consumers (cameras, brushes) gate on this.
      */
     public const function unclaimed() : bool
@@ -652,6 +663,21 @@ public class InputHub : WindowEventHandler
     {
         int32 $id = $key->value();
         int32 $modBit = modifierBit($key);
+        if ($this->diverted) {
+            // what was held before still has to come up
+            if ($phase->down()) {
+                $this->modKeys = $this->modKeys | $modBit;
+            } else {
+                $this->modKeys = $this->modKeys & ($modBit ^ 0xFF);
+                if ($this->keyHeld->has($id)) {
+                    $this->keyHeld->remove($id);
+                }
+            }
+
+            $this->dispatcher->dispatch(KeySignal($key, $scancode, $phase, $mods));
+            return;
+        }
+
         if ($phase->down()) {
             $this->keyHeld[$id] = true;
             $this->modKeys = $this->modKeys | $modBit;
@@ -675,7 +701,10 @@ public class InputHub : WindowEventHandler
 
     private function applyChar(int32 $codepoint) : void
     {
-        $this->charFrame[] = $codepoint;
+        if (!$this->diverted) {
+            $this->charFrame[] = $codepoint;
+        }
+
         $this->dispatcher->dispatch(CharSignal($codepoint));
     }
 

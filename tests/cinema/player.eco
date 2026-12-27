@@ -1,0 +1,238 @@
+/**
+ * Reel and CinematicPlayer: any time looks the same however one gets there, cues are said once, the world
+ * is given back.
+ */
+
+use visu::cinema::{Channel, Channels, CinematicPlayer, Film, FilmCue, FilmEnded, FilmError, FilmMoment, Reel, Stage, parseFilm};
+use visu::geo::Pose;
+use visu::math::{Quat, Vec3, Vec4, dot, length};
+use visu::signal::{Dispatcher, Flow};
+
+private class Hill : Stage
+{
+    public constructor()
+    {
+    }
+
+    public const function ground(float32 $x, float32 $z) : float32?
+    {
+        return 100.0f + $x;
+    }
+
+    public function mark(const string& $name) : Pose?
+    {
+        if ($name != 'house') {
+            return null;
+        }
+
+        return Pose(Vec3(50.0f, 7.0f, 0.0f), Quat(), Vec3(1.0f));
+    }
+
+    public function ready() : bool
+    {
+        return true;
+    }
+}
+
+private class World
+{
+    public float32 $wind = 0.25f;
+    public int32 $writes = 0;
+    public int32 $said = 0;
+    public int32 $ended = 0;
+    public bool $skipped = false;
+
+    public constructor()
+    {
+    }
+}
+
+private const string TWO = '{
+    "tracks": { "wind": [[0, 1], [4, 3, "linear"]] },
+    "shots": [
+        { "name": "a", "seconds": 2, "move": { "rail": [[0, 1, 0], [10, 1, 0], [20, 1, 9]], "over": "ground" },
+          "aim": { "at": [5, 0, 50] }, "lens": { "sway": 0.5 },
+          "cues": [{ "at": 0, "say": "first" }, { "at": 1, "say": "gate" }, { "at": 1.9, "say": "late", "always": true }] },
+        { "name": "b", "seconds": 2, "move": { "at": [0, 2, 9], "over": "house" }, "aim": { "mark": "house" },
+          "in": { "ease": 1 }, "tracks": { "wind": 9 }, "out": { "fade": 1 } }
+    ]
+}';
+
+private function channelsOf(World $w) : Channels
+{
+    Channels $c = Channels();
+    $c->number('wind', () => $w->wind, function(float32 $x) : void {
+        $w->wind = $x;
+        $w->writes = $w->writes + 1;
+    });
+    return $c;
+}
+
+private function reelOf(World $w) : Reel
+{
+    Film $film = guard parseFilm('two', TWO);
+    Reel $reel = guard Reel::seat($film, Hill(), channelsOf($w));
+    return $reel;
+}
+
+private function busOf(World $w) : Dispatcher
+{
+    Dispatcher $bus = Dispatcher();
+    $bus->register<FilmCue>(function(const FilmCue& $cue) : Flow {
+        $w->said = $w->said + 1;
+        return .proceed;
+    });
+    $bus->register<FilmEnded>(function(const FilmEnded& $end) : Flow {
+        $w->ended = $w->ended + 1;
+        $w->skipped = $end->skipped;
+        return .proceed;
+    });
+    return $bus;
+}
+
+test points_are_seated_on_the_ground_and_on_marks
+{
+    Reel $r = reelOf(World());
+    assert(std::math::abs($r->sample(0.0)->eye->y - 101.0f) < 0.05f, 'over the ground');
+    assert(length($r->sample(3.5)->eye - Vec3(50.0f, 9.0f, 9.0f)) < 0.01f, 'over the house');
+}
+
+test a_film_is_refused_before_it_starts
+{
+    World $w = World();
+    Film $film = guard parseFilm('x', '{ "tracks": { "snow": 1 }, "shots": [{ "seconds": 1, "move": { "at": [0, 0, 0] }, "aim": { "at": [0, 0, 1] } }] }');
+    result<Reel, FilmError> $r = Reel::seat($film, Hill(), channelsOf($w));
+    assert($r->failed() && $r->failure()->message()->contains('snow'), 'names the channel');
+    Film $far = guard parseFilm('x', '{ "shots": [{ "seconds": 1, "move": { "at": [0, 0, 0] }, "aim": { "mark": "barn" } }] }');
+    result<Reel, FilmError> $q = Reel::seat($far, Hill(), channelsOf($w));
+    assert($q->failed() && $q->failure()->message()->contains('barn'), 'names the mark');
+}
+
+test playing_to_a_time_is_the_same_as_going_there
+{
+    World $w = World();
+    CinematicPlayer $p = CinematicPlayer(busOf($w));
+    Reel $reel = reelOf($w);
+    $p->start($reel);
+    float64 $now = visu::runtime::seconds();
+    // the first frame shows the start
+    $p->advance($now, cutting: true);
+    for (int32 $i = 1; $i <= 170; $i++) {
+        $p->advance($now + $i as float64 / 60.0, cutting: true);
+        $p->drive();
+    }
+
+    FilmMoment $there = $reel->sample($p->time);
+    assert(std::math::abs($p->time - 170.0 / 60.0) < 0.001, 'time went on');
+    assert(length($there->eye - $p->moment->eye) < 0.0001f, 'eye');
+    assert(dot($there->orientation, $p->moment->orientation) > 0.99999f, 'way it looks');
+    assert($w->wind == 9.0f, 'the shot has the last word');
+}
+
+test an_eased_shot_begins_where_the_last_one_stood
+{
+    Reel $r = reelOf(World());
+    FilmMoment $before = $r->sample(1.9999);
+    FilmMoment $after = $r->sample(2.0001);
+    assert(length($before->eye - $after->eye) < 0.05f, 'no jump');
+    assert(!$r->cuts(1), 'no cut');
+}
+
+test cues_are_said_once_and_all_is_given_back
+{
+    World $w = World();
+    CinematicPlayer $p = CinematicPlayer(busOf($w));
+    $p->start(reelOf($w));
+    float64 $now = visu::runtime::seconds();
+    for (int32 $i = 0; $i <= 260; $i++) {
+        $p->advance($now + $i as float64 / 60.0, cutting: true);
+        $p->drive();
+    }
+
+    assert(!$p->playing(), 'over');
+    assert($w->said == 3, 'all three said');
+    assert($w->ended == 1 && !$w->skipped, 'ended by itself, once');
+    assert($w->wind == 0.25f, 'the wind is as it was');
+}
+
+test a_skip_says_only_what_has_to_be_said
+{
+    World $w = World();
+    CinematicPlayer $p = CinematicPlayer(busOf($w));
+    $p->start(reelOf($w));
+    $p->advance(visu::runtime::seconds() + 0.5, cutting: true);
+    $p->drive();
+    assert($w->wind != 0.25f, 'driven');
+    int32 $before = $w->said;
+    $p->finish(true);
+    assert($w->said == $before + 1, 'the one that always is');
+    assert($w->ended == 1 && $w->skipped, 'skipped');
+    assert($w->wind == 0.25f, 'given back');
+}
+
+test a_channel_is_written_only_when_it_changes
+{
+    World $w = World();
+    CinematicPlayer $p = CinematicPlayer(busOf($w));
+    $p->start(reelOf($w));
+    $p->seek(3.0);
+    for (int32 $i = 0; $i < 10; $i++) {
+        $p->drive();
+    }
+
+    assert($w->writes == 1, 'once');
+    $p->finish(true);
+}
+
+test a_recorded_cut_is_held_and_then_shown_from_its_start
+{
+    World $w = World();
+    Film $film = guard parseFilm('x', '{ "shots": [
+        { "seconds": 1, "move": { "rail": [[0, 0, 0], [9, 0, 0]] }, "aim": { "at": [0, 0, 9] } },
+        { "seconds": 1, "move": { "rail": [[0, 50, 0], [9, 50, 0]] }, "aim": { "at": [0, 0, 9] } }] }');
+    Reel $reel = guard Reel::seat($film, Hill(), channelsOf($w));
+    CinematicPlayer $p = CinematicPlayer(busOf($w));
+    $p->settle = 5;
+    $p->start($reel);
+    float64 $now = visu::runtime::seconds();
+    int32 $rolled = 0;
+    int32 $cuts = 0;
+    int32 $firsts = 0;
+    int32 $was = -1;
+    for (int32 $i = 0; $i < 400 && $p->playing(); $i++) {
+        if ($p->advance($now + $i as float64 / 60.0, cutting: true)) {
+            $cuts = $cuts + 1;
+        }
+
+        $p->frame(true);
+        if ($p->rolling) {
+            $rolled = $rolled + 1;
+            if ($p->moment->shot != $was) {
+                $was = $p->moment->shot;
+                assert(std::math::abs($p->time - $reel->begins($was)) < 0.0001, 'the first picture is the first moment');
+                $firsts = $firsts + 1;
+            }
+        }
+    }
+
+    assert($cuts == 1 && $firsts == 2, 'one cut');
+    assert($rolled == 120, '120 frames');
+}
+
+test a_place_that_is_never_whole_holds_a_cut_only_so_long
+{
+    World $w = World();
+    Film $film = guard parseFilm('x', '{ "shots": [
+        { "seconds": 1, "move": { "at": [0, 0, 0] }, "aim": { "at": [0, 0, 9] } }] }');
+    Reel $reel = guard Reel::seat($film, Hill(), channelsOf($w));
+    CinematicPlayer $p = CinematicPlayer(busOf($w));
+    $p->settle = 4;
+    $p->start($reel);
+    int32 $waits = 0;
+    for (int32 $i = 0; $i < 200 && !$p->rolling; $i++) {
+        $p->frame(false);
+        $waits = $waits + 1;
+    }
+
+    assert($p->rolling && $waits <= 41, 'ten times the settling and no more');
+}

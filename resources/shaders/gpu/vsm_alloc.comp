@@ -65,9 +65,13 @@ void write_plane(uint k, uint i, vec3 normal, float dist)
 void main()
 {
     uint k = gl_GlobalInvocationID.x;
-    uint budget = u_vsm_counts.z;
-    if (k >= budget) {
+    if (k >= u_vsm_counts.z) {
         return;
+    }
+    uint budget = u_vsm_counts.z;
+    uint limit = words[state_at(VSM_STATE_LIMIT)];
+    if (limit != 0u) {
+        budget = min(budget, limit);
     }
 
     uint missTotal = 0u;
@@ -179,12 +183,20 @@ void main()
     write_plane(k, 5u, -n, dot(n, L) + pr.w);
     words[k * SCENE_VIEW_WORDS + SCENE_VIEW_META] = 0u;
     words[k * SCENE_VIEW_WORDS + SCENE_VIEW_META + 1u] = 0u;
-    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_META + 2u] = SCENE_VIEW_SPHERE;
+    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_META + 2u] = SCENE_VIEW_SPHERE | SCENE_VIEW_LAMP;
     words[k * SCENE_VIEW_WORDS + SCENE_VIEW_META + 3u] = 0u;
     words[k * SCENE_VIEW_WORDS + SCENE_VIEW_SPHERE_WORD] = floatBitsToUint(L.x);
     words[k * SCENE_VIEW_WORDS + SCENE_VIEW_SPHERE_WORD + 1u] = floatBitsToUint(L.y);
     words[k * SCENE_VIEW_WORDS + SCENE_VIEW_SPHERE_WORD + 2u] = floatBitsToUint(L.z);
     words[k * SCENE_VIEW_WORDS + SCENE_VIEW_SPHERE_WORD + 3u] = floatBitsToUint(pr.w * VSM_PAGE_REACH);
-    // a page draws every caster that reaches it, however small
-    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_SCREEN] = 0u;
+    // a fine page draws every caster that reaches it as the eye sees it. A coarse one leaves out what
+    // is under half a texel across, and draws the rest as an eye would see it twice as near as the
+    // texels are wide (VSM_SCREEN_DOTS: the points of a screen in a metre a metre off)
+    float texels = VSM_FACE / float(1u << mip) * 0.5;
+    bool wide = mip >= VSM_COARSE_FROM;
+    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_EYE_WORD] = floatBitsToUint(L.x);
+    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_EYE_WORD + 1u] = floatBitsToUint(L.y);
+    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_EYE_WORD + 2u] = floatBitsToUint(L.z);
+    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_SCREEN] = floatBitsToUint(wide ? 0.25 / texels : 0.0);
+    words[k * SCENE_VIEW_WORDS + SCENE_VIEW_CLIP_WORD] = floatBitsToUint(wide ? VSM_SCREEN_DOTS / texels * 0.5 : 0.0);
 }

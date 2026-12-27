@@ -1,0 +1,201 @@
+/**
+ * Reads fields of a film's JSON and keeps the first thing that was wrong, with its path in the file. After
+ * that everything answers a default, so a parser reads on straight and asks once at its end.
+ */
+
+namespace visu::cinema;
+
+use visu::math::{Vec3, Vec4};
+
+internal class FilmReader
+{
+    private FilmError? $wrong = null;
+
+    public constructor()
+    {
+    }
+
+    public const function error() : FilmError?
+    {
+        return $this->wrong;
+    }
+
+    public function fail(string $path, string $expected) : void
+    {
+        if ($this->wrong == null) {
+            $this->wrong = FilmError::shape($path, $expected);
+        }
+    }
+
+    /**
+     * Refuse what is not an object, and any field that is not among `$fields`: a word spelled wrong would
+     * do nothing and say nothing.
+     */
+    public function only(json::Value $v, const string& $path, const array<string>& $fields) : void
+    {
+        ordered_map<string, json::Value> $has = guard $v->asObject() else {
+            $this->fail($path, 'object');
+            return;
+        }
+        array<string> $names = $has->keys();
+        foreach ($names as const &$name) {
+            bool $known = false;
+            foreach ($fields as const &$field) {
+                $known = $known || $field == $name;
+            }
+
+            if (!$known) {
+                string $all = str::join($fields, ', ');
+                $this->fail("{$path}.{$name}", "one of {$all}");
+                return;
+            }
+        }
+    }
+
+    public function text(json::Value $v, const string& $key, const string& $path, const string& $fallback) : string
+    {
+        json::Value $field = guard $v->get($key) else {
+            return $fallback;
+        }
+        string $s = guard $field->asStr() else {
+            $this->fail("{$path}.{$key}", 'string');
+            return $fallback;
+        }
+        return $s;
+    }
+
+    public function number(json::Value $v, const string& $key, const string& $path, float32 $fallback) : float32
+    {
+        json::Value $field = guard $v->get($key) else {
+            return $fallback;
+        }
+        float64 $n = guard $field->asFloat() else {
+            $this->fail("{$path}.{$key}", 'number');
+            return $fallback;
+        }
+        return $n as float32;
+    }
+
+    public function flag(json::Value $v, const string& $key, const string& $path, bool $fallback) : bool
+    {
+        json::Value $field = guard $v->get($key) else {
+            return $fallback;
+        }
+        bool $b = guard $field->asBool() else {
+            $this->fail("{$path}.{$key}", 'true or false');
+            return $fallback;
+        }
+        return $b;
+    }
+
+    /**
+     * The elements of `$key`, none when it is not there.
+     */
+    public function list(json::Value $v, const string& $key, const string& $path) : array<json::Value>
+    {
+        json::Value $field = guard $v->get($key) else {
+            return array<json::Value>();
+        }
+        array<json::Value> $items = guard $field->asArray() else {
+            $this->fail("{$path}.{$key}", 'list');
+            return array<json::Value>();
+        }
+        return $items;
+    }
+
+    public function point(json::Value $v, const string& $path) : Vec3
+    {
+        array<json::Value> $items = guard $v->asArray() else {
+            $this->fail($path, 'three numbers');
+            return Vec3(0.0f);
+        }
+        if ($items->count() != 3) {
+            $this->fail($path, 'three numbers');
+            return Vec3(0.0f);
+        }
+
+        return $this->numbers($items, 0, 3, $path)->xyz();
+    }
+
+    /**
+     * A number, or a list of keys: the time, `$size` numbers, and how the curve comes there.
+     */
+    public function curve(json::Value $v, int32 $size, const string& $path) : Curve
+    {
+        Curve $out = Curve($size);
+        float64? $single = $v->asFloat();
+        if ($single != null && $size == 1) {
+            float64 $n = guard $single;
+            return Curve(always: $n as float32);
+        }
+
+        array<json::Value> $keys = guard $v->asArray() else {
+            $this->fail($path, 'number, or keys as [time, value]');
+            return $out;
+        }
+        if ($keys->empty()) {
+            $this->fail($path, 'at least one key');
+            return $out;
+        }
+
+        float32 $before = -1000000.0f;
+        foreach ($keys as $i => const &$item) {
+            string $at = "{$path}[{$i}]";
+            array<json::Value> $parts = guard $item->asArray() else {
+                $this->fail($at, 'key as [time, value]');
+                return $out;
+            }
+            int32 $n = $parts->count() as int32;
+            if ($n < $size + 1 || $n > $size + 2) {
+                $this->fail($at, "a time, {$size} numbers and maybe an ease");
+                return $out;
+            }
+
+            Ease $ease = .smooth;
+            if ($n == $size + 2) {
+                $ease = $this->ease($parts[($size + 1) as usize], $at);
+            }
+
+            float32 $time = $this->numbers($parts, 0, 1, $at)->x;
+            if ($time <= $before) {
+                $this->fail($at, 'a later time than the key before');
+                return $out;
+            }
+
+            $before = $time;
+            $out->keys[] = Key($time, $this->numbers($parts, 1, $size, $at), $ease);
+        }
+
+        return $out;
+    }
+
+    public function ease(json::Value $v, const string& $path) : Ease
+    {
+        string $word = guard $v->asStr() else {
+            $this->fail($path, 'smooth, linear, glide, in, out or hold');
+            return .smooth;
+        }
+        Ease $ease = guard Ease::named($word) else {
+            $this->fail($path, "smooth, linear, glide, in, out or hold, not '{$word}'");
+            return .smooth;
+        }
+        return $ease;
+    }
+
+    private function numbers(const array<json::Value>& $items, int32 $from, int32 $count, const string& $path) : Vec4
+    {
+        fixed_array<float32, 4> $n = [0.0f, 0.0f, 0.0f, 0.0f];
+        for (int32 $i = 0; $i < $count; $i++) {
+            float64? $read = $items[($from + $i) as usize]->asFloat();
+            if ($read == null) {
+                $this->fail($path, 'numbers');
+                return Vec4(0.0f);
+            }
+
+            float64 $x = guard $read;
+            $n[$i as usize] = $x as float32;
+        }
+
+        return Vec4($n[0], $n[1], $n[2], $n[3]);
+    }
+}

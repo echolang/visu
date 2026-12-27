@@ -73,9 +73,23 @@ public class RayModel
     public const RayRanges $ranges;
     public array<AccelStructure?> $bottoms;
 
+    /**
+     * The model whose structures and indices these are (`RayBank.borrow`), null when they are its own.
+     */
+    internal RayModel? $origin;
+
+    /**
+     * Models that trace this one's structures, and whether it was removed before them.
+     */
+    internal int32 $borrowers;
+    internal bool $gone;
+
     public constructor(RayRanges $ranges)
     {
         $this->ranges = $ranges;
+        $this->origin = null;
+        $this->borrowers = 0;
+        $this->gone = false;
         $this->bottoms = arr::room<AccelStructure?>($ranges->bottoms as usize);
     }
 }
@@ -297,6 +311,62 @@ public class RayBank
     }
 
     /**
+     * Give `$model`, which is `$like` with other materials (`ModelBank.finish`), the structures of that one under rows
+     * of its own: `$swaps` says what became of each of its materials, by dense index. No triangle is cut or built
+     * again. One whose cut-outs changed traces another way and is built like any model.
+     */
+    public function borrow(Model $model, MeshArena $arena, Model $like, const map<int32, ArenaSlot>& $swaps) : void
+    {
+        if ($model->ray != null) {
+            return;
+        }
+
+        $this->add($like, $arena);
+        RayModel $origin = guard $like->ray else {
+            return;
+        }
+        const RayRanges& $of = $origin->ranges;
+        bool $same = $origin->origin == null;
+        for (int32 $i = 0; $i < $of->geometries && $same; $i++) {
+            RayGeometryGpu $row = $this->geometries[($of->firstGeometry + $i) as usize];
+            if ($swaps->has($row->material as int32)) {
+                $same = rayGeometryFlags($swaps[$row->material as int32]->bucket) == ($row->flags & (RAY_GEOMETRY_CUTOUT | RAY_GEOMETRY_NO_SHADOW));
+            }
+        }
+
+        if (!$same) {
+            $this->add($model, $arena);
+            return;
+        }
+
+        visu::profile::begin('ray/bank');
+        RayRanges $at = $this->claim(0, $of->geometries, $of->bottoms);
+        for (int32 $i = 0; $i < $of->geometries; $i++) {
+            RayGeometryGpu $row = $this->geometries[($of->firstGeometry + $i) as usize];
+            if ($swaps->has($row->material as int32)) {
+                $row->material = $swaps[$row->material as int32]->material as uint32;
+            }
+
+            $this->geometries[($at->firstGeometry + $i) as usize] = $row;
+        }
+
+        RayModel $ray = RayModel($at);
+        $ray->origin = $origin;
+        $origin->borrowers = $origin->borrowers + 1;
+        for (int32 $l = 0; $l < $of->bottoms; $l++) {
+            RayBottomGpu $row = $this->bottoms[($of->firstBottom + $l) as usize];
+            $row->firstGeometry = $row->firstGeometry - ($of->firstGeometry as uint32) + ($at->firstGeometry as uint32);
+            $this->bottoms[($at->firstBottom + $l) as usize] = $row;
+            $ray->bottoms[] = $origin->bottoms[$l as usize];
+        }
+
+        $this->upload($at);
+        arenaUpload<RayBottomGpu>($this->bottomBuffer, $this->bottoms, $at->firstBottom, $of->bottoms);
+        $model->ray = $ray;
+        visu::profile::end();
+    }
+
+    /**
      * Build `$mesh` as one opaque bottom level with a row of its own; nothing when it is built
      * already. A load step, like a model's levels: outside a displayed frame, never with an
      * encoder open. `RayTracing.addMesh` calls it for the app.
@@ -375,19 +445,38 @@ public class RayBank
 
     /**
      * Give `$model`'s bottom levels and rows back. The device frees the structures once no frame
-     * in flight traces them, and the rows wait as long.
+     * in flight traces them, and the rows wait as long. What other models borrowed stays until the last of them goes.
      */
     public function remove(Model $model) : void
     {
         RayModel $ray = guard $model->ray else {
             return;
         }
+        $model->ray = null;
+        if ($ray->origin != null) {
+            RayModel $origin = guard $ray->origin;
+            $this->retire($ray->ranges);
+            $origin->borrowers = $origin->borrowers - 1;
+            if ($origin->gone && $origin->borrowers == 0) {
+                $this->free($origin);
+            }
+
+            return;
+        }
+
+        $ray->gone = true;
+        if ($ray->borrowers == 0) {
+            $this->free($ray);
+        }
+    }
+
+    private function free(RayModel $ray) : void
+    {
         foreach ($ray->bottoms as $bottom) {
             $this->release($bottom);
         }
 
         $this->retire($ray->ranges);
-        $model->ray = null;
     }
 
     /**

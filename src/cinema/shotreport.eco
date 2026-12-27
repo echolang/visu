@@ -1,0 +1,64 @@
+/**
+ * What a shot is like in numbers, to find what the eye would trip over before it is rendered.
+ */
+
+namespace visu::cinema;
+
+use visu::math::{Quat, Vec3, dot, length};
+
+public struct ShotReport
+{
+    public string $name = '';
+    public float32 $seconds = 0.0f;
+
+    /**
+     * Metres the eye comes nearest to the ground, and the second of the shot it does.
+     */
+    public float32 $lowest = 1000000.0f;
+    public float32 $lowestAt = 0.0f;
+
+    /**
+     * Metres a second, at most.
+     */
+    public float32 $speed = 0.0f;
+
+    /**
+     * Degrees a second the view turns, at most, and the second it does.
+     */
+    public float32 $turn = 0.0f;
+    public float32 $turnAt = 0.0f;
+}
+
+/**
+ * Walk shot `$i` of `$reel` at 60 steps a second.
+ */
+public function inspectShot(Reel $reel, int32 $i, Stage $stage) : ShotReport
+{
+    ShotReport $out = ShotReport();
+    Shot $shot = $reel->film->shots[$i as usize];
+    $out->name = $shot->name;
+    $out->seconds = $shot->seconds;
+    int32 $steps = ($shot->seconds * 60.0f) as int32;
+    FilmMoment $was = $reel->sample($reel->begins($i) + 0.0001);
+    for (int32 $k = 1; $k < $steps; $k++) {
+        float32 $at = $k as float32 / 60.0f;
+        FilmMoment $now = $reel->sample($reel->begins($i) + $at as float64);
+        float32 $ground = $stage->ground($now->eye->x, $now->eye->z) ?? $now->eye->y;
+        if ($now->eye->y - $ground < $out->lowest) {
+            $out->lowest = $now->eye->y - $ground;
+            $out->lowestAt = $at;
+        }
+
+        $out->speed = std::math::max($out->speed, length($now->eye - $was->eye) * 60.0f);
+        float32 $same = std::math::clamp(std::math::abs(dot($now->orientation, $was->orientation)), 0.0f, 1.0f);
+        float32 $turn = visu::math::degrees(2.0f * std::math::acos($same)) * 60.0f;
+        if ($turn > $out->turn) {
+            $out->turn = $turn;
+            $out->turnAt = $at;
+        }
+
+        $was = $now;
+    }
+
+    return $out;
+}

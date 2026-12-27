@@ -217,36 +217,42 @@ void write_plane(thread const uint& k, thread const uint& i, thread const float3
     _235.words[at + 3u] = as_type<uint>(dist / len);
 }
 
-kernel void cs(constant VsmParams& _209 [[buffer(2)]], device LightTableBuffer& _690 [[buffer(6)]], device Generations& _634 [[buffer(7)]], device Misses& _496 [[buffer(8)]], device Candidates& _538 [[buffer(9)]], device Physical& _583 [[buffer(10)]], device PageTable& _573 [[buffer(11)]], device Dirty& _646 [[buffer(12)]], device ViewsAndState& _235 [[buffer(13)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(constant VsmParams& _209 [[buffer(2)]], device LightTableBuffer& _704 [[buffer(6)]], device Generations& _648 [[buffer(7)]], device Misses& _510 [[buffer(8)]], device Candidates& _552 [[buffer(9)]], device Physical& _597 [[buffer(10)]], device PageTable& _587 [[buffer(11)]], device Dirty& _660 [[buffer(12)]], device ViewsAndState& _235 [[buffer(13)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     uint k = gl_GlobalInvocationID.x;
-    uint budget = _209.u_vsm_counts.z;
-    if (k >= budget)
+    if (k >= _209.u_vsm_counts.z)
     {
         return;
+    }
+    uint budget = _209.u_vsm_counts.z;
+    uint param = 21u;
+    uint limit = _235.words[state_at(param, _209)];
+    if (limit != 0u)
+    {
+        budget = min(budget, limit);
     }
     uint missTotal = 0u;
     for (uint m = 0u; m < 5u; m++)
     {
-        uint param = 4u + m;
-        missTotal += min(_235.words[state_at(param, _209)], 16384u);
+        uint param_1 = 4u + m;
+        missTotal += min(_235.words[state_at(param_1, _209)], 16384u);
     }
     uint candTotal = 0u;
     for (uint l = 0u; l < 3u; l++)
     {
-        uint param_1 = 9u + l;
-        candTotal += _235.words[state_at(param_1, _209)];
+        uint param_2 = 9u + l;
+        candTotal += _235.words[state_at(param_2, _209)];
     }
-    uint param_2 = 20u;
-    uint changed = _235.words[state_at(param_2, _209)];
+    uint param_3 = 20u;
+    uint changed = _235.words[state_at(param_3, _209)];
     uint fresh = min(min(missTotal, candTotal), max((budget - min(changed, budget)), (budget / 2u)));
     uint again = min(changed, (budget - fresh));
     uint taken = fresh + again;
     if (k == 0u)
     {
         uint demand = (3844u - candTotal) + missTotal;
-        uint param_3 = 14u;
-        uint bias0 = _235.words[state_at(param_3, _209)];
+        uint param_4 = 14u;
+        uint bias0 = _235.words[state_at(param_4, _209)];
         if ((demand * 10u) > 34596u)
         {
             bias0 = min((bias0 + 16u), 1024u);
@@ -258,27 +264,27 @@ kernel void cs(constant VsmParams& _209 [[buffer(2)]], device LightTableBuffer& 
                 bias0 -= min(bias0, 4u);
             }
         }
-        uint param_4 = 14u;
-        _235.words[state_at(param_4, _209)] = bias0;
-        uint param_5 = 15u;
-        uint param_6 = 19u;
-        _235.words[state_at(param_5, _209)] = clamp(((_235.words[state_at(param_6, _209)] + budget) - 1u) / budget, 1u, 8u);
-        uint param_7 = 0u;
-        _235.words[state_at(param_7, _209)] = 6u;
-        uint param_8 = 1u;
-        _235.words[state_at(param_8, _209)] = taken;
-        uint param_9 = 2u;
-        _235.words[state_at(param_9, _209)] = 0u;
-        uint param_10 = 3u;
+        uint param_5 = 14u;
+        _235.words[state_at(param_5, _209)] = bias0;
+        uint param_6 = 15u;
+        uint param_7 = 19u;
+        _235.words[state_at(param_6, _209)] = clamp(((_235.words[state_at(param_7, _209)] + budget) - 1u) / budget, 1u, 8u);
+        uint param_8 = 0u;
+        _235.words[state_at(param_8, _209)] = 6u;
+        uint param_9 = 1u;
+        _235.words[state_at(param_9, _209)] = taken;
+        uint param_10 = 2u;
         _235.words[state_at(param_10, _209)] = 0u;
-        uint param_11 = 12u;
-        _235.words[state_at(param_11, _209)] = taken;
-        uint param_12 = 16u;
-        _235.words[state_at(param_12, _209)] = taken * 17u;
-        uint param_13 = 17u;
-        _235.words[state_at(param_13, _209)] = 1u;
-        uint param_14 = 18u;
+        uint param_11 = 3u;
+        _235.words[state_at(param_11, _209)] = 0u;
+        uint param_12 = 12u;
+        _235.words[state_at(param_12, _209)] = taken;
+        uint param_13 = 16u;
+        _235.words[state_at(param_13, _209)] = taken * 17u;
+        uint param_14 = 17u;
         _235.words[state_at(param_14, _209)] = 1u;
+        uint param_15 = 18u;
+        _235.words[state_at(param_15, _209)] = 1u;
     }
     if (k >= taken)
     {
@@ -290,11 +296,11 @@ kernel void cs(constant VsmParams& _209 [[buffer(2)]], device LightTableBuffer& 
     uint rest = k;
     for (int m_1 = 4; (m_1 >= 0) && (k < fresh); m_1--)
     {
-        uint param_15 = 4u + uint(m_1);
-        uint count = min(_235.words[state_at(param_15, _209)], 16384u);
+        uint param_16 = 4u + uint(m_1);
+        uint count = min(_235.words[state_at(param_16, _209)], 16384u);
         if (rest < count)
         {
-            key = _496.misses[(uint(m_1) * 16384u) + rest];
+            key = _510.misses[(uint(m_1) * 16384u) + rest];
             break;
         }
         rest -= count;
@@ -302,111 +308,135 @@ kernel void cs(constant VsmParams& _209 [[buffer(2)]], device LightTableBuffer& 
     rest = k;
     for (uint l_1 = 0u; (l_1 < 3u) && (k < fresh); l_1++)
     {
-        uint param_16 = 9u + l_1;
-        uint count_1 = _235.words[state_at(param_16, _209)];
+        uint param_17 = 9u + l_1;
+        uint count_1 = _235.words[state_at(param_17, _209)];
         if (rest < count_1)
         {
-            p = _538.candidates[(l_1 * 3844u) + rest];
+            p = _552.candidates[(l_1 * 3844u) + rest];
             break;
         }
         rest -= count_1;
     }
     if (k >= fresh)
     {
-        key = _496.misses[81920u + (((k - fresh) + (_209.u_vsm_counts.y * again)) % changed)];
-        p = _573.table[key] & 32767u;
+        key = _510.misses[81920u + (((k - fresh) + (_209.u_vsm_counts.y * again)) % changed)];
+        p = _587.table[key] & 32767u;
     }
-    uint owner = ((device uint*)&_583.phys[p])[0u];
+    uint owner = ((device uint*)&_597.phys[p])[0u];
     if ((owner != 4294967295u) && (k < fresh))
     {
-        uint entry = _573.table[owner];
-        bool _600 = entry != 4294967295u;
-        bool _607;
-        if (_600)
+        uint entry = _587.table[owner];
+        bool _614 = entry != 4294967295u;
+        bool _621;
+        if (_614)
         {
-            _607 = (entry & 32767u) == p;
+            _621 = (entry & 32767u) == p;
         }
         else
         {
-            _607 = _600;
+            _621 = _614;
         }
-        if (_607)
+        if (_621)
         {
-            uint _613;
+            uint _627;
             do
             {
-                _613 = entry;
-            } while (!atomic_compare_exchange_weak_explicit((device atomic_uint*)&_573.table[owner], &_613, 4294967295u, memory_order_relaxed, memory_order_relaxed) && _613 == entry);
+                _627 = entry;
+            } while (!atomic_compare_exchange_weak_explicit((device atomic_uint*)&_587.table[owner], &_627, 4294967295u, memory_order_relaxed, memory_order_relaxed) && _627 == entry);
         }
     }
     uint slot = key / 2046u;
     uint page = key - (slot * 2046u);
-    _583.phys[p] = uint2(key, _209.u_vsm_counts.y);
-    _573.table[key] = ((_634.gens[slot] & 32767u) << 16u) | p;
-    _646.dirty[k] = uint4(p, slot, page, 0u);
-    uint param_17 = page;
-    uint param_18;
+    _597.phys[p] = uint2(key, _209.u_vsm_counts.y);
+    _587.table[key] = ((_648.gens[slot] & 32767u) << 16u) | p;
+    _660.dirty[k] = uint4(p, slot, page, 0u);
+    uint param_18 = page;
     uint param_19;
-    uint2 param_20;
-    vsm_page_of(param_17, param_18, param_19, param_20);
-    uint face = param_18;
-    uint mip = param_19;
-    uint2 xy = param_20;
-    uint param_21 = mip;
-    uint2 param_22 = xy;
-    float4 rect = vsm_page_rect(param_21, param_22);
-    uint param_23 = face;
-    float3 param_24;
+    uint param_20;
+    uint2 param_21;
+    vsm_page_of(param_18, param_19, param_20, param_21);
+    uint face = param_19;
+    uint mip = param_20;
+    uint2 xy = param_21;
+    uint param_22 = mip;
+    uint2 param_23 = xy;
+    float4 rect = vsm_page_rect(param_22, param_23);
+    uint param_24 = face;
     float3 param_25;
     float3 param_26;
-    vsm_basis(param_23, param_24, param_25, param_26);
-    float3 n = param_24;
-    float3 r = param_25;
-    float3 u = param_26;
-    float4 pr = _690.lights[slot].position_radius;
+    float3 param_27;
+    vsm_basis(param_24, param_25, param_26, param_27);
+    float3 n = param_25;
+    float3 r = param_26;
+    float3 u = param_27;
+    float4 pr = _704.lights[slot].position_radius;
     float3 L = pr.xyz;
     float3 left = r - (n * rect.x);
     float3 right = (n * rect.z) - r;
     float3 bottom = u - (n * rect.y);
     float3 top = (n * rect.w) - u;
-    uint param_27 = k;
-    uint param_28 = 0u;
-    float3 param_29 = left;
-    float param_30 = -dot(left, L);
-    write_plane(param_27, param_28, param_29, param_30, _235);
-    uint param_31 = k;
-    uint param_32 = 1u;
-    float3 param_33 = right;
-    float param_34 = -dot(right, L);
-    write_plane(param_31, param_32, param_33, param_34, _235);
-    uint param_35 = k;
-    uint param_36 = 2u;
-    float3 param_37 = top;
-    float param_38 = -dot(top, L);
-    write_plane(param_35, param_36, param_37, param_38, _235);
-    uint param_39 = k;
-    uint param_40 = 3u;
-    float3 param_41 = bottom;
-    float param_42 = -dot(bottom, L);
-    write_plane(param_39, param_40, param_41, param_42, _235);
-    uint param_43 = k;
-    uint param_44 = 4u;
-    float3 param_45 = n;
-    float param_46 = (-dot(n, L)) - 0.0500000007450580596923828125;
-    write_plane(param_43, param_44, param_45, param_46, _235);
-    uint param_47 = k;
-    uint param_48 = 5u;
-    float3 param_49 = -n;
-    float param_50 = dot(n, L) + pr.w;
-    write_plane(param_47, param_48, param_49, param_50, _235);
+    uint param_28 = k;
+    uint param_29 = 0u;
+    float3 param_30 = left;
+    float param_31 = -dot(left, L);
+    write_plane(param_28, param_29, param_30, param_31, _235);
+    uint param_32 = k;
+    uint param_33 = 1u;
+    float3 param_34 = right;
+    float param_35 = -dot(right, L);
+    write_plane(param_32, param_33, param_34, param_35, _235);
+    uint param_36 = k;
+    uint param_37 = 2u;
+    float3 param_38 = top;
+    float param_39 = -dot(top, L);
+    write_plane(param_36, param_37, param_38, param_39, _235);
+    uint param_40 = k;
+    uint param_41 = 3u;
+    float3 param_42 = bottom;
+    float param_43 = -dot(bottom, L);
+    write_plane(param_40, param_41, param_42, param_43, _235);
+    uint param_44 = k;
+    uint param_45 = 4u;
+    float3 param_46 = n;
+    float param_47 = (-dot(n, L)) - 0.0500000007450580596923828125;
+    write_plane(param_44, param_45, param_46, param_47, _235);
+    uint param_48 = k;
+    uint param_49 = 5u;
+    float3 param_50 = -n;
+    float param_51 = dot(n, L) + pr.w;
+    write_plane(param_48, param_49, param_50, param_51, _235);
     _235.words[(k * 40u) + 24u] = 0u;
     _235.words[((k * 40u) + 24u) + 1u] = 0u;
-    _235.words[((k * 40u) + 24u) + 2u] = 2u;
+    _235.words[((k * 40u) + 24u) + 2u] = 18u;
     _235.words[((k * 40u) + 24u) + 3u] = 0u;
     _235.words[(k * 40u) + 32u] = as_type<uint>(L.x);
     _235.words[((k * 40u) + 32u) + 1u] = as_type<uint>(L.y);
     _235.words[((k * 40u) + 32u) + 2u] = as_type<uint>(L.z);
     _235.words[((k * 40u) + 32u) + 3u] = as_type<uint>(pr.w * 1.769999980926513671875);
-    _235.words[(k * 40u) + 39u] = 0u;
+    float texels = (1024.0 / float(1u << mip)) * 0.5;
+    bool wide = mip >= 2u;
+    _235.words[(k * 40u) + 36u] = as_type<uint>(L.x);
+    _235.words[((k * 40u) + 36u) + 1u] = as_type<uint>(L.y);
+    _235.words[((k * 40u) + 36u) + 2u] = as_type<uint>(L.z);
+    float _905;
+    if (wide)
+    {
+        _905 = 0.25 / texels;
+    }
+    else
+    {
+        _905 = 0.0;
+    }
+    _235.words[(k * 40u) + 39u] = as_type<uint>(_905);
+    float _920;
+    if (wide)
+    {
+        _920 = (2009.0 / texels) * 0.5;
+    }
+    else
+    {
+        _920 = 0.0;
+    }
+    _235.words[(k * 40u) + 28u] = as_type<uint>(_920);
 }
 

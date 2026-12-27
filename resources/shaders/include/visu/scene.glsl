@@ -60,6 +60,9 @@
 #define SCENE_VIEW_CONE 4u
 // levels are picked from the view's own eye, and nothing of the active set or with a skin draws
 #define SCENE_VIEW_ROOM 8u
+// a lamp's shadow page: eye.xyz is the lamp, clip.x how many metres from the play eye show as little
+// of a thing as the page does a metre from its lamp (0: its levels go by the play eye alone)
+#define SCENE_VIEW_LAMP 16u
 
 // a chunk pair naming a block of the active set instead of a chunk
 #define SCENE_ACTIVE_BLOCK 0x80000000u
@@ -189,9 +192,11 @@ struct SceneView {
 // a SceneView row in words, and the word of its meta.x, for kernels that write views raw
 #define SCENE_VIEW_WORDS 40u
 #define SCENE_VIEW_META 24u
-// the word of its sphere.x
+// the words of its clip.x and its sphere.x
+#define SCENE_VIEW_CLIP_WORD 28u
 #define SCENE_VIEW_SPHERE_WORD 32u
-// the word of its eye.w, the screen-size factor (0 draws all)
+// the words of its eye.x and its eye.w, the screen-size factor (0 draws all)
+#define SCENE_VIEW_EYE_WORD 36u
 #define SCENE_VIEW_SCREEN 39u
 
 float scene_lod_distance(SceneModel m, uint i)

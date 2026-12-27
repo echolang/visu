@@ -252,7 +252,7 @@ public class ModelBank
      * The id of `$model` in `$finish`: a model of its own for every consumer, over the vertices
      * of `$model`, made the first time it is asked for. Put it on a `StaticModel` or a
      * `DynamicModel` and report `changed` on that component to repaint what already stands.
-     * Costs 64 bytes a meshlet and no vertex; with ray tracing on, bottom levels of its own. The
+     * Costs 64 bytes a meshlet and no vertex; with ray tracing on, a row a level and one a material. The
      * first call loads the finish's textures, so make what an edit may ask for at a load step.
      */
     public function finish(const string& $model, Finish $finish) : result<string, FinishError>
@@ -294,7 +294,7 @@ public class ModelBank
         RayBank? $rays = $this->rays;
         if ($rays != null) {
             RayBank $bank = guard $rays;
-            $bank->add($fresh, $this->arena);
+            $bank->borrow($fresh, $this->arena, $base, $swaps);
         }
 
         visu::profile::end();
@@ -417,10 +417,31 @@ public class ModelBank
         RayBank $bank = RayBank($this->device);
         $this->rays = $bank;
         visu::profile::begin('ray/enable');
-        foreach ($this->models as $model) {
-            $bank->add($model, $this->arena);
+        foreach ($this->models as $id => $model) {
+            if ($this->finished->has($id)) {
+                Model $base = $this->models[$this->finished[$id]];
+                $bank->borrow($model, $this->arena, $base, $this->swapsOf($base, $model));
+            } else {
+                $bank->add($model, $this->arena);
+            }
         }
         visu::profile::end();
+    }
+
+    /**
+     * What became of each material of `$base` in `$model`, a finish of it, by dense index.
+     */
+    private function swapsOf(Model $base, Model $model) : map<int32, ArenaSlot>
+    {
+        map<int32, ArenaSlot> $swaps = map<int32, ArenaSlot>();
+        for (int32 $i = 0; $i < $base->materials->count() as int32; $i++) {
+            int32 $was = $this->materialOf($base, $i)->index;
+            if ($this->materialOf($model, $i)->index != $was) {
+                $swaps[$was] = $this->arenaSlot($this->materialOf($model, $i), $base->skinned());
+            }
+        }
+
+        return $swaps;
     }
 
     private function dropRays() : void

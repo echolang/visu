@@ -135,10 +135,13 @@ float vsm_footprint(float viewDepth, float projectionY, float height)
 }
 
 // the mip whose texel matches a world footprint `footprint` at face depth `z`
+// the bias goes on before the clamp: a receiver that could use finer texels than there are has that
+// much to give first. Clamped before, all of them left level 0 at one bias, and the pool's demand
+// halved and doubled in turns
 uint vsm_mip(float footprint, float z, float bias)
 {
     float texel = 2.0 * max(z, VSM_NEAR) / VSM_FACE;
-    float m = floor(log2(max(footprint / texel, 1.0)) + bias);
+    float m = floor(log2(max(footprint / texel, 1e-6)) + bias);
     return uint(clamp(m, 0.0, float(VSM_MIPS - 1u)));
 }
 

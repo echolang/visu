@@ -1,0 +1,128 @@
+/**
+ * Takes the finished picture of every frame somebody says belongs to the film and hands it to a
+ * `FrameSink`. On the `Host`, after present.
+ *
+ * It waits for the GPU at every picture. That is for a recording, which runs on a pinned clock and takes
+ * the time it takes; it has no place in play.
+ */
+
+namespace visu::cinema;
+
+use visu::app::{HostPassData, info};
+use visu::graphics::{Frame, PixelFormat, Pool, Texture};
+
+public class MovieRecorder
+{
+    private FrameSink? $sink = null;
+    private function<bool()>? $rolling = null;
+    private int32 $width = 0;
+    private int32 $height = 0;
+
+    /**
+     * Pictures taken.
+     */
+    public int32 $count = 0;
+
+    /**
+     * What ended the last recording early.
+     */
+    public RecordError? $error = null;
+
+    public constructor()
+    {
+    }
+
+    public const function recording() : bool
+    {
+        return $this->sink != null;
+    }
+
+    /**
+     * Take every frame from now on for which `$rolling` is true.
+     */
+    public function start(FrameSink $sink, function<bool()> $rolling) : void
+    {
+        $this->stop();
+        $this->sink = $sink;
+        $this->rolling = $rolling;
+        $this->width = 0;
+        $this->height = 0;
+        $this->count = 0;
+        $this->error = null;
+    }
+
+    /**
+     * End the film and wait until it is written. Whether it is whole.
+     */
+    public function stop() : bool
+    {
+        FrameSink $sink = guard $this->sink else {
+            return $this->error == null;
+        }
+        $this->sink = null;
+        $this->rolling = null;
+        status<RecordError> $end = $sink->close();
+        if ($end->failed()) {
+            $this->fail($end->failure());
+        }
+
+        return $this->error == null;
+    }
+
+    public function afterPresent(Frame $frame, Pool $pool) : void
+    {
+        if ($this->sink == null) {
+            return;
+        }
+
+        FrameSink $sink = guard $this->sink;
+        function<bool()> $rolling = guard $this->rolling;
+        if (!$rolling()) {
+            return;
+        }
+
+        status<RecordError> $taken = $this->take($sink, $frame, $pool);
+        if ($taken->failed()) {
+            $this->fail($taken->failure());
+            $this->stop();
+        }
+    }
+
+    private function take(FrameSink $sink, Frame $frame, Pool $pool) : status<RecordError>
+    {
+        HostPassData $host = guard $frame->find<HostPassData>() else {
+            return .error(.nothing('nothing was drawn'));
+        }
+        Texture $picture = guard $pool->getTexture($host->outputTexture) else {
+            return .error(.nothing('it is gone'));
+        }
+        int32 $w = $picture->desc->width;
+        int32 $h = $picture->desc->height;
+        if ($this->width == 0) {
+            guard $sink->open($w, $h, $picture->desc->format) else ($e) {
+                return .error($e);
+            }
+            $this->width = $w;
+            $this->height = $h;
+        } else if ($w != $this->width || $h != $this->height) {
+            return .error(.changed);
+        }
+
+        array<uint8> $bytes = guard $pool->device->readbackTexture($picture, 0, 0) else ($e) {
+            return .error(.nothing("{$e}"));
+        }
+        guard $sink->frame($bytes) else ($e) {
+            return .error($e);
+        }
+        $this->count = $this->count + 1;
+        return .ok;
+    }
+
+    private function fail(RecordError $e) : void
+    {
+        info("film: {$e->message()}");
+        if ($this->error == null) {
+            $this->error = $e;
+        }
+    }
+}

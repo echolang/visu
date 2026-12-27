@@ -610,8 +610,8 @@ fragment fs_out fs(fs_in in [[stage_in]], constant CloudSheetUniforms& _1605 [[b
             float h = (float(i) + 0.5) * 0.0500000007450580596923828125;
             float far = ((_1605.u_sheet_place.w + (_1605.u_sheet_dark.w * h)) - _1568.u_camera_position.y) / dir.y;
             float2 at = _1568.u_camera_position.xz + (dir.xz * far);
-            float through = u_cloud_shadow.sample(u_cloud_shadowSmplr, ((at * _1605.u_sheet_place.z) + _1605.u_sheet_place.xy), level(0.0)).y;
-            float depth = fast::clamp(((-log(fast::max(through, 0.0030000000260770320892333984375))) - (7.0 * h)) * 0.699999988079071044921875, 0.0, 1.0);
+            float tall = u_cloud_shadow.sample(u_cloud_shadowSmplr, ((at * _1605.u_sheet_place.z) + _1605.u_sheet_place.xy), level(0.0)).z;
+            float depth = fast::clamp((tall - h) * 9.0, 0.0, 1.0);
             float hides = (depth * 0.4000000059604644775390625) * (1.0 - smoothstep(0.300000011920928955078125, 1.0, far / _1605.u_sheet_bright.w));
             float lit = fast::clamp((h * 1.2999999523162841796875) + (0.5 * (1.0 - depth)), 0.0, 1.0);
             sent += ((mix(_1605.u_sheet_dark.xyz, _1605.u_sheet_bright.xyz, float3(lit)) * hides) * seen);

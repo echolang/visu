@@ -1999,6 +1999,7 @@ fragment fs_out fs(fs_in in [[stage_in]], const device LightTableBuffer& _4667 [
         specIBL *= 0.3499999940395355224609375;
     }
     float2 openness = mix(float2(1.0), gbuffer.openness, float2(_4175.u_ibl.w));
+    diffuseIBL = mix(diffuseIBL, (s.albedo * dot(diffuseIBL / fast::max(s.albedo, float3(0.001000000047497451305389404296875)), float3(0.300000011920928955078125, 0.589999973773956298828125, 0.10999999940395355224609375))) * float3(1.0499999523162841796875, 1.0, 0.910000026226043701171875), float3(0.85000002384185791015625 * (1.0 - openness.x)));
     float3 diffuse = (kD * diffuseIBL) * openness.x;
     if (g_person == 6u)
     {
@@ -2039,32 +2040,32 @@ fragment fs_out fs(fs_in in [[stage_in]], const device LightTableBuffer& _4667 [
         PBRSurface param_102 = s;
         ambient += ((((((pbr_sheen_tint(param_102) * (irradiance + night)) / float3(3.1415927410125732421875)) * rim) * rim) * rim) * openness.x);
     }
-    float3 _5257;
+    float3 _5276;
     if (_4175.u_shade.x > 0.5)
     {
-        _5257 = Lo + (ambient * s.ao);
+        _5276 = Lo + (ambient * s.ao);
     }
     else
     {
-        _5257 = (Lo + ambient) * s.ao;
+        _5276 = (Lo + ambient) * s.ao;
     }
-    float3 lit = _5257;
+    float3 lit = _5276;
     float3 color = (lit + transmitted) + s.emissive;
     float3 param_103 = color;
     float3 param_104 = gbuffer.relative;
     float2 param_105 = in.v_uv;
     color = fog_apply_rays(param_103, param_104, param_105, _2797, u_aerial, u_aerialSmplr, godrays_resolved, godrays_resolvedSmplr);
-    bool _5291 = _4175.u_shadow.z > 0.5;
-    bool _5297;
-    if (_5291)
+    bool _5310 = _4175.u_shadow.z > 0.5;
+    bool _5316;
+    if (_5310)
     {
-        _5297 = _4175.u_shadow.y > 0.5;
+        _5316 = _4175.u_shadow.y > 0.5;
     }
     else
     {
-        _5297 = _5291;
+        _5316 = _5310;
     }
-    if (_5297)
+    if (_5316)
     {
         float3 param_106 = s.P;
         int cascade = csm_pick(param_106, _743, _4175);
@@ -2097,17 +2098,17 @@ fragment fs_out fs(fs_in in [[stage_in]], const device LightTableBuffer& _4667 [
         float3 param_107 = tint * 0.1500000059604644775390625;
         color += display_linear(param_107);
     }
-    bool _5334 = _4175.u_vsm.z > 0.5;
-    bool _5341;
-    if (_5334)
+    bool _5353 = _4175.u_vsm.z > 0.5;
+    bool _5360;
+    if (_5353)
     {
-        _5341 = dot(vsmDebug, vsmDebug) > 0.0;
+        _5360 = dot(vsmDebug, vsmDebug) > 0.0;
     }
     else
     {
-        _5341 = _5334;
+        _5360 = _5353;
     }
-    if (_5341)
+    if (_5360)
     {
         float3 param_108 = fast::clamp(vsmDebug, float3(0.0), float3(1.0));
         color = display_linear(param_108);
