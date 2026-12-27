@@ -12,7 +12,7 @@ const int ROOM_SIZE = 128;
 const int ROOM_LEVELS = 5;
 const ivec2 ROOM_TILE = ivec2(192, 128);
 const int ROOM_ACROSS = 8;
-const vec2 ROOM_ATLAS = vec2(1536.0, 512.0);
+const vec2 ROOM_ATLAS = vec2(1536.0, 1024.0);
 // roughness a level is blurred for
 const float ROOM_ROUGH = 0.2;
 

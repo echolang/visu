@@ -35,7 +35,7 @@ struct Candidates
 
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
 
-kernel void cs(const device Physical& _29 [[buffer(6)]], constant VsmParams& _43 [[buffer(2)]], device Candidates& _100 [[buffer(7)]], device State& _90 [[buffer(8)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(device Physical& _29 [[buffer(6)]], constant VsmParams& _43 [[buffer(2)]], device Candidates& _100 [[buffer(7)]], device State& _90 [[buffer(8)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     uint p = gl_GlobalInvocationID.x;
     if (p >= 3844u)
@@ -69,7 +69,7 @@ kernel void cs(const device Physical& _29 [[buffer(6)]], constant VsmParams& _43
         bool _83;
         if (!_73)
         {
-            _83 = (frame - page.y) > 60u;
+            _83 = (frame - page.y) > 16u;
         }
         else
         {

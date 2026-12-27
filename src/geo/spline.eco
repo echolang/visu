@@ -1,0 +1,150 @@
+/**
+ * A smooth curve through points, walked by its length: half way along is half its metres, however the
+ * points lie. Centripetal Catmull-Rom, which neither loops nor overshoots where points stand close.
+ * Built once, then a lookup: nothing here allocates after the constructor.
+ */
+
+namespace visu::geo;
+
+use visu::math::{Vec3, length, normalize};
+
+/**
+ * Pieces a span is measured in. Within one the speed is even enough that nobody sees it.
+ */
+internal const int32 SPLINE_PIECES = 48;
+
+/**
+ * Points nearer than this count as one: a knot step of zero has no curve.
+ */
+internal const float32 SPLINE_MERGE = 0.001f;
+
+public class Spline
+{
+    /**
+     * The points it goes through, without the ones that lay on their neighbour.
+     */
+    public const array<Vec3> $points;
+
+    /**
+     * Metres from its start to its end.
+     */
+    public const float32 $metres;
+
+    /**
+     * Metres walked at the end of each piece, 0 first.
+     */
+    private const array<float32> $walked;
+
+    public constructor(const array<Vec3>& $through)
+    {
+        array<Vec3> $kept = array<Vec3>();
+        foreach ($through as const &$p) {
+            if ($kept->empty() || length($p - $kept[$kept->count() - 1]) > SPLINE_MERGE) {
+                $kept[] = $p;
+            }
+        }
+
+        array<float32> $sums = array<float32>();
+        $sums[] = 0.0f;
+        float32 $sum = 0.0f;
+        int32 $spans = $kept->count() as int32 - 1;
+        for (int32 $span = 0; $span < $spans; $span++) {
+            Vec3 $was = $kept[$span as usize];
+            for (int32 $i = 1; $i <= SPLINE_PIECES; $i++) {
+                Vec3 $now = splineSpan($kept, $span, $i as float32 / SPLINE_PIECES as float32);
+                $sum = $sum + length($now - $was);
+                $sums[] = $sum;
+                $was = $now;
+            }
+        }
+
+        $this->points = $kept;
+        $this->walked = $sums;
+        $this->metres = $sum;
+    }
+
+    /**
+     * The point `$share` of the way along, 0 to 1. No points answer the origin, one answers itself.
+     */
+    public const function at(float32 $share) : Vec3
+    {
+        if ($this->points->empty()) {
+            return Vec3(0.0f);
+        }
+
+        if ($this->points->count() == 1) {
+            return $this->points[0];
+        }
+
+        float32 $want = std::math::clamp($share, 0.0f, 1.0f) * $this->metres;
+        int32 $low = 0;
+        int32 $high = $this->walked->count() as int32 - 1;
+        while ($high - $low > 1) {
+            int32 $mid = ($low + $high) / 2;
+            if ($this->walked[$mid as usize] <= $want) {
+                $low = $mid;
+            } else {
+                $high = $mid;
+            }
+        }
+
+        float32 $from = $this->walked[$low as usize];
+        float32 $piece = $this->walked[($low + 1) as usize] - $from;
+        float32 $in = 0.0f;
+        if ($piece > 0.0f) {
+            $in = ($want - $from) / $piece;
+        }
+
+        int32 $span = $low / SPLINE_PIECES;
+        return splineSpan($this->points, $span, (($low - $span * SPLINE_PIECES) as float32 + $in) / SPLINE_PIECES as float32);
+    }
+
+    /**
+     * The way it goes `$share` along, one metre long. Forward (-Z) where it goes nowhere.
+     */
+    public const function heading(float32 $share) : Vec3
+    {
+        if ($this->metres <= 0.0f) {
+            return Vec3(0.0f, 0.0f, -1.0f);
+        }
+
+        float32 $step = std::math::min(0.05f / $this->metres, 0.01f);
+        float32 $s = std::math::clamp($share, $step, 1.0f - $step);
+        return normalize($this->at($s + $step) - $this->at($s - $step));
+    }
+}
+
+/**
+ * The point `$u` (0 to 1) into span `$span` of `$points`. The ends get a neighbour mirrored outward.
+ */
+internal function splineSpan(const array<Vec3>& $points, int32 $span, float32 $u) : Vec3
+{
+    int32 $last = $points->count() as int32 - 1;
+    Vec3 $p1 = $points[$span as usize];
+    Vec3 $p2 = $points[($span + 1) as usize];
+    Vec3 $p0 = $p1 + ($p1 - $p2);
+    Vec3 $p3 = $p2 + ($p2 - $p1);
+    if ($span > 0) {
+        $p0 = $points[($span - 1) as usize];
+    }
+
+    if ($span + 2 <= $last) {
+        $p3 = $points[($span + 2) as usize];
+    }
+
+    float32 $t1 = splineKnot($p0, $p1);
+    float32 $t2 = $t1 + splineKnot($p1, $p2);
+    float32 $t3 = $t2 + splineKnot($p2, $p3);
+    float32 $t = $t1 + ($t2 - $t1) * $u;
+    Vec3 $a1 = $p0 * (($t1 - $t) / $t1) + $p1 * ($t / $t1);
+    Vec3 $a2 = $p1 * (($t2 - $t) / ($t2 - $t1)) + $p2 * (($t - $t1) / ($t2 - $t1));
+    Vec3 $a3 = $p2 * (($t3 - $t) / ($t3 - $t2)) + $p3 * (($t - $t2) / ($t3 - $t2));
+    Vec3 $b1 = $a1 * (($t2 - $t) / $t2) + $a2 * ($t / $t2);
+    Vec3 $b2 = $a2 * (($t3 - $t) / ($t3 - $t1)) + $a3 * (($t - $t1) / ($t3 - $t1));
+    return $b1 * (($t2 - $t) / ($t2 - $t1)) + $b2 * (($t - $t1) / ($t2 - $t1));
+}
+
+private function splineKnot(Vec3 $a, Vec3 $b) : float32
+{
+    return std::math::sqrt(std::math::max(length($b - $a), SPLINE_MERGE));
+}

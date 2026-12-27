@@ -50,9 +50,9 @@ void main()
             float h = (float(i) + 0.5) * 0.05;
             float far = (u_sheet_place.w + u_sheet_dark.w * h - u_camera_position.y) / dir.y;
             vec2 at = u_camera_position.xz + dir.xz * far;
-            float through = textureLod(u_cloud_shadow, at * u_sheet_place.z + u_sheet_place.xy, 0.0).g;
+            float tall = textureLod(u_cloud_shadow, at * u_sheet_place.z + u_sheet_place.xy, 0.0).b;
             // no sheet hides much alone, so none of them shows as one
-            float depth = clamp((-log(max(through, 0.003)) - 7.0 * h) * 0.7, 0.0, 1.0);
+            float depth = clamp((tall - h) * 9.0, 0.0, 1.0);
             float hides = depth * 0.4 * (1.0 - smoothstep(0.3, 1.0, far / u_sheet_bright.w));
             float lit = clamp(h * 1.3 + 0.5 * (1.0 - depth), 0.0, 1.0);
             sent += mix(u_sheet_dark.rgb, u_sheet_bright.rgb, lit) * hides * seen;

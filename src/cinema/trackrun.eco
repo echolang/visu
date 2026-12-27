@@ -1,0 +1,75 @@
+/**
+ * One channel through a whole film: what the shot says while it has a track for it, else what the film
+ * says, else what stood there before.
+ */
+
+namespace visu::cinema;
+
+use visu::math::Vec4;
+
+internal class TrackRun
+{
+    public const Channel $channel;
+
+    /**
+     * Over the film's seconds; empty when only shots drive it.
+     */
+    public Curve $whole = Curve();
+
+    /**
+     * By shot, over its share; empty where a shot says nothing.
+     */
+    public array<Curve> $shots;
+    private Vec4 $kept = Vec4(0.0f);
+    private Vec4 $wrote = Vec4(0.0f);
+    private bool $written = false;
+
+    public constructor(Channel $channel, int32 $shots)
+    {
+        $this->channel = $channel;
+        $this->shots = arr::room<Curve>($shots as usize);
+        for (int32 $i = 0; $i < $shots; $i++) {
+            $this->shots[] = Curve();
+        }
+    }
+
+    public function hold() : void
+    {
+        $this->kept = $this->channel->get();
+        $this->written = false;
+    }
+
+    public const function at(int32 $shot, float32 $share, float64 $time) : Vec4
+    {
+        if (!$this->shots[$shot as usize]->empty()) {
+            return $this->shots[$shot as usize]->at($share);
+        }
+
+        if (!$this->whole->empty()) {
+            return $this->whole->at($time as float32);
+        }
+
+        return $this->kept;
+    }
+
+    public function write(int32 $shot, float32 $share, float64 $time) : void
+    {
+        Vec4 $now = $this->at($shot, $share, $time);
+        if ($this->written && $now == $this->wrote) {
+            return;
+        }
+
+        $this->written = true;
+        $this->wrote = $now;
+        $this->channel->set($now);
+    }
+
+    public function restore() : void
+    {
+        if ($this->written) {
+            $this->channel->restore($this->kept);
+        }
+
+        $this->written = false;
+    }
+}

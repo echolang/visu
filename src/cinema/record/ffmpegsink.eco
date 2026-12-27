@@ -1,0 +1,149 @@
+/**
+ * An mp4, written by the `ffmpeg` on the PATH: raw frames go into its stdin, and it blends the pictures
+ * between two frames into one, lays the music under and encodes. visu links none of it.
+ */
+
+namespace visu::cinema;
+
+use visu::graphics::PixelFormat;
+
+// ios starts no programs
+#[if: os != ios]
+public class FfmpegSink : FrameSink
+{
+    public const string $path;
+
+    /**
+     * Frames a second of the film, and how many pictures are taken and blended for each. The shutter
+     * stays open all through a frame: at 60 a second that is what a film camera does at 24.
+     */
+    public const int32 $rate;
+    public const int32 $blend;
+
+    /**
+     * The film's length, which its sound is cut to.
+     */
+    public const float64 $seconds;
+
+    /**
+     * The music, its file with its whole path. Empty for a silent film.
+     */
+    public const FilmMusic $music;
+
+    /**
+     * x264's: lower is better and larger, 16 is past what one sees.
+     */
+    public int32 $quality = 16;
+    private std::process::child? $child = null;
+    private std::io::pipe_writer? $pipe = null;
+
+    public constructor(string $path, int32 $rate, int32 $blend, float64 $seconds, FilmMusic $music)
+    {
+        $this->path = $path;
+        $this->rate = $rate;
+        $this->blend = $blend;
+        $this->seconds = $seconds;
+        $this->music = $music;
+    }
+
+    public function open(int32 $width, int32 $height, PixelFormat $format) : status<RecordError>
+    {
+        string $layout = 'rgba';
+        if ($format == PixelFormat::bgra8) {
+            $layout = 'bgra';
+        } else if ($format != PixelFormat::rgba8 && $format != PixelFormat::rgba8Srgb) {
+            return .error(.nothing('the scene is not eight bits a colour'));
+        }
+
+        std::process::command $c = std::process::command('ffmpeg', $this->arguments($width, $height, $layout));
+        $c->stdin(.piped);
+        std::process::child $child = guard $c->spawn() else ($e) {
+            if ($e->missing()) {
+                return .error(.io('ffmpeg', 'not installed (brew install ffmpeg)'));
+            }
+            return .error(.io('ffmpeg', "{$e}"));
+        }
+        $this->pipe = $child->stdin();
+        $this->child = $child;
+        return .ok;
+    }
+
+    /**
+     * Averaged in ten bits, so four pictures of a dawn sky blend into steps finer than one's own.
+     */
+    internal const function arguments(int32 $width, int32 $height, const string& $layout) : array<string>
+    {
+        int32 $taken = $this->rate * $this->blend;
+        array<string> $a = [
+            '-y', '-hide_banner', '-loglevel', 'warning',
+            '-f', 'rawvideo', '-pix_fmt', $layout, '-s', "{$width}x{$height}", '-r', "{$taken}", '-i', '-'
+        ];
+        bool $sounds = !$this->music->file->empty();
+        if ($sounds) {
+            $a[] = '-ss';
+            $a[] = "{$this->music->from}";
+            $a[] = '-i';
+            $a[] = $this->music->file;
+        }
+
+        string $video = 'scale=out_color_matrix=bt709:out_range=tv,format=yuv444p10le';
+        if ($this->blend > 1) {
+            int32 $last = $this->blend - 1;
+            $video->append(",tmix=frames={$this->blend},select='eq(mod(n,{$this->blend}),{$last})',setpts=N/{$this->rate}/TB");
+        }
+
+        $video->append(',format=yuv420p');
+        $a[] = '-vf';
+        $a[] = $video;
+        if ($sounds) {
+            float64 $out = std::math::max($this->seconds - $this->music->fadeOut as float64, 0.0);
+            $a[] = '-af';
+            $a[] = "afade=t=in:d={$this->music->fadeIn},afade=t=out:st={$out}:d={$this->music->fadeOut}";
+            $a[] = '-c:a';
+            $a[] = 'aac';
+            $a[] = '-b:a';
+            $a[] = '320k';
+        }
+
+        array<string> $rest = [
+            '-r', "{$this->rate}", '-t', "{$this->seconds}",
+            '-c:v', 'libx264', '-preset', 'medium', '-profile:v', 'high', '-crf', "{$this->quality}",
+            '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+            '-movflags', '+faststart', $this->path
+        ];
+        foreach ($rest as const &$each) {
+            $a[] = $each;
+        }
+
+        return $a;
+    }
+
+    public function frame(const array<uint8>& $bytes) : status<RecordError>
+    {
+        std::io::pipe_writer $pipe = guard $this->pipe else {
+            return .error(.nothing('ffmpeg is not running'));
+        }
+        guard $pipe->write(ptr<const uint8>(&$bytes[0]), $bytes->count()) else ($e) {
+            return .error(.io('ffmpeg', "{$e}"));
+        }
+        return .ok;
+    }
+
+    public function close() : status<RecordError>
+    {
+        std::process::child $child = guard $this->child else {
+            return .ok;
+        }
+        $this->child = null;
+        $this->pipe?->close();
+        $this->pipe = null;
+        std::process::exit_status $end = guard $child->wait() else ($e) {
+            return .error(.io('ffmpeg', "{$e}"));
+        }
+        if (!$end->success()) {
+            return .error(.io('ffmpeg', "{$end}"));
+        }
+        return .ok;
+    }
+}
+#[end]

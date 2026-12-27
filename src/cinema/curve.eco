@@ -1,0 +1,161 @@
+/**
+ * One to four numbers over time. Before the first key and after the last it stays on them. Sampling
+ * walks the keys and allocates nothing.
+ */
+
+namespace visu::cinema;
+
+use visu::math::{Vec3, Vec4};
+
+public struct Curve
+{
+    /**
+     * In the order of their times.
+     */
+    public array<Key> $keys = array<Key>();
+
+    /**
+     * How many of a key's numbers count, 1 to 4.
+     */
+    public int32 $size = 1;
+
+    public constructor(int32 $size = 1)
+    {
+        $this->size = $size;
+    }
+
+    /**
+     * The same value at every time.
+     */
+    public constructor(always: float32 $value)
+    {
+        $this->size = 1;
+        $this->keys[] = Key(0.0f, $value);
+    }
+
+    /**
+     * From 0 to 1 over a time of 1: how far along a move is.
+     */
+    public constructor(ride: Ease $ease)
+    {
+        $this->size = 1;
+        $this->keys[] = Key(0.0f, 0.0f);
+        $this->keys[] = Key(1.0f, 1.0f, $ease);
+    }
+
+    public const function empty() : bool
+    {
+        return $this->keys->empty();
+    }
+
+    /**
+     * Put a key in its place. One at the same time makes way.
+     */
+    public function put(const Key& $key) : void
+    {
+        array<Key> $out = arr::room<Key>($this->keys->count() + 1);
+        bool $placed = false;
+        foreach ($this->keys as const &$k) {
+            if (!$placed && $key->at <= $k->at + 0.0001f) {
+                $out[] = $key;
+                $placed = true;
+                if (std::math::abs($key->at - $k->at) <= 0.0001f) {
+                    continue;
+                }
+            }
+
+            $out[] = $k;
+        }
+
+        if (!$placed) {
+            $out[] = $key;
+        }
+
+        $this->keys = mv $out;
+    }
+
+    public const function at(float32 $time) : Vec4
+    {
+        int32 $n = $this->keys->count() as int32;
+        if ($n == 0) {
+            return Vec4(0.0f);
+        }
+
+        if ($time <= $this->keys[0]->at) {
+            return $this->keys[0]->value;
+        }
+
+        int32 $to = 1;
+        while ($to < $n && $this->keys[$to as usize]->at <= $time) {
+            $to = $to + 1;
+        }
+
+        if ($to >= $n) {
+            return $this->keys[($n - 1) as usize]->value;
+        }
+
+        Key $a = $this->keys[($to - 1) as usize];
+        Key $b = $this->keys[$to as usize];
+        float32 $span = $b->at - $a->at;
+        float32 $x = ($time - $a->at) / $span;
+        if ($b->ease != Ease::smooth) {
+            return $a->value + ($b->value - $a->value) * $b->ease->at($x);
+        }
+
+        Vec4 $m0 = $this->slope($to - 1) * $span;
+        Vec4 $m1 = $this->slope($to) * $span;
+        float32 $xx = $x * $x;
+        float32 $xxx = $xx * $x;
+        return $a->value * (2.0f * $xxx - 3.0f * $xx + 1.0f)
+            + $m0 * ($xxx - 2.0f * $xx + $x)
+            + $b->value * (3.0f * $xx - 2.0f * $xxx)
+            + $m1 * ($xxx - $xx);
+    }
+
+    public const function number(float32 $time) : float32
+    {
+        return $this->at($time)->x;
+    }
+
+    public const function point(float32 $time) : Vec3
+    {
+        return $this->at($time)->xyz();
+    }
+
+    /**
+     * How fast it passes key `$i`: at rest at the ends, where it turns round and beside a key that is not
+     * smooth, else the harmonic mean of its two sides, which never overshoots.
+     */
+    private const function slope(int32 $i) : Vec4
+    {
+        int32 $n = $this->keys->count() as int32;
+        if ($i <= 0 || $i >= $n - 1) {
+            return Vec4(0.0f);
+        }
+
+        Key $b = $this->keys[$i as usize];
+        Key $c = $this->keys[($i + 1) as usize];
+        if ($b->ease != Ease::smooth || $c->ease != Ease::smooth) {
+            return Vec4(0.0f);
+        }
+
+        Key $a = $this->keys[($i - 1) as usize];
+        Vec4 $before = ($b->value - $a->value) * (1.0f / ($b->at - $a->at));
+        Vec4 $after = ($c->value - $b->value) * (1.0f / ($c->at - $b->at));
+        return Vec4(
+            harmonic($before->x, $after->x),
+            harmonic($before->y, $after->y),
+            harmonic($before->z, $after->z),
+            harmonic($before->w, $after->w)
+        );
+    }
+}
+
+private function harmonic(float32 $a, float32 $b) : float32
+{
+    if ($a * $b <= 0.0f) {
+        return 0.0f;
+    }
+
+    return 2.0f * $a * $b / ($a + $b);
+}

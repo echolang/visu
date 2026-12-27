@@ -246,7 +246,7 @@ float toward(thread const float3& up, thread const float3& down, thread const fl
 }
 
 static inline __attribute__((always_inline))
-float2 volume_light(thread const EnclosureView& v, thread const float3& world, thread const float3& N, thread const float3& R, thread spvUnsafeArray<float3, 2>& g_glow, const device EnclosureBlocks& _169, const device EnclosureGlow& _455, constant EnclosureViews& _552, const device EnclosureShown& _756)
+float2 volume_light(thread const EnclosureView& v, thread const float3& world, thread const float3& N, thread const float3& R, thread spvUnsafeArray<float3, 2>& g_glow, const device EnclosureBlocks& _169, const device EnclosureGlow& _455, constant EnclosureViews& _552, const device EnclosureShown& _807)
 {
     float4 param = v.turn;
     float3 param_1 = world - v.root.xyz;
@@ -294,122 +294,156 @@ float2 volume_light(thread const EnclosureView& v, thread const float3& world, t
             break;
         }
     }
+    int3 param_8 = int3(floor(q));
+    uint param_9 = slot;
+    if (enclosure_solid(param_8, param_9, _169))
+    {
+        float3 aside = (n * dot(r, n)) - r;
+        aside /= float3(fast::max(length(aside), 0.0500000007450580596923828125));
+        q = x + (n * 1.10000002384185791015625);
+        int i_1 = 0;
+        for (;;)
+        {
+            bool _684 = i_1 < 3;
+            bool _694;
+            if (_684)
+            {
+                int3 param_10 = int3(floor(q));
+                uint param_11 = slot;
+                _694 = enclosure_solid(param_10, param_11, _169);
+            }
+            else
+            {
+                _694 = _684;
+            }
+            if (_694)
+            {
+                q += aside;
+                i_1++;
+                continue;
+            }
+            else
+            {
+                break;
+            }
+        }
+    }
     float3 g = (q / float3(4.0)) - float3(0.5);
     int3 base = int3(floor(g));
     float3 f = g - float3(base);
     uint valid = 0u;
     uint3 open = uint3(0u);
-    int3 param_8 = base;
-    uint param_9 = slot;
-    uint first = enclosure_probe(param_8, param_9);
+    int3 param_12 = base;
+    uint param_13 = slot;
+    uint first = enclosure_probe(param_12, param_13);
     uint3 stride = uint3(1u, 48u, 960u);
     bool3 from = base >= int3(v.first.xyz);
     bool3 to = (base + int3(1)) < int3(v.end.xyz);
     bool whole = all(from) && all(to);
-    for (uint i_1 = 0u; i_1 < 8u; i_1++)
+    for (uint i_2 = 0u; i_2 < 8u; i_2++)
     {
-        uint3 o = uint3(i_1 & 1u, (i_1 >> 1u) & 1u, i_1 >> 2u);
+        uint3 o = uint3(i_2 & 1u, (i_2 >> 1u) & 1u, i_2 >> 2u);
         int3 p = base + int3(o);
-        bool _726 = !whole;
-        bool _747;
-        if (_726)
+        bool _777 = !whole;
+        bool _798;
+        if (_777)
         {
-            bool _735 = any(p < int3(v.first.xyz));
-            bool _746;
-            if (!_735)
+            bool _786 = any(p < int3(v.first.xyz));
+            bool _797;
+            if (!_786)
             {
-                _746 = any(p >= int3(v.end.xyz));
+                _797 = any(p >= int3(v.end.xyz));
             }
             else
             {
-                _746 = _735;
+                _797 = _786;
             }
-            _747 = _746;
+            _798 = _797;
         }
         else
         {
-            _747 = _726;
+            _798 = _777;
         }
-        if (_747)
+        if (_798)
         {
             continue;
         }
-        uint w = ((device uint*)&_756.u_shown[((first + (o.x * stride.x)) + (o.y * stride.y)) + (o.z * stride.z)])[3u];
-        valid |= ((w & 1u) << i_1);
-        open |= (((uint3(w) >> uint3(1u, 2u, 3u)) & uint3(1u)) << uint3(i_1));
+        uint w = ((device uint*)&_807.u_shown[((first + (o.x * stride.x)) + (o.y * stride.y)) + (o.z * stride.z)])[3u];
+        valid |= ((w & 1u) << i_2);
+        open |= (((uint3(w) >> uint3(1u, 2u, 3u)) & uint3(1u)) << uint3(i_2));
     }
     uint near = (uint(f.x > 0.5) | ((f.y > 0.5) ? 2u : 0u)) | ((f.z > 0.5) ? 4u : 0u);
     float3 off = abs(f - float3(0.5));
     uint3 axis = uint3(1u, 2u, 4u);
     if (off.y < off.x)
     {
-        float3 _826 = off;
-        off.x = _826.yx.x;
-        off.y = _826.yx.y;
-        uint3 _833 = axis;
-        axis.x = _833.yx.x;
-        axis.y = _833.yx.y;
+        float3 _877 = off;
+        off.x = _877.yx.x;
+        off.y = _877.yx.y;
+        uint3 _884 = axis;
+        axis.x = _884.yx.x;
+        axis.y = _884.yx.y;
     }
     if (off.z < off.y)
     {
-        float3 _846 = off;
-        off.y = _846.zy.x;
-        off.z = _846.zy.y;
-        uint3 _852 = axis;
-        axis.y = _852.zy.x;
-        axis.z = _852.zy.y;
+        float3 _897 = off;
+        off.y = _897.zy.x;
+        off.z = _897.zy.y;
+        uint3 _903 = axis;
+        axis.y = _903.zy.x;
+        axis.z = _903.zy.y;
     }
     if (off.y < off.x)
     {
-        float3 _865 = off;
-        off.x = _865.yx.x;
-        off.y = _865.yx.y;
-        uint3 _871 = axis;
-        axis.x = _871.yx.x;
-        axis.y = _871.yx.y;
+        float3 _916 = off;
+        off.x = _916.yx.x;
+        off.y = _916.yx.y;
+        uint3 _922 = axis;
+        axis.x = _922.yx.x;
+        axis.y = _922.yx.y;
     }
     uint seen = 0u;
-    uint _890;
-    uint _900;
-    uint _911;
+    uint _941;
+    uint _951;
+    uint _962;
     for (uint k = 0u; k < 8u; k++)
     {
         if ((k & 1u) != 0u)
         {
-            _890 = axis.x;
+            _941 = axis.x;
         }
         else
         {
-            _890 = 0u;
+            _941 = 0u;
         }
         if ((k & 2u) != 0u)
         {
-            _900 = axis.y;
+            _951 = axis.y;
         }
         else
         {
-            _900 = 0u;
+            _951 = 0u;
         }
         if ((k & 4u) != 0u)
         {
-            _911 = axis.z;
+            _962 = axis.z;
         }
         else
         {
-            _911 = 0u;
+            _962 = 0u;
         }
-        uint flip = (_890 | _900) | _911;
+        uint flip = (_941 | _951) | _962;
         uint c = near ^ flip;
         if ((valid & (1u << c)) == 0u)
         {
             continue;
         }
         int3 p_1 = base + int3(int(c & 1u), int((c >> 1u) & 1u), int(c >> 2u));
-        int3 param_10 = p_1;
-        float3 param_11 = q;
-        float3 param_12 = enclosure_probe_at(param_10);
-        uint param_13 = slot;
-        if (enclosure_clear(param_11, param_12, param_13, _169))
+        int3 param_14 = p_1;
+        float3 param_15 = q;
+        float3 param_16 = enclosure_probe_at(param_14);
+        uint param_17 = slot;
+        if (enclosure_clear(param_15, param_16, param_17, _169))
         {
             seen = 1u << c;
             break;
@@ -432,35 +466,35 @@ float2 volume_light(thread const EnclosureView& v, thread const float3& world, t
     float total = 0.0;
     float3 glowN = float3(0.0);
     float3 glowR = float3(0.0);
-    for (uint i_2 = 0u; i_2 < 8u; i_2++)
+    for (uint i_3 = 0u; i_3 < 8u; i_3++)
     {
-        if ((seen & (1u << i_2)) == 0u)
+        if ((seen & (1u << i_3)) == 0u)
         {
             continue;
         }
-        uint3 o_1 = uint3(i_2 & 1u, (i_2 >> 1u) & 1u, i_2 >> 2u);
-        uint4 probe = _756.u_shown[((first + (o_1.x * stride.x)) + (o_1.y * stride.y)) + (o_1.z * stride.z)];
-        bool _1088 = !blind;
-        bool _1094;
-        if (_1088)
+        uint3 o_1 = uint3(i_3 & 1u, (i_3 >> 1u) & 1u, i_3 >> 2u);
+        uint4 probe = _807.u_shown[((first + (o_1.x * stride.x)) + (o_1.y * stride.y)) + (o_1.z * stride.z)];
+        bool _1139 = !blind;
+        bool _1145;
+        if (_1139)
         {
-            _1094 = v.first.w > 0.5;
+            _1145 = v.first.w > 0.5;
         }
         else
         {
-            _1094 = _1088;
+            _1145 = _1139;
         }
-        if (_1094)
+        if (_1145)
         {
             float3 k_2 = mix(float3(1.0) - f, f, float3(o_1));
             float share = ((k_2.x * k_2.y) * k_2.z) + 9.9999997473787516355514526367188e-05;
             uint from_1 = ((first + (o_1.x * stride.x)) + (o_1.y * stride.y)) + (o_1.z * stride.z);
-            uint param_14 = from_1;
-            float3 param_15 = n;
-            glowN += (glow_toward(param_14, param_15, _455) * share);
-            uint param_16 = from_1;
-            float3 param_17 = r;
-            glowR += (glow_toward(param_16, param_17, _455) * share);
+            uint param_18 = from_1;
+            float3 param_19 = n;
+            glowN += (glow_toward(param_18, param_19, _455) * share);
+            uint param_20 = from_1;
+            float3 param_21 = r;
+            glowR += (glow_toward(param_20, param_21, _455) * share);
         }
         float2 px = float2(as_type<half2>(probe.x));
         float2 py = float2(as_type<half2>(probe.y));
@@ -480,22 +514,22 @@ float2 volume_light(thread const EnclosureView& v, thread const float3& world, t
         down += (pd * w_1);
         total += w_1;
     }
-    float2 _1229;
+    float2 _1280;
     if (total > 0.0)
     {
-        float3 param_18 = up;
-        float3 param_19 = down;
-        float3 param_20 = n;
-        float3 param_21 = up;
-        float3 param_22 = down;
-        float3 param_23 = r;
-        _1229 = float2(toward(param_18, param_19, param_20), toward(param_21, param_22, param_23)) / float2(total);
+        float3 param_22 = up;
+        float3 param_23 = down;
+        float3 param_24 = n;
+        float3 param_25 = up;
+        float3 param_26 = down;
+        float3 param_27 = r;
+        _1280 = float2(toward(param_22, param_23, param_24), toward(param_25, param_26, param_27)) / float2(total);
     }
     else
     {
-        _1229 = float2(0.0);
+        _1280 = float2(0.0);
     }
-    float2 light = _1229;
+    float2 light = _1280;
     light = powr(light, float2(v.corner.w));
     if (total > 0.0)
     {
@@ -507,23 +541,23 @@ float2 volume_light(thread const EnclosureView& v, thread const float3& world, t
 }
 
 static inline __attribute__((always_inline))
-float2 enclosure_light(thread const float3& world, thread const float3& N, thread const float3& R, thread spvUnsafeArray<float3, 2>& g_glow, const device EnclosureBlocks& _169, const device EnclosureGlow& _455, constant EnclosureViews& _552, const device EnclosureShown& _756)
+float2 enclosure_light(thread const float3& world, thread const float3& N, thread const float3& R, thread spvUnsafeArray<float3, 2>& g_glow, const device EnclosureBlocks& _169, const device EnclosureGlow& _455, constant EnclosureViews& _552, const device EnclosureShown& _807)
 {
     float2 light = float2(1.0);
     for (int i = 0; i < int(_552.u_count.x); i++)
     {
-        EnclosureView _1309;
-        _1309.root = _552.u_volumes[i].root;
-        _1309.turn = _552.u_volumes[i].turn;
-        _1309.corner = _552.u_volumes[i].corner;
-        _1309.first = _552.u_volumes[i].first;
-        _1309.end = _552.u_volumes[i].end;
-        EnclosureView param = _1309;
+        EnclosureView _1360;
+        _1360.root = _552.u_volumes[i].root;
+        _1360.turn = _552.u_volumes[i].turn;
+        _1360.corner = _552.u_volumes[i].corner;
+        _1360.first = _552.u_volumes[i].first;
+        _1360.end = _552.u_volumes[i].end;
+        EnclosureView param = _1360;
         float3 param_1 = world;
         float3 param_2 = N;
         float3 param_3 = R;
-        float2 _1316 = volume_light(param, param_1, param_2, param_3, g_glow, _169, _455, _552, _756);
-        light = fast::min(light, _1316);
+        float2 _1367 = volume_light(param, param_1, param_2, param_3, g_glow, _169, _455, _552, _807);
+        light = fast::min(light, _1367);
     }
     return light;
 }
@@ -591,7 +625,7 @@ float3 bounce(thread const float3& N, thread const float3& V, thread const float
     return (((diffuse + specular) * ao) * material.z) * _552.u_count.w;
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], const device EnclosureBlocks& _169 [[buffer(6)]], constant EnclosureViews& _552 [[buffer(2)]], const device EnclosureShown& _756 [[buffer(7)]], constant CameraUniforms& _1539 [[buffer(3)]], const device EnclosureGlow& _455 [[buffer(8)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d<float> gbuffer_normal [[texture(1)]], texture2d<float> ssao [[texture(2)]], texture2d<float> gbuffer_albedo [[texture(3)]], texture2d<float> gbuffer_material [[texture(4)]], texture2d<float> gbuffer_id [[texture(5)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler gbuffer_normalSmplr [[sampler(1)]], sampler ssaoSmplr [[sampler(2)]], sampler gbuffer_albedoSmplr [[sampler(3)]], sampler gbuffer_materialSmplr [[sampler(4)]], sampler gbuffer_idSmplr [[sampler(5)]])
+fragment fs_out fs(fs_in in [[stage_in]], const device EnclosureBlocks& _169 [[buffer(6)]], constant EnclosureViews& _552 [[buffer(2)]], const device EnclosureShown& _807 [[buffer(7)]], constant CameraUniforms& _1590 [[buffer(3)]], const device EnclosureGlow& _455 [[buffer(8)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d<float> gbuffer_normal [[texture(1)]], texture2d<float> ssao [[texture(2)]], texture2d<float> gbuffer_albedo [[texture(3)]], texture2d<float> gbuffer_material [[texture(4)]], texture2d<float> gbuffer_id [[texture(5)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler gbuffer_normalSmplr [[sampler(1)]], sampler ssaoSmplr [[sampler(2)]], sampler gbuffer_albedoSmplr [[sampler(3)]], sampler gbuffer_materialSmplr [[sampler(4)]], sampler gbuffer_idSmplr [[sampler(5)]])
 {
     fs_out out = {};
     spvUnsafeArray<float3, 2> g_glow = spvUnsafeArray<float3, 2>({ float3(0.0), float3(0.0) });
@@ -605,20 +639,20 @@ fragment fs_out fs(fs_in in [[stage_in]], const device EnclosureBlocks& _169 [[b
     }
     float3 N = fast::normalize(gbuffer_normal.sample(gbuffer_normalSmplr, in.v_uv).xyz);
     float3 R = reflect(fast::normalize(position.xyz), N);
-    float3 world = position.xyz + _1539.u_camera_position.xyz;
+    float3 world = position.xyz + _1590.u_camera_position.xyz;
     float3 param = world;
     float3 param_1 = N;
     float3 param_2 = R;
-    float2 _1551 = enclosure_light(param, param_1, param_2, g_glow, _169, _455, _552, _756);
-    out.fragment_color.y = _1551.x;
-    out.fragment_color.z = _1551.y;
+    float2 _1602 = enclosure_light(param, param_1, param_2, g_glow, _169, _455, _552, _807);
+    out.fragment_color.y = _1602.x;
+    out.fragment_color.z = _1602.y;
     float3 param_3 = N;
     float3 param_4 = -fast::normalize(position.xyz);
     float param_5 = ao;
-    float3 _1566 = bounce(param_3, param_4, param_5, g_glow, _552, gbuffer_id, gbuffer_idSmplr, in.v_uv, gbuffer_albedo, gbuffer_albedoSmplr, gbuffer_material, gbuffer_materialSmplr);
-    out.bounce_color.x = _1566.x;
-    out.bounce_color.y = _1566.y;
-    out.bounce_color.z = _1566.z;
+    float3 _1617 = bounce(param_3, param_4, param_5, g_glow, _552, gbuffer_id, gbuffer_idSmplr, in.v_uv, gbuffer_albedo, gbuffer_albedoSmplr, gbuffer_material, gbuffer_materialSmplr);
+    out.bounce_color.x = _1617.x;
+    out.bounce_color.y = _1617.y;
+    out.bounce_color.z = _1617.z;
     return out;
 }
 

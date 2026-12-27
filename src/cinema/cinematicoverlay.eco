@@ -1,0 +1,80 @@
+/**
+ * What lies over a film's picture: the bars that give it its shape, its titles and the black of a fade.
+ * Call it from the app's UI, before anything else is painted. It is part of the scene, so a recording has it.
+ */
+
+namespace visu::cinema;
+
+use visu::math::Vec2;
+use visu::ui::{Align, Layout, Ui};
+use visu::vg::Color;
+
+public function paintFilm(Ui $ui, CinematicPlayer $player) : void
+{
+    Reel $reel = guard $player->reel else {
+        return;
+    }
+    FilmMoment $m = $player->moment;
+    Vec2 $size = $ui->size();
+    visu::profile::begin('cinema');
+    // floats lie under the main tree: titles first, then the black over them, then the bars
+    foreach ($reel->film->shots[$m->shot as usize]->titles as const &$title) {
+        float32 $shown = $title->shown($m->at) * (1.0f - $m->black);
+        if ($shown > 0.0f) {
+            $ui->beginFloat(Vec2($title->x, $title->y), pivot: Vec2(0.5f, 0.5f), id: $title->text);
+            $ui->beginFade($shown);
+            $ui->text($title->text, size: $title->size * $size->y, color: Color::white(), display: true);
+            $ui->endFade();
+            $ui->endFloat();
+        }
+    }
+
+    if ($m->black > 0.0f) {
+        Layout $l = Layout();
+        $l->v = .fill;
+        $l->bg = Color::black()->withAlpha($m->black);
+        $l->solid = false;
+        $ui->beginFloat(Vec2(0.0f, 0.0f), pivot: Vec2(0.0f, 0.0f), id: 'film.black');
+        $l->width = $size->x;
+        $l->height = $size->y;
+        $ui->begin($l);
+        $ui->end();
+        $ui->endFloat();
+    }
+
+    paintBars($ui, $reel->film->aspect, $size);
+    visu::profile::end();
+}
+
+private function paintBars(Ui $ui, float32 $aspect, Vec2 $size) : void
+{
+    if ($aspect <= 0.0f) {
+        return;
+    }
+
+    float32 $wide = $size->y * $aspect;
+    float32 $high = $size->x / $aspect;
+    if ($wide < $size->x - 0.5f) {
+        paintBar($ui, Vec2(0.0f, 0.0f), Vec2(($size->x - $wide) * 0.5f, $size->y), 'film.left');
+        paintBar($ui, Vec2(1.0f, 0.0f), Vec2(($size->x - $wide) * 0.5f, $size->y), 'film.right');
+    } else if ($high < $size->y - 0.5f) {
+        paintBar($ui, Vec2(0.0f, 0.0f), Vec2($size->x, ($size->y - $high) * 0.5f), 'film.top');
+        paintBar($ui, Vec2(0.0f, 1.0f), Vec2($size->x, ($size->y - $high) * 0.5f), 'film.bottom');
+    }
+}
+
+/**
+ * `$corner` is both where it hangs on the frame and the point of the bar that hangs there.
+ */
+private function paintBar(Ui $ui, Vec2 $corner, Vec2 $size, string $id) : void
+{
+    Layout $l = Layout();
+    $l->width = $size->x;
+    $l->height = $size->y;
+    $l->bg = Color::black();
+    $l->solid = false;
+    $ui->beginFloat($corner, pivot: $corner, id: $id);
+    $ui->begin($l);
+    $ui->end();
+    $ui->endFloat();
+}

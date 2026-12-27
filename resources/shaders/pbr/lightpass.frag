@@ -363,6 +363,13 @@ void main()
 
         // inside a building only what comes through its openings is left of the outdoor light
         vec2 openness = mix(vec2(1.0), gbuffer.openness, u_ibl.w);
+        // and it met the walls on its way in: the farther, the less is left of the sky's blue and of the
+        // yellow of the ground, which a ceiling would wear pure
+        diffuseIBL = mix(
+            diffuseIBL,
+            s.albedo * dot(diffuseIBL / max(s.albedo, vec3(1e-3)), vec3(0.30, 0.59, 0.11)) * vec3(1.05, 1.0, 0.91),
+            0.85 * (1.0 - openness.x)
+        );
         vec3 diffuse = kD * diffuseIBL * openness.x;
 #ifdef VISU_PEOPLE
         if (g_person == GBUFFER_ID_SKIN) {

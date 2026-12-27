@@ -1,0 +1,93 @@
+/**
+ * Everything a film may drive on a stage. The renderer and the game each declare theirs once, at load.
+ * `also` is asked for a name nobody declared.
+ */
+
+namespace visu::cinema;
+
+use visu::math::{Vec2, Vec3, Vec4};
+
+public class Channels
+{
+    private map<string, Channel> $known = map<string, Channel>();
+    private function<Channel?(string)>? $also = null;
+
+    public constructor()
+    {
+    }
+
+    public function add(Channel $channel) : void
+    {
+        assert(!$this->known->has($channel->name), 'cinema: channel declared twice');
+        $this->known[$channel->name] = $channel;
+    }
+
+    public function number(string $name, function<float32()> $read, function<void(float32)> $write, function<void()>? $release = null) : void
+    {
+        $this->add(Channel($name, 1, function() : Vec4 {
+            return Vec4($read(), 0.0f, 0.0f, 0.0f);
+        }, function(Vec4 $v) : void {
+            $write($v->x);
+        }, $release));
+    }
+
+    /**
+     * On from a half up.
+     */
+    public function toggle(string $name, function<bool()> $read, function<void(bool)> $write) : void
+    {
+        $this->add(Channel($name, 1, function() : Vec4 {
+            Vec4 $out = Vec4(0.0f);
+            if ($read()) {
+                $out->x = 1.0f;
+            }
+
+            return $out;
+        }, function(Vec4 $v) : void {
+            $write($v->x >= 0.5f);
+        }));
+    }
+
+    public function pair(string $name, function<Vec2()> $read, function<void(Vec2)> $write) : void
+    {
+        $this->add(Channel($name, 2, function() : Vec4 {
+            Vec2 $v = $read();
+            return Vec4($v->x, $v->y, 0.0f, 0.0f);
+        }, function(Vec4 $v) : void {
+            $write($v->xy());
+        }));
+    }
+
+    /**
+     * Ask `$source` for names nobody declared.
+     */
+    public function fallback(function<Channel?(string)> $source) : void
+    {
+        $this->also = $source;
+    }
+
+    public const function find(const string& $name) : Channel?
+    {
+        if ($this->known->has($name)) {
+            return $this->known->get($name);
+        }
+
+        $held = $this->also;
+        if ($held == null) {
+            return null;
+        }
+
+        function<Channel?(string)> $source = guard $held;
+        return $source($name);
+    }
+
+    /**
+     * The declared names, sorted.
+     */
+    public const function names() : array<string>
+    {
+        array<string> $out = $this->known->keys();
+        $out->sort();
+        return $out;
+    }
+}

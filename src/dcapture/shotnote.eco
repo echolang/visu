@@ -1,0 +1,181 @@
+/**
+ * The comment to a picture, typed right after it was taken. While it is open every key is its own:
+ * Enter keeps what stands there, Escape leaves the picture without. `DevUi` draws it.
+ */
+
+namespace visu::dcapture;
+
+use visu::os::input;
+use visu::os::input::{InputHub, KeyPhase};
+use visu::runtime::ConsoleLine;
+use visu::signal::{CharSignal, Dispatcher, Flow, KeySignal};
+
+private const string NOTE_CLAIM = 'visu/dev/shot';
+
+/**
+ * Before the debug console, or its key would open it in the middle of a word.
+ */
+private const int32 NOTE_PRIORITY = -1100;
+private const int32 LETTER_P = 112;
+
+public class ShotNote
+{
+    /**
+     * The picture it is about, by file name. Empty while none is asked about.
+     */
+    public string $picture;
+    public string $title;
+
+    /**
+     * The text with its caret, made anew on a key and not on a frame.
+     */
+    public string $shown;
+    private ConsoleLine $line;
+    private InputHub $hub;
+    private function<void(string, string)> $done;
+
+    /**
+     * The key that took the picture is still down, and repeats.
+     */
+    private bool $stale;
+
+    /**
+     * `$done` gets the picture and the text, which is empty when there is nothing to say.
+     */
+    public constructor(InputHub $hub, function<void(string, string)> $done)
+    {
+        $this->picture = '';
+        $this->title = '';
+        $this->shown = '';
+        $this->line = ConsoleLine();
+        $this->hub = $hub;
+        $this->done = $done;
+        $this->stale = false;
+    }
+
+    public const function open() : bool
+    {
+        return !$this->picture->empty();
+    }
+
+    public function listen(Dispatcher $dispatcher) : void
+    {
+        ShotNote $note = $this;
+        $dispatcher->register<KeySignal>(function(const KeySignal& $key) : Flow {
+            return $note->handleKey($key);
+        }, NOTE_PRIORITY);
+        $dispatcher->register<CharSignal>(function(const CharSignal& $char) : Flow {
+            return $note->handleChar($char);
+        }, NOTE_PRIORITY);
+    }
+
+    public function ask(const string& $picture, const string& $title) : void
+    {
+        $this->picture = $picture;
+        $this->title = $title;
+        $this->line->set('');
+        $this->stale = $this->hub->down(input::Key::p);
+        $this->hub->steal(NOTE_CLAIM);
+        $this->hub->divertKeys(true);
+        $this->show();
+    }
+
+    private function finish(string $text) : void
+    {
+        string $picture = $this->picture;
+        $this->picture = '';
+        $this->hub->divertKeys(false);
+        if ($this->hub->holds(NOTE_CLAIM)) {
+            guard $this->hub->release(NOTE_CLAIM);
+        }
+
+        $done = $this->done;
+        $done($picture, $text);
+    }
+
+    private function handleKey(const KeySignal& $key) : Flow
+    {
+        if (!$this->open()) {
+            return .proceed;
+        }
+
+        if ($key->key == input::Key::p && $key->phase == KeyPhase::release) {
+            $this->stale = false;
+        }
+
+        if (!$key->phase->down()) {
+            return .stop;
+        }
+
+        if ($key->phase == KeyPhase::press) {
+            if ($key->key == input::Key::enter) {
+                $this->finish(str::trim($this->line->text()));
+                return .stop;
+            }
+
+            if ($key->key == input::Key::escape) {
+                $this->finish('');
+                return .stop;
+            }
+        }
+
+        $this->edit($key);
+        $this->show();
+        return .stop;
+    }
+
+    private function edit(const KeySignal& $key) : void
+    {
+        bool $chord = $key->isControl() || $key->isSuper();
+        if ($chord && $key->key == input::Key::v) {
+            // one line, whatever was copied
+            string $text = $this->hub->clipboard();
+            foreach (str::split($text, "\n")->owned() as $i => const &$piece) {
+                if ($i > 0) {
+                    $this->line->insert(' ');
+                }
+
+                $this->line->insert(str::trim($piece));
+            }
+        } else if ($key->key == input::Key::left) {
+            $this->line->left();
+        } else if ($key->key == input::Key::right) {
+            $this->line->right();
+        } else if ($key->key == input::Key::home) {
+            $this->line->home();
+        } else if ($key->key == input::Key::end) {
+            $this->line->end();
+        } else if ($key->key == input::Key::delete) {
+            $this->line->eraseNext();
+        } else if ($key->key == input::Key::backspace && $key->isSuper()) {
+            $this->line->eraseToStart();
+        } else if ($key->key == input::Key::backspace && $key->isAlt()) {
+            $this->line->eraseWord();
+        } else if ($key->key == input::Key::backspace) {
+            $this->line->eraseBack();
+        }
+    }
+
+    private function handleChar(const CharSignal& $char) : Flow
+    {
+        if (!$this->open()) {
+            return .proceed;
+        }
+
+        if ($char->codepoint < 32 || $char->codepoint == 127 || ($this->stale && $char->codepoint == LETTER_P)) {
+            return .stop;
+        }
+
+        string $letter = guard $char->text() else {
+            return .stop;
+        }
+        $this->line->insert($letter);
+        $this->show();
+        return .stop;
+    }
+
+    private function show() : void
+    {
+        $this->shown = visu::runtime::splice($this->line->text(), $this->line->caret(), 0, '|');
+    }
+}

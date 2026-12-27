@@ -136,6 +136,15 @@ vec2 volume_light(EnclosureView v, vec3 world, vec3 N, vec3 R)
     for (int i = 0; i < 3 && enclosure_solid(ivec3(floor(q)), slot); i++) {
         q += n;
     }
+    // still in something: beside a wall that stands on this one. The eye is in the room, so toward it
+    if (enclosure_solid(ivec3(floor(q)), slot)) {
+        vec3 aside = n * dot(r, n) - r;
+        aside /= max(length(aside), 0.05);
+        q = x + n * 1.1;
+        for (int i = 0; i < 3 && enclosure_solid(ivec3(floor(q)), slot); i++) {
+            q += aside;
+        }
+    }
     vec3 g = q / float(ENCLOSURE_STEP) - 0.5;
     ivec3 base = ivec3(floor(g));
     vec3 f = g - vec3(base);

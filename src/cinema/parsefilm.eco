@@ -1,0 +1,282 @@
+/**
+ * A film out of its JSON. Strict: an unknown field, a wrong type or a key out of order is refused with its
+ * path in the file.
+ */
+
+namespace visu::cinema;
+
+use visu::math::Vec3;
+
+/**
+ * `$id` is the name the game calls it by, its file's.
+ */
+public function parseFilm(const string& $id, const string& $text) : result<Film, FilmError>
+{
+    json::Value $root = guard json::parse($text) else ($e) {
+        return .error(.syntax($e));
+    }
+    FilmReader $r = FilmReader();
+    Film $film = Film($id);
+    $r->only($root, 'film', ['title', 'scene', 'aspect', 'music', 'tracks', 'shots']);
+    $film->title = $r->text($root, 'title', 'film', $id);
+    $film->scene = $r->text($root, 'scene', 'film', '');
+    $film->aspect = $r->number($root, 'aspect', 'film', 0.0f);
+    json::Value? $music = $root->get('music');
+    if ($music != null) {
+        json::Value $m = guard $music;
+        $r->only($m, 'music', ['file', 'from', 'fadeIn', 'fadeOut']);
+        $film->music->file = $r->text($m, 'file', 'music', '');
+        $film->music->from = $r->number($m, 'from', 'music', 0.0f);
+        $film->music->fadeIn = $r->number($m, 'fadeIn', 'music', 0.0f);
+        $film->music->fadeOut = $r->number($m, 'fadeOut', 'music', 0.0f);
+    }
+
+    $film->tracks = tracksOf($r, $root, 'film');
+    array<json::Value> $shots = $r->list($root, 'shots', 'film');
+    foreach ($shots as $i => const &$shot) {
+        $film->shots[] = shotOf($r, $shot, "shots[{$i}]");
+    }
+
+    if ($film->shots->empty()) {
+        $r->fail('shots', 'at least one shot');
+    }
+
+    FilmError? $wrong = $r->error();
+    if ($wrong != null) {
+        FilmError $wrongIs = guard $wrong;
+        return .error($wrongIs);
+    }
+
+    return .ok($film);
+}
+
+private function shotOf(FilmReader $r, json::Value $v, const string& $path) : Shot
+{
+    Shot $shot = Shot();
+    $r->only($v, $path, ['name', 'seconds', 'move', 'aim', 'lens', 'in', 'out', 'tracks', 'cues', 'titles']);
+    $shot->name = $r->text($v, 'name', $path, '');
+    $shot->seconds = $r->number($v, 'seconds', $path, 0.0f);
+    if ($shot->seconds <= 0.0f) {
+        $r->fail("{$path}.seconds", 'more than 0');
+    }
+
+    json::Value? $move = $v->get('move');
+    if ($move == null) {
+        $r->fail("{$path}.move", 'where the camera is');
+    } else {
+        json::Value $moveIs = guard $move;
+        $shot->move = pathOf($r, $moveIs, "{$path}.move");
+        if ($shot->move->kind == PathKind::along) {
+            $r->fail("{$path}.move", 'at, rail, orbit, keys or mark (along is for the aim)');
+        }
+    }
+
+    json::Value? $aim = $v->get('aim');
+    if ($aim == null) {
+        $r->fail("{$path}.aim", 'what the camera looks at');
+    } else {
+        json::Value $aimIs = guard $aim;
+        $shot->aim = pathOf($r, $aimIs, "{$path}.aim");
+    }
+
+    json::Value? $lens = $v->get('lens');
+    if ($lens != null) {
+        json::Value $lensIs = guard $lens;
+        $shot->lens = lensOf($r, $lensIs, "{$path}.lens");
+    }
+
+    $shot->in = joinOf($r, $v, 'in', $path);
+    $shot->out = joinOf($r, $v, 'out', $path);
+    $shot->tracks = tracksOf($r, $v, $path);
+    array<json::Value> $cues = $r->list($v, 'cues', $path);
+    foreach ($cues as $i => const &$item) {
+        string $at = "{$path}.cues[{$i}]";
+        $r->only($item, $at, ['at', 'say', 'always']);
+        Cue $cue = Cue();
+        $cue->at = $r->number($item, 'at', $at, 0.0f);
+        $cue->word = $r->text($item, 'say', $at, '');
+        $cue->always = $r->flag($item, 'always', $at, false);
+        $shot->cues[] = $cue;
+    }
+
+    array<json::Value> $titles = $r->list($v, 'titles', $path);
+    foreach ($titles as $i => const &$item) {
+        string $at = "{$path}.titles[{$i}]";
+        $r->only($item, $at, ['text', 'at', 'seconds', 'fade', 'x', 'y', 'size']);
+        FilmTitle $t = FilmTitle();
+        $t->text = $r->text($item, 'text', $at, '');
+        $t->at = $r->number($item, 'at', $at, $t->at);
+        $t->seconds = $r->number($item, 'seconds', $at, $t->seconds);
+        $t->fade = $r->number($item, 'fade', $at, $t->fade);
+        $t->x = $r->number($item, 'x', $at, $t->x);
+        $t->y = $r->number($item, 'y', $at, $t->y);
+        $t->size = $r->number($item, 'size', $at, $t->size);
+        if ($t->size <= 0.0f || $t->size > 1.0f) {
+            $r->fail("{$at}.size", 'a share of the picture\'s height, up to 1');
+        }
+        $shot->titles[] = $t;
+    }
+
+    return $shot;
+}
+
+private function pathOf(FilmReader $r, json::Value $v, const string& $path) : CameraPath
+{
+    CameraPath $out = CameraPath();
+    $r->only($v, $path, ['at', 'rail', 'orbit', 'keys', 'along', 'mark', 'over', 'ride', 'from', 'to', 'lift']);
+    array<PathKind> $kinds = [.still, .rail, .orbit, .keys, .along, .mark];
+    int32 $found = 0;
+    foreach ($kinds as $kind) {
+        if ($v->get($kind->word()) != null) {
+            $out->kind = $kind;
+            $found = $found + 1;
+        }
+    }
+
+    if ($found != 1) {
+        $r->fail($path, 'one of at, rail, orbit, keys, along, mark');
+        return $out;
+    }
+
+    $out->over = $r->text($v, 'over', $path, '');
+    string $word = $out->kind->word();
+    string $at = "{$path}.{$word}";
+    json::Value $main = guard $v->get($word);
+    if ($out->kind == PathKind::still || $out->kind == PathKind::orbit) {
+        $out->points[] = $r->point($main, $at);
+    } else if ($out->kind == PathKind::rail) {
+        array<json::Value> $points = $r->list($v, 'rail', $path);
+        foreach ($points as $i => const &$p) {
+            $out->points[] = $r->point($p, "{$at}[{$i}]");
+        }
+
+        if ($points->count() < 2) {
+            $r->fail($at, 'at least two points');
+        }
+    } else if ($out->kind == PathKind::keys) {
+        $out->keys = $r->curve($main, 3, $at);
+    } else if ($out->kind == PathKind::along) {
+        $out->ahead = $r->number($v, 'along', $path, $out->ahead);
+    } else {
+        $out->mark = $r->text($v, 'mark', $path, '');
+    }
+
+    json::Value? $lift = $v->get('lift');
+    if ($lift != null) {
+        json::Value $liftIs = guard $lift;
+        $out->points[] = $r->point($liftIs, "{$path}.lift");
+        if ($out->kind != PathKind::mark) {
+            $r->fail("{$path}.lift", 'only beside a mark');
+        }
+    }
+
+    json::Value? $from = $v->get('from');
+    if ($from != null) {
+        json::Value $fromIs = guard $from;
+        $out->from = $r->point($fromIs, "{$path}.from");
+        $out->to = $out->from;
+    }
+
+    json::Value? $to = $v->get('to');
+    if ($to != null) {
+        json::Value $toIs = guard $to;
+        $out->to = $r->point($toIs, "{$path}.to");
+    }
+
+    json::Value? $ride = $v->get('ride');
+    if ($ride != null) {
+        json::Value $how = guard $ride;
+        if ($how->isStr()) {
+            $out->ride = Curve(ride: $r->ease($how, "{$path}.ride"));
+        } else {
+            $out->ride = $r->curve($how, 1, "{$path}.ride");
+        }
+    }
+
+    return $out;
+}
+
+private function lensOf(FilmReader $r, json::Value $v, const string& $path) : LensPlan
+{
+    LensPlan $out = LensPlan();
+    $r->only($v, $path, ['mm', 'stop', 'focus', 'roll', 'sway']);
+    $out->mm = curveOf($r, $v, 'mm', $path, $out->mm);
+    $out->stop = curveOf($r, $v, 'stop', $path, $out->stop);
+    $out->focus = curveOf($r, $v, 'focus', $path, $out->focus);
+    $out->roll = curveOf($r, $v, 'roll', $path, $out->roll);
+    $out->sway = $r->number($v, 'sway', $path, 0.0f);
+    return $out;
+}
+
+private function curveOf(FilmReader $r, json::Value $v, const string& $key, const string& $path, const Curve& $fallback) : Curve
+{
+    json::Value $field = guard $v->get($key) else {
+        return $fallback;
+    }
+    return $r->curve($field, 1, "{$path}.{$key}");
+}
+
+/**
+ * `cut`, or `{ "fade": 0.5 }`, or `{ "ease": 2 }`.
+ */
+private function joinOf(FilmReader $r, json::Value $v, const string& $key, const string& $path) : Join
+{
+    Join $out = Join();
+    json::Value $field = guard $v->get($key) else {
+        return $out;
+    }
+    string $at = "{$path}.{$key}";
+    $r->only($field, $at, ['fade', 'ease']);
+    if ($field->get('fade') != null) {
+        $out->kind = .fade;
+        $out->seconds = $r->number($field, 'fade', $at, 0.0f);
+    } else if ($field->get('ease') != null) {
+        $out->kind = .ease;
+        $out->seconds = $r->number($field, 'ease', $at, 0.0f);
+    }
+
+    return $out;
+}
+
+/**
+ * How many numbers a key has says how many the channel takes; `Reel` checks it against the channel.
+ */
+private function tracksOf(FilmReader $r, json::Value $v, const string& $path) : array<FilmTrack>
+{
+    array<FilmTrack> $out = array<FilmTrack>();
+    json::Value $field = guard $v->get('tracks') else {
+        return $out;
+    }
+    ordered_map<string, json::Value> $named = guard $field->asObject() else {
+        $r->fail("{$path}.tracks", 'object of channel: curve');
+        return $out;
+    }
+    array<string> $names = $named->keys();
+    foreach ($names as const &$name) {
+        json::Value $curve = $named->get($name);
+        int32 $size = 1;
+        array<json::Value>? $keys = $curve->asArray();
+        if ($keys != null) {
+            array<json::Value> $items = guard $keys;
+            if (!$items->empty()) {
+                array<json::Value>? $first = $items[0]->asArray();
+                if ($first != null) {
+                    array<json::Value> $parts = guard $first;
+                    int32 $n = $parts->count() as int32 - 1;
+                    if ($n > 0 && $parts[$n as usize]->isStr()) {
+                        $n = $n - 1;
+                    }
+
+                    $size = $n;
+                    if ($size < 1 || $size > 4) {
+                        $size = 1;
+                    }
+                }
+            }
+        }
+
+        $out[] = FilmTrack($name, $r->curve($curve, $size, "{$path}.tracks.{$name}"));
+    }
+
+    return $out;
+}

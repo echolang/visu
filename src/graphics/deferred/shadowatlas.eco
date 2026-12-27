@@ -56,7 +56,8 @@ public const int32 VSM_BOXES_MAX = 64;
  * clear draw, misses per level, free candidates per list, dirty pages, misses dropped, the
  * pool's level bias (1/256) and how many turns the lights with changed pages take, both
  * carried from frame to frame, the copy dispatch, and the requested pages waiting for a redraw in
- * place, all of them and those whose light has its turn.
+ * place, all of them and those whose light has its turn, and the most pages a frame draws while the
+ * scene has no room for more (0: no limit).
  */
 internal const int32 VSM_STATE_MISSES = 4;
 internal const int32 VSM_STATE_CANDIDATES = 9;
@@ -66,6 +67,7 @@ internal const int32 VSM_STATE_BIAS = 14;
 internal const int32 VSM_STATE_TURNS = 15;
 internal const int32 VSM_STATE_COPY = 16;
 internal const int32 VSM_STATE_CHANGED = 19;
+internal const int32 VSM_STATE_LIMIT = 21;
 internal const int32 VSM_STATE_WORDS = 24;
 
 /**
@@ -371,9 +373,40 @@ public class ShadowAtlas
 
         if ($this->drawing) {
             $scene->cullPages($ctx, $viewsState, VSM_MAX_DIRTY, $lights->reach * VSM_PAGE_REACH);
+            $this->settle($ctx, $scene, $params);
         } else {
             $scene->pages->culled = false;
         }
+    }
+
+    /**
+     * What the scene had no room for is missing from a page: pages of such a frame stay marked for
+     * a redraw, and the next frames draw fewer at once, until everything fits.
+     */
+    private function settle(RenderContext $ctx, GpuScene $scene, const VsmParams& $params) : void
+    {
+        Buffer $counters = guard $scene->pages->counters else {
+            return;
+        }
+        if (!$scene->pages->culled) {
+            return;
+        }
+
+        ComputeProgram $settle = guard $this->device->gpuShaders->kernel($this->device, 'vsm_settle') else ($e) {
+            die($e->message());
+        }
+        Buffer $dirty = guard $this->dirty;
+        Buffer $table = guard $this->table;
+        Buffer $viewsState = guard $this->viewsState;
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel($settle);
+        $enc->upload($params, slot: 0);
+        $enc->bindStorage(0, $dirty);
+        $enc->bindStorage(1, $table);
+        $enc->bindStorage(2, $viewsState, $this->stateOffset());
+        $enc->bindStorage(3, $counters);
+        $enc->dispatch(VSM_MAX_DIRTY as uint32);
+        $enc->endCompute();
     }
 
     /**
@@ -571,6 +604,10 @@ public class ShadowAtlas
         uint32 $changed = vsmWord($bytes, VSM_STATE_CHANGED);
         uint32 $turns = vsmWord($bytes, VSM_STATE_TURNS);
         $out->append(" changed {$changed} turns {$turns} candidates {$free} {$stale} {$recent} dirty {$dirty} dropped {$dropped} bias {$bias}/256");
+        uint32 $limit = vsmWord($bytes, VSM_STATE_LIMIT);
+        if ($limit > 0) {
+            $out->append(" at most {$limit} pages a frame");
+        }
         $out->append(" window {$scene->pageWindow} cells (overhang {$scene->chunks->overhang} m)");
         $out->append("\n");
         $out->append($scene->stats($scene->pages));

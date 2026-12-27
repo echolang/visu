@@ -39,7 +39,16 @@ layout(std140, set = 0, binding = 0) uniform VsmParams {
 // requested pages a caster moved through, and those of the lights whose turn it is
 #define VSM_STATE_CHANGED 19u
 #define VSM_STATE_LISTED 20u
+// most pages a frame draws, 0 for all it may: quartered when the scene could not hold what they
+// show, doubled again when it could. Carried like the bias
+#define VSM_STATE_LIMIT 21u
 #define VSM_STATE_WORDS 24u
+// levels from this one on are coarse: their texels are wider than what the eye sees of a caster
+#define VSM_COARSE_FROM 2u
+// points a screen of 2560 has in a metre a metre off
+#define VSM_SCREEN_DOTS 2009.0
+// pages the limit never goes under
+#define VSM_LIMIT_LEAST 8u
 
 #define VSM_MISS_MAX 16384u
 // the list of changed pages, after the misses of every mip
@@ -47,7 +56,8 @@ layout(std140, set = 0, binding = 0) uniform VsmParams {
 
 #define VSM_TURNS_MAX 8u
 
-// a page unused this long is taken before one used last frame
-#define VSM_STALE_FRAMES 60u
+// a page unused this long is taken before one used just now. Two rounds of the camera's jitter: what
+// only some of its positions ask for is not thrown out between them
+#define VSM_STALE_FRAMES 16u
 
 #endif
