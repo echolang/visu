@@ -69,7 +69,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant Dof& _74 [[buffer(2)]], const
     float count = 1.0;
     float over = 0.0;
     float turn = (_74.u_dof.z * _74.u_dof.z) * 0.5;
-    float widen = fast::max(fast::min(2.7000000476837158203125, turn / 28.0), turn / 200.0);
+    float widen = fast::max(fast::min(2.7000000476837158203125, turn / 60.0), turn / 200.0);
     float _147;
     if (widen < 2.7000000476837158203125)
     {
