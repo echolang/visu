@@ -1,5 +1,8 @@
 #version 450
 
+#pragma visu variant occlusion OCCLUSION=1
+#pragma visu variant receivers RECEIVERS=1
+
 // visu::graphics::GpuScene, the meshlet stage: every meshlet of every pair, flattened pair after
 // pair and in run order within a pair (`pairWalk`, the scanned meshlet counts, gives each pair
 // its first flat index), 64 a workgroup, so a far impostor's one meshlet and a near rock's
@@ -18,6 +21,12 @@ layout(local_size_x = 64) in;
 #include "visu/scenecull.glsl"
 #include "visu/scene_lod.glsl"
 #include "visu/scene_wind.glsl"
+#ifdef OCCLUSION
+#include "visu/occlusion.glsl"
+#endif
+#ifdef RECEIVERS
+#include "visu/receivers.glsl"
+#endif
 
 layout(std430, set = 2, binding = 0) readonly buffer Pairs {
     uvec4 pairs[];
@@ -133,6 +142,16 @@ void main()
                 vec3 axis = normalize(mat3(world) * c.cone.xyz);
                 keep = !scene_cone_backfacing(view.eye.xyz, centre, radius, axis, c.cone.w);
             }
+#ifdef OCCLUSION
+            if (keep && (view.meta.z & SCENE_VIEW_OCCLUDED) != 0u) {
+                keep = !occlusion_hides(centre - radius, centre + radius);
+            }
+#endif
+#ifdef RECEIVERS
+            if (keep && (view.meta.z & SCENE_VIEW_RECEIVERS) != 0u) {
+                keep = !receivers_miss(int(view.meta.x), centre - radius, centre + radius);
+            }
+#endif
         }
 
         if (keep) {

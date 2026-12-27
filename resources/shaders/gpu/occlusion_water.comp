@@ -1,0 +1,67 @@
+#version 450
+
+// visu::graphics::OcclusionPass: whether the camera sees any of the water that mirrors. A lake is wide
+// and reaches under the eye, so it is asked tile by tile, 16 x 16 over its box: one that is in view and
+// not behind this frame's occluders is enough. The answer is the instance count of the mirror's two
+// full-screen draws, its light and its sky, and scene_chunks leaves the mirror's view empty by it
+layout(local_size_x = 16, local_size_y = 16) in;
+
+#include "visu/occlusion.glsl"
+
+layout(std140, set = 0, binding = 0) uniform OcclusionWaterParams {
+    // x the vertices of the first draw, y of the second
+    uvec4 u_vertices;
+    // the box of the water
+    vec4 u_lo;
+    vec4 u_hi;
+};
+
+layout(std430, set = 2, binding = 0) writeonly buffer Args {
+    uint args[];
+};
+
+shared uint s_shown;
+
+// whether the box lies beyond one side of the picture, or behind the eye
+bool beside(vec3 lo, vec3 hi)
+{
+    uint outside = 0x1Fu;
+    for (uint i = 0u; i < 8u; i++) {
+        vec3 p = vec3((i & 1u) != 0u ? hi.x : lo.x, (i & 2u) != 0u ? hi.y : lo.y, (i & 4u) != 0u ? hi.z : lo.z);
+        vec4 c = u_occlusion_view * vec4(p, 1.0);
+        uint side = 0u;
+        side |= c.x < -c.w ? 1u : 0u;
+        side |= c.x > c.w ? 2u : 0u;
+        side |= c.y < -c.w ? 4u : 0u;
+        side |= c.y > c.w ? 8u : 0u;
+        side |= c.z < 0.0 ? 16u : 0u;
+        outside &= side;
+    }
+    return outside != 0u;
+}
+
+void main()
+{
+    if (gl_LocalInvocationIndex == 0u) {
+        s_shown = 0u;
+    }
+    barrier();
+
+    vec3 tile = vec3((u_hi.x - u_lo.x) / 16.0, u_hi.y - u_lo.y, (u_hi.z - u_lo.z) / 16.0);
+    vec3 lo = u_lo.xyz + vec3(float(gl_LocalInvocationID.x), 0.0, float(gl_LocalInvocationID.y)) * tile;
+    if (!beside(lo, lo + tile) && !occlusion_hides(lo, lo + tile)) {
+        atomicOr(s_shown, 1u);
+    }
+    barrier();
+
+    if (gl_LocalInvocationIndex != 0u) {
+        return;
+    }
+
+    for (uint i = 0u; i < 2u; i++) {
+        args[i * 4u] = u_vertices[i];
+        args[i * 4u + 1u] = s_shown;
+        args[i * 4u + 2u] = 0u;
+        args[i * 4u + 3u] = 0u;
+    }
+}

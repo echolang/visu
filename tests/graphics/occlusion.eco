@@ -1,0 +1,86 @@
+/**
+ * The occlusion pyramid's sizes, the list of rows that hide things, and which chunks are asked
+ * whether they hold any. GPU-free.
+ */
+
+use visu::geo::AABB;
+use visu::graphics::{
+    Device, GpuScene, OCCLUSION_LEVELS_MAX, SCENE_INSTANCE_OCCLUDER, SceneRow, occlusionLevelSize, occlusionLevels,
+    occlusionStackHeight
+};
+use visu::math::{Mat4, Vec3, Vec4};
+
+private function wallAt(float32 $x, float32 $z, bool $hides) : SceneRow
+{
+    SceneRow $row = SceneRow(0, AABB(Vec3($x - 1.0f, 0.0f, $z - 1.0f), Vec3($x + 1.0f, 2.0f, $z + 1.0f)), 1.0f, Vec4(1.0f), 0.0f, true, false, true);
+    $row->occludes = $hides;
+    return $row;
+}
+
+test occlusion_levels_cover_every_texel_below_them
+{
+    array<int32> $sides = [1, 2, 3, 5, 31, 64, 360, 641, 1280, 1281];
+    foreach ($sides as $side) {
+        int32 $covered = $side;
+        for (int32 $level = 0; $level < OCCLUSION_LEVELS_MAX; $level++) {
+            int32 $size = occlusionLevelSize($side, $level);
+            assert($size * 2 >= $covered, 'a texel has two children at most');
+            assert($size >= 1 && ($size - 1) * 2 < $covered, 'and none for nothing');
+            $covered = $size;
+        }
+    }
+}
+
+test occlusion_levels_end_at_two_texels
+{
+    int32 $levels = occlusionLevels(1280, 720);
+    assert(occlusionLevelSize(1280, $levels - 1) <= 2, 'the last one is two wide');
+    assert(occlusionLevelSize(1280, $levels - 2) > 2, 'the one before is not');
+    assert(occlusionLevels(1, 1) == 1, 'a single texel has one');
+    int32 $stack = 0;
+    for (int32 $i = 1; $i < $levels; $i++) {
+        $stack = $stack + occlusionLevelSize(720, $i);
+    }
+    assert(occlusionStackHeight(720, $levels) >= $stack && occlusionStackHeight(720, $levels) >= 360, 'the texture holds them all');
+}
+
+test occluders_stay_packed
+{
+    Device $device = Device();
+    GpuScene $scene = GpuScene($device);
+    $scene->layout(AABB(Vec3(0.0f), Vec3(256.0f, 10.0f, 256.0f)), 64.0f);
+    array<int32> $ids = array<int32>();
+    for (int32 $i = 0; $i < 5; $i++) {
+        int32 $id = $scene->acquire();
+        $scene->write($id, wallAt(10.0f, 10.0f, $i != 2), Mat4(1.0f));
+        $ids[] = $id;
+    }
+    assert($scene->occluders->count() == 4, 'the one that hides nothing is not in it');
+    $scene->write($ids[0], wallAt(10.0f, 10.0f, true), Mat4(1.0f));
+    assert($scene->occluders->count() == 4, 'written again it is there once');
+    $scene->write($ids[0], wallAt(10.0f, 10.0f, false), Mat4(1.0f));
+    $scene->release($ids[4], AABB(Vec3(0.0f), Vec3(0.0f)));
+    assert($scene->occluders->count() == 2, 'one that changed and one that went');
+    $scene->write($ids[2], wallAt(10.0f, 10.0f, true), Mat4(1.0f));
+    $scene->release($ids[1], AABB(Vec3(0.0f), Vec3(0.0f)));
+    $scene->release($ids[3], AABB(Vec3(0.0f), Vec3(0.0f)));
+    $scene->release($ids[2], AABB(Vec3(0.0f), Vec3(0.0f)));
+    assert($scene->occluders->count() == 0, 'none left');
+    $device->shutdown();
+}
+
+test occluders_are_looked_for_near_the_eye_only
+{
+    Device $device = Device();
+    GpuScene $scene = GpuScene($device);
+    $scene->layout(AABB(Vec3(0.0f), Vec3(256.0f, 10.0f, 256.0f)), 64.0f);
+    int32 $bush = $scene->acquire();
+    $scene->write($bush, wallAt(20.0f, 20.0f, false), Mat4(1.0f));
+    int32 $wall = $scene->acquire();
+    $scene->write($wall, wallAt(200.0f, 20.0f, true), Mat4(1.0f));
+    assert(!$scene->chunks->near(Vec3(20.0f, 1.0f, 20.0f), 64.0f, SCENE_INSTANCE_OCCLUDER), 'a bush is no wall');
+    assert($scene->chunks->near(Vec3(150.0f, 1.0f, 20.0f), 64.0f, SCENE_INSTANCE_OCCLUDER), 'one 50 m off');
+    assert($scene->chunks->near(Vec3(199.0f, 1.0f, 20.0f), 64.0f, SCENE_INSTANCE_OCCLUDER), 'one beside the eye');
+    assert(!$scene->chunks->near(Vec3(200.0f, 1.0f, 200.0f), 64.0f, SCENE_INSTANCE_OCCLUDER), 'one across the map');
+    $device->shutdown();
+}

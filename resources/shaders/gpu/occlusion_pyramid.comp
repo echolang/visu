@@ -1,0 +1,74 @@
+#version 450
+
+// visu::graphics::OcclusionPass: the first levels of the farthest-depth pyramid
+// (visu/occlusion_levels.glsl), a workgroup for every 32 x 32 texels of the occluders' depth. A
+// texel of level 0 takes the farthest of its 2 x 2 and the ring round them. The last level made here
+// goes to a buffer as well, which occlusion_tail makes the rest from
+layout(local_size_x = 16, local_size_y = 16) in;
+
+#include "visu/occlusion_levels.glsl"
+
+layout(std140, set = 0, binding = 0) uniform OcclusionLevelParams {
+    // xy the size of the occluders' depth, z levels
+    ivec4 u_size;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D u_depth;
+layout(set = 2, binding = 16, r32f) uniform writeonly image2D u_levels;
+
+layout(std430, set = 2, binding = 0) writeonly buffer Tail {
+    float tail[];
+};
+
+shared float s_far[16][16];
+
+float farthest(vec4 v)
+{
+    return max(max(v.x, v.y), max(v.z, v.w));
+}
+
+void keep(int level, ivec2 p, float v)
+{
+    if (level < u_size.z && all(lessThan(p, occlusion_level_size(u_size.xy, level)))) {
+        imageStore(u_levels, occlusion_level_at(u_size.xy, level) + p, vec4(v));
+    }
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    // a gather at the corner of four texels takes those four
+    vec2 texel = 1.0 / vec2(u_size.xy);
+    vec2 corner = vec2(p * 2) * texel;
+    vec2 next = vec2(p * 2 + 2) * texel;
+    float v = max(
+        max(farthest(textureGather(u_depth, corner)), farthest(textureGather(u_depth, next))),
+        max(farthest(textureGather(u_depth, vec2(corner.x, next.y))), farthest(textureGather(u_depth, vec2(next.x, corner.y))))
+    );
+    keep(0, p, v);
+    s_far[l.y][l.x] = v;
+    barrier();
+
+    for (int k = 1; k < OCCLUSION_GROUP_LEVELS; k++) {
+        int whole = 1 << k;
+        int half_ = whole >> 1;
+        if ((l.x & (whole - 1)) == 0 && (l.y & (whole - 1)) == 0) {
+            v = max(
+                max(s_far[l.y][l.x], s_far[l.y][l.x + half_]),
+                max(s_far[l.y + half_][l.x], s_far[l.y + half_][l.x + half_])
+            );
+            s_far[l.y][l.x] = v;
+            keep(k, p >> k, v);
+        }
+        barrier();
+    }
+
+    if (l == ivec2(0)) {
+        ivec2 g = ivec2(gl_WorkGroupID.xy);
+        ivec2 last = occlusion_level_size(u_size.xy, OCCLUSION_GROUP_LEVELS - 1);
+        if (all(lessThan(g, last))) {
+            tail[g.y * last.x + g.x] = v;
+        }
+    }
+}

@@ -1,0 +1,181 @@
+/**
+ * What stands wholly behind a wall is not drawn, what shows beside it, through glass or through a
+ * cut-out is, and the sun's near cascades leave out only casters that shade nothing in view.
+ */
+
+use visu::asset::Assets;
+use visu::components::StaticModel;
+use visu::ecs::{Entities, Entity};
+use visu::geo::{AABB, Pose, Transform};
+use visu::graphics::{
+    Camera, DeferredRenderer, DirectionalLight, Material, Model, ModelBank, Pipeline, Projection, RenderContext,
+    ShadowQuality, TargetRef, buildModel
+};
+use visu::math::{Quat, Vec3};
+use visu::system::ModelSystem;
+
+internal class HiddenRoom
+{
+    public GpuContext $gpu;
+    public Entities $world;
+    public Assets $assets;
+    public DeferredRenderer $renderer;
+    public ModelBank $bank;
+    public ModelSystem $models;
+    public Camera $camera;
+
+    public constructor(GpuContext $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->world = Entities();
+        $this->assets = Assets($gpu->device);
+        $this->renderer = DeferredRenderer($gpu->device);
+        $this->bank = ModelBank($gpu->device, $this->assets);
+        $this->camera = Camera(Projection::perspective);
+        guard $this->renderer->load() else ($e) {
+            die($e->message());
+        }
+        $this->renderer->sun = DirectionalLight(Vec3(0.0f, -1.0f, 0.0f), Vec3(1.0f), 3.0f);
+        $this->renderer->shadows = ShadowQuality::medium();
+        $this->renderer->renderSkybox = false;
+        $this->models = ModelSystem($this->bank, $this->renderer, AABB(Vec3(-60.0f), Vec3(60.0f)));
+        $this->renderer->attach($this->models);
+        $wall = AABB(Vec3(-1.5f, -1.5f, -0.1f), Vec3(1.5f, 1.5f, 0.1f));
+        $this->stock('wall', $wall, 1.0f, 0.0f);
+        $this->stock('across', AABB(Vec3(-6.0f, -6.0f, -0.1f), Vec3(6.0f, 6.0f, 0.1f)), 1.0f, 0.0f);
+        $this->stock('pane', $wall, 0.3f, 0.0f);
+        $this->stock('cut', $wall, 1.0f, 0.5f);
+        $this->stock('thing', AABB(Vec3(-0.5f), Vec3(0.5f)), 1.0f, 0.0f);
+        $this->stock('floor', AABB(Vec3(-20.0f, -0.1f, -20.0f), Vec3(20.0f, 0.0f, 20.0f)), 1.0f, 0.0f);
+        $this->models->register($this->world);
+    }
+
+    private function stock(string $id, const AABB& $box, float32 $opacity, float32 $cutoff) : void
+    {
+        Model $model = buildModel($this->assets, $id, boxModel('all', $box->min, $box->max));
+        Material $m = Material(id: $id);
+        $m->diffuseColor = Vec3(0.8f);
+        $m->opacity = $opacity;
+        $m->alphaCutoff = $cutoff;
+        $model->materials[0] = $m;
+        $this->bank->adopt($model);
+    }
+
+    public function stand(string $id, Vec3 $at, bool $hides) : Entity
+    {
+        Entity $e = $this->world->create();
+        Transform $t = Transform();
+        $t->position = $at;
+        $this->world->attach($e, $t);
+        StaticModel $model = StaticModel($id);
+        $model->occludes = $hides;
+        $this->world->attach($e, $model);
+        return $e;
+    }
+
+    /**
+     * The picture a few frames on, by when every row has arrived.
+     */
+    public function frames() : array<uint8>
+    {
+        for (int32 $i = 0; $i < 4; $i++) {
+            drawHidden($this);
+            $this->world->roll();
+        }
+
+        return $this->gpu->readOffscreen('hidden');
+    }
+
+    /**
+     * Triangles the last frame drew into the two nearest cascades.
+     */
+    public function shaded() : int32
+    {
+        return $this->renderer->scene->triangles($this->renderer->scene->cascades, 0)
+            + $this->renderer->scene->triangles($this->renderer->scene->cascades, 1);
+    }
+
+    /**
+     * Triangles of the camera's view.
+     */
+    public function seen() : int32
+    {
+        $this->frames();
+        return $this->renderer->scene->triangles($this->renderer->scene->main, 0);
+    }
+
+    /**
+     * What `thing` at `$at` adds to them behind `$front`, which stands 5 m off and may hide things.
+     */
+    public function adds(string $front, Vec3 $at) : int32
+    {
+        Entity $wall = $this->stand($front, Vec3(0.0f, 0.0f, -5.0f), true);
+        int32 $bare = $this->seen();
+        Entity $thing = $this->stand('thing', $at, false);
+        int32 $both = $this->seen();
+        $this->world->destroy($wall);
+        $this->world->destroy($thing);
+        $this->frames();
+        echo "occlusion: behind {$front}: {$bare} triangles, with a thing {$both}";
+        return $both - $bare;
+    }
+}
+
+private function drawHidden(HiddenRoom $room) : void
+{
+    $room->gpu->runFrame(function(Pipeline $p, RenderContext $ctx) : void {
+        TargetRef $out = offscreen64($p, 'hidden');
+        $ctx->frame->set($room->camera->data(Pose(Vec3(0.0f), Quat(), Vec3(1.0f)), 64, 64, 1.0f, 1.0f, 0.0f));
+        $room->renderer->render($ctx, $out);
+    });
+}
+
+public function checkOcclusion(GpuContext $gpu) : void
+{
+    HiddenRoom $room = HiddenRoom($gpu);
+    $behind = Vec3(0.0f, 0.0f, -10.0f);
+
+    $room->renderer->scene->occlusion->enabled = false;
+    assert($room->adds('wall', $behind) > 0, 'switched off, all is drawn');
+    $room->renderer->scene->occlusion->enabled = true;
+    assert($room->adds('wall', $behind) == 0, 'behind a wall nothing is');
+    assert($room->adds('wall', Vec3(3.4f, 0.0f, -10.0f)) > 0, 'what looks out beside it is');
+    assert($room->adds('wall', Vec3(0.0f, 0.0f, -3.0f)) > 0, 'and what stands before it');
+    assert($room->adds('pane', $behind) > 0, 'glass hides nothing');
+    assert($room->adds('cut', $behind) > 0, 'nor does what has holes');
+
+    // the floor before the wall is in view, the one behind it is not
+    $room->stand('floor', Vec3(0.0f, -1.0f, 0.0f), false);
+    $room->stand('across', Vec3(0.0f, 0.0f, -5.0f), true);
+    array<uint8> $lit = $room->frames();
+    int32 $bare = $room->shaded();
+    Entity $far = $room->stand('thing', Vec3(0.0f, 0.0f, -8.0f), false);
+    $room->frames();
+    assert($room->shaded() == $bare, 'a shadow behind the wall is not drawn');
+    $room->renderer->scene->receivers->enabled = false;
+    $room->frames();
+    assert($room->shaded() > $bare, 'without the mask it is');
+    $room->world->destroy($far);
+
+    // over the view, its shadow in it
+    $room->stand('thing', Vec3(0.0f, 5.0f, -4.0f), false);
+    array<uint8> $plain = $room->frames();
+    $room->renderer->scene->receivers->enabled = true;
+    array<uint8> $masked = $room->frames();
+    int32 $dark = 0;
+    int32 $apart = 0;
+    for (usize $i = 0; $i < $plain->count(); $i++) {
+        if (($lit[$i] as int32) > ($masked[$i] as int32) + 20) {
+            $dark++;
+        }
+
+        if ($plain[$i] != $masked[$i]) {
+            $apart++;
+        }
+    }
+
+    echo "occlusion: a shadow from above darkens {$dark} values, {$apart} differ without the mask";
+    assert($dark > 20, 'a caster out of view still shades the floor in it');
+    assert($apart == 0, 'and the picture is the same');
+    $room->bank->destroy();
+}

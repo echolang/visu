@@ -593,6 +593,7 @@ public class DeferredRenderer
         // with neither sun nor moon up the cascades and the traced shadow would shade nothing
         bool $keyed = $scene && $this->shadows != null && $key->intensity > 0.0f && $ctx->frame->find<CameraData>() != null;
         if ($scene) {
+            $this->addOcclusion($ctx, $gpu);
             // a room that is due is one more view of the cull
             $this->enclosures->look($this->scene);
             $this->addDepthViews($ctx, $key, $keyed);
@@ -801,6 +802,25 @@ public class DeferredRenderer
      * this frame, and the cascades of the key light `$key`, which the cull reads and which run
      * first. `$keyed` says the frame has a key light and shadows for it.
      */
+    /**
+     * What stands behind walls, found out before anything is culled.
+     */
+    private function addOcclusion(RenderContext $ctx, DeferredGpu $gpu) : void
+    {
+        WaterFrame? $water = $ctx->frame->find<WaterFrame>();
+        if ($water != null) {
+            WaterFrame $held = guard $water;
+            $held->occlusion = $this->scene->occlusion;
+        }
+
+        CameraData $camera = guard $ctx->frame->find<CameraData>() else {
+            return;
+        }
+        if ($this->scene->active() && $this->scene->hides($camera)) {
+            $ctx->pipeline->add(OcclusionPass($this->scene, $camera, $water, $gpu));
+        }
+    }
+
     private function addDepthViews(RenderContext $ctx, const DirectionalLight& $key, bool $keyed) : void
     {
         if ($this->scene->active()) {

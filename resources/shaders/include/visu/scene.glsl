@@ -45,6 +45,8 @@
 // a candidate of the active set, not of its chunk
 #define SCENE_INSTANCE_ACTIVE 64u
 #define SCENE_OUTLINE_SHIFT 8u
+// may hide what stands behind it (visu::graphics::Occlusion)
+#define SCENE_INSTANCE_OCCLUDER 0x8000000u
 // how far the row sways in thousandths of its height, and its swings in a round of the wind
 #define SCENE_SWAY_SHIFT 11u
 #define SCENE_SWING_SHIFT 19u
@@ -65,6 +67,12 @@
 #define SCENE_VIEW_LAMP 16u
 // nothing of the active set draws. Its opposite asks for SCENE_INSTANCE_ACTIVE
 #define SCENE_VIEW_RESTING 32u
+// what lies behind this frame's occluders is left out (visu/occlusion.glsl)
+#define SCENE_VIEW_OCCLUDED 64u
+// the water's mirror: nothing of it draws while the water lies behind them
+#define SCENE_VIEW_WATER 128u
+// a sun cascade: what shades nothing the camera sees is left out (visu/receivers.glsl)
+#define SCENE_VIEW_RECEIVERS 256u
 
 // a chunk pair naming a block of the active set instead of a chunk
 #define SCENE_ACTIVE_BLOCK 0x80000000u

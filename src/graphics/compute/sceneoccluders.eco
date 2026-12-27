@@ -1,0 +1,245 @@
+/**
+ * The rows of the scene that may hide others, and what of them the camera sees this frame, ready to
+ * draw into the depth `Occlusion` is made of. The rows are a list of their own, so finding them is one
+ * small dispatch over a town's walls and not a cull of everything that stands round the eye.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * Meshlets and triangles a frame may draw. What finds no room is left out and hides nothing.
+ */
+internal const int32 OCCLUDER_ITEMS = 65536;
+internal const int32 OCCLUDER_TRIANGLES = 1048576;
+
+/**
+ * Groups of 64 meshlets looked through.
+ */
+internal const int32 OCCLUDER_GROUPS = 16384;
+
+/**
+ * The words of the arguments: a dispatch, at `OCCLUDER_DRAW` an indexed draw and at `OCCLUDER_WALK`
+ * the dispatch over the groups.
+ */
+internal const int32 OCCLUDER_DRAW = 4;
+internal const int32 OCCLUDER_WALK = 9;
+internal const int32 OCCLUDER_ARGS_WORDS = 12;
+internal const int32 OCCLUDER_COUNT_WORDS = 4;
+
+public class SceneOccluders
+{
+    private Device $device;
+
+    /**
+     * The rows, packed, and where each row id stands in them, -1 for one that hides nothing.
+     */
+    private GpuTable<uint32> $table;
+    private array<int32> $rows;
+    private array<int32> $slotOf;
+    private Buffer? $items = null;
+    private Buffer? $indices = null;
+    private Buffer? $counts = null;
+    private Buffer? $groups = null;
+    private Buffer? $args = null;
+
+    /**
+     * A back face hides nothing, as in the G-buffer.
+     */
+    private GpuPass? $pass = null;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->table = GpuTable<uint32>($device, 'scene.occluders');
+        $this->rows = array<int32>();
+        $this->slotOf = array<int32>();
+    }
+
+    public const function count() : int32
+    {
+        return $this->rows->count() as int32;
+    }
+
+    /**
+     * Room for the ids of `$rows` rows, so none of them grows anything in a displayed frame.
+     */
+    internal function reserve(int32 $rows) : void
+    {
+        $this->slotOf->reserve($rows as usize);
+    }
+
+    /**
+     * Row `$id` may hide things from now on, or no longer.
+     */
+    internal function keep(int32 $id, bool $hides) : void
+    {
+        int32 $slot = -1;
+        if (($id as usize) < $this->slotOf->count()) {
+            $slot = $this->slotOf[$id as usize];
+        }
+
+        if ($hides == ($slot >= 0)) {
+            return;
+        }
+
+        if ($hides) {
+            while ($this->slotOf->count() <= ($id as usize)) {
+                $this->slotOf[] = -1;
+            }
+
+            $slot = $this->count();
+            $this->rows[] = $id;
+            $this->slotOf[$id as usize] = $slot;
+            $this->table->set($slot, $id as uint32);
+            return;
+        }
+
+        // the last one takes its place
+        int32 $last = $this->rows->pop();
+        $this->slotOf[$id as usize] = -1;
+        if ($last != $id) {
+            $this->rows[$slot as usize] = $last;
+            $this->slotOf[$last as usize] = $slot;
+            $this->table->set($slot, $last as uint32);
+        }
+    }
+
+    /**
+     * Take this frame's changes over, with the scene's other tables.
+     */
+    internal function grow(RenderContext $ctx) : void
+    {
+        $this->table->grow($ctx);
+    }
+
+    internal function scatter(ComputeEncoder $enc, ComputeProgram $kernel) : void
+    {
+        $this->table->scatter($enc, $kernel);
+    }
+
+    /**
+     * Find what `$views` sees of them; `$params` is what a cull of the scene goes by. Outside any
+     * encoder.
+     */
+    internal function find(RenderContext $ctx, GpuScene $scene, ModelBank $bank, TransientSlice $views, SceneCullParams $params) : void
+    {
+        $this->ensure();
+        Buffer $counts = sceneHeld($this->counts);
+        Buffer $args = sceneHeld($this->args);
+        Buffer $items = sceneHeld($this->items);
+        $this->device->fillBuffer($counts, 0 as uint64, (OCCLUDER_COUNT_WORDS * 4) as uint64, 0 as uint32);
+        ComputeProgram $kernel = sceneKernel($this->device, $this->device->gpuShaders, 'scene_occluders');
+        $params->chunks = $this->count() as uint32;
+        $params->chunkPairCap = OCCLUDER_GROUPS as uint32;
+        $params->itemCap = OCCLUDER_ITEMS as uint32;
+        $params->triangleCap = OCCLUDER_TRIANGLES as uint32;
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel($kernel);
+        $enc->upload($params, slot: 0);
+        $enc->bindStorage(0, $this->table->buffer());
+        $enc->bindStorage(1, $scene->instances->buffer());
+        $enc->bindStorage(2, $scene->poses->buffer());
+        $enc->bindStorage(3, $scene->models->buffer());
+        $enc->bindStorage(4, $bank->arena->runBuffer());
+        $enc->bindStorage(5, $bank->arena->meshletBuffer());
+        $enc->bindStorage(6, transient: $views);
+        $enc->bindStorage(7, $scene->levelBuffer());
+        $enc->bindStorage(8, $items);
+        $enc->bindStorage(9, $counts);
+        $enc->bindStorage(10, $args);
+        $enc->bindStorage(11, sceneHeld($this->groups));
+        $enc->dispatch($this->count() as uint32);
+        $enc->barrier();
+        $params->mode = 2;
+        $enc->upload($params, slot: 0);
+        $enc->dispatch(1);
+        $enc->barrier();
+        $params->mode = 1;
+        $enc->upload($params, slot: 0);
+        $enc->dispatchIndirect($args, (OCCLUDER_WALK * 4) as uint64);
+        $enc->barrier();
+        $params->mode = 3;
+        $enc->upload($params, slot: 0);
+        $enc->dispatch(1);
+        $enc->barrier();
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'scene_indices'));
+        $enc->upload($params, slot: 0);
+        $enc->bindStorage(0, $items);
+        $enc->bindStorage(1, $bank->arena->meshletBuffer());
+        $enc->bindStorage(2, $bank->arena->detailBuffer());
+        $enc->bindStorage(3, sceneHeld($this->indices));
+        $enc->dispatchIndirect($args, 0 as uint64);
+        $enc->endCompute();
+    }
+
+    /**
+     * Record them into an open depth encoder with the camera at slot 1 and the arena bound.
+     */
+    internal function draw(RenderEncoder $enc) : void
+    {
+        $enc->bindStorage(5, sceneHeld($this->items));
+        $enc->setIndexBuffer(sceneHeld($this->indices), IndexType::uint32);
+        $enc->drawIndexedIndirect(sceneHeld($this->args), (OCCLUDER_DRAW * 4) as uint64);
+    }
+
+    internal function pipeline() : GpuPass
+    {
+        if ($this->pass == null) {
+            $this->pass = depthPullPass($this->device, 'depth_pull+indexed', .back);
+        }
+
+        GpuPass $held = guard $this->pass;
+        return $held;
+    }
+
+    /**
+     * The last frame's counts, read back with the device idle: the `gpuscene` verb.
+     */
+    public function stats() : string
+    {
+        int32 $rows = $this->count();
+        Buffer $counts = guard $this->counts else {
+            return "scene.occluders: {$rows} rows, none drawn yet";
+        }
+        array<uint8> $c = guard $this->device->readbackBuffer($counts, 0 as uint64, (OCCLUDER_COUNT_WORDS * 4) as uint64) else ($e) {
+            return "scene.occluders: {$e->message()}";
+        }
+        uint32 $items = sceneWord($c, 0);
+        uint32 $triangles = sceneWord($c, 1);
+        int32 $room = OCCLUDER_ITEMS;
+        int32 $most = OCCLUDER_TRIANGLES;
+        return "scene.occluders: {$rows} rows, items {$items}/{$room} triangles {$triangles}/{$most}";
+    }
+
+    internal function clear() : void
+    {
+        $this->table->clear();
+        $this->rows->clear();
+        $this->slotOf->clear();
+    }
+
+    public function destroy() : void
+    {
+        $this->clear();
+        $this->items = dropBuffer($this->items);
+        $this->indices = dropBuffer($this->indices);
+        $this->counts = dropBuffer($this->counts);
+        $this->groups = dropBuffer($this->groups);
+        $this->args = dropBuffer($this->args);
+    }
+
+    private function ensure() : void
+    {
+        if ($this->items != null) {
+            return;
+        }
+
+        $this->items = Buffer($this->device, BufferDesc(BUFFER_STORAGE, (OCCLUDER_ITEMS * 16) as uint64, 'scene.occluders.items'));
+        $this->indices = Buffer($this->device, BufferDesc(BUFFER_STORAGE | BUFFER_INDEX, (OCCLUDER_TRIANGLES * 12) as uint64, 'scene.occluders.indices'));
+        $this->groups = Buffer($this->device, BufferDesc(BUFFER_STORAGE, (OCCLUDER_GROUPS * 16) as uint64, 'scene.occluders.groups'));
+        $this->counts = Buffer($this->device, BufferDesc(BUFFER_STORAGE, (OCCLUDER_COUNT_WORDS * 4) as uint64, 'scene.occluders.counts'));
+        $this->args = Buffer($this->device, BufferDesc(BUFFER_STORAGE | BUFFER_INDIRECT, (OCCLUDER_ARGS_WORDS * 4) as uint64, 'scene.occluders.args'));
+    }
+}
