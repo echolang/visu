@@ -10,6 +10,11 @@ use visu::math::{Vec3, Vec4, degrees, dot, normalize};
 
 // planet and atmosphere radii in metres
 internal const float32 SKY_PLANET_RADIUS = 6360000.0f;
+
+/**
+ * Sine of the height over the horizon in which the sun and the moon fade: about a degree and a half.
+ */
+internal const float32 SKY_SINKING = 0.026f;
 internal const float32 SKY_ATMOSPHERE_RADIUS = 6420000.0f;
 // rayleigh scattering per metre at sea level, red green blue
 internal const float32 SKY_RAYLEIGH_R = 0.000005802f;
@@ -127,7 +132,7 @@ public struct Sky
         }
 
         // keep the colour normalised and move the attenuation into the intensity
-        return DirectionalLight($this->direction, $tint / $peak, $this->sunIntensity * $peak);
+        return DirectionalLight($this->direction, $tint / $peak, $this->sunIntensity * $peak * skySinking($toSun, $altitude));
     }
 
     /**
@@ -161,7 +166,7 @@ public struct Sky
 
         // a thin crescent is dimmer than its area: the lit limb is seen at a grazing angle
         float32 $phase = $lit * $lit;
-        return DirectionalLight($moon->direction, $moon->color * ($tint / $peak), $moon->intensity * $peak * $phase);
+        return DirectionalLight($moon->direction, $moon->color * ($tint / $peak), $moon->intensity * $peak * $phase * skySinking($toMoon, $altitude));
     }
 }
 
@@ -289,6 +294,19 @@ public function skyUniforms(
         $moonColor,
         Vec4($ozone->x, $ozone->y, $ozone->z, 0.0f)
     );
+}
+
+/**
+ * How much of a light still stands over the horizon seen from `$altitude` metres: 1 from `SKY_SINKING`
+ * over it, 0 where the planet hides it. Without it a light goes out in one frame at its last ray, and the
+ * whole country gets darker with it.
+ */
+internal function skySinking(Vec3 $toLight, float32 $altitude) : float32
+{
+    // the horizon lies lower the higher one stands
+    float32 $dip = math::sqrt(2.0f * math::max($altitude, 1.0f) / SKY_PLANET_RADIUS);
+    float32 $x = math::clamp(($toLight->y + $dip) / SKY_SINKING, 0.0f, 1.0f);
+    return $x * $x * (3.0f - 2.0f * $x);
 }
 
 /**

@@ -21,7 +21,7 @@ layout(set = 1, binding = 1) uniform sampler2D gbuffer_position;
 const float GOLDEN = 2.39996323;
 const float STEP = 0.9;
 const float MOST = 200.0;
-const float LEAST = 28.0;
+const float LEAST = 60.0;
 
 void main()
 {

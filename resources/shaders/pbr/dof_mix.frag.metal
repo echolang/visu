@@ -64,6 +64,23 @@ fragment fs_out fs(fs_in in [[stage_in]], constant Dof& _74 [[buffer(2)]], const
     float param_1 = depth_at(param, gbuffer_position, gbuffer_positionSmplr, _44);
     float mine = disk(param_1, _74);
     float4 soft = soft_color.sample(soft_colorSmplr, in.v_uv, level(0.0));
+    float wide = fast::max(mine, soft.w * _74.u_dof.z);
+    if (wide > 6.0)
+    {
+        float2 room = float2(wide * 0.100000001490116119384765625) / float2(int2(scene_color.get_width(), scene_color.get_height()));
+        float count = 1.0;
+        for (int i = 0; i < 12; i++)
+        {
+            float a = float(i) * 2.3999631404876708984375;
+            float2 uv = in.v_uv + ((float2(cos(a), sin(a)) * room) * sqrt((float(i) + 0.5) / 12.0));
+            float2 param_2 = uv;
+            float param_3 = depth_at(param_2, gbuffer_position, gbuffer_positionSmplr, _44);
+            float takes = smoothstep(0.20000000298023223876953125, 0.5, disk(param_3, _74) / wide);
+            soft += (soft_color.sample(soft_colorSmplr, uv, level(0.0)) * takes);
+            count += takes;
+        }
+        soft /= float4(count);
+    }
     float share = fast::max(smoothstep(0.800000011920928955078125, 3.0, mine), smoothstep(0.0199999995529651641845703125, 0.4000000059604644775390625, soft.w));
     out.fragment_color = float4(mix(scene_color.sample(scene_colorSmplr, in.v_uv, level(0.0)).xyz, soft.xyz, float3(share)), 1.0);
     return out;

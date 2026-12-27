@@ -69,6 +69,7 @@ layout(set = 1, binding = 1) uniform sampler2D u_bed;
 layout(set = 1, binding = 2) uniform sampler2D u_mirror;
 layout(set = 1, binding = 3) uniform sampler2D u_cloud_shadow;
 layout(set = 1, binding = 7) uniform samplerCube u_prefilter;
+layout(set = 1, binding = 10) uniform samplerCube u_prefilter_b;
 layout(set = 1, binding = 11) uniform sampler2DArray shadowmap;
 // the fog over the water at `relative`, with this frame's light shafts at `uv`: the shared
 // fog, the shafts looked up at the bed's distance and kept to the part in front of the surface
@@ -193,6 +194,12 @@ vec3 stream_surface(vec2 at, float time)
 }
 #endif
 
+// the sky of the two probes the hour lies between, as the light pass mixes them
+vec3 probe_sky(vec3 dir, float lod)
+{
+    return mix(textureLod(u_prefilter, dir, lod).rgb, textureLod(u_prefilter_b, dir, lod).rgb, u_ibl.z);
+}
+
 void main()
 {
     if (v_flow.w > 0.5 && dot(v_local.xz, v_local.xz) > 0.25) {
@@ -245,7 +252,7 @@ void main()
     // The water body scatters sun, moon and sky back to the eye; with depth that colour takes
     // over from the bed. Without it a light basin reads as bare stone under clear glass.
     float maxLodBody = max(u_ibl.x - 1.0, 0.0);
-    vec3 skyAmbient = textureLod(u_prefilter, vec3(0.0, 1.0, 0.0), maxLodBody).rgb + u_night_ambient.rgb;
+    vec3 skyAmbient = probe_sky(vec3(0.0, 1.0, 0.0), maxLodBody) + u_night_ambient.rgb;
     vec3 sunIn = u_sun_color.rgb * u_sun_direction.w * max(L.y, 0.0) * sunVis;
     vec3 moonIn = u_moon_color.rgb * u_moon_direction.w * max(Lm.y, 0.0) * moonVis;
     vec3 bodyRadiance = v_body.rgb * ((sunIn + moonIn) / PI + skyAmbient);
@@ -263,7 +270,7 @@ void main()
     // The probe's horizon is the grass. Lift the ray into the sky.
     vec3 skyR = normalize(vec3(R.x, max(R.y, 0.45), R.z));
     float maxLod = max(u_ibl.x - 1.0, 0.0);
-    vec3 ibl = textureLod(u_prefilter, skyR, max(rough, 0.55) * maxLod).rgb;
+    vec3 ibl = probe_sky(skyR, max(rough, 0.55) * maxLod);
     // the night probes hold no moonlit sky; add the hemisphere the light pass uses
     ibl += u_night_ambient.rgb;
     float mirrorWeight = v_extra.x * inside * (1.0 - rough);
