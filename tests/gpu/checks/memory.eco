@@ -1,0 +1,59 @@
+/**
+ * What is destroyed goes back to the driver: a buffer or a texture that is made, filled and
+ * destroyed again and again leaves the device as it was, whichever way it was made.
+ */
+
+use visu::graphics::{BUFFER_VERTEX, Buffer, BufferDesc, Device, PixelFormat, Texture, TextureDesc};
+
+private const int32 MEMORY_ROUNDS = 40;
+private const usize MEMORY_FLOATS = 262144;
+
+public function checkMemoryReturns(GpuContext $gpu) : void
+{
+    Device $device = $gpu->device;
+    array<float32> $data = arr::room<float32>(MEMORY_FLOATS);
+    for (usize $i = 0; $i < MEMORY_FLOATS; $i++) {
+        $data[] = 1.0f;
+    }
+
+    ptr<const uint8> $bytes = ptr<const uint8>(&$data[0]);
+    uint64 $size = (MEMORY_FLOATS as uint64) * 4;
+    returns($device, 'a described buffer', function() : void {
+        Buffer $made = Buffer($device, BufferDesc(BUFFER_VERTEX, $size, 'check.memory'));
+        $made->upload($bytes, $size);
+        $made->destroy();
+    });
+    returns($device, 'a buffer from an array', function() : void {
+        Buffer $made = Buffer($device, BUFFER_VERTEX, $data);
+        $made->destroy();
+    });
+    returns($device, 'a buffer from bytes', function() : void {
+        Buffer $made = Buffer($device, BUFFER_VERTEX, $bytes, $size);
+        $made->destroy();
+    });
+    returns($device, 'a texture', function() : void {
+        Texture $made = Texture($device, 'check.memory', TextureDesc($format: .rgba8, $width: 512, $height: 512));
+        $made->upload(0, $bytes, $size, 2048);
+        $made->destroy();
+    });
+}
+
+/**
+ * `$round` over and over makes a megabyte each time. All of it has to come back.
+ */
+private function returns(Device $device, const string& $what, function<void()> $round) : void
+{
+    $device->waitIdle();
+    $device->releaseRetired();
+    uint64 $before = $device->memoryStats()->used;
+    for (int32 $i = 0; $i < MEMORY_ROUNDS; $i++) {
+        $round();
+    }
+
+    $device->waitIdle();
+    $device->releaseRetired();
+    uint64 $after = $device->memoryStats()->used;
+    if ($after > $before + 8388608) {
+        die("{$what} does not give its memory back: {$before} bytes before, {$after} after");
+    }
+}

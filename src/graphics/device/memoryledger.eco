@@ -1,0 +1,165 @@
+/**
+ * Who holds how much memory. Every texture and buffer books its bytes under its owner when it is
+ * made and takes them off when it is destroyed, so `gpu memory` can say where the memory went. A
+ * CPU copy of something the GPU holds is reported by whoever keeps it (`hold`): on a device whose
+ * CPU and GPU share memory it costs the same.
+ */
+
+namespace visu::graphics;
+
+public struct MemoryRow
+{
+    public string $owner;
+    public int64 $bytes = 0;
+    public int32 $count = 0;
+}
+
+public class MemoryLedger
+{
+    private map<string, MemoryRow> $gpu;
+    private map<string, int64> $cpu;
+    private int64 $gpuBytes = 0;
+
+    public constructor()
+    {
+        $this->gpu = map<string, MemoryRow>();
+        $this->cpu = map<string, int64>();
+    }
+
+    internal function add(const string& $label, uint64 $bytes) : void
+    {
+        $this->book(ownerOf($label), $bytes as int64, 1);
+    }
+
+    internal function remove(const string& $label, uint64 $bytes) : void
+    {
+        $this->book(ownerOf($label), 0 - ($bytes as int64), -1);
+    }
+
+    /**
+     * `$owner` keeps `$bytes` on the CPU from now on, 0 for none. Not per frame.
+     */
+    public function hold(const string& $owner, int64 $bytes) : void
+    {
+        $this->cpu[$owner] = $bytes;
+    }
+
+    /**
+     * Bytes every live texture and buffer asked for, before what the driver rounds them up to.
+     */
+    public const function gpuTotal() : int64
+    {
+        return $this->gpuBytes;
+    }
+
+    /**
+     * Owners of GPU memory, the largest first.
+     */
+    public const function rows() : array<MemoryRow>
+    {
+        array<MemoryRow> $out = array<MemoryRow>();
+        foreach ($this->gpu as const &$row) {
+            if ($row->count > 0) {
+                $out[] = $row;
+            }
+        }
+
+        $out->sort(by: (const MemoryRow& $a, const MemoryRow& $b) => $b->bytes <=> $a->bytes);
+        return $out;
+    }
+
+    /**
+     * Owners of CPU copies, the largest first.
+     */
+    public const function held() : array<MemoryRow>
+    {
+        array<MemoryRow> $out = array<MemoryRow>();
+        foreach ($this->cpu as $owner => const &$bytes) {
+            if ($bytes > 0) {
+                $out[] = MemoryRow($owner, $bytes, 1);
+            }
+        }
+
+        $out->sort(by: (const MemoryRow& $a, const MemoryRow& $b) => $b->bytes <=> $a->bytes);
+        return $out;
+    }
+
+    private function book(string $owner, int64 $bytes, int32 $count) : void
+    {
+        MemoryRow $row = MemoryRow($owner);
+        if ($this->gpu->has($owner)) {
+            $row = $this->gpu[$owner];
+        }
+
+        $row->bytes = $row->bytes + $bytes;
+        $row->count = $row->count + $count;
+        $this->gpuBytes = $this->gpuBytes + $bytes;
+        $this->gpu[$owner] = $row;
+    }
+}
+
+/**
+ * The owner a label books under: the first two folders of an asset id, any other label as it is.
+ */
+internal function ownerOf(const string& $label) : string
+{
+    if ($label->empty()) {
+        return 'unnamed';
+    }
+
+    usize $n = $label->size();
+    usize $first = $label->find('/');
+    if ($first == $n) {
+        return $label;
+    }
+
+    usize $second = $label->find('/', $first + 1);
+    return $label->sub(0, $second)->clone();
+}
+
+/**
+ * Bytes a texture of `$desc` holds: every mip, slice and sample.
+ */
+public function textureBytes(const TextureDesc& $desc) : uint64
+{
+    uint64 $sum = 0;
+    for (int32 $mip = 0; $mip < $desc->mips; $mip++) {
+        $sum = $sum + mipByteCount($desc->format, mipSize($desc->width, $mip), mipSize($desc->height, $mip));
+    }
+
+    uint64 $samples = 1;
+    if ($desc->samples == SampleCount::four) {
+        $samples = 4;
+    }
+
+    return $sum * ($desc->layers() as uint64) * $samples;
+}
+
+test an_asset_books_under_its_folder
+{
+    assert(ownerOf('props/podere/stove_diff') == 'props/podere');
+    assert(ownerOf('ui/items') == 'ui/items');
+    assert(ownerOf('terrain.height') == 'terrain.height');
+    assert(ownerOf('') == 'unnamed');
+}
+
+test what_is_destroyed_leaves_the_ledger
+{
+    $ledger = MemoryLedger();
+    $ledger->add('props/a/x', 100);
+    $ledger->add('props/a/y', 50);
+    $ledger->add('scene.items', 400);
+    assert($ledger->gpuTotal() == 550);
+    $rows = $ledger->rows();
+    assert($rows->count() == 2 && $rows[0]->owner == 'scene.items' && $rows[1]->bytes == 150);
+    $ledger->remove('scene.items', 400);
+    assert($ledger->rows()->count() == 1 && $ledger->gpuTotal() == 150);
+}
+
+test a_block_compressed_chain_counts_its_small_mips
+{
+    TextureDesc $desc = TextureDesc($format: .bc7, $width: 8, $height: 8);
+    $desc->mips = 4;
+    // 4 blocks, then one each for 4, 2 and 1 texels
+    assert(textureBytes($desc) == 112);
+}

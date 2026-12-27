@@ -8,7 +8,12 @@ namespace visu::graphics;
 public class Buffer : GpuObject
 {
     public Device $device;
-    public const BufferHandle $handle;
+
+    /**
+     * None once the buffer is destroyed, or whoever still holds the object would keep the memory.
+     */
+    public BufferHandle $handle;
+    private string $label;
     private bool $dead;
 
     public constructor(Device $device, BufferDesc $desc)
@@ -19,12 +24,14 @@ public class Buffer : GpuObject
         }
         $this->device = $device;
         $this->handle = $handle;
+        $this->label = $desc->label;
         $this->dead = false;
     }
 
     init
     {
         $this->device->counts->noteBufferCreated();
+        $this->device->ledger->add($this->label, $this->handle->bytes);
     }
 
     public constructor(Device $device, uint32 $usage, const array<float32>& $data)
@@ -39,6 +46,7 @@ public class Buffer : GpuObject
         }
         $this->device = $device;
         $this->handle = $handle;
+        $this->label = $desc->label;
         $this->dead = false;
         ptr<const float32> $src = $data->data();
         bufferUpload($device, $handle, 0 as uint64, ptr<const uint8>($src:$), $bytes);
@@ -54,6 +62,7 @@ public class Buffer : GpuObject
         }
         $this->device = $device;
         $this->handle = $handle;
+        $this->label = $desc->label;
         $this->dead = false;
         bufferUpload($device, $handle, 0 as uint64, $src, $bytes);
     }
@@ -71,7 +80,9 @@ public class Buffer : GpuObject
 
         $this->dead = true;
         $this->device->counts->noteBufferDestroyed();
+        $this->device->ledger->remove($this->label, $this->handle->bytes);
         $this->device->destroyBuffer($this->handle);
+        $this->handle = BufferHandle::none();
     }
 
     public function upload(ptr<const uint8> $src, uint64 $bytes, uint64 $offset = 0) : void

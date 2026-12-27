@@ -5,7 +5,7 @@
 namespace visu::console;
 
 use visu::app::info;
-use visu::graphics::{Device, MemoryStats, Pool, ResourceStats};
+use visu::graphics::{Device, MemoryLedger, MemoryStats, Pool, ResourceStats};
 use visu::instrument::formatBytes;
 use visu::runtime::{Arg, Args, DebugConsole, Verb, VerbSet, VerbSource};
 
@@ -46,6 +46,9 @@ public class GpuConsole : VerbSource
 
             sayGpu($c, $vram);
         });
+        $v->action('memory', 'Who holds the memory, the largest first', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            sayMemory($c, $device);
+        });
     }
 }
 
@@ -53,4 +56,39 @@ private function sayGpu(DebugConsole $console, string $line) : void
 {
     $console->writeLine($line);
     info($line);
+}
+
+/**
+ * Owners shown by `gpu memory`; the rest is summed up in one line.
+ */
+private const int32 MEMORY_ROWS = 40;
+
+private function sayMemory(DebugConsole $console, Device $device) : void
+{
+    MemoryLedger $ledger = $device->ledger;
+    string $total = formatBytes($ledger->gpuTotal() as uint64);
+    string $driver = formatBytes($device->memoryStats()->used);
+    sayGpu($console, "memory: {$total} asked for, {$driver} allocated by the driver");
+    int64 $rest = 0;
+    int32 $more = 0;
+    foreach ($ledger->rows() as $i => const &$row) {
+        if (($i as int32) >= MEMORY_ROWS) {
+            $rest = $rest + $row->bytes;
+            $more = $more + 1;
+            continue;
+        }
+
+        string $bytes = formatBytes($row->bytes as uint64);
+        sayGpu($console, "memory: gpu {$bytes:>10}  {$row->owner} ({$row->count})");
+    }
+
+    if ($more > 0) {
+        string $bytes = formatBytes($rest as uint64);
+        sayGpu($console, "memory: gpu {$bytes:>10}  {$more} more");
+    }
+
+    foreach ($ledger->held() as const &$row) {
+        string $bytes = formatBytes($row->bytes as uint64);
+        sayGpu($console, "memory: cpu {$bytes:>10}  {$row->owner}");
+    }
 }

@@ -107,7 +107,7 @@ $entities->get<AnimationPlayer>($hero)->fadeTo('Walk', 0.2f);
 ```
 
 Texture cook knobs in a `.vtex` (folder sheet keyed by png stem, or a `<stem>.vtex` sidecar):
-`srgb` (default true), `mips` (default true), `format` (`rgba8` / `compressed`), and for cutouts:
+`srgb` (default true), `mips` (default true), `format` (`compressed` unless it says `rgba8`, which pixel art, sheets of letters and maps the CPU reads need; `normal` keeps x and y of a normal map with nothing in its other channels, `mask` one channel, which a linear map of greys gets by itself), and for cutouts:
 
 - `mip: "coverage"` with the material's `alphaCutoff` as `cutoff` keeps as much of a leaf mask over the cutoff at every level as at full size. `mip: "max"` never lets a thin mask fade but closes its holes with distance. The default box filter averages sRGB textures in linear light.
 - `premultiplied: true` divides rgb by alpha before anything else, for art rendered on black.

@@ -8,7 +8,7 @@ use visu::asset::{CookedModel, MODEL_VERTEX_BYTES, ModelLodDesc, ModelPrimitive}
 use visu::geo::AABB;
 use visu::graphics::{
     ArenaRanges, FormMeshlet, IndexType, MESHLET_CONE_OPEN, MESHLET_TRIANGLES, MESHLET_VERTICES,
-    ModelForm, modelForm
+    ModelForm, formDensities, modelForm
 };
 use visu::math::{Vec3, cross, dot, length, normalize};
 
@@ -227,4 +227,38 @@ test arena_ranges_keep_the_room_reserved
     assert($room >= 9100);
     $r->take(9000);
     assert($r->capacity == $room);
+}
+
+/**
+ * `$form` with its maps laid at `$perMetre` uv units a metre.
+ */
+internal function meshletLay(ModelForm $form, float32 $perMetre) : void
+{
+    usize $count = $form->words->count() / ($form->stride as usize);
+    for (usize $v = 0; $v < $count; $v++) {
+        usize $at = $v * ($form->stride as usize);
+        float32 $x = mem::bit_cast<float32, uint32>($form->words[$at]);
+        float32 $z = mem::bit_cast<float32, uint32>($form->words[$at + 2]);
+        $form->words[$at + 3] = mem::bit_cast<uint32, float32>($x * $perMetre);
+        $form->words[$at + 4] = mem::bit_cast<uint32, float32>($z * $perMetre);
+    }
+}
+
+test a_models_maps_are_measured_by_the_metre
+{
+    ModelForm $form = modelForm(meshletSheet(20, 0.0f));
+    foreach ([0.25f, 1.0f, 4.0f] as $perMetre) {
+        meshletLay($form, $perMetre);
+        array<float32> $found = formDensities($form, 2);
+        assert($found->count() == 2, 'one level of two slots');
+        // steps of a quarter of a doubling
+        assert($found[0] > $perMetre * 0.84f && $found[0] < $perMetre * 1.19f, 'density of the sheet');
+        assert($found[1] == 0.0f, 'nothing wears the second slot');
+    }
+}
+
+test a_model_without_uvs_asks_for_nothing
+{
+    ModelForm $form = modelForm(meshletSheet(4, 0.0f));
+    assert(formDensities($form, 1)[0] == 0.0f);
 }

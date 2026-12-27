@@ -1,0 +1,73 @@
+/**
+ * `stream`: how much of the materials' maps is in memory, and what is on its way.
+ */
+
+namespace visu::console;
+
+use visu::graphics::ModelBank;
+use visu::instrument::formatBytes;
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
+use visu::stream::{StreamItem, TextureStream};
+
+/**
+ * Maps `stream maps` lists.
+ */
+private const int32 STREAM_ROWS = 30;
+
+public class StreamConsole : VerbSource
+{
+    private ModelBank $bank;
+
+    public constructor(ModelBank $bank)
+    {
+        $this->bank = $bank;
+    }
+
+    public function declare(VerbSet $set) : void
+    {
+        ModelBank $bank = $this->bank;
+        Verb $v = $set->verb('stream', 'Maps of materials in memory, as sharp as they show', .render);
+        $v->number('budget', 'All maps together', Span(256.0f, 4096.0f, curve: 2.0f), () => ($bank->streamBytes() / 1048576) as float32, function(float32 $x) : void {
+            $bank->streamBudget(($x as uint64) * 1048576);
+        })->atLeast(64.0f)->in('MB');
+        $v->facts(function(DebugConsole $c) : void {
+            TextureStream $s = guard $bank->stream else {
+                $c->writeLine('stream: off, all maps are whole');
+                return;
+            }
+            string $held = formatBytes($s->heldBytes());
+            string $budget = formatBytes($s->budget);
+            string $read = formatBytes($s->readBytes);
+            float32 $bias = $s->planner->bias;
+            $c->writeLine("stream: {$held} of {$budget} in {$s->mapCount()} maps, all {$bias} levels under what shows");
+            $c->writeLine("stream: {$s->missing()} softer than they should be, {$s->underWay()} on their way, {$s->readCount} read so far ({$read})");
+        });
+        $v->action('maps', 'The largest maps there now, their level, what shows and what may soon', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            TextureStream $s = guard $bank->stream else {
+                return;
+            }
+            streamRows($c, $s);
+        });
+    }
+}
+
+private function streamRows(DebugConsole $c, TextureStream $s) : void
+{
+    array<int32> $order = array<int32>();
+    for (int32 $i = 0; $i < $s->mapCount(); $i++) {
+        $order[] = $i;
+    }
+    $order->sort(by: (const int32& $a, const int32& $b) => $s->item($b)->held() <=> $s->item($a)->held());
+    foreach ($order as $k => $i) {
+        if (($k as int32) >= STREAM_ROWS) {
+            return;
+        }
+        StreamItem $item = $s->item($i);
+        string $bytes = formatBytes($item->held());
+        string $pinned = '';
+        if ($item->pinned) {
+            $pinned = ', pinned';
+        }
+        $c->writeLine("stream: {$bytes:>9} level {$item->has} of {$item->tail}, target {$item->target}, shows {$item->want:.1f}, soon {$item->soon:.1f}{$pinned}  {$s->id($i)}");
+    }
+}

@@ -1,0 +1,145 @@
+/**
+ * Reads pieces of files on a thread of its own, in the order they were asked for, straight to where the
+ * caller wants them. It knows files and memory and nothing else; what the bytes are is the caller's.
+ */
+
+namespace visu::stream;
+
+use std::thread;
+
+internal extern {
+    function visu_read_at(ptr<const uint8> $path, uint64 $from, ptr<uint8> $into, uint64 $bytes) : int32;
+}
+
+/**
+ * One read. Its memory has to stay until `over`.
+ */
+#[atomic]
+public class StreamRead
+{
+    private const string $path;
+    private const uint64 $from;
+    private const uint64 $bytes;
+    private ptr<uint8> $into;
+
+    /**
+     * 0 while it waits or runs, 1 when the bytes are there, 2 when the file did not have them.
+     */
+    private atomic<int32> $state;
+
+    public constructor(const string& $path, uint64 $from, uint64 $bytes, ptr<uint8> $into)
+    {
+        // a copy of its own: the reader's thread must share no string with this one
+        $this->path = $path->clone();
+        $this->from = $from;
+        $this->bytes = $bytes;
+        $this->into:$ = $into:$;
+        $this->state = atomic<int32>(0);
+    }
+
+    public const function over() : bool
+    {
+        return $this->state->load() != 0;
+    }
+
+    public const function failed() : bool
+    {
+        return $this->state->load() == 2;
+    }
+
+    internal function run() : void
+    {
+        string $path = $this->path;
+        if (visu_read_at($path->cstr(), $this->from, $this->into, $this->bytes) != 0) {
+            $this->state->store(1);
+        } else {
+            $this->state->store(2);
+        }
+    }
+}
+
+public class StreamReader
+{
+    private thread::sender<StreamRead>? $line = null;
+    private thread::handle? $hand = null;
+
+    /**
+     * The last one asked for: when it is over, all are.
+     */
+    private StreamRead? $last = null;
+
+    public constructor() {}
+
+    destructor()
+    {
+        $this->close();
+    }
+
+    public function read(StreamRead $read) : void
+    {
+        $this->last = $read;
+        if ($this->hand == null) {
+            $this->open();
+        }
+
+        thread::sender<StreamRead> $line = guard $this->line else {
+            // no thread to be had: a hitch is better than nothing
+            $read->run();
+            return;
+        }
+        $line->send($read);
+    }
+
+    /**
+     * Wait until everything asked for is there.
+     */
+    public function wait() : void
+    {
+        StreamRead $last = guard $this->last else {
+            return;
+        }
+        while (!$last->over()) {
+            thread::sleep(0);
+        }
+    }
+
+    /**
+     * Finish what was asked for and end the thread. The next `read` starts another.
+     */
+    public function close() : void
+    {
+        thread::sender<StreamRead>? $line = $this->line;
+        if ($line != null) {
+            thread::sender<StreamRead> $held = guard $line;
+            $held->close();
+        }
+        if ($this->hand != null) {
+            thread::handle $hand = guard $this->hand;
+            $hand->join();
+        }
+
+        $this->line = null;
+        $this->hand = null;
+        $this->last = null;
+    }
+
+    private function open() : void
+    {
+        thread::channel<StreamRead> $line = thread::channel<StreamRead>();
+        thread::receiver<StreamRead> $orders = $line->rx();
+        result<thread::handle, thread::error> $hand = thread::spawn(function() : void {
+            while (true) {
+                StreamRead $read = guard $orders->recv() else {
+                    return;
+                }
+                $read->run();
+            }
+        });
+        if ($hand->failed()) {
+            return;
+        }
+
+        $this->line = $line->tx();
+        $this->hand = $hand->unwrap();
+    }
+}

@@ -1,7 +1,7 @@
 /**
- * Metal textures whose MTLTexture must outlive Texture.destroy.
- * Vulkan frees inside destroyTexture and never pushes here.
- * release() drops the handles. The caller has already waited out the GPU.
+ * Metal textures whose MTLTexture must outlive Texture.destroy: a command buffer keeps alive what
+ * it binds, never what a shader finds through a `TextureTable`.
+ * Vulkan has graves of its own and never pushes here.
  */
 
 namespace visu::graphics;
@@ -10,14 +10,21 @@ internal class TextureGrave
 {
     private array<TextureHandle> $held;
 
+    /**
+     * The frame counter each was destroyed at.
+     */
+    private array<uint64> $at;
+
     public constructor()
     {
         $this->held = array<TextureHandle>();
+        $this->at = array<uint64>();
     }
 
-    public function push(TextureHandle $handle) : void
+    public function push(TextureHandle $handle, uint64 $frame) : void
     {
         $this->held->push($handle);
+        $this->at->push($frame);
     }
 
     public const function count() : int32
@@ -26,11 +33,50 @@ internal class TextureGrave
     }
 
     /**
-     * Drop every retired handle. Does not wait. Call after waitIdle, or from
-     * beginFrame once this slot's previous GPU work has finished.
+     * Drop what no frame in flight can still read, once `beginFrame` of frame `$now` has waited its
+     * slot out: that was frame `$now - FRAMES_IN_FLIGHT`. The one after it may still run.
+     */
+    public function sweep(uint64 $now) : void
+    {
+        usize $n = $this->held->count();
+        usize $done = 0;
+        // buried in order, so the old ones are in front
+        while ($done < $n && $this->at[$done] + (FRAMES_IN_FLIGHT as uint64) <= $now) {
+            $done = $done + 1;
+        }
+
+        if ($done == 0) {
+            return;
+        }
+
+        for (usize $i = $done; $i < $n; $i++) {
+            $this->held[$i - $done] = $this->held[$i];
+            $this->at[$i - $done] = $this->at[$i];
+        }
+
+        $this->held->truncate($n - $done);
+        $this->at->truncate($n - $done);
+    }
+
+    /**
+     * Drop every one. The caller has waited for the GPU.
      */
     public function release() : void
     {
         $this->held = array<TextureHandle>();
+        $this->at = array<uint64>();
     }
+}
+
+test a_texture_outlives_the_frames_that_may_read_it
+{
+    TextureGrave $grave = TextureGrave();
+    $grave->push(TextureHandle::none(), 4);
+    $grave->push(TextureHandle::none(), 5);
+    $grave->sweep(5);
+    assert($grave->count() == 2, 'frame 4 may still run');
+    $grave->sweep(4 + (FRAMES_IN_FLIGHT as uint64));
+    assert($grave->count() == 1, 'frame 4 is done, frame 5 is not');
+    $grave->sweep(5 + (FRAMES_IN_FLIGHT as uint64));
+    assert($grave->count() == 0, 'both are');
 }

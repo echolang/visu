@@ -143,7 +143,6 @@ public class RayMesh
 public class RayBank
 {
     private Device $device;
-    private array<uint32> $indices;
     private array<RayGeometryGpu> $geometries;
     private array<RayBottomGpu> $bottoms;
     private ArenaRanges $indexRanges;
@@ -177,7 +176,6 @@ public class RayBank
     {
         assert($device->limits()->rayQuery, 'RayBank on a device without ray queries');
         $this->device = $device;
-        $this->indices = array<uint32>();
         $this->geometries = array<RayGeometryGpu>();
         $this->bottoms = array<RayBottomGpu>();
         $this->indexRanges = ArenaRanges();
@@ -233,7 +231,6 @@ public class RayBank
 
         $runStart[] = $this->levelRuns->count() as int32;
         RayRanges $at = $this->claim($this->levelIndices->count() as int32, $this->levelRuns->count() as int32, $levels);
-        arenaCopy($this->levelIndices, $this->indices, $at->firstIndex);
         RayModel $ray = RayModel($at);
         uint32 $stride = $placed->stride as uint32;
         int32 $i = 0;
@@ -249,6 +246,7 @@ public class RayBank
         }
 
         $this->upload($at);
+        arenaUpload<uint32>($this->indexBuffer, $this->levelIndices, 0, $at->indices, into: $at->firstIndex);
 
         // one bottom level per level, built one after another on the shared scratch
         Buffer $words = $arena->vertices();
@@ -380,9 +378,9 @@ public class RayBank
         $this->noteLate($mesh->name);
         int32 $triangles = ($mesh->indices->count() / 3) as int32;
         RayRanges $at = $this->claim($mesh->indices->count() as int32, 1, 1);
-        arenaCopy($mesh->indices, $this->indices, $at->firstIndex);
         $this->geometries[$at->firstGeometry as usize] = RayGeometryGpu(0, $at->firstIndex as uint32, 0, 3);
         $this->upload($at);
+        arenaUpload<uint32>($this->indexBuffer, $mesh->indices, 0, $at->indices, into: $at->firstIndex);
 
         Buffer $vertices = Buffer($this->device, BUFFER_RAY_INPUT, $mesh->positions);
         $this->desc->clear();
@@ -490,7 +488,6 @@ public class RayBank
         }
 
         $this->meshes->clear();
-        $this->indices->clear();
         $this->geometries->clear();
         $this->bottoms->clear();
         $this->indexRanges = ArenaRanges();
@@ -572,19 +569,18 @@ public class RayBank
             $this->bottomRanges->take($bottoms),
             $bottoms
         );
-        arenaFit<uint32>($this->indices, $this->indexRanges->top, 0 as uint32);
         arenaFit<RayGeometryGpu>($this->geometries, $this->geometryRanges->top, RayGeometryGpu(0, 0, 0, 0));
         arenaFit<RayBottomGpu>($this->bottoms, $this->bottomRanges->top, RayBottomGpu(0, 0, 0, 0));
         return $at;
     }
 
     /**
-     * What a build reads of `$at`: its indices and its geometry rows.
+     * Room on the GPU for `$at`, and its geometry rows. The indices are the caller's to upload: no
+     * copy of them stays here.
      */
     private function upload(const RayRanges& $at) : void
     {
         $this->sync();
-        arenaUpload<uint32>($this->indexBuffer, $this->indices, $at->firstIndex, $at->indices);
         arenaUpload<RayGeometryGpu>($this->geometryBuffer, $this->geometries, $at->firstGeometry, $at->geometries);
     }
 
@@ -616,7 +612,7 @@ public class RayBank
 
     private function sync() : void
     {
-        $this->indexBuffer = arenaFitBuffer<uint32>($this->device, $this->indexBuffer, $this->indices, $this->indexRanges, 'ray.indices');
+        $this->indexBuffer = arenaCarryBuffer($this->device, $this->indexBuffer, $this->indexRanges, 4, 'ray.indices');
         $this->geometryBuffer = arenaFitBuffer<RayGeometryGpu>($this->device, $this->geometryBuffer, $this->geometries, $this->geometryRanges, 'ray.geometries');
         $this->bottomBuffer = arenaFitBuffer<RayBottomGpu>($this->device, $this->bottomBuffer, $this->bottoms, $this->bottomRanges, 'ray.bottoms');
     }
@@ -640,18 +636,6 @@ public class RayBank
         Buffer $fresh = Buffer($this->device, BufferDesc(BUFFER_RAY_SCRATCH, $size, 'ray.scratch'));
         $this->scratch = $fresh;
         return $fresh;
-    }
-}
-
-/**
- * Copy `$from` into the table `$into` at row `$at`.
- */
-internal function arenaCopy(const array<uint32>& $from, array<uint32>& $into, int32 $at) : void
-{
-    int32 $i = 0;
-    while ($i < $from->count() as int32) {
-        $into[($at + $i) as usize] = $from[$i as usize];
-        $i = $i + 1;
     }
 }
 

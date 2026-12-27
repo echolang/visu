@@ -71,6 +71,11 @@ public class Device : DeviceProtocol
     internal array<AccelHandle> $graveAccels;
     internal array<uint64> $graveAccelFrames;
     internal GpuCounts $counts;
+
+    /**
+     * Who holds how much memory.
+     */
+    public MemoryLedger $ledger;
     internal DeferredCache $deferred;
     internal GpuShaders $gpuShaders;
     internal BakedShaderCache $sceneShaders;
@@ -128,6 +133,7 @@ public class Device : DeviceProtocol
         $this->graveAccels = array<AccelHandle>();
         $this->graveAccelFrames = array<uint64>();
         $this->counts = GpuCounts();
+        $this->ledger = MemoryLedger();
         $this->deferred = DeferredCache();
         $this->gpuShaders = GpuShaders();
         $this->sceneShaders = BakedShaderCache();
@@ -881,6 +887,21 @@ public class Device : DeviceProtocol
     }
 
     /**
+     * Uploads write shared memory at once, so this does too: a blit would run after them.
+     */
+    public function carryBuffer(Buffer $src, Buffer $dst, uint64 $bytes) : void
+    {
+        assert($bytes <= $src->handle->bytes && $bytes <= $dst->handle->bytes, 'carryBuffer: past a buffer');
+        mtl::Buffer $from = guard $src->handle->buffer else {
+            die('metal: carryBuffer source handle is empty');
+        }
+        mtl::Buffer $to = guard $dst->handle->buffer else {
+            die('metal: carryBuffer target handle is empty');
+        }
+        mem::copy<uint8>($to->contents(), $from->contents(), $bytes);
+    }
+
+    /**
      * Copy the top level of `$texture` into `$dst` (BUFFER_READBACK), tight rows from the top, on this
      * frame's commands. Nothing waits: `readMapped` it once this frame slot has come round again.
      */
@@ -903,6 +924,41 @@ public class Device : DeviceProtocol
             toBuffer: $to,
             bytesPerRow: mipRowBytes($texture->desc->format, $w) as usize
         );
+    }
+
+    public function mapped(Buffer $buffer) : ptr<uint8>
+    {
+        mtl::Buffer $buf = guard $buffer->handle->buffer else {
+            die('metal: mapped handle is empty');
+        }
+        return $buf->contents();
+    }
+
+    public function copyBufferToTexture(Buffer $src, uint64 $offset, Texture $dst, int32 $mip) : void
+    {
+        assert(!$this->encoderOpen, 'copyBufferToTexture with an open encoder');
+        assert(($offset % mipByteCount($dst->desc->format, 1, 1)) == 0, 'copyBufferToTexture: the offset cuts a block');
+        mtl::Buffer $from = guard $src->handle->buffer else {
+            die('metal: copyBufferToTexture buffer handle is empty');
+        }
+        mtl::Texture $to = guard $dst->handle->texture else {
+            die('metal: copyBufferToTexture texture handle is empty');
+        }
+        int32 $w = mipSize($dst->desc->width, $mip);
+        int32 $h = mipSize($dst->desc->height, $mip);
+        uint64 $bytes = mipByteCount($dst->desc->format, $w, $h);
+        assert($src->handle->bytes >= $offset + $bytes, 'copyBufferToTexture: past the buffer');
+        mtl::BlitCommandEncoder $blit = $this->openBlit();
+        $blit->copyFromBuffer(
+            $from,
+            mtl::Size($w as usize, $h as usize),
+            toTexture: $to,
+            bytesPerRow: mipRowBytes($dst->desc->format, $w) as usize,
+            bytesPerImage: $bytes as usize,
+            offset: $offset as usize,
+            destinationLevel: $mip as uint32
+        );
+        $dst->state = .shaderRead;
     }
 
     /**

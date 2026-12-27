@@ -4,8 +4,9 @@
  * its packed triangles, one buffer so a pulling program binds one), the meshlet records, and the
  * material runs every LOD level is cut into. The `ModelBank` owns
  * one and adds a model when it loads or adopts it, so nothing here runs in a frame that did not
- * load something. A CPU mirror keeps every word, so growing a buffer is one fresh buffer and one
- * upload at that load step; a removed model's ranges wait out the frames in flight (a frame
+ * load something. The vertex words are on the GPU alone: when their buffer grows, the old one is
+ * carried over. The rest has a CPU mirror, which finishes and ray levels are cut from. A removed
+ * model's ranges wait out the frames in flight (a frame
  * still on the GPU reads them), then go back on a free list that merges neighbours, so a road
  * rebuilt many times does not fragment it and a fresh model never overwrites words a frame in
  * flight draws. The buffers a frame in flight read are released by the device once no frame
@@ -32,6 +33,11 @@ public const uint32 SCENE_MESHLET_LEAF = 2;
  * Bucket of a meshlet whose material casts no shadow: every depth view skips it.
  */
 public const uint32 SCENE_BUCKET_NONE = 0xFFFFFFFF;
+
+/**
+ * Entries up to which an arena buffer doubles when it is full.
+ */
+private const int32 ARENA_DOUBLES = 16777216;
 
 /**
  * One meshlet as the kernels and the pulling programs read it, 64 bytes (std430 `vec4, vec4,
@@ -157,7 +163,6 @@ public struct ArenaModel
 public class MeshArena
 {
     private Device $device;
-    private array<uint32> $words;
     private array<uint32> $detail;
     private array<SceneMeshletGpu> $meshlets;
     private array<SceneRunGpu> $runs;
@@ -173,7 +178,6 @@ public class MeshArena
     public constructor(Device $device)
     {
         $this->device = $device;
-        $this->words = array<uint32>();
         $this->detail = array<uint32>();
         $this->meshlets = array<SceneMeshletGpu>();
         $this->runs = array<SceneRunGpu>();
@@ -198,7 +202,6 @@ public class MeshArena
         $this->detailRanges->reserve($triangles * 2 + $triangles / 2);
         $this->meshletRanges->reserve($triangles / 24);
         $this->runRanges->reserve($triangles / 256);
-        $this->words->reserve($this->wordRanges->capacity as usize);
         $this->detail->reserve($this->detailRanges->capacity as usize);
         $this->meshlets->reserve($this->meshletRanges->capacity as usize);
         $this->runs->reserve($this->runRanges->capacity as usize);
@@ -230,12 +233,10 @@ public class MeshArena
         int32 $firstTriangle = $firstDetail + $vertexCount;
         int32 $firstMeshlet = $this->meshletRanges->take($meshletCount);
         int32 $firstRun = $this->runRanges->take($runCount);
-        arenaRoom<uint32>($this->words, $this->wordRanges->top);
         arenaRoom<uint32>($this->detail, $this->detailRanges->top);
         arenaRoom<SceneMeshletGpu>($this->meshlets, $this->meshletRanges->top);
         arenaRoom<SceneRunGpu>($this->runs, $this->runRanges->top);
 
-        arenaCopy<uint32>($form->words, $this->words, $firstWord);
         arenaCopy<uint32>($form->triangles, $this->detail, $firstTriangle);
         arenaCopy<uint32>($form->strands, $this->detail, $firstTriangle + $triangleCount);
         uint32 $stride = $form->stride as uint32;
@@ -290,7 +291,7 @@ public class MeshArena
 
         array<int32> $lodRun = $this->cutRuns($firstMeshlet, $form->lodStart, $firstRun);
         $this->sync();
-        arenaUpload<uint32>($this->wordBuffer, $this->words, $firstWord, $wordCount);
+        arenaUpload<uint32>($this->wordBuffer, $form->words, 0, $wordCount, into: $firstWord);
         arenaUpload<uint32>($this->detailBuffer, $this->detail, $firstDetail, $detailCount);
         arenaUpload<SceneMeshletGpu>($this->meshletBuffer, $this->meshlets, $firstMeshlet, $meshletCount);
         arenaUpload<SceneRunGpu>($this->runBuffer, $this->runs, $firstRun, $runCount);
@@ -384,11 +385,7 @@ public class MeshArena
         assert($first >= 0 && ($first + $count) * $model->stride <= $model->words, 'arena: past the vertices of the model');
         int32 $from = $first * $model->stride;
         int32 $n = $count * $model->stride;
-        for (int32 $i = $from; $i < $from + $n; $i++) {
-            $this->words[($model->firstWord + $i) as usize] = $words[$i as usize];
-        }
-
-        arenaUpload<uint32>($this->wordBuffer, $this->words, $model->firstWord + $from, $n);
+        arenaUpload<uint32>($this->wordBuffer, $words, $from, $n, into: $model->firstWord + $from);
     }
 
     /**
@@ -443,10 +440,10 @@ public class MeshArena
      */
     public function clear() : void
     {
-        $this->words->clear();
-        $this->detail->clear();
-        $this->meshlets->clear();
-        $this->runs->clear();
+        // fresh ones: cleared, they would keep a map's worth of room in the menu
+        $this->detail = array<uint32>();
+        $this->meshlets = array<SceneMeshletGpu>();
+        $this->runs = array<SceneRunGpu>();
         $this->wordRanges = ArenaRanges();
         $this->detailRanges = ArenaRanges();
         $this->meshletRanges = ArenaRanges();
@@ -455,6 +452,7 @@ public class MeshArena
         $this->detailBuffer = dropBuffer($this->detailBuffer);
         $this->meshletBuffer = dropBuffer($this->meshletBuffer);
         $this->runBuffer = dropBuffer($this->runBuffer);
+        $this->device->ledger->hold('arena.mirror', 0);
     }
 
     public const function empty() : bool
@@ -557,15 +555,26 @@ public class MeshArena
     }
 
     /**
-     * Replace every buffer whose range outgrew it with one sized to its capacity, filled from
-     * the mirror.
+     * Replace every buffer whose range outgrew it with one sized to its capacity, with what the old
+     * one held.
      */
     private function sync() : void
     {
-        $this->wordBuffer = arenaFitBuffer<uint32>($this->device, $this->wordBuffer, $this->words, $this->wordRanges, 'arena.words');
+        $this->wordBuffer = arenaCarryBuffer($this->device, $this->wordBuffer, $this->wordRanges, 4, 'arena.words');
         $this->detailBuffer = arenaFitBuffer<uint32>($this->device, $this->detailBuffer, $this->detail, $this->detailRanges, 'arena.detail');
         $this->meshletBuffer = arenaFitBuffer<SceneMeshletGpu>($this->device, $this->meshletBuffer, $this->meshlets, $this->meshletRanges, 'arena.meshlets');
         $this->runBuffer = arenaFitBuffer<SceneRunGpu>($this->device, $this->runBuffer, $this->runs, $this->runRanges, 'arena.runs');
+        $this->device->ledger->hold('arena.mirror', $this->mirrorBytes());
+    }
+
+    /**
+     * Bytes of the CPU's copy.
+     */
+    private const function mirrorBytes() : int64
+    {
+        usize $words = $this->detail->capacity();
+        usize $rows = $this->meshlets->capacity() * mem::size<SceneMeshletGpu>() + $this->runs->capacity() * mem::size<SceneRunGpu>();
+        return ($words * 4 + $rows) as int64;
     }
 }
 
@@ -579,8 +588,29 @@ internal function arenaFitBuffer<T>(Device $device, Buffer? $have, const array<T
         return $have;
     }
 
-    Buffer? $fresh = arenaBuffer($device, $have, $bytes, $label);
+    dropBuffer($have);
+    Buffer? $fresh = arenaBuffer($device, $bytes, $label);
     arenaUpload<T>($fresh, $mirror, 0, $ranges->top);
+    return $fresh;
+}
+
+/**
+ * `$have`, or a fresh buffer sized to `$ranges`' capacity that holds what `$have` did, for entries of
+ * `$size` bytes nobody keeps on the CPU.
+ */
+internal function arenaCarryBuffer(Device $device, Buffer? $have, ArenaRanges $ranges, int32 $size, string $label) : Buffer?
+{
+    int64 $bytes = ($ranges->capacity as int64) * ($size as int64);
+    if (!arenaNeeds($have, $bytes)) {
+        return $have;
+    }
+
+    Buffer $fresh = arenaBuffer($device, $bytes, $label);
+    Buffer $old = guard $have else {
+        return $fresh;
+    }
+    $device->carryBuffer($old, $fresh, $old->handle->bytes);
+    $old->destroy();
     return $fresh;
 }
 
@@ -603,6 +633,14 @@ internal function arenaCopy<T>(const array<T>& $from, array<T>& $into, int32 $at
  */
 internal function arenaUpload<T>(Buffer? $into, const array<T>& $mirror, int32 $first, int32 $count) : void
 {
+    arenaUpload<T>($into, $mirror, $first, $count, into: $first);
+}
+
+/**
+ * Upload `$count` entries of `$from` from `$first` on to `$at` in `$into`.
+ */
+internal function arenaUpload<T>(Buffer? $into, const array<T>& $from, int32 $first, int32 $count, into: int32 $at) : void
+{
     Buffer $b = guard $into else {
         return;
     }
@@ -611,13 +649,14 @@ internal function arenaUpload<T>(Buffer? $into, const array<T>& $mirror, int32 $
     }
 
     uint64 $size = mem::size<T>() as uint64;
-    ptr<const T> $src = ptr<const T>(&$mirror[$first as usize]);
-    $b->upload(ptr<const uint8>($src:$), ($count as uint64) * $size, ($first as uint64) * $size);
+    ptr<const T> $src = ptr<const T>(&$from[$first as usize]);
+    $b->upload(ptr<const uint8>($src:$), ($count as uint64) * $size, ($at as uint64) * $size);
 }
 
 /**
- * First-fit ranges over one arena buffer, in elements. `top` is the high-water mark the mirror
- * spans, `capacity` what the GPU buffer holds; a take past it doubles the capacity. Free ranges
+ * First-fit ranges over one arena buffer, in elements. `top` is the high-water mark the entries
+ * span, `capacity` what the GPU buffer holds; a take past it grows the capacity (`arenaGrown`). Free
+ * ranges
  * stay sorted by start and a range given back merges with the free ones it touches.
  */
 internal class ArenaRanges
@@ -724,16 +763,7 @@ internal class ArenaRanges
         int32 $start = $this->top;
         $this->top = $this->top + $n;
         if ($this->top > $this->capacity) {
-            int32 $grown = $this->capacity * 2;
-            if ($grown < 4096) {
-                $grown = 4096;
-            }
-
-            while ($grown < $this->top) {
-                $grown = $grown * 2;
-            }
-
-            $this->capacity = $grown;
+            $this->capacity = arenaGrown($this->capacity, $this->top);
         }
 
         return $start;
@@ -776,6 +806,35 @@ internal class ArenaRanges
     {
         return $this->freeStart->count() as int32;
     }
+}
+
+/**
+ * The capacity after `$have` that holds `$want`: twice as much while it is small, an eighth more once
+ * half of it standing empty would be a hundred megabytes.
+ */
+internal function arenaGrown(int32 $have, int32 $want) : int32
+{
+    int32 $grown = math::max($have, 4096);
+    while ($grown < $want) {
+        int32 $step = $grown;
+        if ($grown >= ARENA_DOUBLES) {
+            $step = $grown / 8;
+        }
+
+        $grown = $grown + $step;
+    }
+
+    return $grown;
+}
+
+test an_arena_doubles_while_small_and_leaves_little_empty_when_large
+{
+    assert(arenaGrown(0, 1) == 4096);
+    assert(arenaGrown(4096, 4097) == 8192);
+    assert(arenaGrown(4096, 20000) == 32768);
+    int32 $large = ARENA_DOUBLES * 4;
+    int32 $next = arenaGrown($large, $large + 1);
+    assert($next > $large && $next <= $large + $large / 8);
 }
 
 /**
@@ -1030,12 +1089,10 @@ internal function arenaNeeds(Buffer? $have, int64 $bytes) : bool
 }
 
 /**
- * A fresh storage buffer of `$bytes`; the old one is destroyed, which the device defers until
- * no frame in flight reads it.
+ * A fresh storage buffer of `$bytes`.
  */
-internal function arenaBuffer(Device $device, Buffer? $old, int64 $bytes, string $label) : Buffer?
+internal function arenaBuffer(Device $device, int64 $bytes, string $label) : Buffer
 {
-    dropBuffer($old);
     // a ray tracing bottom level reads its vertices from the words in place
     uint32 $usage = BUFFER_STORAGE;
     if ($device->limits()->rayQuery) {

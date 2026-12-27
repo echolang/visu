@@ -4,10 +4,10 @@
 
 use std::env;
 use std::io;
-use visu::graphics::{Device, PixelFormat, Pixels};
+use visu::graphics::{Device, PixelFormat, Pixels, mipSize};
 use visu::asset::{
     AssetError, Assets, Blob, CookedImage, DirectoryStore, KIND_TEXTURE, Kitchen,
-    PackItem, TextureCooker, decodeTexture, encodeTexture
+    PackItem, TEXTURE_HEADER, TextureCooker, decodeTexture, encodeTexture
 };
 
 function texTmp(string $tag) : string
@@ -83,7 +83,7 @@ test vtex_cook_png_has_mips
     assert($img->width == 2, 'w');
     assert($img->height == 2, 'h');
     assert($img->mips >= 2, 'mips');
-    assert($img->format == PixelFormat::rgba8Srgb, 'srgb');
+    assert($img->format == PixelFormat::bc7Srgb, 'srgb');
 }
 
 test vtex_max_mips_keep_cutout_coverage
@@ -112,7 +112,7 @@ test vtex_max_mips_keep_cutout_coverage
     guard $px->write("{$src}{$ds}alpha.png") else ($e) {
         die($e->message());
     }
-    guard std::fs::writefile("{$src}{$ds}alpha.vtex", '{"srgb":false,"mip":"max"}') else ($e) {
+    guard std::fs::writefile("{$src}{$ds}alpha.vtex", '{"srgb":false,"mip":"max","format":"rgba8"}') else ($e) {
         die($e->message());
     }
 
@@ -139,7 +139,7 @@ test vtex_max_mips_keep_cutout_coverage
     }
     assert($img->mips >= 2, 'has a 1x1 mip');
     // mip 0 is 2x2 (16 bytes); mip 1 is one pixel. box average would be 63.
-    assert($img->texels->byte(16) == 255, 'max keeps the opaque texel');
+    assert($img->texels->byte($img->at(1)) == 255, 'max keeps the opaque texel');
 }
 
 /**
@@ -147,12 +147,8 @@ test vtex_max_mips_keep_cutout_coverage
  */
 private function coverageOf(const CookedImage& $image, int32 $size, int32 $level, float32 $cutoff) : float32
 {
-    usize $off = 0;
-    int32 $w = $size;
-    for (int32 $i = 0; $i < $level; $i++) {
-        $off = $off + (($w * $w * 4) as usize);
-        $w = $w / 2;
-    }
+    usize $off = $image->at($level);
+    int32 $w = mipSize($size, $level);
 
     float32 $over = 0.0f;
     for (int32 $i = 0; $i < $w * $w; $i++) {
@@ -250,7 +246,7 @@ test vtex_cook_vmat_linear
     CookedImage $img = guard $assets->load<CookedImage>('rock/normal') else ($e) {
         die($e->message());
     }
-    assert($img->format == PixelFormat::rgba8, 'linear');
+    assert($img->format == PixelFormat::bc7, 'linear');
 }
 
 function cookOneTex(string $tag, const Pixels& $px, string $vtex) : result<CookedImage, AssetError>
@@ -301,12 +297,12 @@ test vtex_srgb_mips_average_in_linear_light
     texel($rgba, 0, 0, 0, 255);
     texel($rgba, 0, 0, 0, 255);
     texel($rgba, 255, 255, 255, 255);
-    CookedImage $img = guard cookOneTex('lin', Pixels(2, 2, $rgba), '{}') else ($e) {
+    CookedImage $img = guard cookOneTex('lin', Pixels(2, 2, $rgba), '{"format":"rgba8"}') else ($e) {
         die($e->message());
     }
     // half linear light is sRGB 188; averaging the bytes would give 127
-    assert($img->texels->byte(16) == 188, 'linear average');
-    assert($img->texels->byte(19) == 255, 'alpha stays a plain average');
+    assert($img->texels->byte($img->at(1)) == 188, 'linear average');
+    assert($img->texels->byte($img->at(1) + 3) == 255, 'alpha stays a plain average');
 }
 
 test vtex_linear_format_mips_average_bytes
@@ -316,10 +312,10 @@ test vtex_linear_format_mips_average_bytes
     texel($rgba, 0, 0, 0, 255);
     texel($rgba, 0, 0, 0, 255);
     texel($rgba, 255, 255, 255, 255);
-    CookedImage $img = guard cookOneTex('bytes', Pixels(2, 2, $rgba), '{"srgb":false}') else ($e) {
+    CookedImage $img = guard cookOneTex('bytes', Pixels(2, 2, $rgba), '{"srgb":false,"format":"rgba8"}') else ($e) {
         die($e->message());
     }
-    assert($img->texels->byte(16) == 127, 'byte average');
+    assert($img->texels->byte($img->at(1)) == 127, 'byte average');
 }
 
 test vtex_bleed_self_fills_uncovered_texels
@@ -334,26 +330,26 @@ test vtex_bleed_self_fills_uncovered_texels
         }
         $i = $i + 1;
     }
-    CookedImage $img = guard cookOneTex('bleed', Pixels(4, 4, $rgba), '{"srgb":false,"bleed":"self"}') else ($e) {
+    CookedImage $img = guard cookOneTex('bleed', Pixels(4, 4, $rgba), '{"srgb":false,"bleed":"self","format":"rgba8"}') else ($e) {
         die($e->message());
     }
     usize $t = 0;
     while ($t < 16) {
-        assert($img->texels->byte($t * 4) == 200, 'r filled');
-        assert($img->texels->byte($t * 4 + 1) == 100, 'g filled');
-        assert($img->texels->byte($t * 4 + 2) == 50, 'b filled');
+        assert($img->texels->byte($img->at(0) + $t * 4) == 200, 'r filled');
+        assert($img->texels->byte($img->at(0) + $t * 4 + 1) == 100, 'g filled');
+        assert($img->texels->byte($img->at(0) + $t * 4 + 2) == 50, 'b filled');
         $t = $t + 1;
     }
-    assert($img->texels->byte(3) == 0, 'alpha untouched');
+    assert($img->texels->byte($img->at(0) + 3) == 0, 'alpha untouched');
     // 4x4 = 64 bytes; mip 1 is 2x2 and stays the leaf colour instead of a quarter of it
-    assert($img->texels->byte(64) == 200, 'mip keeps the hue');
+    assert($img->texels->byte($img->at(1)) == 200, 'mip keeps the hue');
 }
 
 test vtex_premultiplied_restores_colour
 {
     array<uint8> $rgba = array<uint8>();
     texel($rgba, 64, 32, 16, 128);
-    CookedImage $img = guard cookOneTex('premul', Pixels(1, 1, $rgba), '{"srgb":false,"premultiplied":true}') else ($e) {
+    CookedImage $img = guard cookOneTex('premul', Pixels(1, 1, $rgba), '{"srgb":false,"premultiplied":true,"format":"rgba8"}') else ($e) {
         die($e->message());
     }
     assert($img->texels->byte(0) == 128, 'r');
@@ -398,4 +394,56 @@ test a_cooked_texture_knows_its_mean_colour
         assert(std::math::abs($rgb->y * 255.0f - 100.0f) < 2.1f);
         assert(std::math::abs($rgb->z * 255.0f - 40.0f) < 2.1f);
     }
+}
+
+test a_texture_begins_with_its_smallest_mip
+{
+    array<uint8> $rgba = array<uint8>();
+    for (int32 $i = 0; $i < 64; $i++) {
+        $rgba[] = ($i * 4) as uint8;
+        $rgba[] = 0;
+        $rgba[] = 0;
+        $rgba[] = 255;
+    }
+
+    Blob $blob = guard encodeTexture(Pixels(8, 8, $rgba), .rgba8, true);
+    CookedImage $image = guard decodeTexture(modelAssets(), $blob);
+    assert($image->mips == 4);
+    assert($image->at(3) == 0);
+    assert($image->at(2) == 4);
+    assert($image->at(1) == 20);
+    assert($image->at(0) == 84);
+    assert($image->texels->size() == 340);
+    assert($image->texels->byte($image->at(0) + 4) == 4, 'the second texel of the largest');
+    assert(($blob->bytes->size() as uint64) == TEXTURE_HEADER + 340);
+}
+
+test a_grey_linear_map_keeps_one_channel_and_a_normal_two
+{
+    array<uint8> $grey = array<uint8>();
+    array<uint8> $lean = array<uint8>();
+    for (int32 $i = 0; $i < 64; $i++) {
+        for (int32 $c = 0; $c < 3; $c++) {
+            $grey[] = ($i * 3) as uint8;
+        }
+        $grey[] = 255;
+        $lean[] = (100 + $i) as uint8;
+        $lean[] = 128;
+        $lean[] = 250;
+        $lean[] = 255;
+    }
+
+    CookedImage $mask = guard cookOneTex('mask', Pixels(8, 8, $grey), '{"srgb":false}');
+    assert($mask->format == PixelFormat::bc4);
+    assert($mask->texels->size() == (1 + 1 + 1 + 4) * 8);
+    // the two ends of a block are bytes, so its darkest and lightest are met
+    usize $at = $mask->at(0);
+    assert($mask->texels->byte($at) >= 76 && $mask->texels->byte($at + 1) <= 3);
+
+    CookedImage $colour = guard cookOneTex('greycolour', Pixels(8, 8, $grey), '{}');
+    assert($colour->format == PixelFormat::bc7Srgb, 'a colour stays one, grey or not');
+
+    CookedImage $normal = guard cookOneTex('lean', Pixels(8, 8, $lean), '{"srgb":false,"format":"normal"}');
+    assert($normal->format == PixelFormat::bc5);
+    assert($normal->texels->size() == (1 + 1 + 1 + 4) * 16);
 }

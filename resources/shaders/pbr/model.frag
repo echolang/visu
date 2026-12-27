@@ -31,6 +31,7 @@ layout(set = 1, binding = 5) uniform sampler2D map_alpha;
 layout(set = 1, binding = 7) uniform sampler2D map_emissive;
 
 #include "visu/gbuffer_layout.glsl"
+#include "visu/normal_map.glsl"
 
 #ifdef MODEL_PARALLAX
 // visu::graphics::MODEL_HEIGHT_SLOT
@@ -95,7 +96,7 @@ void main()
     albedo *= v_tint.rgb;
 
     if ((flags & MAP_NORMAL) != 0) {
-        vec3 tn = texture(map_normal, uv).rgb * 2.0 - 1.0;
+        vec3 tn = tangent_normal(texture(map_normal, uv).rg);
         n = normalize(mat3(t, b, n) * tn);
     }
 

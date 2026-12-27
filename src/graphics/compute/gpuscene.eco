@@ -287,8 +287,12 @@ public struct SceneModelGpu
     public uint32 $rayBottom;
     public float32 $lodBias;
     public float32 $cullDistance;
-    public float32 $pad1;
-    public float32 $pad2;
+
+    /**
+     * Its first row in the bank's `ModelUses`, and how many slots a level has there.
+     */
+    public float32 $firstUse;
+    public float32 $useSlots;
     public float32[8] $distance;
     public uint32[8] $start;
 
@@ -300,8 +304,8 @@ public struct SceneModelGpu
         $this->rayBottom = SCENE_RAY_NONE;
         $this->lodBias = 1.0f;
         $this->cullDistance = 0.0f;
-        $this->pad1 = 0.0f;
-        $this->pad2 = 0.0f;
+        $this->firstUse = 0.0f;
+        $this->useSlots = 0.0f;
         float32[8] $distance;
         uint32[8] $start;
         int32 $i = 0;
@@ -881,6 +885,10 @@ public class GpuScene
 
             $row->lodBias = $model->lodBias;
             $row->cullDistance = $model->cullDistance;
+            if (!$model->densities->empty()) {
+                $row->firstUse = $model->firstUse as float32;
+                $row->useSlots = $model->materials->count() as float32;
+            }
             int32 $i = 0;
             while ($i < $levels) {
                 $row->distance[$i] = $model->lods[$i as usize]->distance;
@@ -1229,6 +1237,7 @@ public class GpuScene
         $this->wind->step($frame);
         ComputeProgram $scatter = sceneKernel($this->device, $this->device->gpuShaders, 'scene_scatter');
         ComputeProgram $resolve = sceneKernel($this->device, $this->device->gpuShaders, 'scene_resolve');
+        $bank->uses->table->grow($ctx);
         $this->models->grow($ctx);
         $this->instances->grow($ctx);
         $this->poses->grow($ctx);
@@ -1238,6 +1247,7 @@ public class GpuScene
         $this->chunks->table->grow($ctx);
         $this->chunks->occupiedTable->grow($ctx);
         ComputeEncoder $enc = $ctx->beginCompute();
+        $bank->uses->table->scatter($enc, $scatter);
         $this->models->scatter($enc, $scatter);
         $this->instances->scatter($enc, $scatter);
         $this->poses->scatter($enc, $scatter);
@@ -1321,6 +1331,8 @@ public class GpuScene
             return;
         }
 
+        $drawn = guard $this->bank;
+        $drawn->streamFrame($this, $camera);
         $this->jobs->clear();
         ShadowMapData? $shadows = $ctx->frame->find<ShadowMapData>();
         if ($shadows != null) {
