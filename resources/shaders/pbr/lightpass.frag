@@ -149,20 +149,27 @@ void main()
 
     // the cascades belong to whichever of sun and moon is brighter; the other goes unshadowed
     bool moonKey = u_moon_color.w > 0.5;
+    bool crown = gbuffer.id == GBUFFER_ID_FOLIAGE && u_shade.z > 0.0;
+    float wrap = crown ? 0.0 : gbuffer_id_wrap(gbuffer.id);
+    float thickness = crown ? 0.0 : gbuffer_id_thickness(gbuffer.id);
+    // a surface that light from behind reaches too: cloth, leaves, grass. Any other takes nothing from a
+    // light it faces away from, so nobody asks for the shadow there
+    bool through_lit = crown || wrap > 0.0 || thickness > 0.0;
 #ifdef VISU_PEOPLE
     vec2 key = texture(people_shadow, v_uv).rg * gbuffer.sunlit;
     float keyVis = key.x;
     float through = key.y;
 #else
     float keyVis = 1.0;
+    vec3 keyDir = moonKey ? u_moon_direction.xyz : u_sun_direction.xyz;
+    bool keyed = u_shadow.y > 0.5 && (through_lit || s.sheen > 0.0 || dot(s.N, keyDir) < 0.0);
 #ifdef VISU_RTSHADOW
     vec2 traced = texture(rtshadow, v_uv).rg;
-    if (u_shadow.y > 0.5 && traced.y < 1.0) {
+    if (keyed && traced.y < 1.0) {
 #else
-    if (u_shadow.y > 0.5) {
+    if (keyed) {
 #endif
         int cascade = csm_pick(s.P);
-        vec3 keyDir = moonKey ? u_moon_direction.xyz : u_sun_direction.xyz;
         keyVis = 1.0 - shadow_sample(
             shadowmap,
             s.P,
@@ -180,7 +187,6 @@ void main()
 #endif
 
     // a leaf's own crown dims the light behind it but does not stop it: only what stands beyond does
-    bool crown = gbuffer.id == GBUFFER_ID_FOLIAGE && u_shade.z > 0.0;
     vec2 leaf = vec2(0.0);
     float beyond = 1.0;
     if (crown) {
@@ -196,8 +202,6 @@ void main()
 #endif
         beyond *= gbuffer.sunlit;
     }
-    float wrap = crown ? 0.0 : gbuffer_id_wrap(gbuffer.id);
-    float thickness = crown ? 0.0 : gbuffer_id_thickness(gbuffer.id);
 
     if (u_sun_direction.w > 0.0) {
         vec3 L = normalize(-u_sun_direction.xyz);
@@ -264,6 +268,11 @@ void main()
                         continue;
                     }
                     vec3 Lc = toLight / max(dist, 1e-4);
+#ifndef VISU_PEOPLE
+                    if (!through_lit && dot(s.N, Lc) <= 0.0 && u_vsm.z < 0.5) {
+                        continue;
+                    }
+#endif
                     vec3 radiance = light_radiance(l, dist, u_cluster_z.w);
 #ifdef VISU_SPOTS
                     // outside a spot's cone: no light, so no shadow lookup either
@@ -284,6 +293,11 @@ void main()
                             vsmDebug += seen < -1.5 ? vec3(1.0, 0.0, 1.0) : (seen < -0.5 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, seen, 1.0 - seen));
                         }
                     }
+#ifndef VISU_PEOPLE
+                    if (vis <= 0.0) {
+                        continue;
+                    }
+#endif
 #ifdef VISU_PEOPLE
                     float beside = vis > 0.0 ? vis * people_contact(Lc, 0.05) : 0.0;
                     Lo += people_lit(s, Lc, Ls, radiance, beside, vis);

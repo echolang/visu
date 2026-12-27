@@ -9,6 +9,12 @@ namespace visu::graphics;
 use visu::geo::AABB;
 use visu::math::Vec3;
 
+/**
+ * People in view whose place is kept, and the metres left round each for hair and cloth that swing.
+ */
+private const usize PEOPLE_SEEN_MOST = 64;
+private const float32 PEOPLE_ROOM = 0.25f;
+
 public class PeopleLight
 {
     /**
@@ -27,6 +33,11 @@ public class PeopleLight
      */
     private bool $seen = false;
 
+    /**
+     * Where everybody in view stands, the first `PEOPLE_SEEN_MOST` of them.
+     */
+    private array<AABB> $bounds = arr::room<AABB>(PEOPLE_SEEN_MOST);
+
     public constructor()
     {
     }
@@ -34,6 +45,7 @@ public class PeopleLight
     internal function begin() : void
     {
         $this->seen = false;
+        $this->bounds->clear();
     }
 
     /**
@@ -41,9 +53,31 @@ public class PeopleLight
      */
     internal function show(CameraData $camera, const AABB& $bounds) : void
     {
-        if (!$this->seen && $camera->cullFrustum->contains($bounds)) {
-            $this->seen = true;
+        if ($this->bounds->count() == PEOPLE_SEEN_MOST || !$camera->cullFrustum->contains($bounds)) {
+            return;
         }
+
+        $this->seen = true;
+        $this->bounds[] = $bounds;
+    }
+
+    /**
+     * Whether the body map `$tile` is of can shade somebody in view.
+     */
+    internal const function within(const PersonTileGpu& $tile) : bool
+    {
+        // so many that some were not kept: no telling
+        if ($this->bounds->count() == PEOPLE_SEEN_MOST) {
+            return true;
+        }
+
+        foreach ($this->bounds as const &$box) {
+            if (personShadowMeets($tile, $box, PEOPLE_ROOM)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal const function active() : bool

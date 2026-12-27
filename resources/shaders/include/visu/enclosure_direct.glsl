@@ -17,7 +17,8 @@ layout(std140, set = 0, binding = 0) uniform EnclosureBounceParams {
     ivec4 u_batch;
     // xyz a voxel in metres, w lamps
     vec4 u_voxel;
-    // xyz toward the key light in the building's frame
+    // xyz toward the key light in the building's frame, w 1 when the lamps' part of the last solve still
+    // holds (gpu/enclosure_bounce.comp)
     vec4 u_key;
     // rgb its light
     vec4 u_key_light;
@@ -78,16 +79,23 @@ bool reaches(vec3 from, ivec3 cell, vec3 d, float end)
     return !march(from, cell, d, end, t, n, open);
 }
 
-// what the sun or the moon and the lamps put on the wall at `at`, over PI
-vec3 direct(vec3 at, vec3 n, ivec3 open)
+// what the sun or the moon puts on the wall at `at`, times PI
+vec3 direct_key(vec3 at, vec3 n, ivec3 open)
 {
-    vec3 sum = vec3(0.0);
     // a hair off the wall: the walk starts in the open cell before it
     vec3 from = at + n * 0.01;
     float facing = dot(n, u_key.xyz);
     if (facing > 0.0 && u_key_light.g + u_key_light.r > 0.0 && reaches(from, open, u_key.xyz / u_voxel.xyz, 1.0e6)) {
-        sum += u_key_light.rgb * facing;
+        return u_key_light.rgb * facing;
     }
+    return vec3(0.0);
+}
+
+// what the lamps put there, times PI
+vec3 direct_lamps(vec3 at, vec3 n, ivec3 open)
+{
+    vec3 sum = vec3(0.0);
+    vec3 from = at + n * 0.01;
     for (int i = 0; i < int(u_voxel.w); i++) {
         vec4 lamp = u_lamps[i * 2];
         vec3 d = lamp.xyz - from;
@@ -106,7 +114,13 @@ vec3 direct(vec3 at, vec3 n, ivec3 open)
         float window = clamp(1.0 - x * x * x * x, 0.0, 1.0);
         sum += u_lamps[i * 2 + 1].rgb * (cosine * window * window / (dist * dist + 1.0));
     }
-    return sum / PI;
+    return sum;
+}
+
+// both, over PI
+vec3 direct(vec3 at, vec3 n, ivec3 open)
+{
+    return (direct_key(at, n, open) + direct_lamps(at, n, open)) / PI;
 }
 
 #endif

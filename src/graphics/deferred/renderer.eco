@@ -186,6 +186,11 @@ public class DeferredRenderer
     public DepthOfField $lens;
 
     /**
+     * How long the shutter is open. Off by default; needs TAA, whose motion it follows.
+     */
+    public MotionBlur $motionBlur;
+
+    /**
      * How skin, hair and eyes are lit.
      */
     public PeopleLight $people;
@@ -318,6 +323,7 @@ public class DeferredRenderer
         $this->leaves = LeafLight($settings->leaves);
         $this->people = PeopleLight();
         $this->lens = DepthOfField();
+        $this->motionBlur = MotionBlur();
         $this->wind = Wind($settings->wind);
         $this->scene->wind = $this->wind;
         $this->groundMarks = GroundMarks();
@@ -604,7 +610,7 @@ public class DeferredRenderer
         $this->prepareDrawers($ctx, $gbuffer, $scene);
         $this->scene->people->clear();
         if ($keyed) {
-            $this->personShadows->lay($this->scene, $key->direction);
+            $this->personShadows->lay($this->scene, $key->direction, $this->people, ground: $this->rayShadows->enabled);
         }
 
         // drawn before the geometry: the cull that found their triangles ran already
@@ -808,7 +814,12 @@ public class DeferredRenderer
 
         if ($keyed) {
             ShadowQuality $quality = guard $this->shadows;
-            $this->sunShadows->add($ctx->pipeline, $key, $quality);
+            float32 $crown = 0.0f;
+            if ($this->leaves->active()) {
+                $crown = $this->leaves->crown;
+            }
+
+            $this->sunShadows->add($ctx->pipeline, $key, $quality, $crown);
         }
     }
 
@@ -883,18 +894,12 @@ public class DeferredRenderer
         $present = $aa->resolve($ctx, $this->antiAliasing, $present);
         // before the lens: a reflection is not out of focus because the camera is
         $this->screenReflections->keep($pipeline, $gpu, $present, $ctx->frame->get<CameraData>(), $aa->width, $aa->height, seen: $this->enclosures->seen && $this->enclosures->glows);
-        if ($this->lens->enabled) {
-            if ($this->lens->fill($aa->height) > 0.0f) {
-                TargetRef $spread = $pipeline->createTarget('dof.fill', $aa->width, $aa->height);
-                TextureRef $filled = $pipeline->createColor($spread, 'output', TextureOptions($format: .rgba16f));
-                $pipeline->add(DepthOfFieldPass($gpu, $this->lens, $present, $spread, fill: true));
-                $present = $filled;
-            }
+        if ($this->motionBlur->shutter > 0.0f && $aa->temporal) {
+            $present = addMotionBlur($pipeline, $gpu, $this->motionBlur, $present, $aa->width, $aa->height);
+        }
 
-            TargetRef $soft = $pipeline->createTarget('dof', $aa->width, $aa->height);
-            TextureRef $blurred = $pipeline->createColor($soft, 'output', TextureOptions($format: .rgba16f));
-            $pipeline->add(DepthOfFieldPass($gpu, $this->lens, $present, $soft));
-            $present = $blurred;
+        if ($this->lens->enabled) {
+            $present = addLens($pipeline, $gpu, $this->lens, $present, $aa->width, $aa->height);
         }
 
         TargetRef $resolved = $aa->target($ctx, $this->antiAliasing, $output);

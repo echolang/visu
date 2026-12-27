@@ -33,6 +33,11 @@ private const float32 PERSON_SHADOW_ROOM = 0.06f;
 private const float32 PERSON_SHADOW_STEP = 0.125f;
 
 /**
+ * One over the half side of a map that is not drawn.
+ */
+private const float32 PERSON_SHADOW_SHUT = 1000000000.0f;
+
+/**
  * One body's map: what the shaders read (`PersonTile`, std140), from the world's origin until
  * `uniforms` moves it to the eye.
  */
@@ -71,6 +76,11 @@ internal struct PersonShadowView
     public PersonTileGpu $tile;
     public CameraUniforms $camera;
     public Frustum $frustum;
+
+    /**
+     * Its place among the views the GPU scene culls for, -1 for a map nothing reads this frame.
+     */
+    public int32 $slot = -1;
 }
 
 public class PersonShadows
@@ -140,16 +150,30 @@ public class PersonShadows
 
     /**
      * Fit a map round everybody shown, for light that travels `$along`, and give the GPU scene
-     * their views to cull.
+     * their views to cull. With the cascades (`$ground` false) the maps shade nobody but `$people`:
+     * one that reaches none of those in view is left out, one's own in first person mostly. Everybody
+     * else keeps the tile they have.
      */
-    internal function lay(GpuScene $scene, Vec3 $along) : void
+    internal function lay(GpuScene $scene, Vec3 $along, const PeopleLight& $people, ground: bool $ground) : void
     {
         $scene->people->clear();
+        if (!$ground && !$people->active()) {
+            return;
+        }
+
         int32 $i = 0;
         foreach ($this->bodies as const &$body) {
             PersonShadowView $view = personShadowView($body, normalize($along), $i, $this->resolution);
+            if ($ground || $people->within($view->tile)) {
+                $view->slot = $scene->people->count() as int32;
+                $scene->people[] = $view->frustum;
+            } else {
+                // no place lies within a map without a size
+                $view->tile->across->w = PERSON_SHADOW_SHUT;
+                $view->tile->up->w = PERSON_SHADOW_SHUT;
+            }
+
             $this->views[] = $view;
-            $scene->people[] = $view->frustum;
             $i = $i + 1;
         }
     }
@@ -282,6 +306,22 @@ internal function personShadowView(const AABB& $body, Vec3 $along, int32 $i, int
     return PersonShadowView($tile, shadowUniforms($projection, $look, $space, $centre, $rect->z as int32), Frustum(zeroOne: $space));
 }
 
+/**
+ * Whether anything in `$box`, grown by `$room`, may lie in the shade of the body `$tile` is of. The map has
+ * no far end for the shaders (`person_gap`): somebody far down the light is shaded too.
+ */
+internal function personShadowMeets(const PersonTileGpu& $tile, const AABB& $box, float32 $room) : bool
+{
+    Vec3 $at = ($box->min + $box->max) * 0.5f - Vec3($tile->centre->x, $tile->centre->y, $tile->centre->z);
+    Vec3 $half = ($box->max - $box->min) * 0.5f + Vec3($room);
+    Vec3 $side = Vec3($tile->across->x, $tile->across->y, $tile->across->z);
+    Vec3 $top = Vec3($tile->up->x, $tile->up->y, $tile->up->z);
+    Vec3 $along = Vec3($tile->along->x, $tile->along->y, $tile->along->z);
+    return std::math::abs(dot($side, $at)) <= 1.0f / $tile->across->w + dot(abs($side), $half)
+        && std::math::abs(dot($top, $at)) <= 1.0f / $tile->up->w + dot(abs($top), $half)
+        && dot($along, $at) + dot(abs($along), $half) >= -$tile->centre->w;
+}
+
 private function personShadowSide(float32 $half) : float32
 {
     return std::math::ceil(($half + PERSON_SHADOW_ROOM) / PERSON_SHADOW_STEP) * PERSON_SHADOW_STEP;
@@ -316,4 +356,18 @@ test a_map_holds_the_whole_body_whatever_way_the_light_falls
         Vec4 $mid = $v->camera->projectionView * Vec4(($body->min + $body->max) * 0.5f, 1.0f);
         assert(std::math::abs($mid->z - $v->tile->centre->w / $v->tile->along->w) < 0.001f);
     }
+}
+
+test somebody_far_down_the_light_is_still_in_the_shade
+{
+    AABB $body = AABB(Vec3(0.0f, 0.0f, 0.0f), Vec3(0.6f, 1.8f, 0.6f));
+    // a low sun along x
+    PersonShadowView $v = personShadowView($body, normalize(Vec3(1.0f, -0.05f, 0.0f)), 0, 2048);
+    AABB $behind = AABB(Vec3(12.0f, 0.0f, 0.0f), Vec3(12.6f, 1.8f, 0.6f));
+    assert(!$v->frustum->contains($behind));
+    assert(personShadowMeets($v->tile, $behind, 0.25f));
+    assert(personShadowMeets($v->tile, $body, 0.0f));
+    // toward the sun, past where the map begins, and beside it
+    assert(!personShadowMeets($v->tile, AABB(Vec3(-12.0f, 0.0f, 0.0f), Vec3(-11.4f, 1.8f, 0.6f)), 0.25f));
+    assert(!personShadowMeets($v->tile, AABB(Vec3(2.0f, 0.0f, 4.0f), Vec3(2.6f, 1.8f, 4.6f)), 0.25f));
 }

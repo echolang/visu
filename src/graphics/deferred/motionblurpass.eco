@@ -1,0 +1,114 @@
+/**
+ * Smears the resolved frame along its motion (motion_blur.frag), before the lens and the tone map, so
+ * lights stay bright in the smear. Reads what TAA reads: the depth, the G-buffer's velocity and last
+ * frame's matrices. dcapture: `pool:motionblur.attachment.color_output`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec4};
+
+/**
+ * Mirrors MotionBlurUniforms in motion_blur.frag, slot 0; std140, mat4 and vec4 members only.
+ */
+internal struct MotionBlurUniforms
+{
+    public Mat4 $inverseProjectionView;
+    public Mat4 $projectionView;
+    public Mat4 $prevProjectionView;
+    public Vec4 $eye;
+
+    /**
+     * xy the picture's size, z the share of a frame, w the longest smear in pixels.
+     */
+    public Vec4 $shutter;
+}
+
+internal class MotionBlurPass : Pass
+{
+    private DeferredGpu $gpu;
+    private const MotionBlur $blur;
+    private TextureRef $source;
+    private TargetRef $target;
+
+    public constructor(DeferredGpu $gpu, const MotionBlur& $blur, TextureRef $source, TargetRef $target)
+    {
+        $this->gpu = $gpu;
+        $this->blur = $blur;
+        $this->source = $source;
+        $this->target = $target;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.motionblur';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($this->source);
+        $io->reads($gbuffer->depth);
+        TextureRef $velocity = guard $gbuffer->velocity;
+        $io->reads($velocity);
+        $io->writes($this->target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        ShaderProgram $program = guard $this->gpu->shaders->program('motion_blur') else ($e) {
+            return .error(.shader($e));
+        }
+        RenderEncoder $enc = guard $ctx->beginRender($this->target, overwrite: true) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        TaaUniforms $taa = $ctx->frame->get<TaaData>()->uniforms;
+        float32 $w = $this->target->width as float32;
+        float32 $h = $this->target->height as float32;
+        $enc->upload(
+            MotionBlurUniforms(
+                $taa->inverseProjectionView,
+                $taa->projectionView,
+                $taa->prevProjectionView,
+                $taa->eye,
+                Vec4($w, $h, $this->blur->shutter, $this->blur->longest * $h)
+            ),
+            slot: 0
+        );
+        guard $this->bindInputs($ctx, $enc) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+
+    private function bindInputs(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        TextureRef $velocity = guard $gbuffer->velocity;
+        try bindPooled($ctx, $enc, 0, $this->source, $this->gpu->linear);
+        try bindPooled($ctx, $enc, 1, $gbuffer->depth, $this->gpu->point);
+        return bindPooled($ctx, $enc, 2, $velocity, $this->gpu->point);
+    }
+}
+
+/**
+ * Put the shutter over `$scene` and return the picture it leaves. Needs TAA's resolve in this frame.
+ */
+internal function addMotionBlur(
+    Pipeline $pipeline,
+    DeferredGpu $gpu,
+    const MotionBlur& $blur,
+    TextureRef $scene,
+    int32 $width,
+    int32 $height
+) : TextureRef
+{
+    TargetRef $target = $pipeline->createTarget('motionblur', $width, $height);
+    TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .rgba16f));
+    $pipeline->add(MotionBlurPass($gpu, $blur, $scene, $target));
+    return $output;
+}

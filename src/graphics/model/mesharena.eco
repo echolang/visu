@@ -15,7 +15,7 @@
 namespace visu::graphics;
 
 use std::math;
-use visu::math::Vec4;
+use visu::math::{Vec3, Vec4};
 
 /**
  * Meshlet flag: the model is skinned, so its vertices carry joints and weights and its bind
@@ -230,10 +230,10 @@ public class MeshArena
         int32 $firstTriangle = $firstDetail + $vertexCount;
         int32 $firstMeshlet = $this->meshletRanges->take($meshletCount);
         int32 $firstRun = $this->runRanges->take($runCount);
-        arenaFit<uint32>($this->words, $this->wordRanges->top, 0 as uint32);
-        arenaFit<uint32>($this->detail, $this->detailRanges->top, 0 as uint32);
-        arenaFit<SceneMeshletGpu>($this->meshlets, $this->meshletRanges->top, arenaEmptyMeshlet());
-        arenaFit<SceneRunGpu>($this->runs, $this->runRanges->top, SceneRunGpu(0, 0, 0, SCENE_BUCKET_NONE));
+        arenaRoom<uint32>($this->words, $this->wordRanges->top);
+        arenaRoom<uint32>($this->detail, $this->detailRanges->top);
+        arenaRoom<SceneMeshletGpu>($this->meshlets, $this->meshletRanges->top);
+        arenaRoom<SceneRunGpu>($this->runs, $this->runRanges->top);
 
         arenaCopy<uint32>($form->words, $this->words, $firstWord);
         arenaCopy<uint32>($form->triangles, $this->detail, $firstTriangle);
@@ -351,14 +351,14 @@ public class MeshArena
         }
 
         int32 $firstMeshlet = $this->meshletRanges->take($base->meshlets);
-        arenaFit<SceneMeshletGpu>($this->meshlets, $this->meshletRanges->top, arenaEmptyMeshlet());
+        arenaRoom<SceneMeshletGpu>($this->meshlets, $this->meshletRanges->top);
         foreach ($fresh as $i => const &$m) {
             $this->meshlets[($firstMeshlet as usize) + $i] = $m;
         }
 
         int32 $runCount = arenaRunCount($fresh, $base->lodStart);
         int32 $firstRun = $this->runRanges->take($runCount);
-        arenaFit<SceneRunGpu>($this->runs, $this->runRanges->top, SceneRunGpu(0, 0, 0, SCENE_BUCKET_NONE));
+        arenaRoom<SceneRunGpu>($this->runs, $this->runRanges->top);
         array<int32> $lodRun = $this->cutRuns($firstMeshlet, $base->lodStart, $firstRun);
         $this->sync();
         arenaUpload<SceneMeshletGpu>($this->meshletBuffer, $this->meshlets, $firstMeshlet, $base->meshlets);
@@ -780,35 +780,80 @@ internal class ArenaRanges
 
 /**
  * The meshlet order of `$form`: level by level, by (class, bucket, slot), the build order kept
- * among equals. Insertion sort per level; levels hold tens to hundreds of meshlets.
+ * among equals. A level of a person has two thousand meshlets of a dozen materials in turns, so each
+ * is counted into the place of its key: O(meshlets x keys), and there are as many keys as materials.
  */
 internal function arenaOrder(const ModelForm& $form, const array<ArenaSlot>& $slots) : array<int32>
 {
-    array<int32> $order = array<int32>();
-    $order->reserve($form->meshlets->count());
+    usize $n = $form->meshlets->count();
+    array<int32> $order = arr::room<int32>($n);
+    array<int64> $keys = array<int64>();
+    array<int32> $rank = arr::room<int32>($n);
+    for (usize $m = 0; $m < $n; $m++) {
+        arenaNote($keys, arenaKey($form, $slots, $m as int32));
+        $order[] = 0;
+        $rank[] = 0;
+    }
+
+    for (usize $m = 0; $m < $n; $m++) {
+        int64 $key = arenaKey($form, $slots, $m as int32);
+        int32 $r = 0;
+        while ($keys[$r as usize] != $key) {
+            $r = $r + 1;
+        }
+        $rank[$m] = $r;
+    }
+
+    array<int32> $next = arr::room<int32>($keys->count() + 1);
     int32 $levels = ($form->lodStart->count() as int32) - 1;
-    int32 $level = 0;
-    while ($level < $levels) {
+    for (int32 $level = 0; $level < $levels; $level++) {
         int32 $start = $form->lodStart[$level as usize];
         int32 $end = $form->lodStart[($level + 1) as usize];
-        int32 $k = $start;
-        while ($k < $end) {
-            $order[] = $k;
-            int32 $j = $k;
-            while ($j > $start && arenaKey($form, $slots, $order[($j - 1) as usize]) > arenaKey($form, $slots, $order[$j as usize])) {
-                int32 $swap = $order[($j - 1) as usize];
-                $order[($j - 1) as usize] = $order[$j as usize];
-                $order[$j as usize] = $swap;
-                $j = $j - 1;
-            }
-
-            $k = $k + 1;
+        // where each key's meshlets begin
+        $next->clear();
+        for (usize $r = 0; $r <= $keys->count(); $r++) {
+            $next[] = 0;
         }
-
-        $level = $level + 1;
+        for (int32 $k = $start; $k < $end; $k++) {
+            usize $r = ($rank[$k as usize] + 1) as usize;
+            $next[$r] = $next[$r] + 1;
+        }
+        $next[0] = $start;
+        for (usize $r = 1; $r < $next->count(); $r++) {
+            $next[$r] = $next[$r] + $next[$r - 1];
+        }
+        for (int32 $k = $start; $k < $end; $k++) {
+            usize $r = $rank[$k as usize] as usize;
+            $order[$next[$r] as usize] = $k;
+            $next[$r] = $next[$r] + 1;
+        }
     }
 
     return $order;
+}
+
+/**
+ * `$key` among `$keys`, which stay in order, unless it is there.
+ */
+private function arenaNote(array<int64>& $keys, int64 $key) : void
+{
+    usize $at = 0;
+    while ($at < $keys->count() && $keys[$at] < $key) {
+        $at = $at + 1;
+    }
+
+    if ($at < $keys->count() && $keys[$at] == $key) {
+        return;
+    }
+
+    $keys[] = $key;
+    usize $i = $keys->count() - 1;
+    while ($i > $at) {
+        $keys[$i] = $keys[$i - 1];
+        $i = $i - 1;
+    }
+
+    $keys[$at] = $key;
 }
 
 /**
@@ -921,22 +966,6 @@ internal function arenaSlotOf(const array<ArenaSlot>& $slots, int32 $index) : Ar
     return ArenaSlot(SCENE_BUCKET_NONE, 0, 0, false);
 }
 
-internal function arenaEmptyMeshlet() : SceneMeshletGpu
-{
-    return SceneMeshletGpu(
-        $sphere: Vec4(0.0f),
-        $cone: Vec4(0.0f, 1.0f, 0.0f, MESHLET_CONE_OPEN),
-        $firstVertex: 0,
-        $firstTriangle: 0,
-        $triangles: 0,
-        $flags: 0,
-        $bucket: SCENE_BUCKET_NONE,
-        $material: 0,
-        $gclass: 0,
-        $vertices: 0
-    );
-}
-
 internal function arenaHeld(Buffer? $buffer) : Buffer
 {
     Buffer $b = guard $buffer else {
@@ -958,6 +987,24 @@ internal function arenaInsert(array<int32>& $list, usize $at, int32 $value) : vo
     }
 
     $list[$at] = $value;
+}
+
+/**
+ * Room for `$count` entries in `$mirror`. The new ones hold whatever lay there: who took the range
+ * writes all of it, and a person has a million words, a push each was most of their adoption.
+ */
+internal function arenaRoom<T>(array<T>& $mirror, int32 $count) : void where T : plain
+{
+    usize $want = $count as usize;
+    if ($mirror->count() >= $want) {
+        return;
+    }
+
+    if ($mirror->capacity() < $want) {
+        $mirror->reserve(math::max($want, $mirror->capacity() * 2));
+    }
+
+    $mirror->commit($want - $mirror->count());
 }
 
 /**
@@ -996,4 +1043,27 @@ internal function arenaBuffer(Device $device, Buffer? $old, int64 $bytes, string
     }
 
     return Buffer($device, BufferDesc($usage, $bytes as uint64, $label));
+}
+
+test meshlets_stand_by_class_bucket_and_slot_level_by_level_in_the_order_they_were_cut
+{
+    ModelForm $form = ModelForm(ARENA_RIGID_WORDS);
+    array<ArenaSlot> $slots = [
+        ArenaSlot(1, 0, 2, false),
+        ArenaSlot(SCENE_BUCKET_NONE, 1, 0, false),
+        ArenaSlot(0, 2, 2, false),
+        ArenaSlot(0, 3, 0, false)
+    ];
+    // two levels of materials in turns
+    $form->lodStart = [0, 7, 11];
+    foreach ([0, 1, 2, 3, 0, 1, 2, 2, 0, 3, 0] as $slot) {
+        $form->meshlets[] = FormMeshlet(0, 0, 0, 0, $slot, Vec3(0.0f), 0.0f, Vec3(0.0f), 0.0f);
+    }
+
+    array<int32> $order = arenaOrder($form, $slots);
+    array<int32> $want = [3, 1, 5, 2, 6, 0, 4, 9, 7, 8, 10];
+    assert($order->count() == $want->count());
+    foreach ($want as $i => $k) {
+        assert($order[$i] == $k);
+    }
 }

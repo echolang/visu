@@ -63,6 +63,8 @@
 // a lamp's shadow page: eye.xyz is the lamp, clip.x how many metres from the play eye show as little
 // of a thing as the page does a metre from its lamp (0: its levels go by the play eye alone)
 #define SCENE_VIEW_LAMP 16u
+// nothing of the active set draws. Its opposite asks for SCENE_INSTANCE_ACTIVE
+#define SCENE_VIEW_RESTING 32u
 
 // a chunk pair naming a block of the active set instead of a chunk
 #define SCENE_ACTIVE_BLOCK 0x80000000u

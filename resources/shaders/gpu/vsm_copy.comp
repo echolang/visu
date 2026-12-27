@@ -2,8 +2,10 @@
 
 // visu::graphics::ShadowAtlas: this frame's dirty pages, drawn into the scratch target's cells,
 // copied texel for texel into their physical cells of the atlas buffer (cell rows run up, like
-// face-space y). Seventeen workgroups of 256 per dirty page, one texel a thread, dispatched from
-// the count the allocation wrote
+// face-space y). A draw of what rests goes into the kept depths instead; one of what moves is laid
+// over them, or over the draw before it when both are new. The nearer depth of the two is what one
+// draw of both would have left. Seventeen workgroups of 256 per dirty page, one texel a thread,
+// dispatched from the count the allocation wrote
 layout(local_size_x = 256) in;
 
 #include "visu/vsmcull.glsl"
@@ -18,6 +20,20 @@ layout(std430, set = 2, binding = 1) writeonly buffer Atlas {
     float atlas[];
 };
 
+// the depths of what rests in a layered page
+layout(std430, set = 2, binding = 2) buffer Resting {
+    float resting[];
+};
+
+// texel `i` of the cell draw `k` went into
+float drawn(uint k, uint i)
+{
+    uvec2 cell = uvec2(k % VSM_SCRATCH_ROW, k / VSM_SCRATCH_ROW) * VSM_CELL;
+    uvec2 p = cell + uvec2(i % VSM_CELL, i / VSM_CELL);
+    // p counts rows up from the bottom, as ndc does; the texture's rows run down
+    return texelFetch(scratch, ivec2(p.x, VSM_SCRATCH - 1u - p.y), 0).r;
+}
+
 void main()
 {
     uint k = gl_WorkGroupID.x / 17u;
@@ -26,8 +42,18 @@ void main()
         return;
     }
 
-    uvec2 cell = uvec2(k % VSM_SCRATCH_ROW, k / VSM_SCRATCH_ROW) * VSM_CELL;
-    uvec2 p = cell + uvec2(i % VSM_CELL, i / VSM_CELL);
-    // p counts rows up from the bottom, as ndc does; the texture's rows run down
-    atlas[dirty[k].x * VSM_CELL_TEXELS + i] = texelFetch(scratch, ivec2(p.x, VSM_SCRATCH - 1u - p.y), 0).r;
+    uint at = dirty[k].x * VSM_CELL_TEXELS + i;
+    uint draws = dirty[k].w;
+    float depth = drawn(k, i);
+    if (draws == VSM_DRAW_RESTING) {
+        resting[at] = depth;
+        return;
+    }
+
+    if (draws == VSM_DRAW_MOVING) {
+        depth = min(depth, resting[at]);
+    } else if (draws == VSM_DRAW_OVER) {
+        depth = min(depth, drawn(k - 1u, i));
+    }
+    atlas[at] = depth;
 }

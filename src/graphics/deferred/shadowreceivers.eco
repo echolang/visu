@@ -1,0 +1,456 @@
+/**
+ * What of a cascade is ever looked up, and the casters that can shade it. A cascade is a square
+ * round the ball its slice of the view fits in, several times the ground the slice covers. Only
+ * points in the slice read it (and points the water mirrors, anywhere in the square), and what
+ * shades a point stands on its line to the light. So the slice, drawn out toward the light,
+ * holds every caster that can show: a prism whose outline is the slice's seen from the light.
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::geo::{Frustum, Plane};
+use visu::math::{Mat4, Vec2, Vec3, Vec4, inverse, length};
+
+/**
+ * Points an outline is made of at most: two slices, or one cut by the square's four sides.
+ */
+private const int32 OUTLINE_MAX = 24;
+
+/**
+ * Sides a cull volume has room for.
+ */
+private const int32 OUTLINE_SIDES = 6;
+
+/**
+ * How far a kept cascade reaches past its slice: the angle it is wider by to each side, the
+ * share its ends lie further out, and metres all round for the walk. A view that turns 90 degrees
+ * a second turns 0.052 in the two frames a cascade is kept.
+ */
+private const float32 KEPT_TURN = 0.075f;
+private const float32 KEPT_LONGER = 0.08f;
+private const float32 KEPT_SLACK = 3.0f;
+
+/**
+ * Texels and metres a caster may stand outside the outline: the filter's reach and the step off
+ * the surface (`shadow_gather`), and what `merged` takes off.
+ */
+private const float32 OUTLINE_TEXELS = 9.0f;
+private const float32 OUTLINE_METRES = 0.5f;
+
+/**
+ * Corners nearer than this, in halves of the square, are one: a side that short has no direction
+ * a float can tell. Two texels of a map 4096 wide.
+ */
+private const float32 OUTLINE_LEAST = 0.001f;
+
+/**
+ * A piece of a view between two depths, `$slack` metres wider than the view all round.
+ */
+internal struct ShadowSlice
+{
+    public Mat4 $view;
+    public float32 $tanX;
+    public float32 $tanY;
+    public float32 $from;
+    public float32 $to;
+    public float32 $slack;
+
+    public constructor(const Mat4& $view, const Mat4& $projection, float32 $from, float32 $to)
+    {
+        $this->view = $view;
+        // the jitter moves the view by half a pixel
+        $this->tanX = 1.002f / $projection->c0->x;
+        $this->tanY = 1.002f / $projection->c1->y;
+        $this->from = $from;
+        $this->to = $to;
+        $this->slack = 0.0f;
+    }
+
+    /**
+     * The same slice with room for a view that moves on while the cascade is kept.
+     */
+    public const function roomy() : ShadowSlice
+    {
+        ShadowSlice $out = $this;
+        $out->tanX = $this->tanX + KEPT_TURN * (1.0f + $this->tanX * $this->tanX);
+        $out->tanY = $this->tanY + KEPT_TURN * (1.0f + $this->tanY * $this->tanY);
+        $out->from = $this->from * (1.0f - KEPT_LONGER) - KEPT_SLACK;
+        $out->to = $this->to * (1.0f + KEPT_LONGER) + KEPT_SLACK;
+        $out->slack = KEPT_SLACK + KEPT_SLACK * $this->tanX;
+        return $out;
+    }
+
+    public const function corners() : Vec3[8]
+    {
+        Mat4 $world = inverse($this->view);
+        Vec3[8] $out;
+        int32 $i = 0;
+        while ($i < 8) {
+            float32 $z = $this->from;
+            if ($i >= 4) {
+                $z = $this->to;
+            }
+
+            float32 $x = math::max($z * $this->tanX + $this->slack, 0.0f);
+            if (($i % 2) == 1) {
+                $x = -$x;
+            }
+
+            float32 $y = math::max($z * $this->tanY + $this->slack, 0.0f);
+            if (($i % 4) >= 2) {
+                $y = -$y;
+            }
+
+            $out[$i] = ($world * Vec4($x, $y, -$z, 1.0f))->xyz();
+            $i = $i + 1;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Whether all of `$other` lies inside.
+     */
+    public const function holds(const ShadowSlice& $other) : bool
+    {
+        Vec3[8] $corners = $other->corners();
+        int32 $i = 0;
+        while ($i < 8) {
+            Vec4 $at = $this->view * Vec4($corners[$i], 1.0f);
+            float32 $z = -$at->z;
+            if ($z < $this->from
+                || $z > $this->to
+                || math::abs($at->x) > $z * $this->tanX + $this->slack
+                || math::abs($at->y) > $z * $this->tanY + $this->slack
+            ) {
+                return false;
+            }
+
+            $i = $i + 1;
+        }
+
+        return true;
+    }
+}
+
+/**
+ * Everything that reads one cascade: the slice of the view, and the whole view of the water's
+ * mirror when there is one, as a mirrored point takes the first cascade whose square it lies in.
+ */
+internal struct ShadowReceivers
+{
+    public ShadowSlice $slice;
+    public ShadowSlice $mirror;
+    public bool $mirrored;
+
+    /**
+     * False for a cascade drawn with every caster of its square.
+     */
+    public bool $fitted;
+
+    public constructor(ShadowSlice $slice)
+    {
+        $this->slice = $slice;
+        $this->mirror = $slice;
+        $this->mirrored = false;
+        $this->fitted = true;
+    }
+
+    public const function roomy() : ShadowReceivers
+    {
+        ShadowReceivers $out = $this;
+        $out->slice = $this->slice->roomy();
+        $out->mirror = $this->mirror->roomy();
+        return $out;
+    }
+
+    /**
+     * Whether a cascade drawn for these still has every caster that `$now` needs.
+     */
+    public const function holds(const ShadowReceivers& $now) : bool
+    {
+        if (!$this->fitted) {
+            return true;
+        }
+
+        if (!$now->fitted || !$this->slice->holds($now->slice)) {
+            return false;
+        }
+
+        return !$now->mirrored || ($this->mirrored && $this->mirror->holds($now->mirror));
+    }
+
+    /**
+     * The cull volume of the casters that can shade these in the cascade `$lightSpace`, whose
+     * texel is `$texel` metres: `$square`, its own frustum, cut down to their outline.
+     */
+    public const function volume(const Mat4& $lightSpace, const Frustum& $square, float32 $texel) : Frustum
+    {
+        if (!$this->fitted) {
+            return $square;
+        }
+
+        ShadowOutline $cloud = ShadowOutline();
+        $cloud->see($lightSpace, $this->slice->corners());
+        if ($this->mirrored) {
+            $cloud->see($lightSpace, $this->mirror->corners());
+        }
+
+        ShadowOutline $outline = $cloud->hull()->inSquare()->merged();
+        if ($outline->count < 3 || !$outline->simplify(OUTLINE_SIDES)) {
+            return $square;
+        }
+
+        float32 $pad = $texel * OUTLINE_TEXELS + OUTLINE_METRES;
+        // fewer sides than there is room for: the square's ends take the rest
+        Plane[6] $sides;
+        $sides[0] = $square->left;
+        $sides[1] = $square->right;
+        $sides[2] = $square->top;
+        $sides[3] = $square->near;
+        $sides[4] = $square->near;
+        $sides[5] = $square->far;
+        int32 $i = 0;
+        while ($i < $outline->count) {
+            $sides[$i] = $outline->side($i, $lightSpace, $pad);
+            $i = $i + 1;
+        }
+
+        return Frustum($sides[0], $sides[1], $sides[2], $sides[3], $sides[4], $sides[5]);
+    }
+}
+
+/**
+ * A polygon on the cascade's square, -1 to 1 each way. Convex and counter-clockwise once it went
+ * through `hull`.
+ */
+internal struct ShadowOutline
+{
+    public Vec2[24] $at;
+    public int32 $count = 0;
+
+    public constructor() {}
+
+    public function add(Vec2 $p) : void
+    {
+        if ($this->count < OUTLINE_MAX) {
+            $this->at[$this->count] = $p;
+            $this->count = $this->count + 1;
+        }
+    }
+
+    /**
+     * Add where `$corners` fall on the square.
+     */
+    public function see(const Mat4& $lightSpace, Vec3[8] $corners) : void
+    {
+        int32 $i = 0;
+        while ($i < 8) {
+            Vec4 $clip = $lightSpace * Vec4($corners[$i], 1.0f);
+            $this->add(Vec2($clip->x, $clip->y));
+            $i = $i + 1;
+        }
+    }
+
+    /**
+     * The convex polygon round all points, corners only.
+     */
+    public const function hull() : ShadowOutline
+    {
+        ShadowOutline $sorted = $this;
+        int32 $i = 1;
+        while ($i < $sorted->count) {
+            Vec2 $p = $sorted->at[$i];
+            int32 $j = $i - 1;
+            while ($j >= 0 && ($sorted->at[$j]->x > $p->x || ($sorted->at[$j]->x == $p->x && $sorted->at[$j]->y > $p->y))) {
+                $sorted->at[$j + 1] = $sorted->at[$j];
+                $j = $j - 1;
+            }
+
+            $sorted->at[$j + 1] = $p;
+            $i = $i + 1;
+        }
+
+        // the lower side left to right, then the upper one back
+        ShadowOutline $out = ShadowOutline();
+        $i = 0;
+        while ($i < $sorted->count) {
+            $out->turnTo($sorted->at[$i], 2);
+            $i = $i + 1;
+        }
+
+        int32 $least = $out->count + 1;
+        $i = $sorted->count - 2;
+        while ($i >= 0) {
+            $out->turnTo($sorted->at[$i], $least);
+            $i = $i - 1;
+        }
+
+        // the first point came round again
+        $out->count = math::max($out->count - 1, 0);
+        return $out;
+    }
+
+    /**
+     * Go on to `$p`, dropping the last points that are no left turn, down to `$least` - 1.
+     */
+    private function turnTo(Vec2 $p, int32 $least) : void
+    {
+        while ($this->count >= $least && cross($this->at[$this->count - 2], $this->at[$this->count - 1], $p) <= 0.0f) {
+            $this->count = $this->count - 1;
+        }
+
+        $this->add($p);
+    }
+
+    /**
+     * What of a convex outline lies on the square.
+     */
+    public const function inSquare() : ShadowOutline
+    {
+        ShadowOutline $out = $this;
+        $out = $out->cut(1.0f, 0.0f);
+        $out = $out->cut(-1.0f, 0.0f);
+        $out = $out->cut(0.0f, 1.0f);
+        $out = $out->cut(0.0f, -1.0f);
+        return $out;
+    }
+
+    private const function cut(float32 $nx, float32 $ny) : ShadowOutline
+    {
+        ShadowOutline $out = ShadowOutline();
+        int32 $i = 0;
+        while ($i < $this->count) {
+            Vec2 $a = $this->at[$i];
+            Vec2 $b = $this->at[($i + 1) % $this->count];
+            float32 $da = 1.0f + $nx * $a->x + $ny * $a->y;
+            float32 $db = 1.0f + $nx * $b->x + $ny * $b->y;
+            if ($da >= 0.0f) {
+                $out->add($a);
+            }
+
+            if (($da >= 0.0f) != ($db >= 0.0f)) {
+                float32 $t = $da / ($da - $db);
+                $out->add(Vec2($a->x + ($b->x - $a->x) * $t, $a->y + ($b->y - $a->y) * $t));
+            }
+
+            $i = $i + 1;
+        }
+
+        return $out;
+    }
+
+    /**
+     * The outline without the sides too short to have a direction.
+     */
+    public const function merged() : ShadowOutline
+    {
+        ShadowOutline $out = ShadowOutline();
+        int32 $i = 0;
+        while ($i < $this->count) {
+            Vec2 $p = $this->at[$i];
+            if ($out->count == 0
+                || (apart($p, $out->at[$out->count - 1]) && ($i < $this->count - 1 || apart($p, $out->at[0])))
+            ) {
+                $out->add($p);
+            }
+
+            $i = $i + 1;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Drop sides until `$most` are left, each time the one whose neighbours meet closest behind
+     * it, so the outline only ever grows. False when no side can go.
+     */
+    public function simplify(int32 $most) : bool
+    {
+        while ($this->count > $most) {
+            int32 $best = -1;
+            float32 $least = 0.0f;
+            Vec2 $meets = Vec2(0.0f, 0.0f);
+            int32 $i = 0;
+            while ($i < $this->count) {
+                Vec2 $a = $this->at[($i + $this->count - 1) % $this->count];
+                Vec2 $b = $this->at[$i];
+                Vec2 $c = $this->at[($i + 1) % $this->count];
+                Vec2 $d = $this->at[($i + 2) % $this->count];
+                // where a..b and d..c meet beyond b..c
+                Vec2 $u = Vec2($b->x - $a->x, $b->y - $a->y);
+                Vec2 $v = Vec2($c->x - $d->x, $c->y - $d->y);
+                float32 $turn = $u->x * $v->y - $u->y * $v->x;
+                if ($turn < -0.0000001f || $turn > 0.0000001f) {
+                    float32 $t = (($d->x - $b->x) * $v->y - ($d->y - $b->y) * $v->x) / $turn;
+                    float32 $s = (($d->x - $b->x) * $u->y - ($d->y - $b->y) * $u->x) / $turn;
+                    if ($t >= 0.0f && $s >= 1.0f) {
+                        Vec2 $p = Vec2($b->x + $u->x * $t, $b->y + $u->y * $t);
+                        float32 $more = math::abs(cross($b, $p, $c));
+                        if ($best < 0 || $more < $least) {
+                            $best = $i;
+                            $least = $more;
+                            $meets = $p;
+                        }
+                    }
+                }
+
+                $i = $i + 1;
+            }
+
+            if ($best < 0) {
+                return false;
+            }
+
+            // both ends of the side become the one point
+            int32 $gone = ($best + 1) % $this->count;
+            $this->at[$best] = $meets;
+            while ($gone < $this->count - 1) {
+                $this->at[$gone] = $this->at[$gone + 1];
+                $gone = $gone + 1;
+            }
+
+            $this->count = $this->count - 1;
+        }
+
+        return true;
+    }
+
+    /**
+     * Side `$i` as a plane along the light, its front inside, `$pad` metres out.
+     */
+    public const function side(int32 $i, const Mat4& $m, float32 $pad) : Plane
+    {
+        Vec2 $a = $this->at[$i];
+        Vec2 $b = $this->at[($i + 1) % $this->count];
+        float32 $nx = $a->y - $b->y;
+        float32 $ny = $b->x - $a->x;
+        float32 $d = -($nx * $a->x + $ny * $a->y);
+        Plane $p = Plane(
+            Vec3(
+                $nx * $m->c0->x + $ny * $m->c0->y,
+                $nx * $m->c1->x + $ny * $m->c1->y,
+                $nx * $m->c2->x + $ny * $m->c2->y
+            ),
+            $nx * $m->c3->x + $ny * $m->c3->y + $d
+        );
+        $p->distance = $p->distance + $pad;
+        return $p;
+    }
+}
+
+/**
+ * Twice the area of the triangle, positive when `$c` lies left of `$a` to `$b`.
+ */
+private function cross(Vec2 $a, Vec2 $b, Vec2 $c) : float32
+{
+    return ($b->x - $a->x) * ($c->y - $a->y) - ($b->y - $a->y) * ($c->x - $a->x);
+}
+
+private function apart(Vec2 $a, Vec2 $b) : bool
+{
+    float32 $x = $a->x - $b->x;
+    float32 $y = $a->y - $b->y;
+    return $x * $x + $y * $y > OUTLINE_LEAST * OUTLINE_LEAST;
+}

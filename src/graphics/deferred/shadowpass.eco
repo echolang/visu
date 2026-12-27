@@ -12,6 +12,7 @@ public class ShadowMapPass : Pass
     private SunShadows $shadows;
     private DirectionalLight $sun;
     private ShadowQuality $quality;
+    private float32 $crown;
     private array<ShadowCaster> $casters;
 
     public constructor(
@@ -19,6 +20,7 @@ public class ShadowMapPass : Pass
         SunShadows $shadows,
         DirectionalLight $sun,
         ShadowQuality $quality,
+        float32 $crown,
         array<ShadowCaster> $casters
     )
     {
@@ -26,6 +28,7 @@ public class ShadowMapPass : Pass
         $this->shadows = $shadows;
         $this->sun = $sun;
         $this->quality = $quality;
+        $this->crown = $crown;
         $this->casters = $casters;
     }
 
@@ -37,7 +40,16 @@ public class ShadowMapPass : Pass
     public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
     {
         CameraData $camera = $frame->get<CameraData>();
-        ShadowCascade[5] $cascades = $this->shadows->cascades($camera, $this->sun, $this->quality);
+        CameraData? $mirror = null;
+        WaterFrame? $water = $frame->find<WaterFrame>();
+        if ($water != null) {
+            WaterFrame $held = guard $water;
+            if ($held->active && $held->mirror) {
+                $mirror = $held->camera;
+            }
+        }
+
+        ShadowCascade[5] $cascades = $this->shadows->cascades($camera, $mirror, $this->sun, $this->quality, $this->crown);
         TextureRef $ref = $pipeline->importTexture('shadow.map', $this->map);
         $this->casters->clear();
         $frame->set(ShadowMapData($ref, $cascades, $this->quality->debug, $this->shadows->smooth, $this->casters));
@@ -64,20 +76,38 @@ public class ShadowMapPass : Pass
             $depth->clearDepth = 1.0f;
             RenderPassDesc $desc = RenderPassDesc();
             $desc->depth = $depth;
+            beginScope($i);
             RenderEncoder $enc = $device->beginRender($desc);
-            visu::profile::begin('cascade');
             usize $c = 0;
             while ($c < $casters) {
                 $data->casters[$c]->cast($ctx, $enc, $cascade);
                 $c = $c + 1;
             }
 
-            visu::profile::end();
             $enc->endRender();
+            visu::profile::end();
             $i = $i + 1;
         }
 
         $device->transitionTexture($map, .shaderRead);
         return .ok;
+    }
+}
+
+/**
+ * Open the profile row of cascade `$index`, one each as each is an encoder with a GPU time.
+ */
+private function beginScope(int32 $index) : void
+{
+    if ($index == 0) {
+        visu::profile::begin('cascade0');
+    } else if ($index == 1) {
+        visu::profile::begin('cascade1');
+    } else if ($index == 2) {
+        visu::profile::begin('cascade2');
+    } else if ($index == 3) {
+        visu::profile::begin('cascade3');
+    } else {
+        visu::profile::begin('cascade4');
     }
 }

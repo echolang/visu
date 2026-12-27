@@ -95,6 +95,12 @@ void main()
         color = mix(color, textureLod(u_bloom, gl_FragCoord.xy / u_tm_size.zw, 0.0).rgb, u_tm_pass.x);
     }
     color *= exp2(ev);
+    // darker corners (`Vignette`), measured in shares of the way to a corner; 0 without them
+    if (u_tm_pass.y > 0.0) {
+        vec2 half_size = 0.5 * u_tm_size.zw;
+        float out_there = length(gl_FragCoord.xy - half_size) / length(half_size);
+        color *= 1.0 - u_tm_pass.y * smoothstep(u_tm_pass.z, u_tm_pass.w, out_there);
+    }
 
 #ifdef TONEMAP_LOCAL
     float level = log2(max(dot(max(color, vec3(0.0)), TONEMAP_LUMA), 1e-6));

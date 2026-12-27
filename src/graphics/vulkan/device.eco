@@ -1059,6 +1059,33 @@ public class Device : DeviceProtocol
         vkRecordBufferCopy($this->currentCmd(), $src->handle->buffer, $srcOffset, $dst->handle->buffer, $dstOffset, $bytes);
     }
 
+    /**
+     * Copy the top level of `$texture` into `$dst` (BUFFER_READBACK), tight rows from the top, on this
+     * frame's commands. Nothing waits: `readMapped` it once this frame slot has come round again.
+     */
+    public function copyTextureToBuffer(Texture $texture, Buffer $dst) : void
+    {
+        assert($this->inFrame, 'copyTextureToBuffer outside beginFrame');
+        assert(!$this->encoderOpen, 'copyTextureToBuffer with an open encoder');
+        ResourceState $prev = $texture->state;
+        $this->transitionTexture($texture, .transferSrc);
+        int32 $w = $texture->desc->width;
+        int32 $h = $texture->desc->height;
+        uint32 $bpp = pixelByteCount($texture->desc->format);
+        vk::BufferImageCopy $region = vkFillBufferImageCopy($texture, 0, 0, $w, $h, 0, 0, ($w as uint64) * ($bpp as uint64), $bpp);
+        vk::CmdCopyImageToBuffer(
+            $this->currentCmd(),
+            $texture->handle->image,
+            vk::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            $dst->handle->buffer,
+            1,
+            &$region
+        );
+        if ($prev != ResourceState::undefined) {
+            $this->transitionTexture($texture, $prev);
+        }
+    }
+
     public function createTexture(const TextureDesc& $desc) : result<TextureHandle, DeviceError>
     {
         return vkCreateTexture($this, $desc);

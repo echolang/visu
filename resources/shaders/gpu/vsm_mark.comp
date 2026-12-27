@@ -3,7 +3,8 @@
 // visu::graphics::ShadowAtlas, the cache: every requested page whose table entry is current
 // (same generation as its light) keeps its physical page for this frame, and is listed for a
 // redraw when a caster moved through it and it is its light's turn; every other one is a miss, listed by mip so the coarse
-// levels are served first
+// levels are served first. A redraw is one draw, or two the first time only a mover changed the page:
+// from then on what rests in it is kept
 layout(local_size_x = 64) in;
 
 #include "visu/vsmcull.glsl"
@@ -21,7 +22,7 @@ layout(std430, set = 2, binding = 2) readonly buffer PageTable {
 };
 
 layout(std430, set = 2, binding = 3) buffer Physical {
-    // owner key, last frame used
+    // owner word, last frame used
     uvec2 phys[];
 };
 
@@ -55,10 +56,15 @@ void main()
         if (entry != VSM_NONE && (entry >> 16u) == gen) {
             phys[entry & VSM_ENTRY_PAGE].y = u_vsm_counts.y;
             if ((entry & VSM_CHANGED) != 0u) {
-                atomicAdd(state[VSM_STATE_CHANGED], 1u);
+                bool paired = (phys[entry & VSM_ENTRY_PAGE].x & (VSM_OWNER_LAYERED | VSM_OWNER_STALE)) == 0u;
+                atomicAdd(state[VSM_STATE_CHANGED], paired ? 2u : 1u);
                 if ((slot + u_vsm_counts.y) % max(state[VSM_STATE_TURNS], 1u) == 0u) {
-                    // one per physical page at most, so the list never fills
-                    misses[VSM_CHANGED_LIST + atomicAdd(state[VSM_STATE_LISTED], 1u)] = key;
+                    // one per physical page at most, so neither list ever fills
+                    if (paired) {
+                        misses[VSM_PAIRED_LIST + atomicAdd(state[VSM_STATE_PAIRED], 1u)] = key;
+                    } else {
+                        misses[VSM_CHANGED_LIST + atomicAdd(state[VSM_STATE_LISTED], 1u)] = key;
+                    }
                 }
             }
             continue;

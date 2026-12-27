@@ -1,6 +1,7 @@
 #version 450
 
 #pragma visu variant alpha ALPHA=1
+#pragma visu variant indexed_alpha INDEXED=1 ALPHA=1
 
 // visu::graphics::GpuScene's depth draw. The opaque bucket writes depth only; the alpha bucket
 // holds every cut-out material and drops a fragment by its own material's cutoff and maps,

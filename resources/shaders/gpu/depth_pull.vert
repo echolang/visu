@@ -1,6 +1,8 @@
 #version 450
 
 #pragma visu variant alpha ALPHA=1
+#pragma visu variant indexed INDEXED=1
+#pragma visu variant indexed_alpha INDEXED=1 ALPHA=1
 #pragma visu variant vsm VSM=1
 #pragma visu variant vsm_alpha VSM=1 ALPHA=1
 
@@ -8,7 +10,8 @@
 // instance, view) is SCENE_ITEM_VERTICES vertices; this one's triangle is fetched from the
 // mesh arena and placed with the instance's world matrix, skinned by the frame palette when
 // the model is. A triangle past the meshlet's end is sent outside the clip volume. The view's
-// camera is at slot 1, as for shadow.vert, and the math is shadow.vert's
+// camera is at slot 1, as for shadow.vert, and the math is shadow.vert's.
+// INDEXED: the vertex index names the item and a meshlet-local vertex instead (scene_indices)
 #ifdef ALPHA
 // only the cut-out bucket's fragment reads the uv, and the material it cuts out by
 layout(location = 0) out vec2 v_uv;
@@ -68,6 +71,11 @@ layout(std430, set = 2, binding = 7) readonly buffer Dirty {
 void main()
 {
     uint vertex = uint(gl_VertexIndex);
+#ifdef INDEXED
+    uvec4 item = items[vertex >> 6u];
+    SceneMeshlet c = meshlets[item.x];
+    uint at = detail[c.range.x + (vertex & 63u)];
+#else
     uvec4 item = items[vertex / SCENE_ITEM_VERTICES];
     uint corner = vertex % SCENE_ITEM_VERTICES;
     SceneMeshlet c = meshlets[item.x];
@@ -86,16 +94,22 @@ void main()
         return;
     }
 
-    SceneInstance inst = instances[item.y];
-
     uint at = SCENE_CORNER(detail, c, corner / 3u, corner % 3u);
+#endif
+
+    SceneInstance inst = instances[item.y];
     vec3 position = vec3(uintBitsToFloat(words[at]), uintBitsToFloat(words[at + 1u]), uintBitsToFloat(words[at + 2u]));
 #ifdef ALPHA
     v_uv = vec2(uintBitsToFloat(words[at + SCENE_WORD_UV]), uintBitsToFloat(words[at + SCENE_WORD_UV + 1u]));
     v_material = c.material.y;
 #endif
     // the cull worked out how the row leans in the wind
-    mat4 model = scene_world(scene_lean(poses[inst.meta.z], unpackHalf2x16(item.w)));
+#ifdef VSM
+    uint leans = item.w;
+#else
+    uint leans = item.z;
+#endif
+    mat4 model = scene_world(scene_lean(poses[inst.meta.z], unpackHalf2x16(leans)));
     if ((c.range.w & SCENE_MESHLET_SKINNED) != 0u) {
         uint j = words[at + SCENE_WORD_JOINTS];
         uvec4 joints = uvec4(j & 0xFFu, (j >> 8u) & 0xFFu, (j >> 16u) & 0xFFu, j >> 24u);

@@ -124,7 +124,7 @@ void vsm_page_of(thread const uint& index, thread uint& face, thread uint& mip, 
     page = uint2(local % side, local / side);
 }
 
-kernel void cs(constant VsmParams& _117 [[buffer(2)]], device Generations& _146 [[buffer(6)]], device Requests& _133 [[buffer(7)]], device PageTable& _191 [[buffer(8)]], device Physical& _210 [[buffer(9)]], device Misses& _244 [[buffer(10)]], device State& _225 [[buffer(11)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(constant VsmParams& _117 [[buffer(2)]], device Generations& _146 [[buffer(6)]], device Requests& _133 [[buffer(7)]], device PageTable& _191 [[buffer(8)]], device Physical& _210 [[buffer(9)]], device Misses& _258 [[buffer(10)]], device State& _234 [[buffer(11)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     uint word = gl_GlobalInvocationID.x;
     if (word >= (_117.u_vsm_counts.x * 64u))
@@ -163,11 +163,20 @@ kernel void cs(constant VsmParams& _117 [[buffer(2)]], device Generations& _146 
             ((device uint*)&_210.phys[entry & 32767u])[1u] = _117.u_vsm_counts.y;
             if ((entry & 32768u) != 0u)
             {
-                uint _228 = atomic_fetch_add_explicit((device atomic_uint*)&_225.state[19], 1u, memory_order_relaxed);
-                if (((slot + _117.u_vsm_counts.y) % max(_225.state[15], 1u)) == 0u)
+                bool paired = (((device uint*)&_210.phys[entry & 32767u])[0u] & 3221225472u) == 0u;
+                uint _239 = atomic_fetch_add_explicit((device atomic_uint*)&_234.state[19], paired ? 2u : 1u, memory_order_relaxed);
+                if (((slot + _117.u_vsm_counts.y) % max(_234.state[15], 1u)) == 0u)
                 {
-                    uint _248 = atomic_fetch_add_explicit((device atomic_uint*)&_225.state[20], 1u, memory_order_relaxed);
-                    _244.misses[81920u + _248] = key;
+                    if (paired)
+                    {
+                        uint _262 = atomic_fetch_add_explicit((device atomic_uint*)&_234.state[22], 1u, memory_order_relaxed);
+                        _258.misses[90112u + _262] = key;
+                    }
+                    else
+                    {
+                        uint _270 = atomic_fetch_add_explicit((device atomic_uint*)&_234.state[20], 1u, memory_order_relaxed);
+                        _258.misses[81920u + _270] = key;
+                    }
                 }
             }
             continue;
@@ -177,15 +186,15 @@ kernel void cs(constant VsmParams& _117 [[buffer(2)]], device Generations& _146 
         uint face = param_1;
         uint mip = param_2;
         uint2 xy = param_3;
-        uint _269 = atomic_fetch_add_explicit((device atomic_uint*)&_225.state[4u + mip], 1u, memory_order_relaxed);
-        uint at = _269;
+        uint _291 = atomic_fetch_add_explicit((device atomic_uint*)&_234.state[4u + mip], 1u, memory_order_relaxed);
+        uint at = _291;
         if (at < 16384u)
         {
-            _244.misses[(mip * 16384u) + at] = key;
+            _258.misses[(mip * 16384u) + at] = key;
         }
         else
         {
-            uint _284 = atomic_fetch_add_explicit((device atomic_uint*)&_225.state[13], 1u, memory_order_relaxed);
+            uint _306 = atomic_fetch_add_explicit((device atomic_uint*)&_234.state[13], 1u, memory_order_relaxed);
         }
     }
 }
