@@ -17,6 +17,9 @@ const uint GBUFFER_ID_HAIR = 7u;
 const uint GBUFFER_ID_EYE = 8u;
 const uint GBUFFER_ID_CLOTH = 9u;
 
+// the largest ball a pictured crown may fill, metres (`gbuffer_crown`)
+const float GBUFFER_CROWN_MOST = 32.0;
+
 uint gbuffer_id_decode(float t)
 {
     return uint(t * 255.0 + 0.5);

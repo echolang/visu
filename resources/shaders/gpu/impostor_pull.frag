@@ -106,6 +106,7 @@ void main()
     int flags = int(mat.factors.z + 0.5);
     uint kind = (flags & MODEL_LEAF) != 0 ? GBUFFER_ID_FOLIAGE : GBUFFER_ID_OPAQUE;
     gbuffer_write(position, normalize(turn * normal), albedo, mat.factors.y, mat.factors.x, vec3(0.0), 1.0, kind);
+    gbuffer_crown(v_ball.w);
     // a picture knows no depth in the crown, but where its surface lies: the further in, the deeper
     float reach = length((position - v_ball.xyz) / v_ball.w);
     gbuffer_finish(kind == GBUFFER_ID_FOLIAGE ? leaf_pack(mat.detail.w, smoothstep(0.10, 0.90, reach)) : mat.detail.w);

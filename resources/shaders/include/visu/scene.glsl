@@ -232,9 +232,13 @@ float scene_box_distance(vec3 eye, vec3 lo, vec3 hi)
     return length(clamp(eye, lo, hi) - eye);
 }
 
-// the level the model draws at `dist` metres: `lodScale` is the frame's bias, `rowScale` the row's
+// the level the model draws at `dist` metres: `lodScale` is the frame's bias, `rowScale` the row's.
+// Below zero the row is pinned at level -rowScale - 1 (`lodPin`)
 uint scene_lod_pick(SceneModel m, float dist, float rowScale, float lodScale)
 {
+    if (rowScale < 0.0) {
+        return min(uint(-rowScale) - 1u, max(m.head.x, 1u) - 1u);
+    }
     float d = dist * (m.bias.x * rowScale * lodScale);
     uint levels = m.head.x;
     uint level = 0u;

@@ -220,54 +220,54 @@ float scene_sway(thread const uint& flags)
 static inline __attribute__((always_inline))
 bool scene_box_front(thread const float4& p, thread const float3& lo, thread const float3& hi)
 {
-    float _304;
+    float _318;
     if (p.x >= 0.0)
     {
-        _304 = hi.x;
+        _318 = hi.x;
     }
     else
     {
-        _304 = lo.x;
+        _318 = lo.x;
     }
-    float _316;
+    float _330;
     if (p.y >= 0.0)
     {
-        _316 = hi.y;
+        _330 = hi.y;
     }
     else
     {
-        _316 = lo.y;
+        _330 = lo.y;
     }
-    float _328;
+    float _342;
     if (p.z >= 0.0)
     {
-        _328 = hi.z;
+        _342 = hi.z;
     }
     else
     {
-        _328 = lo.z;
+        _342 = lo.z;
     }
-    float3 corner = float3(_304, _316, _328);
+    float3 corner = float3(_318, _330, _342);
     return ((((p.x * corner.x) + (p.y * corner.y)) + (p.z * corner.z)) + p.w) >= 0.0;
 }
 
 static inline __attribute__((always_inline))
 bool scene_box_reached(thread const SceneView& v, thread const float3& lo, thread const float3& hi)
 {
-    bool _393 = (v.meta.z & 1u) != 0u;
-    bool _405;
-    if (_393)
+    bool _407 = (v.meta.z & 1u) != 0u;
+    bool _419;
+    if (_407)
     {
         float4 param = v.clip;
         float3 param_1 = lo;
         float3 param_2 = hi;
-        _405 = !scene_box_front(param, param_1, param_2);
+        _419 = !scene_box_front(param, param_1, param_2);
     }
     else
     {
-        _405 = _393;
+        _419 = _407;
     }
-    if (_405)
+    if (_419)
     {
         return false;
     }
@@ -328,6 +328,10 @@ float scene_lod_distance(thread const SceneModel& m, thread const uint& i)
 static inline __attribute__((always_inline))
 uint scene_lod_pick(thread const SceneModel& m, thread const float& dist, thread const float& rowScale, thread const float& lodScale)
 {
+    if (rowScale < 0.0)
+    {
+        return min((uint(-rowScale) - 1u), (max(m.head.x, 1u) - 1u));
+    }
     float d = dist * ((m.bias0.x * rowScale) * lodScale);
     uint levels = m.head.x;
     uint level0 = 0u;
@@ -347,17 +351,17 @@ uint scene_lod_pick(thread const SceneModel& m, thread const float& dist, thread
 static inline __attribute__((always_inline))
 uint scene_lod_want(thread const SceneModel& m, thread const float& dist, thread const float& rowScale, thread const float& lodScale)
 {
-    bool _543 = m.bias0.y > 0.0;
-    bool _550;
-    if (_543)
+    bool _557 = m.bias0.y > 0.0;
+    bool _564;
+    if (_557)
     {
-        _550 = dist > m.bias0.y;
+        _564 = dist > m.bias0.y;
     }
     else
     {
-        _550 = _543;
+        _564 = _557;
     }
-    if (_550)
+    if (_564 && (rowScale >= 0.0))
     {
         return 7u;
     }
@@ -400,16 +404,16 @@ uint scene_lod_next(thread const uint& was, thread const SceneModel& m, thread c
     float param_10 = rowScale;
     float param_11 = lodScale;
     uint want = scene_lod_want(param_8, param_9, param_10, param_11);
-    uint _614;
+    uint _631;
     if (frame == 1u)
     {
-        _614 = 65535u;
+        _631 = 65535u;
     }
     else
     {
-        _614 = frame - 1u;
+        _631 = frame - 1u;
     }
-    uint before = _614;
+    uint before = _631;
     if (seen != before)
     {
         uint param_12 = want;
@@ -434,34 +438,34 @@ uint scene_lod_next(thread const uint& was, thread const SceneModel& m, thread c
     }
     else
     {
-        bool _683 = want != shows;
-        bool _699;
-        if (_683)
+        bool _700 = want != shows;
+        bool _716;
+        if (_700)
         {
             SceneModel param_16 = m;
             float param_17 = dist * 0.9700000286102294921875;
             float param_18 = rowScale;
             float param_19 = lodScale;
-            _699 = scene_lod_want(param_16, param_17, param_18, param_19) != shows;
+            _716 = scene_lod_want(param_16, param_17, param_18, param_19) != shows;
         }
         else
         {
-            _699 = _683;
+            _716 = _700;
         }
-        bool _715;
-        if (_699)
+        bool _732;
+        if (_716)
         {
             SceneModel param_20 = m;
             float param_21 = dist * 1.0299999713897705078125;
             float param_22 = rowScale;
             float param_23 = lodScale;
-            _715 = scene_lod_want(param_20, param_21, param_22, param_23) != shows;
+            _732 = scene_lod_want(param_20, param_21, param_22, param_23) != shows;
         }
         else
         {
-            _715 = _699;
+            _732 = _716;
         }
-        if (_715)
+        if (_732)
         {
             from = shows;
             shows = want;
@@ -491,16 +495,16 @@ static inline __attribute__((always_inline))
 uint scene_lod_settled(thread const uint& word)
 {
     uint param = word;
-    uint _749;
+    uint _766;
     if (scene_lod_past_half(param))
     {
-        _749 = word & 7u;
+        _766 = word & 7u;
     }
     else
     {
-        _749 = (word >> 3u) & 7u;
+        _766 = (word >> 3u) & 7u;
     }
-    return _749;
+    return _766;
 }
 
 static inline __attribute__((always_inline))
@@ -528,106 +532,106 @@ uint2 scene_lod_runs(thread const SceneModel& m, thread const uint& level0)
 }
 
 static inline __attribute__((always_inline))
-void find_row(thread const uint& row, device Instances& _790, device Views& _802, device Models& _897, device Levels& _908, constant SceneCullParams& _912, device Runs& _983, device Counts& _1008, device Groups& _1020)
+void find_row(thread const uint& row, device Instances& _807, device Views& _819, device Models& _914, device Levels& _925, constant SceneCullParams& _929, device Runs& _1000, device Counts& _1025, device Groups& _1037)
 {
-    SceneInstance _795;
-    _795.lo = _790.instances[row].lo;
-    _795.hi = _790.instances[row].hi;
-    _795.meta = _790.instances[row].meta;
-    _795.extra = _790.instances[row].extra;
-    SceneInstance inst = _795;
-    SceneView _806;
-    _806.planes[0] = _802.views[0].planes[0];
-    _806.planes[1] = _802.views[0].planes[1];
-    _806.planes[2] = _802.views[0].planes[2];
-    _806.planes[3] = _802.views[0].planes[3];
-    _806.planes[4] = _802.views[0].planes[4];
-    _806.planes[5] = _802.views[0].planes[5];
-    _806.meta = _802.views[0].meta;
-    _806.clip = _802.views[0].clip;
-    _806.sphere = _802.views[0].sphere;
-    _806.eye = _802.views[0].eye;
-    SceneView view = _806;
+    SceneInstance _812;
+    _812.lo = _807.instances[row].lo;
+    _812.hi = _807.instances[row].hi;
+    _812.meta = _807.instances[row].meta;
+    _812.extra = _807.instances[row].extra;
+    SceneInstance inst = _812;
+    SceneView _823;
+    _823.planes[0] = _819.views[0].planes[0];
+    _823.planes[1] = _819.views[0].planes[1];
+    _823.planes[2] = _819.views[0].planes[2];
+    _823.planes[3] = _819.views[0].planes[3];
+    _823.planes[4] = _819.views[0].planes[4];
+    _823.planes[5] = _819.views[0].planes[5];
+    _823.meta = _819.views[0].meta;
+    _823.clip = _819.views[0].clip;
+    _823.sphere = _819.views[0].sphere;
+    _823.eye = _819.views[0].eye;
+    SceneView view = _823;
     uint require = 17u;
-    bool _814 = (inst.meta.y & require) != require;
-    bool _822;
-    if (!_814)
+    bool _831 = (inst.meta.y & require) != require;
+    bool _839;
+    if (!_831)
     {
-        _822 = (inst.meta.y & 4u) != 0u;
+        _839 = (inst.meta.y & 4u) != 0u;
     }
     else
     {
-        _822 = _814;
+        _839 = _831;
     }
-    bool _831;
-    if (!_822)
+    bool _848;
+    if (!_839)
     {
         uint param = inst.meta.y;
-        _831 = scene_sway(param) > 0.0;
+        _848 = scene_sway(param) > 0.0;
     }
     else
     {
-        _831 = _822;
+        _848 = _839;
     }
-    bool _847;
-    if (!_831)
+    bool _864;
+    if (!_848)
     {
         SceneView param_1 = view;
         float3 param_2 = inst.lo.xyz;
         float3 param_3 = inst.hi.xyz;
-        _847 = !scene_box_reached(param_1, param_2, param_3);
+        _864 = !scene_box_reached(param_1, param_2, param_3);
     }
     else
     {
-        _847 = _831;
+        _864 = _848;
     }
-    bool _863;
-    if (!_847)
+    bool _880;
+    if (!_864)
     {
         SceneView param_4 = view;
         float3 param_5 = inst.lo.xyz;
         float3 param_6 = inst.hi.xyz;
-        _863 = !scene_box_visible(param_4, param_5, param_6);
+        _880 = !scene_box_visible(param_4, param_5, param_6);
     }
     else
     {
-        _863 = _847;
+        _880 = _864;
     }
-    bool _888;
-    if (!_863)
+    bool _905;
+    if (!_880)
     {
         SceneView param_7 = view;
         float3 param_8 = inst.lo.xyz;
         float3 param_9 = inst.hi.xyz;
         float param_10 = length(inst.hi.xyz - inst.lo.xyz) * 0.5;
-        _888 = scene_too_small(param_7, param_8, param_9, param_10);
+        _905 = scene_too_small(param_7, param_8, param_9, param_10);
     }
     else
     {
-        _888 = _863;
+        _905 = _880;
     }
-    if (_888)
+    if (_905)
     {
         return;
     }
-    SceneModel _903;
-    _903.head = _897.models[inst.meta.x].head;
-    _903.bias0 = _897.models[inst.meta.x].bias0;
-    _903.dist0 = _897.models[inst.meta.x].dist0;
-    _903.dist1 = _897.models[inst.meta.x].dist1;
-    _903.start0 = _897.models[inst.meta.x].start0;
-    _903.start1 = _897.models[inst.meta.x].start1;
-    SceneModel m = _903;
-    float3 param_11 = _912.u_eye.xyz;
+    SceneModel _920;
+    _920.head = _914.models[inst.meta.x].head;
+    _920.bias0 = _914.models[inst.meta.x].bias0;
+    _920.dist0 = _914.models[inst.meta.x].dist0;
+    _920.dist1 = _914.models[inst.meta.x].dist1;
+    _920.start0 = _914.models[inst.meta.x].start0;
+    _920.start1 = _914.models[inst.meta.x].start1;
+    SceneModel m = _920;
+    float3 param_11 = _929.u_eye.xyz;
     float3 param_12 = inst.lo.xyz;
     float3 param_13 = inst.hi.xyz;
-    uint param_14 = _908.levels[row];
+    uint param_14 = _925.levels[row];
     SceneModel param_15 = m;
     float param_16 = scene_box_distance(param_11, param_12, param_13);
     float param_17 = inst.lo.w;
-    float param_18 = _912.u_eye.w;
-    float4 param_19 = _912.u_lod;
-    uint param_20 = _912.u_fade.w;
+    float param_18 = _929.u_eye.w;
+    float4 param_19 = _929.u_lod;
+    uint param_20 = _929.u_fade.w;
     uint word = scene_lod_next(param_14, param_15, param_16, param_17, param_18, param_19, param_20);
     uint param_21 = word;
     if (scene_lod_fading(param_21))
@@ -640,18 +644,18 @@ void find_row(thread const uint& row, device Instances& _790, device Views& _802
     uint2 shows = scene_lod_runs(param_23, param_24);
     for (uint r = shows.x; r < shows.y; r++)
     {
-        uint4 run = _983.runs[r].range;
+        uint4 run = _1000.runs[r].range;
         if (run.w != 0u)
         {
             continue;
         }
         for (uint i = 0u; i < run.y; i += 64u)
         {
-            uint _1010 = atomic_fetch_add_explicit((device atomic_uint*)&_1008.counts[3], 1u, memory_order_relaxed);
-            uint at = _1010;
-            if (at < _912.u_caps.x)
+            uint _1027 = atomic_fetch_add_explicit((device atomic_uint*)&_1025.counts[3], 1u, memory_order_relaxed);
+            uint at = _1027;
+            if (at < _929.u_caps.x)
             {
-                _1020.groups[at] = uint4(row, run.x + i, min((run.y - i), 64u), 0u);
+                _1037.groups[at] = uint4(row, run.x + i, min((run.y - i), 64u), 0u);
             }
         }
     }
@@ -682,20 +686,20 @@ bool scene_sphere_visible(thread const SceneView& v, thread const float3& c, thr
             return false;
         }
     }
-    bool _495 = (v.meta.z & 1u) != 0u;
-    bool _506;
-    if (_495)
+    bool _509 = (v.meta.z & 1u) != 0u;
+    bool _520;
+    if (_509)
     {
         float4 param_3 = v.clip;
         float3 param_4 = c;
         float param_5 = r;
-        _506 = scene_sphere_behind(param_3, param_4, param_5);
+        _520 = scene_sphere_behind(param_3, param_4, param_5);
     }
     else
     {
-        _506 = _495;
+        _520 = _509;
     }
-    if (_506)
+    if (_520)
     {
         return false;
     }
@@ -710,48 +714,48 @@ bool scene_cone_backfacing(thread const float3& eye, thread const float3& c, thr
 }
 
 static inline __attribute__((always_inline))
-void find_meshlet(thread const uint4& group, thread const uint& t, device Instances& _790, device Views& _802, constant SceneCullParams& _912, device Counts& _1008, device Poses& _1067, device Meshlets& _1115, device Items& _1228)
+void find_meshlet(thread const uint4& group, thread const uint& t, device Instances& _807, device Views& _819, constant SceneCullParams& _929, device Counts& _1025, device Poses& _1084, device Meshlets& _1132, device Items& _1245)
 {
     if (t >= group.z)
     {
         return;
     }
     uint i = group.y + t;
-    SceneInstance _1056;
-    _1056.lo = _790.instances[group.x].lo;
-    _1056.hi = _790.instances[group.x].hi;
-    _1056.meta = _790.instances[group.x].meta;
-    _1056.extra = _790.instances[group.x].extra;
-    SceneInstance inst = _1056;
-    SceneView _1060;
-    _1060.planes[0] = _802.views[0].planes[0];
-    _1060.planes[1] = _802.views[0].planes[1];
-    _1060.planes[2] = _802.views[0].planes[2];
-    _1060.planes[3] = _802.views[0].planes[3];
-    _1060.planes[4] = _802.views[0].planes[4];
-    _1060.planes[5] = _802.views[0].planes[5];
-    _1060.meta = _802.views[0].meta;
-    _1060.clip = _802.views[0].clip;
-    _1060.sphere = _802.views[0].sphere;
-    _1060.eye = _802.views[0].eye;
-    SceneView view = _1060;
-    ScenePose _1074;
-    _1074.r0 = _1067.poses[inst.meta.z].r0;
-    _1074.r1 = _1067.poses[inst.meta.z].r1;
-    _1074.r2 = _1067.poses[inst.meta.z].r2;
-    ScenePose param = _1074;
+    SceneInstance _1073;
+    _1073.lo = _807.instances[group.x].lo;
+    _1073.hi = _807.instances[group.x].hi;
+    _1073.meta = _807.instances[group.x].meta;
+    _1073.extra = _807.instances[group.x].extra;
+    SceneInstance inst = _1073;
+    SceneView _1077;
+    _1077.planes[0] = _819.views[0].planes[0];
+    _1077.planes[1] = _819.views[0].planes[1];
+    _1077.planes[2] = _819.views[0].planes[2];
+    _1077.planes[3] = _819.views[0].planes[3];
+    _1077.planes[4] = _819.views[0].planes[4];
+    _1077.planes[5] = _819.views[0].planes[5];
+    _1077.meta = _819.views[0].meta;
+    _1077.clip = _819.views[0].clip;
+    _1077.sphere = _819.views[0].sphere;
+    _1077.eye = _819.views[0].eye;
+    SceneView view = _1077;
+    ScenePose _1091;
+    _1091.r0 = _1084.poses[inst.meta.z].r0;
+    _1091.r1 = _1084.poses[inst.meta.z].r1;
+    _1091.r2 = _1084.poses[inst.meta.z].r2;
+    ScenePose param = _1091;
     float4x4 world = scene_world(param);
     float sx = length(world[0].xyz);
     float sy = length(world[1].xyz);
     float sz = length(world[2].xyz);
     float scale = fast::max(sx, fast::max(sy, sz));
     bool even = (fast::min(sx, fast::min(sy, sz)) * 1.0099999904632568359375) >= scale;
-    SceneMeshlet _1120;
-    _1120.sphere = _1115.meshlets[i].sphere;
-    _1120.cone = _1115.meshlets[i].cone;
-    _1120.range = _1115.meshlets[i].range;
-    _1120.material = _1115.meshlets[i].material;
-    SceneMeshlet c = _1120;
+    SceneMeshlet _1137;
+    _1137.sphere = _1132.meshlets[i].sphere;
+    _1137.cone = _1132.meshlets[i].cone;
+    _1137.range = _1132.meshlets[i].range;
+    _1137.material = _1132.meshlets[i].material;
+    SceneMeshlet c = _1137;
     float3 centre = (world * float4(c.sphere.xyz, 1.0)).xyz;
     float radius = ((c.sphere.w * scale) * 1.00100004673004150390625) + 0.001000000047497451305389404296875;
     SceneView param_1 = view;
@@ -761,89 +765,89 @@ void find_meshlet(thread const uint4& group, thread const uint& t, device Instan
     {
         return;
     }
-    bool _1158;
+    bool _1175;
     if (even)
     {
-        _1158 = c.cone.w < 1.0;
+        _1175 = c.cone.w < 1.0;
     }
     else
     {
-        _1158 = even;
+        _1175 = even;
     }
-    bool _1188;
-    if (_1158)
+    bool _1205;
+    if (_1175)
     {
         float3 param_4 = view.eye.xyz;
         float3 param_5 = centre;
         float param_6 = radius;
         float3 param_7 = fast::normalize(float3x3(world[0].xyz, world[1].xyz, world[2].xyz) * c.cone.xyz);
         float param_8 = c.cone.w;
-        _1188 = scene_cone_backfacing(param_4, param_5, param_6, param_7, param_8);
+        _1205 = scene_cone_backfacing(param_4, param_5, param_6, param_7, param_8);
     }
     else
     {
-        _1188 = _1158;
+        _1205 = _1175;
     }
-    if (_1188)
+    if (_1205)
     {
         return;
     }
-    uint _1194 = atomic_fetch_add_explicit((device atomic_uint*)&_1008.counts[0], 1u, memory_order_relaxed);
-    uint at = _1194;
-    if (at >= _912.u_caps.z)
+    uint _1211 = atomic_fetch_add_explicit((device atomic_uint*)&_1025.counts[0], 1u, memory_order_relaxed);
+    uint at = _1211;
+    if (at >= _929.u_caps.z)
     {
         return;
     }
-    uint _1206 = atomic_fetch_add_explicit((device atomic_uint*)&_1008.counts[1], c.range.z, memory_order_relaxed);
-    uint tri = _1206;
-    if ((tri + c.range.z) <= _912.u_caps.w)
+    uint _1223 = atomic_fetch_add_explicit((device atomic_uint*)&_1025.counts[1], c.range.z, memory_order_relaxed);
+    uint tri = _1223;
+    if ((tri + c.range.z) <= _929.u_caps.w)
     {
-        uint _1221 = atomic_fetch_max_explicit((device atomic_uint*)&_1008.counts[2], tri + c.range.z, memory_order_relaxed);
+        uint _1238 = atomic_fetch_max_explicit((device atomic_uint*)&_1025.counts[2], tri + c.range.z, memory_order_relaxed);
     }
     else
     {
-        tri = _912.u_caps.w;
+        tri = _929.u_caps.w;
     }
-    _1228.items[at] = uint4(i, group.x, 0u, tri);
+    _1245.items[at] = uint4(i, group.x, 0u, tri);
 }
 
-kernel void cs(constant SceneCullParams& _912 [[buffer(2)]], device Rows& _1257 [[buffer(6)]], device Instances& _790 [[buffer(7)]], device Poses& _1067 [[buffer(8)]], device Models& _897 [[buffer(9)]], device Runs& _983 [[buffer(10)]], device Meshlets& _1115 [[buffer(11)]], device Views& _802 [[buffer(12)]], device Levels& _908 [[buffer(13)]], device Items& _1228 [[buffer(14)]], device Counts& _1008 [[buffer(15)]], device Args& _1294 [[buffer(16)]], device Groups& _1020 [[buffer(17)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+kernel void cs(constant SceneCullParams& _929 [[buffer(2)]], device Rows& _1274 [[buffer(6)]], device Instances& _807 [[buffer(7)]], device Poses& _1084 [[buffer(8)]], device Models& _914 [[buffer(9)]], device Runs& _1000 [[buffer(10)]], device Meshlets& _1132 [[buffer(11)]], device Views& _819 [[buffer(12)]], device Levels& _925 [[buffer(13)]], device Items& _1245 [[buffer(14)]], device Counts& _1025 [[buffer(15)]], device Args& _1311 [[buffer(16)]], device Groups& _1037 [[buffer(17)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
 {
     uint t = gl_GlobalInvocationID.x;
-    if (_912.u_mode.x == 0u)
+    if (_929.u_mode.x == 0u)
     {
-        if (t < _912.u_counts.x)
+        if (t < _929.u_counts.x)
         {
-            uint param = _1257.rows[t];
-            find_row(param, _790, _802, _897, _908, _912, _983, _1008, _1020);
+            uint param = _1274.rows[t];
+            find_row(param, _807, _819, _914, _925, _929, _1000, _1025, _1037);
         }
         return;
     }
-    if (_912.u_mode.x == 1u)
+    if (_929.u_mode.x == 1u)
     {
-        uint4 param_1 = _1020.groups[gl_WorkGroupID.x];
+        uint4 param_1 = _1037.groups[gl_WorkGroupID.x];
         uint param_2 = gl_LocalInvocationID.x;
-        find_meshlet(param_1, param_2, _790, _802, _912, _1008, _1067, _1115, _1228);
+        find_meshlet(param_1, param_2, _807, _819, _929, _1025, _1084, _1132, _1245);
         return;
     }
     if (t != 0u)
     {
         return;
     }
-    if (_912.u_mode.x == 2u)
+    if (_929.u_mode.x == 2u)
     {
-        _1294.args[9] = min(_1008.counts[3], _912.u_caps.x);
-        _1294.args[10] = 1u;
-        _1294.args[11] = 1u;
+        _1311.args[9] = min(_1025.counts[3], _929.u_caps.x);
+        _1311.args[10] = 1u;
+        _1311.args[11] = 1u;
         return;
     }
-    _1294.args[0] = min(_1008.counts[0], _912.u_caps.z);
-    _1294.args[1] = 1u;
-    _1294.args[2] = 1u;
-    _1294.args[4] = _1008.counts[2] * 3u;
-    _1294.args[5] = 1u;
-    _1294.args[6] = 0u;
-    _1294.args[7] = 0u;
-    _1294.args[8] = 0u;
+    _1311.args[0] = min(_1025.counts[0], _929.u_caps.z);
+    _1311.args[1] = 1u;
+    _1311.args[2] = 1u;
+    _1311.args[4] = _1025.counts[2] * 3u;
+    _1311.args[5] = 1u;
+    _1311.args[6] = 0u;
+    _1311.args[7] = 0u;
+    _1311.args[8] = 0u;
 }
 

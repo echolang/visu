@@ -1,0 +1,120 @@
+/**
+ * Words against the arguments something declared: the console's actions, and whatever else is written as a
+ * line of words (`visu::story`).
+ */
+
+namespace visu::runtime;
+
+public function readArgs(const array<Arg>& $wanted, const array<string>& $words) : result<Args, ArgFault>
+{
+    Args $args = Args();
+    usize $at = 0;
+    foreach ($wanted as $arg) {
+        bool $any = false;
+        while ($at < $words->count() && (!$any || $arg->repeats)) {
+            string $word = $words[$at];
+            float32 $number = 0.0f;
+            string? $bad = judge($arg, $word, $number);
+            if ($bad != null) {
+                string $why = guard $bad;
+                return .error(.wrong($why));
+            }
+
+            $args->add($arg->name, $word, $number);
+            $any = true;
+            $at = $at + 1;
+        }
+
+        if (!$any && !$arg->optional) {
+            return .error(.missing($arg->name));
+        }
+    }
+
+    if ($at < $words->count()) {
+        return .error(.extra($words[$at]));
+    }
+
+    return .ok($args);
+}
+
+/**
+ * Why `$word` cannot be `$arg`, or null with the number it stands for in `$number`.
+ */
+private function judge(const Arg& $arg, const string& $word, float32& $number) : string?
+{
+    if ($arg->kind == ArgKind::text) {
+        return null;
+    }
+
+    if ($arg->kind == ArgKind::toggle) {
+        if ($word == 'on') {
+            $number = 1.0f;
+            return null;
+        }
+
+        if ($word == 'off') {
+            return null;
+        }
+
+        return "'{$word}' is not on or off";
+    }
+
+    if ($arg->kind == ArgKind::choice) {
+        if (holds($arg->words, $word)) {
+            return null;
+        }
+
+        string $words = str::join($arg->words, '|');
+        return "'{$word}' is not one of {$words}";
+    }
+
+    float64 $x = guard finite($word) else {
+        return "{$arg->name} '{$word}' is not a number";
+    }
+    if ($arg->kind == ArgKind::whole && str::int($word) == null) {
+        return "{$arg->name} '{$word}' is not a whole number";
+    }
+
+    $number = $x as float32;
+    string? $out = outside($number, $arg->floor, $arg->ceiling);
+    if ($out == null) {
+        return null;
+    }
+
+    string $why = guard $out;
+    return "{$arg->name} {$why}";
+}
+
+internal function finite(const string& $word) : float64?
+{
+    float64 $x = guard str::float($word) else {
+        return null;
+    }
+    if ($x != $x || $x - $x != 0.0) {
+        return null;
+    }
+
+    return $x;
+}
+
+internal function outside(float32 $x, float32? $floor, float32? $ceiling) : string?
+{
+    string $shown = numberText($x);
+    if ($floor != null) {
+        float32 $lo = guard $floor;
+        if ($x < $lo) {
+            string $least = numberText($lo);
+            return "{$shown} is under the least, {$least}";
+        }
+    }
+
+    if ($ceiling != null) {
+        float32 $hi = guard $ceiling;
+        if ($x > $hi) {
+            string $most = numberText($hi);
+            return "{$shown} is over the most, {$most}";
+        }
+    }
+
+    return null;
+}
