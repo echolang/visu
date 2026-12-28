@@ -1,0 +1,222 @@
+/**
+ * One step as a recipe takes it, for whoever carries it out (`RecipeStep.run`): what was said, the surface it is
+ * about, and the ways to set things down. What goes wrong is told with `refuse` and ends the growing.
+ */
+
+namespace visu::recipe;
+
+use visu::geo::AABB;
+use visu::math::{Quat, Vec3, radians};
+
+public class RecipeCall
+{
+    /**
+     * Chance for this very step, on this very surface.
+     */
+    public const RecipeDice $dice;
+    private RecipeGrowth $growth;
+    private array<string> $words;
+    private const RecipeStep $step;
+
+    /**
+     * The first thing that was wrong, '' for nothing.
+     */
+    public string $fault = '';
+
+    public constructor(RecipeGrowth $growth, RecipeStep $step, array<string> $words, RecipeDice $dice)
+    {
+        $this->growth = $growth;
+        $this->step = $step;
+        $this->words = $words;
+        $this->dice = $dice;
+    }
+
+    public function refuse(const string& $why) : void
+    {
+        if ($this->fault->empty()) {
+            $this->fault = $why;
+        }
+    }
+
+    /**
+     * The word right after the step.
+     */
+    public const function subject() : string
+    {
+        return $this->words[0];
+    }
+
+    public const function says(const string& $option) : bool
+    {
+        return $this->where($option) >= 0;
+    }
+
+    public function number(const string& $option, float32 $otherwise) : float32
+    {
+        int32 $at = $this->where($option);
+        if ($at < 0) {
+            return $otherwise;
+        }
+
+        return $this->sum($at + 1);
+    }
+
+    /**
+     * The three numbers of `$option`.
+     */
+    public function point(const string& $option) : Vec3
+    {
+        int32 $at = $this->where($option);
+        if ($at < 0) {
+            return Vec3(0.0f);
+        }
+
+        return Vec3($this->sum($at + 1), $this->sum($at + 2), $this->sum($at + 3));
+    }
+
+    public function text(const string& $option) : string
+    {
+        int32 $at = $this->where($option);
+        if ($at < 0) {
+            return '';
+        }
+
+        return $this->growth->text($this->words[$at + 1]);
+    }
+
+    /**
+     * The pool behind `from`, null and refused when there is none.
+     */
+    public function pool() : Pool?
+    {
+        string $name = $this->text('from');
+        if ($name->empty()) {
+            $this->refuse('does not say from which pool');
+            return null;
+        }
+
+        Pool $found = guard $this->growth->book->pool($name) else ($e) {
+            $this->refuse($e->message());
+            return null;
+        }
+        return $found;
+    }
+
+    /**
+     * The surface the step is about, null and refused when there is none of that name.
+     */
+    public function bed() : RecipeBed?
+    {
+        RecipeBed? $found = $this->growth->bed($this->subject());
+        if ($found == null) {
+            $this->refuse("there is no surface '{$this->subject()}'");
+        }
+
+        return $found;
+    }
+
+    /**
+     * `$model` turned `$turn` degrees, null and refused when nobody knows it. `$round` takes no more room turned.
+     */
+    public function thing(const string& $model, float32 $turn, bool $round = false) : RecipeThing?
+    {
+        AABB $box = guard $this->growth->boxOf($model) else {
+            $this->refuse("there is no model '{$model}'");
+            return null;
+        }
+        Vec3 $size = $box->max - $box->min;
+        float32 $wide = $size->x;
+        float32 $deep = $size->z;
+        if (!$round) {
+            float32 $c = std::math::abs(std::math::cos(radians($turn)));
+            float32 $s = std::math::abs(std::math::sin(radians($turn)));
+            $wide = $size->x * $c + $size->z * $s;
+            $deep = $size->x * $s + $size->z * $c;
+        }
+
+        return RecipeThing($model, $turn, $box, $wide, $deep, $size->y);
+    }
+
+    /**
+     * One draw from `$pool` with question `$what` of `$dice`, turned as the pool says and `$mess` more.
+     */
+    public function draw(const PoolEntry& $entry, const RecipeDice& $dice, float32 $mess) : RecipeThing?
+    {
+        float32 $turn = $entry->turn + $dice->sway(11) * 22.0f * $mess;
+        if ($entry->free) {
+            $turn = $dice->unit(11) * 360.0f;
+        }
+
+        return $this->thing($entry->model, $turn, $entry->round);
+    }
+
+    /**
+     * Set `$it` down on `$bed`, `$x` and `$z` metres from its middle, `$count` on each other. False when there
+     * is no room for it.
+     */
+    public function put(RecipeBed $bed, const RecipeThing& $it, float32 $x, float32 $z, int32 $count = 1) : bool
+    {
+        int32 $high = std::math::max(std::math::min($count, ($bed->room() / std::math::max($it->high, 0.001f)) as int32), 1);
+        RecipeSpot $spot = RecipeSpot($x, $z, $it->wide * 0.5f, $it->deep * 0.5f, $it->high * ($high as float32));
+        if (!$bed->free($spot)) {
+            return false;
+        }
+
+        $bed->take($spot);
+        Quat $turn = $it->orientation();
+        Vec3 $middle = $turn * Vec3($it->box->center()->x, 0.0f, $it->box->center()->z);
+        Vec3 $at = $bed->surface->at + Vec3($x - $middle->x, 0.0f - $it->box->min->y, $z - $middle->z);
+        string $under = $this->place($it->model, $at, $turn, '');
+        for (int32 $i = 1; $i < $high; $i++) {
+            // what stands on another goes along with it
+            $under = $this->place($it->model, Vec3(0.0f, $it->high, 0.0f), Quat(), $under);
+        }
+
+        return true;
+    }
+
+    /**
+     * Set `$model` down at `$at`, anywhere, on thing `$on` ('' for the asset itself). Answers its name.
+     */
+    public function place(const string& $model, Vec3 $at, Quat $turn, const string& $on, const string& $name = '') : string
+    {
+        string? $placed = $this->growth->place($model, $at, $turn, $on, $name, $this->says('loose'));
+        if ($placed == null) {
+            $this->refuse('sets down more than one assembly can hold, or two of one name');
+        }
+
+        return $placed ?? '';
+    }
+
+    /**
+     * What word number `$at` comes to.
+     */
+    private function sum(int32 $at) : float32
+    {
+        float64 $value = guard $this->growth->sum($this->words[$at], $this->dice) else ($why) {
+            $this->refuse("makes no sense: {$why}");
+            return 0.0f;
+        }
+        return $value as float32;
+    }
+
+    /**
+     * Where `$option` stands among the words, -1 for nowhere.
+     */
+    private const function where(const string& $option) : int32
+    {
+        usize $i = 1;
+        while ($i < $this->words->count()) {
+            if ($this->words[$i] == $option) {
+                return $i as int32;
+            }
+
+            RecipeOption $it = guard $this->step->option($this->words[$i]) else {
+                return -1;
+            }
+            $i = $i + 1 + taken($it->kind);
+        }
+
+        return -1;
+    }
+}

@@ -7,6 +7,7 @@
 
     triangles   budget of the full-detail mesh
     lods        triangles of `_L1_`, `_L2_`, ..
+    apart       true for what is built of boards or stones: each loose part is thinned by itself
     distances   metres at which each of them takes over
     size        texels across albedo, normal and roughness (occlusion and metal take half)
     sizes       atlas -> its own size, for one that needs less: {"flame": 64}
@@ -96,7 +97,7 @@ def publish(sources: list, glb_path: Path, spec: dict[str, Any], root: Path) -> 
         said(f"{name}: {metres:.2f} m a tile, {size / metres:.0f} texels a metre")
 
     base = _join([low for pairs in atlases.values() for _, low in pairs], glb_path.stem)
-    levels = lods.make(base, spec.get("lods", []), scene.collection)
+    levels = lods.make(base, spec.get("lods", []), scene.collection, bool(spec.get("apart")))
     export.write_glb(bpy.context, [base] + levels, glb_path)
     _sidecars(glb_path, base, keys, spec, root)
     said("exported")

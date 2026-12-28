@@ -25,6 +25,11 @@ public class AssemblyPart
      */
     public bool $skinned = false;
     public bool $impostor = false;
+
+    /**
+     * Its mesh is another asset's: `use` in a `.vmod` names the model, and nothing is cooked for it here.
+     */
+    public bool $foreign = false;
     public float32 $lodBias = 1.0f;
     public float32 $cullDistance = 0.0f;
 
@@ -35,8 +40,14 @@ public class AssemblyPart
     public array<float32> $lod;
     public map<string, string> $slots;
 
+    /**
+     * What this part of a kit is by itself, where it says other than the kit.
+     */
+    public AssetLabel $label;
+
     public constructor()
     {
+        $this->label = AssetLabel();
         $this->lod = array<float32>();
         $this->slots = map<string, string>();
     }
@@ -54,12 +65,57 @@ public class AssemblyNode
     public Quat $orientation;
     public Vec3 $scale;
 
+    /**
+     * It only lies here: who plays may take it, and what hangs under it comes along. The engine spawns it
+     * like any other node.
+     */
+    public bool $loose = false;
+
     public constructor()
     {
         $this->position = Vec3(0.0f);
         $this->orientation = Quat();
         $this->scale = Vec3(1.0f);
     }
+}
+
+/**
+ * A flat place on an asset where other things stand: a shelf, a table top. In the asset root's frame.
+ */
+public struct AssemblySurface
+{
+    public string $name;
+
+    /**
+     * Its middle, and half its sides along x and z.
+     */
+    public Vec3 $at;
+    public float32 $halfX;
+    public float32 $halfZ;
+
+    /**
+     * Metres free above it, 0 for the open air.
+     */
+    public float32 $room = 0.0f;
+}
+
+/**
+ * The recipe an assembly was grown from, so it can be opened and changed again.
+ */
+public struct AssemblyOrigin
+{
+    public string $recipe;
+    public int32 $seed;
+
+    /**
+     * Every dial and pick by name, as text.
+     */
+    public ordered_map<string, string> $dials;
+
+    /**
+     * The asset it was grown on: on another one its things would hang in the air.
+     */
+    public string $on = '';
 }
 
 /**
@@ -80,6 +136,13 @@ public class Assembly
      * forty clips would otherwise all ride the assembly JSON and parse at every load.
      */
     public array<string> $animations;
+    public array<AssemblySurface> $surfaces;
+
+    /**
+     * Null for one made by hand.
+     */
+    public AssemblyOrigin? $origin = null;
+    public AssetLabel $label;
 
     public constructor(
         string $id,
@@ -99,6 +162,19 @@ public class Assembly
         $this->nodes = $nodes;
         $this->clips = $clips;
         $this->animations = array<string>();
+        $this->surfaces = array<AssemblySurface>();
+        $this->label = AssetLabel();
+    }
+
+    public const function surface(const string& $name) : AssemblySurface?
+    {
+        foreach ($this->surfaces as const &$surface) {
+            if ($surface->name == $name) {
+                return $surface;
+            }
+        }
+
+        return null;
     }
 
     public const function findPart(const string& $name) : AssemblyPart?
@@ -106,6 +182,25 @@ public class Assembly
         foreach ($this->parts as $part) {
             if ($part->name->equals($name)) {
                 return $part;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether `$part` is drawn by a mesh of this asset's own, not by another asset's.
+     */
+    public const function owns(const AssemblyPart& $part) : bool
+    {
+        return $part->model->starts("{$this->id}/");
+    }
+
+    public const function findNode(const string& $name) : AssemblyNode?
+    {
+        foreach ($this->nodes as $node) {
+            if ($node->name == $name) {
+                return $node;
             }
         }
 
@@ -170,6 +265,10 @@ public function parseAssembly(const string& $id, json::Value $root, const string
             AssemblyPart $part = guard parsePart($id, $name, $rec) else ($e) {
                 return .error($e);
             }
+            AssetLabel $own = guard parseLabel($id, $rec) else ($e) {
+                return .error($e);
+            }
+            $part->label = $own;
             $parts[] = $part;
         }
 
@@ -208,6 +307,14 @@ public function parseAssembly(const string& $id, json::Value $root, const string
     }
 
     Assembly $doc = Assembly($id, $cull, $impostorPart, $impostorDistance, $parts, $nodes, $clips);
+    guard parseSurfaces($id, $root, $doc) else ($e) {
+        return .error($e);
+    }
+    $doc->origin = parseOrigin($root);
+    AssetLabel $label = guard parseLabel($id, $root) else ($e) {
+        return .error($e);
+    }
+    $doc->label = $label;
     json::Value? $keep = $root->get('animations');
     if ($keep != null) {
         json::Value $list = guard $keep;
@@ -229,7 +336,17 @@ public function parseAssembly(const string& $id, json::Value $root, const string
 
 public function encodeAssembly(const Assembly& $assembly) : Blob
 {
+    return Blob(json::pretty(assemblyJson($assembly)));
+}
+
+/**
+ * `$assembly` as JSON, for a file that holds more than one. `parseAssembly` reads it. With `$digits` where its
+ * nodes stand is rounded to so many places: what somebody may read or keep in git needs no more than 5.
+ */
+public function assemblyJson(const Assembly& $assembly, digits: int32 $digits = 0) : json::Value
+{
     json::Value $root = json::object();
+    labelJson($assembly->label, $root);
     $root['cullDistance'] = json::float($assembly->cullDistance as float64);
     if (!$assembly->impostorPart->empty()) {
         json::Value $imp = json::object();
@@ -241,6 +358,7 @@ public function encodeAssembly(const Assembly& $assembly) : Blob
     json::Value $parts = json::object();
     foreach ($assembly->parts as $part) {
         json::Value $rec = json::object();
+        labelJson($part->label, $rec);
         $rec['model'] = json::str($part->model);
         $rec['dynamic'] = json::bool($part->dynamic);
         if ($part->skinned) {
@@ -264,9 +382,20 @@ public function encodeAssembly(const Assembly& $assembly) : Blob
             $rec['parent'] = json::str($node->parent);
         }
 
-        $rec['position'] = vec3Json($node->position);
-        $rec['orientation'] = quatJson($node->orientation);
-        $rec['scale'] = vec3Json($node->scale);
+        $rec['position'] = vec3Json($node->position, $digits);
+        const Quat& $turn = $node->orientation;
+        if ($turn->x != 0.0f || $turn->y != 0.0f || $turn->z != 0.0f || $turn->w != 1.0f) {
+            $rec['orientation'] = quatJson($turn, $digits);
+        }
+
+        if ($node->scale != Vec3(1.0f)) {
+            $rec['scale'] = vec3Json($node->scale, $digits);
+        }
+
+        if ($node->loose) {
+            $rec['loose'] = json::bool(true);
+        }
+
         $nodes[] = $rec;
     }
 
@@ -275,7 +404,42 @@ public function encodeAssembly(const Assembly& $assembly) : Blob
         $root['clips'] = clipsJson($assembly->clips);
     }
 
-    return Blob(json::pretty($root));
+    if (!$assembly->surfaces->empty()) {
+        json::Value $surfaces = json::arr();
+        foreach ($assembly->surfaces as const &$surface) {
+            json::Value $rec = json::object();
+            $rec['name'] = json::str($surface->name);
+            $rec['at'] = vec3Json($surface->at);
+            json::Value $half = json::arr();
+            $half[] = json::float($surface->halfX as float64);
+            $half[] = json::float($surface->halfZ as float64);
+            $rec['half'] = $half;
+            $rec['room'] = json::float($surface->room as float64);
+            $surfaces[] = $rec;
+        }
+
+        $root['surfaces'] = $surfaces;
+    }
+
+    if ($assembly->origin != null) {
+        AssemblyOrigin $origin = guard $assembly->origin;
+        json::Value $rec = json::object();
+        $rec['recipe'] = json::str($origin->recipe);
+        $rec['seed'] = json::int($origin->seed as int64);
+        json::Value $dials = json::object();
+        foreach ($origin->dials as $name => const &$value) {
+            $dials[$name] = json::str($value);
+        }
+
+        $rec['dials'] = $dials;
+        if (!$origin->on->empty()) {
+            $rec['on'] = json::str($origin->on);
+        }
+
+        $root['origin'] = $rec;
+    }
+
+    return $root;
 }
 
 internal function parsePart(const string& $id, const string& $name, json::Value $rec) : result<AssemblyPart, AssetError>
@@ -283,6 +447,16 @@ internal function parsePart(const string& $id, const string& $name, json::Value 
     AssemblyPart $part = AssemblyPart();
     $part->name = $name;
     $part->model = vmatStr($rec, 'model', '');
+    string $use = vmatStr($rec, 'use', '');
+    if (!$use->empty()) {
+        if (!$part->model->empty()) {
+            return .error(.decode($id, "part '{$name}' says both model and use"));
+        }
+
+        $part->model = $use;
+        $part->foreign = true;
+    }
+
     $part->dynamic = vmatBool($rec, 'dynamic', false)->or(false);
     $part->skinned = vmatBool($rec, 'skinned', false)->or(false);
     $part->impostor = vmatBool($rec, 'impostor', false)->or(false);
@@ -342,6 +516,7 @@ internal function parseNode(const string& $id, json::Value $rec) : result<Assemb
         return .error(.decode($id, 'node needs a name'));
     }
 
+    $node->loose = vmatBool($rec, 'loose', false)->or(false);
     $node->position = vmatRgb($rec, 'position', Vec3(0.0f));
     $node->scale = vmatRgb($rec, 'scale', Vec3(1.0f));
     json::Value? $ori = $rec->get('orientation');
@@ -365,21 +540,98 @@ internal function parseNode(const string& $id, json::Value $rec) : result<Assemb
     return .ok($node);
 }
 
-internal function vec3Json(const Vec3& $v) : json::Value
+private function parseSurfaces(const string& $id, json::Value $root, Assembly $into) : status<AssetError>
+{
+    json::Value? $said = $root->get('surfaces');
+    if ($said == null) {
+        return .ok;
+    }
+
+    json::Value $list = guard $said;
+    array<json::Value> $rows = guard $list->asArray() else {
+        return .error(.decode($id, 'surfaces must be an array'));
+    }
+    foreach ($rows as const &$row) {
+        string $name = vmatStr($row, 'name', '');
+        if (!$row->isObject() || $name->empty() || $into->surface($name) != null) {
+            return .error(.decode($id, 'a surface needs a name of its own'));
+        }
+
+        json::Value $sides = guard $row->get('half') else {
+            return .error(.decode($id, "surface '{$name}' needs half: [x, z]"));
+        }
+        array<json::Value> $half = guard $sides->asArray() else {
+            return .error(.decode($id, "surface '{$name}' needs half: [x, z]"));
+        }
+        if ($half->count() != 2) {
+            return .error(.decode($id, "surface '{$name}' needs half: [x, z]"));
+        }
+
+        float32 $x = ($half[0]->asFloat() ?? 0.0) as float32;
+        float32 $z = ($half[1]->asFloat() ?? 0.0) as float32;
+        if ($x <= 0.0f || $z <= 0.0f) {
+            return .error(.decode($id, "surface '{$name}' has no size"));
+        }
+
+        $into->surfaces[] = AssemblySurface($name, vmatRgb($row, 'at', Vec3(0.0f)), $x, $z, vmatF32($row, 'room', 0.0f));
+    }
+
+    return .ok;
+}
+
+private function parseOrigin(json::Value $root) : AssemblyOrigin?
+{
+    json::Value $rec = guard $root->get('origin') else {
+        return null;
+    }
+    ordered_map<string, string> $dials = ordered_map<string, string>();
+    json::Value? $said = $rec->get('dials');
+    if ($said != null) {
+        json::Value $list = guard $said;
+        ordered_map<string, json::Value>? $fields = $list->asObject();
+        if ($fields != null) {
+            ordered_map<string, json::Value> $all = guard $fields;
+            foreach ($all as $name => const &$value) {
+                $dials[$name] = $value->asStr() ?? '';
+            }
+        }
+    }
+
+    return AssemblyOrigin(vmatStr($rec, 'recipe', ''), ($rec->get('seed')?->asInt() ?? 0) as int32, $dials, vmatStr($rec, 'on', ''));
+}
+
+/**
+ * `$value` to `$digits` places, or with 0 as exactly as it is.
+ */
+private function placesJson(float32 $value, int32 $digits) : json::Value
+{
+    if ($digits <= 0) {
+        return json::float($value as float64);
+    }
+
+    float64 $by = 1.0;
+    for (int32 $i = 0; $i < $digits; $i++) {
+        $by = $by * 10.0;
+    }
+
+    return json::float(std::math::round($value as float64 * $by) / $by);
+}
+
+internal function vec3Json(const Vec3& $v, int32 $digits = 0) : json::Value
 {
     json::Value $a = json::arr();
-    $a[] = json::float($v->x as float64);
-    $a[] = json::float($v->y as float64);
-    $a[] = json::float($v->z as float64);
+    $a[] = placesJson($v->x, $digits);
+    $a[] = placesJson($v->y, $digits);
+    $a[] = placesJson($v->z, $digits);
     return $a;
 }
 
-internal function quatJson(const Quat& $q) : json::Value
+internal function quatJson(const Quat& $q, int32 $digits = 0) : json::Value
 {
     json::Value $a = json::arr();
-    $a[] = json::float($q->x as float64);
-    $a[] = json::float($q->y as float64);
-    $a[] = json::float($q->z as float64);
-    $a[] = json::float($q->w as float64);
+    $a[] = placesJson($q->x, $digits);
+    $a[] = placesJson($q->y, $digits);
+    $a[] = placesJson($q->z, $digits);
+    $a[] = placesJson($q->w, $digits);
     return $a;
 }
