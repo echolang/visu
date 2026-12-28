@@ -98,6 +98,7 @@ internal class PeopleShadowPass : Pass
         }
 
         // a frame with nobody near still binds the maps' slot: the layers exist, no tile is in use
+        Texture $maps = $this->shadows->readable();
         $ctx->pipeline->requestClear($target, ClearPassOptions(color: Vec4(1.0f)));
         RenderEncoder $enc = guard $ctx->beginRender($target) else ($e) {
             return .error($e);
@@ -125,7 +126,7 @@ internal class PeopleShadowPass : Pass
         $enc->upload($u, slot: 0);
         $this->gpu->camera->bind($enc);
         $enc->upload($this->shadows->uniforms($ctx->frame->get<CameraData>()->position), slot: 2);
-        guard $this->bindInputs($ctx, $enc, $gbuffer, $cascades, $traced) else ($e) {
+        guard $this->bindInputs($ctx, $enc, $gbuffer, $cascades, $maps, $traced) else ($e) {
             $enc->endRender();
             return .error($e);
         }
@@ -134,7 +135,7 @@ internal class PeopleShadowPass : Pass
         return .ok;
     }
 
-    private function bindInputs(RenderContext $ctx, RenderEncoder $enc, GBufferData $gbuffer, ShadowMapData $cascades, RayShadowData? $traced) : status<PipelineError>
+    private function bindInputs(RenderContext $ctx, RenderEncoder $enc, GBufferData $gbuffer, ShadowMapData $cascades, Texture $maps, RayShadowData? $traced) : status<PipelineError>
     {
         Sampler $point = $this->gpu->point;
         try bindPooled($ctx, $enc, 0, $gbuffer->position, $point);
@@ -142,7 +143,7 @@ internal class PeopleShadowPass : Pass
         try bindPooled($ctx, $enc, 2, $gbuffer->material, $point);
         try bindPooled($ctx, $enc, 3, $gbuffer->id, $point);
         try bindPooled($ctx, $enc, 4, $cascades->map, $this->gpu->shadow);
-        $enc->bindTexture(5, $this->shadows->texture(), $point);
+        $enc->bindTexture(5, $maps, $point);
         if ($traced != null) {
             RayShadowData $found = guard $traced;
             return bindPooled($ctx, $enc, 6, $found->visibility, $point);
