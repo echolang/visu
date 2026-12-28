@@ -1,0 +1,457 @@
+/**
+ * Reads a script. One thing a line, blocks by indentation, `#` begins a comment:
+ *
+ *     step drive
+ *         when afoot for 40
+ *             say tony.car
+ *         say tony.intro
+ *         wait near gate 40
+ *
+ * `step`, `wait`, `when`, `if`, `go` and `also` are the language; every other word is a verb of the app. There
+ * are no variables, sums, loops or functions, and none belong here: what needs them is a verb.
+ */
+
+namespace visu::story;
+
+use visu::runtime::{ArgFault, Args, readArgs};
+
+/**
+ * Read `$text` as story `$id`. Above the first step only `$heads` may stand.
+ */
+public function parseStory(const string& $id, const string& $text, const array<StoryHead>& $heads) : result<Story, StoryError>
+{
+    return StoryReader($id, $heads)->read($text);
+}
+
+private struct SourceWord
+{
+    public string $text;
+    public bool $quoted;
+}
+
+private struct SourceLine
+{
+    public int32 $number;
+    public int32 $indent;
+    public array<SourceWord> $words;
+    public string $text;
+
+    public const function first() : string
+    {
+        if ($this->words[0]->quoted) {
+            return '';
+        }
+
+        return $this->words[0]->text;
+    }
+
+    public const function from(usize $at) : array<string>
+    {
+        array<string> $out = array<string>();
+        for (usize $i = $at; $i < $this->words->count(); $i++) {
+            $out[] = $this->words[$i]->text;
+        }
+
+        return $out;
+    }
+}
+
+private class StoryReader
+{
+    private Story $story;
+    private array<StoryHead> $heads;
+    private array<SourceLine> $lines = array<SourceLine>();
+    private usize $at = 0;
+
+    public constructor(const string& $id, const array<StoryHead>& $heads)
+    {
+        $this->story = Story($id);
+        $this->heads = $heads->clone();
+    }
+
+    public function read(const string& $text) : result<Story, StoryError>
+    {
+        guard $this->cut($text) else ($e) {
+            return .error($e);
+        }
+        while ($this->at < $this->lines->count()) {
+            SourceLine $line = $this->lines[$this->at];
+            if ($line->indent > 0) {
+                return .error($this->bad($line, 'is indented, but belongs to nothing'));
+            }
+
+            $this->at = $this->at + 1;
+            if ($line->first() == 'step') {
+                guard $this->step($line) else ($e) {
+                    return .error($e);
+                }
+                continue;
+            }
+
+            if (!$this->story->steps->empty()) {
+                return .error($this->bad($line, 'has to be indented under a step'));
+            }
+
+            StoryFact $fact = guard $this->head($line) else ($e) {
+                return .error($e);
+            }
+            $this->story->heads[] = $fact;
+        }
+
+        if ($this->story->steps->empty()) {
+            return .error(.line($this->story->id, 1, 'has no step'));
+        }
+
+        guard $this->link() else ($e) {
+            return .error($e);
+        }
+        return .ok($this->story);
+    }
+
+    private const function bad(const SourceLine& $line, const string& $why) : StoryError
+    {
+        return .line($this->story->id, $line->number, "'{$line->text}' {$why}");
+    }
+
+    /**
+     * The lines that say something, in words.
+     */
+    private function cut(const string& $text) : status<StoryError>
+    {
+        int32 $number = 0;
+        foreach (str::split($text, "\n")->owned() as const &$raw) {
+            $number = $number + 1;
+            usize $n = $raw->size();
+            usize $i = 0;
+            while ($i < $n && $raw->byte($i) == 32) {
+                $i = $i + 1;
+            }
+
+            if ($i < $n && $raw->byte($i) == 9) {
+                return .error(.line($this->story->id, $number, 'is indented with a tab, use spaces'));
+            }
+
+            int32 $indent = $i as int32;
+            usize $begins = $i;
+            usize $ends = $i;
+            array<SourceWord> $words = array<SourceWord>();
+            while ($i < $n) {
+                uint8 $c = $raw->byte($i) as uint8;
+                if ($c == 32 || $c == 9 || $c == 13) {
+                    $i = $i + 1;
+                    continue;
+                }
+
+                if ($c == 35) {
+                    break;
+                }
+
+                usize $from = $i;
+                if ($c == 34) {
+                    $i = $i + 1;
+                    while ($i < $n && $raw->byte($i) != 34) {
+                        $i = $i + 1;
+                    }
+
+                    if ($i >= $n) {
+                        return .error(.line($this->story->id, $number, 'has a quote that is not closed'));
+                    }
+
+                    $words[] = SourceWord(string($raw->sub($from + 1, $i - $from - 1)), true);
+                    $i = $i + 1;
+                } else {
+                    while ($i < $n && $raw->byte($i) != 32 && $raw->byte($i) != 9 && $raw->byte($i) != 13) {
+                        $i = $i + 1;
+                    }
+
+                    $words[] = SourceWord(string($raw->sub($from, $i - $from)), false);
+                }
+
+                $ends = $i;
+            }
+
+            if (!$words->empty()) {
+                $this->lines[] = SourceLine($number, $indent, $words, string($raw->sub($begins, $ends - $begins)));
+            }
+        }
+
+        return .ok;
+    }
+
+    private const function head(const SourceLine& $line) : result<StoryFact, StoryError>
+    {
+        string $name = $line->first();
+        foreach ($this->heads as const &$head) {
+            if ($head->name != $name) {
+                continue;
+            }
+
+            Args $args = guard readArgs($head->args, $line->from(1)) else ($fault) {
+                return .error($this->bad($line, faultText($fault)));
+            }
+            return .ok(StoryFact($name, $line->number, $args));
+        }
+
+        return .error($this->bad($line, 'cannot stand above the first step'));
+    }
+
+    private function step(const SourceLine& $line) : status<StoryError>
+    {
+        array<string> $words = $line->from(1);
+        if ($words->empty() || $words->count() > 2 || ($words->count() == 2 && $words[1] != 'afresh')) {
+            return .error($this->bad($line, 'should be: step <name> [afresh]'));
+        }
+
+        if ($this->story->step($words[0]) >= 0) {
+            return .error($this->bad($line, 'is there twice'));
+        }
+
+        StoryStep $step = StoryStep($words[0], $line->number);
+        $step->afresh = $words->count() == 2;
+        usize $from = $this->at;
+        $step->tracks[] = array<StoryOp>();
+        guard $this->block($step, 0, $line) else ($e) {
+            return .error($e);
+        }
+        $step->hash = textHash($this->lines, $from, $this->at);
+        $this->story->steps[] = $step;
+        return .ok;
+    }
+
+    /**
+     * What is indented under `$under`, onto the end of track `$track`.
+     */
+    private function block(StoryStep& $step, usize $track, const SourceLine& $under) : status<StoryError>
+    {
+        if ($this->at >= $this->lines->count() || $this->lines[$this->at]->indent <= $under->indent) {
+            return .error($this->bad($under, 'has nothing indented under it'));
+        }
+
+        int32 $indent = $this->lines[$this->at]->indent;
+        while ($this->at < $this->lines->count() && $this->lines[$this->at]->indent > $under->indent) {
+            SourceLine $line = $this->lines[$this->at];
+            if ($line->indent != $indent) {
+                return .error($this->bad($line, 'is not indented like the line before it'));
+            }
+
+            $this->at = $this->at + 1;
+            guard $this->line($step, $track, $line) else ($e) {
+                return .error($e);
+            }
+        }
+
+        return .ok;
+    }
+
+    private function line(StoryStep& $step, usize $track, const SourceLine& $line) : status<StoryError>
+    {
+        string $word = $line->first();
+        if ($word->empty()) {
+            return .error($this->bad($line, 'begins with no verb'));
+        }
+
+        if ($word == 'step') {
+            return .error($this->bad($line, 'cannot be indented'));
+        }
+
+        if ($word == 'go') {
+            if ($line->words->count() != 2) {
+                return .error($this->bad($line, 'should be: go <step>'));
+            }
+
+            StoryOp $go = StoryOp(.go, $line->number);
+            $go->words = $line->from(1);
+            $step->tracks[$track]->push($go);
+            return .ok;
+        }
+
+        if ($word == 'wait') {
+            StoryOp $wait = StoryOp(.wait, $line->number);
+            if ($line->words->count() == 2) {
+                float64? $seconds = str::float($line->words[1]->text);
+                if ($seconds != null) {
+                    float64 $long = guard $seconds;
+                    if (!($long >= 0.0 && $long < 100000.0)) {
+                        return .error($this->bad($line, 'cannot wait that long'));
+                    }
+
+                    $wait->kind = .rest;
+                    $wait->seconds = $long as float32;
+                    $step->tracks[$track]->push($wait);
+                    return .ok;
+                }
+            }
+
+            array<StoryTerm> $terms = guard $this->terms($line) else ($e) {
+                return .error($e);
+            }
+            $wait->terms = $terms;
+            $step->tracks[$track]->push($wait);
+            return .ok;
+        }
+
+        if ($word == 'when') {
+            array<StoryTerm> $terms = guard $this->terms($line) else ($e) {
+                return .error($e);
+            }
+            usize $own = $step->tracks->count();
+            StoryOp $arm = StoryOp(.arm, $line->number);
+            $arm->to = $own as int32;
+            $step->tracks[$track]->push($arm);
+            StoryOp $wait = StoryOp(.wait, $line->number);
+            $wait->terms = $terms;
+            array<StoryOp> $ops = array<StoryOp>();
+            $ops[] = $wait;
+            $step->tracks[] = $ops;
+            return $this->block($step, $own, $line);
+        }
+
+        if ($word == 'if') {
+            array<StoryTerm> $terms = guard $this->terms($line) else ($e) {
+                return .error($e);
+            }
+            foreach ($terms as const &$term) {
+                if ($term->held > 0.0f) {
+                    return .error($this->bad($line, 'is asked once, so it cannot say for how long'));
+                }
+            }
+
+            StoryOp $test = StoryOp(.fork, $line->number);
+            $test->terms = $terms;
+            usize $here = $step->tracks[$track]->count();
+            $step->tracks[$track]->push($test);
+            guard $this->block($step, $track, $line) else ($e) {
+                return .error($e);
+            }
+            $step->tracks[$track][$here]->to = $step->tracks[$track]->count() as int32;
+            return .ok;
+        }
+
+        StoryOp $act = StoryOp(.act, $line->number);
+        $act->words = $line->from(0);
+        if ($word == 'also') {
+            $act->also = true;
+            $act->words = $line->from(1);
+            if ($act->words->empty()) {
+                return .error($this->bad($line, 'should be: also <verb>'));
+            }
+        }
+
+        $step->tracks[$track]->push($act);
+        return .ok;
+    }
+
+    /**
+     * What follows `wait`, `when` or `if`: `[not] <condition> [for <seconds>]`, joined by `and`.
+     */
+    private const function terms(const SourceLine& $line) : result<array<StoryTerm>, StoryError>
+    {
+        array<StoryTerm> $out = array<StoryTerm>();
+        usize $n = $line->words->count();
+        usize $i = 1;
+        while (true) {
+            StoryTerm $term = StoryTerm();
+            if ($i < $n && plain($line->words[$i], 'not')) {
+                $term->negated = true;
+                $i = $i + 1;
+            }
+
+            while ($i < $n && !plain($line->words[$i], 'and') && !plain($line->words[$i], 'for')) {
+                $term->words->push($line->words[$i]->text);
+                $i = $i + 1;
+            }
+
+            if ($term->words->empty()) {
+                return .error($this->bad($line, 'is missing a condition'));
+            }
+
+            if ($i < $n && plain($line->words[$i], 'for')) {
+                float64? $seconds = null;
+                if ($i + 1 < $n) {
+                    $seconds = str::float($line->words[$i + 1]->text);
+                }
+
+                float64 $long = guard $seconds else {
+                    return .error($this->bad($line, 'says for, but not for how many seconds'));
+                }
+                if (!($long > 0.0 && $long < 100000.0)) {
+                    return .error($this->bad($line, 'cannot be asked for that long'));
+                }
+
+                $term->held = $long as float32;
+                $i = $i + 2;
+            }
+
+            $out[] = $term;
+            if ($i >= $n) {
+                return .ok($out);
+            }
+
+            if (!plain($line->words[$i], 'and')) {
+                return .error($this->bad($line, "should go on with 'and'"));
+            }
+
+            $i = $i + 1;
+        }
+
+        return .ok($out);
+    }
+
+    /**
+     * Find the steps `go` names, once all of them are known.
+     */
+    private function link() : status<StoryError>
+    {
+        foreach ($this->story->steps as &$step) {
+            foreach ($step->tracks as &$track) {
+                foreach ($track as &$op) {
+                    if ($op->kind != StoryOpKind::go) {
+                        continue;
+                    }
+
+                    $op->to = $this->story->step($op->words[0]);
+                    if ($op->to < 0) {
+                        return .error(.line($this->story->id, $op->line, "there is no step '{$op->words[0]}'"));
+                    }
+                }
+            }
+        }
+
+        return .ok;
+    }
+}
+
+private function plain(const SourceWord& $word, const string& $is) : bool
+{
+    return !$word->quoted && $word->text == $is;
+}
+
+/**
+ * What is wrong with the words of a line.
+ */
+internal function faultText(const ArgFault& $fault) : string
+{
+    return match ($fault) {
+        ArgFault::wrong($why) => $why,
+        ArgFault::missing($name) => "is missing its {$name}",
+        ArgFault::extra($word) => "has a word too many, '{$word}'",
+    };
+}
+
+/**
+ * FNV-1a over lines `$from` up to `$to`: their words and how they are indented, not their comments.
+ */
+private function textHash(const array<SourceLine>& $lines, usize $from, usize $to) : int64
+{
+    uint64 $h = 14695981039346656037;
+    for (usize $i = $from; $i < $to; $i++) {
+        $h = ($h ^ ($lines[$i]->indent as uint64)) * 1099511628211;
+        const string& $text = $lines[$i]->text;
+        for (usize $k = 0; $k < $text->size(); $k++) {
+            $h = ($h ^ ($text->byte($k) as uint64)) * 1099511628211;
+        }
+    }
+
+    // a save holds it as a json number, which is exact up to 53 bits
+    return ($h >> 12) as int64;
+}

@@ -62,6 +62,20 @@ float leaf_fill(vec3 N, vec3 L, float open, float vis)
     return mix(0.55, 1.45, 0.5 + 0.5 * dot(N, L)) * mix(0.70, 1.15, N.y * 0.5 + 0.5) * mix(0.50, 1.05, vis) * mix(0.45, 1.10, open);
 }
 
+// how fast a pictured crown swallows the light on its way in, over the radius of its ball
+const float LEAF_PICTURED = 0.35;
+
+/**
+ * How far it is out of a pictured crown toward the light, in radii of its ball: from a leaf that lies
+ * `open` in it (`leaf_unpack`) on the side `N` turns to.
+ */
+float leaf_way_out(vec3 N, vec3 L, float open)
+{
+    float in_ball = 0.10 + 0.80 * open;
+    float along = in_ball * dot(N, L);
+    return sqrt(max(1.0 - in_ball * in_ball + along * along, 0.0)) - along;
+}
+
 // how much of the sky gets to a leaf past the rest of its crown
 float leaf_sky(vec3 N, float open)
 {

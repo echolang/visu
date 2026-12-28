@@ -201,6 +201,10 @@ float scene_lod_distance(thread const SceneModel& m, thread const uint& i)
 static inline __attribute__((always_inline))
 uint scene_lod_pick(thread const SceneModel& m, thread const float& dist, thread const float& rowScale, thread const float& lodScale)
 {
+    if (rowScale < 0.0)
+    {
+        return min((uint(-rowScale) - 1u), (max(m.head.x, 1u) - 1u));
+    }
     float d = dist * ((m.bias0.x * rowScale) * lodScale);
     uint levels = m.head.x;
     uint level0 = 0u;
@@ -220,17 +224,17 @@ uint scene_lod_pick(thread const SceneModel& m, thread const float& dist, thread
 static inline __attribute__((always_inline))
 uint scene_lod_want(thread const SceneModel& m, thread const float& dist, thread const float& rowScale, thread const float& lodScale)
 {
-    bool _268 = m.bias0.y > 0.0;
-    bool _275;
-    if (_268)
+    bool _282 = m.bias0.y > 0.0;
+    bool _289;
+    if (_282)
     {
-        _275 = dist > m.bias0.y;
+        _289 = dist > m.bias0.y;
     }
     else
     {
-        _275 = _268;
+        _289 = _282;
     }
-    if (_275)
+    if (_289 && (rowScale >= 0.0))
     {
         return 7u;
     }
@@ -273,16 +277,16 @@ uint scene_lod_next(thread const uint& was, thread const SceneModel& m, thread c
     float param_10 = rowScale;
     float param_11 = lodScale;
     uint want = scene_lod_want(param_8, param_9, param_10, param_11);
-    uint _339;
+    uint _356;
     if (frame == 1u)
     {
-        _339 = 65535u;
+        _356 = 65535u;
     }
     else
     {
-        _339 = frame - 1u;
+        _356 = frame - 1u;
     }
-    uint before = _339;
+    uint before = _356;
     if (seen != before)
     {
         uint param_12 = want;
@@ -307,34 +311,34 @@ uint scene_lod_next(thread const uint& was, thread const SceneModel& m, thread c
     }
     else
     {
-        bool _409 = want != shows;
-        bool _425;
-        if (_409)
+        bool _426 = want != shows;
+        bool _442;
+        if (_426)
         {
             SceneModel param_16 = m;
             float param_17 = dist * 0.9700000286102294921875;
             float param_18 = rowScale;
             float param_19 = lodScale;
-            _425 = scene_lod_want(param_16, param_17, param_18, param_19) != shows;
+            _442 = scene_lod_want(param_16, param_17, param_18, param_19) != shows;
         }
         else
         {
-            _425 = _409;
+            _442 = _426;
         }
-        bool _441;
-        if (_425)
+        bool _458;
+        if (_442)
         {
             SceneModel param_20 = m;
             float param_21 = dist * 1.0299999713897705078125;
             float param_22 = rowScale;
             float param_23 = lodScale;
-            _441 = scene_lod_want(param_20, param_21, param_22, param_23) != shows;
+            _458 = scene_lod_want(param_20, param_21, param_22, param_23) != shows;
         }
         else
         {
-            _441 = _425;
+            _458 = _442;
         }
-        if (_441)
+        if (_458)
         {
             from = shows;
             shows = want;
@@ -358,41 +362,41 @@ static inline __attribute__((always_inline))
 uint scene_lod_settled(thread const uint& word)
 {
     uint param = word;
-    uint _469;
+    uint _486;
     if (scene_lod_past_half(param))
     {
-        _469 = word & 7u;
+        _486 = word & 7u;
     }
     else
     {
-        _469 = (word >> 3u) & 7u;
+        _486 = (word >> 3u) & 7u;
     }
-    return _469;
+    return _486;
 }
 
 static inline __attribute__((always_inline))
-bool ray_member(thread const uint& row, thread const bool& fromActive, thread uint& bottomRow, device Instances& _878, constant SceneRayParams& _918, device Models& _950, device Levels& _982, device Bottoms& _1025)
+bool ray_member(thread const uint& row, thread const bool& fromActive, thread uint& bottomRow, device Instances& _895, constant SceneRayParams& _935, device Models& _967, device Levels& _999, device Bottoms& _1042)
 {
     bottomRow = 0u;
-    SceneInstance _883;
-    _883.lo = _878.instances[row].lo;
-    _883.hi = _878.instances[row].hi;
-    _883.meta = _878.instances[row].meta;
-    _883.extra = _878.instances[row].extra;
-    SceneInstance inst = _883;
+    SceneInstance _900;
+    _900.lo = _895.instances[row].lo;
+    _900.hi = _895.instances[row].hi;
+    _900.meta = _895.instances[row].meta;
+    _900.extra = _895.instances[row].extra;
+    SceneInstance inst = _900;
     uint flags = inst.meta.y;
     uint need = 3u;
-    bool _892 = (flags & need) != need;
-    bool _899;
-    if (!_892)
+    bool _909 = (flags & need) != need;
+    bool _916;
+    if (!_909)
     {
-        _899 = (flags & 4u) != 0u;
+        _916 = (flags & 4u) != 0u;
     }
     else
     {
-        _899 = _892;
+        _916 = _909;
     }
-    if (_899)
+    if (_916)
     {
         return false;
     }
@@ -401,34 +405,34 @@ bool ray_member(thread const uint& row, thread const bool& fromActive, thread ui
     {
         return false;
     }
-    float3 near = fast::clamp(_918.u_reach.xyz, inst.lo.xyz, inst.hi.xyz) - _918.u_reach.xyz;
-    if (dot(near, near) > (_918.u_reach.w * _918.u_reach.w))
+    float3 near = fast::clamp(_935.u_reach.xyz, inst.lo.xyz, inst.hi.xyz) - _935.u_reach.xyz;
+    if (dot(near, near) > (_935.u_reach.w * _935.u_reach.w))
     {
         return false;
     }
-    SceneModel _956;
-    _956.head = _950.models[inst.meta.x].head;
-    _956.bias0 = _950.models[inst.meta.x].bias0;
-    _956.dist0 = _950.models[inst.meta.x].dist0;
-    _956.dist1 = _950.models[inst.meta.x].dist1;
-    _956.start0 = _950.models[inst.meta.x].start0;
-    _956.start1 = _950.models[inst.meta.x].start1;
-    SceneModel m = _956;
+    SceneModel _973;
+    _973.head = _967.models[inst.meta.x].head;
+    _973.bias0 = _967.models[inst.meta.x].bias0;
+    _973.dist0 = _967.models[inst.meta.x].dist0;
+    _973.dist1 = _967.models[inst.meta.x].dist1;
+    _973.start0 = _967.models[inst.meta.x].start0;
+    _973.start1 = _967.models[inst.meta.x].start1;
+    SceneModel m = _973;
     if (m.head.w == 4294967295u)
     {
         return false;
     }
-    float3 param = _918.u_eye.xyz;
+    float3 param = _935.u_eye.xyz;
     float3 param_1 = inst.lo.xyz;
     float3 param_2 = inst.hi.xyz;
     float dist = scene_box_distance(param, param_1, param_2);
-    uint param_3 = _982.levels[row];
+    uint param_3 = _999.levels[row];
     SceneModel param_4 = m;
     float param_5 = dist;
     float param_6 = inst.lo.w;
-    float param_7 = _918.u_eye.w;
-    float4 param_8 = _918.u_lod;
-    uint param_9 = _918.u_fade.x;
+    float param_7 = _935.u_eye.w;
+    float4 param_8 = _935.u_lod;
+    uint param_9 = _935.u_fade.x;
     uint param_10 = scene_lod_next(param_3, param_4, param_5, param_6, param_7, param_8, param_9);
     uint level0 = scene_lod_settled(param_10);
     if (level0 >= m.head.x)
@@ -436,18 +440,18 @@ bool ray_member(thread const uint& row, thread const bool& fromActive, thread ui
         return false;
     }
     bottomRow = m.head.w + level0;
-    uint4 b = _1025.bottoms[bottomRow];
-    bool _1032 = b.x != 0u;
-    bool _1039;
-    if (!_1032)
+    uint4 b = _1042.bottoms[bottomRow];
+    bool _1049 = b.x != 0u;
+    bool _1056;
+    if (!_1049)
     {
-        _1039 = b.y != 0u;
+        _1056 = b.y != 0u;
     }
     else
     {
-        _1039 = _1032;
+        _1056 = _1049;
     }
-    return _1039;
+    return _1056;
 }
 
 static inline __attribute__((always_inline))
@@ -457,9 +461,9 @@ float scene_sway(thread const uint& flags)
 }
 
 static inline __attribute__((always_inline))
-float scene_sway_at(thread const uint& flags, thread const float& dist, constant WindUniforms& _489)
+float scene_sway_at(thread const uint& flags, thread const float& dist, constant WindUniforms& _506)
 {
-    if ((_489.u_wind.z <= 0.0) || (dist >= 400.0))
+    if ((_506.u_wind.z <= 0.0) || (dist >= 400.0))
     {
         return 0.0;
     }
@@ -474,16 +478,16 @@ float scene_swings(thread const uint& flags)
 }
 
 static inline __attribute__((always_inline))
-float4 wind_field(thread const float2& at, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _489)
+float4 wind_field(thread const float2& at, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _506)
 {
-    return map_wind.sample(map_windSmplr, ((at * _489.u_wind_tile.z) - _489.u_wind_tile.xy), level(0.0));
+    return map_wind.sample(map_windSmplr, ((at * _506.u_wind_tile.z) - _506.u_wind_tile.xy), level(0.0));
 }
 
 static inline __attribute__((always_inline))
-float wind_gust(thread const float2& at, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _489)
+float wind_gust(thread const float2& at, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _506)
 {
     float2 param = at;
-    return wind_field(param, map_wind, map_windSmplr, _489).w;
+    return wind_field(param, map_wind, map_windSmplr, _506).w;
 }
 
 static inline __attribute__((always_inline))
@@ -493,7 +497,7 @@ float wind_sine(thread const float& turns)
 }
 
 static inline __attribute__((always_inline))
-float2 wind_lean(thread const float2& root, thread const float& sway, thread const float& cycles, thread const float& gust, thread const float& time, constant WindUniforms& _489)
+float2 wind_lean(thread const float2& root, thread const float& sway, thread const float& cycles, thread const float& gust, thread const float& time, constant WindUniforms& _506)
 {
     float own = fract((root.x * 0.173099994659423828125) + (root.y * 0.317900002002716064453125));
     float swing = 0.4000000059604644775390625 + (0.60000002384185791015625 * gust);
@@ -501,16 +505,16 @@ float2 wind_lean(thread const float2& root, thread const float& sway, thread con
     float along = (0.25 + (0.5 * gust)) + ((0.25 * swing) * wind_sine(param));
     float param_1 = ((cycles + 5.0) * time) + (own * 7.0);
     float across = (0.1500000059604644775390625 * swing) * wind_sine(param_1);
-    float2 way = _489.u_wind.xy;
-    return ((way * along) + (float2(-way.y, way.x) * across)) * (sway * _489.u_wind.z);
+    float2 way = _506.u_wind.xy;
+    return ((way * along) + (float2(-way.y, way.x) * across)) * (sway * _506.u_wind.z);
 }
 
 static inline __attribute__((always_inline))
-float2 scene_lean_of(thread const ScenePose& pose, thread const uint& flags, thread const float& dist, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _489)
+float2 scene_lean_of(thread const ScenePose& pose, thread const uint& flags, thread const float& dist, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _506)
 {
     uint param = flags;
     float param_1 = dist;
-    float sway = scene_sway_at(param, param_1, _489);
+    float sway = scene_sway_at(param, param_1, _506);
     if (sway <= 0.0)
     {
         return float2(0.0);
@@ -521,9 +525,9 @@ float2 scene_lean_of(thread const ScenePose& pose, thread const uint& flags, thr
     float2 param_4 = root;
     float param_5 = sway;
     float param_6 = scene_swings(param_2);
-    float param_7 = wind_gust(param_3, map_wind, map_windSmplr, _489);
-    float param_8 = _489.u_wind_before.z;
-    return wind_lean(param_4, param_5, param_6, param_7, param_8, _489);
+    float param_7 = wind_gust(param_3, map_wind, map_windSmplr, _506);
+    float param_8 = _506.u_wind_before.z;
+    return wind_lean(param_4, param_5, param_6, param_7, param_8, _506);
 }
 
 static inline __attribute__((always_inline))
@@ -545,57 +549,57 @@ ScenePose scene_lean(thread ScenePose& p, thread const float2& lean)
 }
 
 static inline __attribute__((always_inline))
-void ray_row_write(thread const uint& slot, thread const uint& rowLayout, thread const float4& r0, thread const float4& r1, thread const float4& r2, thread const uint2& bottom, thread const uint& user, thread const uint& mask, thread const uint& options, device RayRows& _661)
+void ray_row_write(thread const uint& slot, thread const uint& rowLayout, thread const float4& r0, thread const float4& r1, thread const float4& r2, thread const uint2& bottom, thread const uint& user, thread const uint& mask, thread const uint& options, device RayRows& _678)
 {
     if (rowLayout == 1u)
     {
         uint w = slot * 18u;
-        _661.rayRows[w + 0u] = as_type<uint>(r0.x);
-        _661.rayRows[w + 1u] = as_type<uint>(r1.x);
-        _661.rayRows[w + 2u] = as_type<uint>(r2.x);
-        _661.rayRows[w + 3u] = as_type<uint>(r0.y);
-        _661.rayRows[w + 4u] = as_type<uint>(r1.y);
-        _661.rayRows[w + 5u] = as_type<uint>(r2.y);
-        _661.rayRows[w + 6u] = as_type<uint>(r0.z);
-        _661.rayRows[w + 7u] = as_type<uint>(r1.z);
-        _661.rayRows[w + 8u] = as_type<uint>(r2.z);
-        _661.rayRows[w + 9u] = as_type<uint>(r0.w);
-        _661.rayRows[w + 10u] = as_type<uint>(r1.w);
-        _661.rayRows[w + 11u] = as_type<uint>(r2.w);
-        _661.rayRows[w + 12u] = options;
-        _661.rayRows[w + 13u] = mask;
-        _661.rayRows[w + 14u] = 0u;
-        _661.rayRows[w + 15u] = user;
-        _661.rayRows[w + 16u] = bottom.x;
-        _661.rayRows[w + 17u] = bottom.y;
+        _678.rayRows[w + 0u] = as_type<uint>(r0.x);
+        _678.rayRows[w + 1u] = as_type<uint>(r1.x);
+        _678.rayRows[w + 2u] = as_type<uint>(r2.x);
+        _678.rayRows[w + 3u] = as_type<uint>(r0.y);
+        _678.rayRows[w + 4u] = as_type<uint>(r1.y);
+        _678.rayRows[w + 5u] = as_type<uint>(r2.y);
+        _678.rayRows[w + 6u] = as_type<uint>(r0.z);
+        _678.rayRows[w + 7u] = as_type<uint>(r1.z);
+        _678.rayRows[w + 8u] = as_type<uint>(r2.z);
+        _678.rayRows[w + 9u] = as_type<uint>(r0.w);
+        _678.rayRows[w + 10u] = as_type<uint>(r1.w);
+        _678.rayRows[w + 11u] = as_type<uint>(r2.w);
+        _678.rayRows[w + 12u] = options;
+        _678.rayRows[w + 13u] = mask;
+        _678.rayRows[w + 14u] = 0u;
+        _678.rayRows[w + 15u] = user;
+        _678.rayRows[w + 16u] = bottom.x;
+        _678.rayRows[w + 17u] = bottom.y;
         return;
     }
     uint w_1 = slot * 16u;
-    _661.rayRows[w_1 + 0u] = as_type<uint>(r0.x);
-    _661.rayRows[w_1 + 1u] = as_type<uint>(r0.y);
-    _661.rayRows[w_1 + 2u] = as_type<uint>(r0.z);
-    _661.rayRows[w_1 + 3u] = as_type<uint>(r0.w);
-    _661.rayRows[w_1 + 4u] = as_type<uint>(r1.x);
-    _661.rayRows[w_1 + 5u] = as_type<uint>(r1.y);
-    _661.rayRows[w_1 + 6u] = as_type<uint>(r1.z);
-    _661.rayRows[w_1 + 7u] = as_type<uint>(r1.w);
-    _661.rayRows[w_1 + 8u] = as_type<uint>(r2.x);
-    _661.rayRows[w_1 + 9u] = as_type<uint>(r2.y);
-    _661.rayRows[w_1 + 10u] = as_type<uint>(r2.z);
-    _661.rayRows[w_1 + 11u] = as_type<uint>(r2.w);
-    _661.rayRows[w_1 + 12u] = (user & 16777215u) | (mask << 24u);
-    _661.rayRows[w_1 + 13u] = (options & 255u) << 24u;
-    _661.rayRows[w_1 + 14u] = bottom.x;
-    _661.rayRows[w_1 + 15u] = bottom.y;
+    _678.rayRows[w_1 + 0u] = as_type<uint>(r0.x);
+    _678.rayRows[w_1 + 1u] = as_type<uint>(r0.y);
+    _678.rayRows[w_1 + 2u] = as_type<uint>(r0.z);
+    _678.rayRows[w_1 + 3u] = as_type<uint>(r0.w);
+    _678.rayRows[w_1 + 4u] = as_type<uint>(r1.x);
+    _678.rayRows[w_1 + 5u] = as_type<uint>(r1.y);
+    _678.rayRows[w_1 + 6u] = as_type<uint>(r1.z);
+    _678.rayRows[w_1 + 7u] = as_type<uint>(r1.w);
+    _678.rayRows[w_1 + 8u] = as_type<uint>(r2.x);
+    _678.rayRows[w_1 + 9u] = as_type<uint>(r2.y);
+    _678.rayRows[w_1 + 10u] = as_type<uint>(r2.z);
+    _678.rayRows[w_1 + 11u] = as_type<uint>(r2.w);
+    _678.rayRows[w_1 + 12u] = (user & 16777215u) | (mask << 24u);
+    _678.rayRows[w_1 + 13u] = (options & 255u) << 24u;
+    _678.rayRows[w_1 + 14u] = bottom.x;
+    _678.rayRows[w_1 + 15u] = bottom.y;
 }
 
-kernel void cs(constant SceneRayParams& _918 [[buffer(2)]], device Chunks& _1077 [[buffer(6)]], constant WindUniforms& _489 [[buffer(3)]], device Lists& _1231 [[buffer(7)]], device Instances& _878 [[buffer(8)]], device Models& _950 [[buffer(9)]], device Poses& _1314 [[buffer(10)]], device Bottoms& _1025 [[buffer(11)]], device Counts& _1202 [[buffer(12)]], device RayRows& _661 [[buffer(13)]], device RayCount& _1196 [[buffer(14)]], device Levels& _982 [[buffer(15)]], texture2d<float> map_wind [[texture(6)]], sampler map_windSmplr [[sampler(6)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_NumWorkGroups [[threadgroups_per_grid]])
+kernel void cs(constant SceneRayParams& _935 [[buffer(2)]], device Chunks& _1094 [[buffer(6)]], constant WindUniforms& _506 [[buffer(3)]], device Lists& _1248 [[buffer(7)]], device Instances& _895 [[buffer(8)]], device Models& _967 [[buffer(9)]], device Poses& _1331 [[buffer(10)]], device Bottoms& _1042 [[buffer(11)]], device Counts& _1219 [[buffer(12)]], device RayRows& _678 [[buffer(13)]], device RayCount& _1213 [[buffer(14)]], device Levels& _999 [[buffer(15)]], texture2d<float> map_wind [[texture(6)]], sampler map_windSmplr [[sampler(6)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_NumWorkGroups [[threadgroups_per_grid]])
 {
     threadgroup uint s_total;
     threadgroup spvUnsafeArray<uint, 64> s_scan;
     uint g = gl_WorkGroupID.x;
     uint t = gl_LocalInvocationID.x;
-    uint side = _918.u_window.z;
+    uint side = _935.u_window.z;
     uint cells = side * side;
     bool fromActive = g >= cells;
     uint first = 0u;
@@ -603,59 +607,59 @@ kernel void cs(constant SceneRayParams& _918 [[buffer(2)]], device Chunks& _1077
     if (fromActive)
     {
         uint block = g - cells;
-        first = ((device uint*)&_1077.chunks[0].range)[0u] + (block * 256u);
-        count = min(256u, (_918.u_counts.y - (block * 256u)));
+        first = ((device uint*)&_1094.chunks[0].range)[0u] + (block * 256u);
+        count = min(256u, (_935.u_counts.y - (block * 256u)));
     }
     else
     {
-        uint cx = _918.u_window.x + (g % side);
-        uint cz = _918.u_window.y + (g / side);
-        bool _1109 = cx < _918.u_window.w;
-        bool _1116;
-        if (_1109)
+        uint cx = _935.u_window.x + (g % side);
+        uint cz = _935.u_window.y + (g / side);
+        bool _1126 = cx < _935.u_window.w;
+        bool _1133;
+        if (_1126)
         {
-            _1116 = cz < _918.u_counts.x;
+            _1133 = cz < _935.u_counts.x;
         }
         else
         {
-            _1116 = _1109;
+            _1133 = _1126;
         }
-        if (_1116)
+        if (_1133)
         {
-            uint _1128 = ((cz * _918.u_window.w) + cx) + 1u;
-            SceneChunk_1 _1132;
-            _1132.lo = _1077.chunks[_1128].lo;
-            _1132.hi = _1077.chunks[_1128].hi;
-            _1132.range = _1077.chunks[_1128].range;
-            SceneChunk_1 c = _1132;
-            float3 near = fast::clamp(_918.u_reach.xyz, c.lo.xyz, c.hi.xyz) - _918.u_reach.xyz;
+            uint _1145 = ((cz * _935.u_window.w) + cx) + 1u;
+            SceneChunk_1 _1149;
+            _1149.lo = _1094.chunks[_1145].lo;
+            _1149.hi = _1094.chunks[_1145].hi;
+            _1149.range = _1094.chunks[_1145].range;
+            SceneChunk_1 c = _1149;
+            float3 near = fast::clamp(_935.u_reach.xyz, c.lo.xyz, c.hi.xyz) - _935.u_reach.xyz;
             bool casts = (c.range.z & 2u) != 0u;
-            bool _1159;
+            bool _1176;
             if (casts)
             {
-                _1159 = c.range.y > 0u;
+                _1176 = c.range.y > 0u;
             }
             else
             {
-                _1159 = casts;
+                _1176 = casts;
             }
-            bool _1171;
-            if (_1159)
+            bool _1188;
+            if (_1176)
             {
-                _1171 = dot(near, near) <= (_918.u_reach.w * _918.u_reach.w);
+                _1188 = dot(near, near) <= (_935.u_reach.w * _935.u_reach.w);
             }
             else
             {
-                _1171 = _1159;
+                _1188 = _1176;
             }
-            if (_1171)
+            if (_1188)
             {
                 first = c.range.x;
                 count = c.range.y;
             }
         }
     }
-    bool writing = _918.u_counts.z == 1u;
+    bool writing = _935.u_counts.z == 1u;
     if (t == 0u)
     {
         s_total = 0u;
@@ -664,10 +668,10 @@ kernel void cs(constant SceneRayParams& _918 [[buffer(2)]], device Chunks& _1077
     uint base = 0u;
     if (writing)
     {
-        base = _1196.rayCount[0] + _1202.counts[g];
+        base = _1213.rayCount[0] + _1219.counts[g];
     }
     uint param_2;
-    uint _1265;
+    uint _1282;
     for (uint i0 = 0u; i0 < count; i0 += 64u)
     {
         uint i = i0 + t;
@@ -676,12 +680,12 @@ kernel void cs(constant SceneRayParams& _918 [[buffer(2)]], device Chunks& _1077
         bool keep = false;
         if (i < count)
         {
-            row = _1231.lists[first + i];
+            row = _1248.lists[first + i];
             uint param = row;
             bool param_1 = fromActive;
-            bool _1242 = ray_member(param, param_1, param_2, _878, _918, _950, _982, _1025);
+            bool _1259 = ray_member(param, param_1, param_2, _895, _935, _967, _999, _1042);
             bottomRow = param_2;
-            keep = _1242;
+            keep = _1259;
         }
         uint mine = uint(keep);
         s_scan[t] = mine;
@@ -690,13 +694,13 @@ kernel void cs(constant SceneRayParams& _918 [[buffer(2)]], device Chunks& _1077
         {
             if (t >= o)
             {
-                _1265 = s_scan[t - o];
+                _1282 = s_scan[t - o];
             }
             else
             {
-                _1265 = 0u;
+                _1282 = 0u;
             }
-            uint add = _1265;
+            uint add = _1282;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             s_scan[t] += add;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -704,44 +708,44 @@ kernel void cs(constant SceneRayParams& _918 [[buffer(2)]], device Chunks& _1077
         if (writing && keep)
         {
             uint slot = ((base + s_total) + s_scan[t]) - 1u;
-            if (slot < _918.u_rows.x)
+            if (slot < _935.u_rows.x)
             {
-                SceneInstance _1308;
-                _1308.lo = _878.instances[row].lo;
-                _1308.hi = _878.instances[row].hi;
-                _1308.meta = _878.instances[row].meta;
-                _1308.extra = _878.instances[row].extra;
-                SceneInstance inst = _1308;
-                ScenePose _1320;
-                _1320.r0 = _1314.poses[inst.meta.z].r0;
-                _1320.r1 = _1314.poses[inst.meta.z].r1;
-                _1320.r2 = _1314.poses[inst.meta.z].r2;
-                ScenePose p = _1320;
-                float3 param_3 = _918.u_eye.xyz;
+                SceneInstance _1325;
+                _1325.lo = _895.instances[row].lo;
+                _1325.hi = _895.instances[row].hi;
+                _1325.meta = _895.instances[row].meta;
+                _1325.extra = _895.instances[row].extra;
+                SceneInstance inst = _1325;
+                ScenePose _1337;
+                _1337.r0 = _1331.poses[inst.meta.z].r0;
+                _1337.r1 = _1331.poses[inst.meta.z].r1;
+                _1337.r2 = _1331.poses[inst.meta.z].r2;
+                ScenePose p = _1337;
+                float3 param_3 = _935.u_eye.xyz;
                 float3 param_4 = inst.lo.xyz;
                 float3 param_5 = inst.hi.xyz;
                 ScenePose param_6 = p;
                 uint param_7 = inst.meta.y;
                 float param_8 = scene_box_distance(param_3, param_4, param_5);
                 ScenePose param_9 = p;
-                float2 param_10 = scene_lean_of(param_6, param_7, param_8, map_wind, map_windSmplr, _489);
-                ScenePose _1344 = scene_lean(param_9, param_10);
-                p = _1344;
-                uint4 b = _1025.bottoms[bottomRow];
+                float2 param_10 = scene_lean_of(param_6, param_7, param_8, map_wind, map_windSmplr, _506);
+                ScenePose _1361 = scene_lean(param_9, param_10);
+                p = _1361;
+                uint4 b = _1042.bottoms[bottomRow];
                 uint param_11 = slot;
-                uint param_12 = _918.u_counts.w;
+                uint param_12 = _935.u_counts.w;
                 float4 param_13 = p.r0;
                 float4 param_14 = p.r1;
                 float4 param_15 = p.r2;
                 uint2 param_16 = b.xy;
                 uint param_17 = bottomRow;
-                uint param_18 = _918.u_rows.y;
+                uint param_18 = _935.u_rows.y;
                 uint param_19 = 0u;
-                ray_row_write(param_11, param_12, param_13, param_14, param_15, param_16, param_17, param_18, param_19, _661);
+                ray_row_write(param_11, param_12, param_13, param_14, param_15, param_16, param_17, param_18, param_19, _678);
             }
             else
             {
-                uint _1375 = atomic_fetch_add_explicit((device atomic_uint*)&_1196.rayCount[1], 1u, memory_order_relaxed);
+                uint _1392 = atomic_fetch_add_explicit((device atomic_uint*)&_1213.rayCount[1], 1u, memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -753,10 +757,10 @@ kernel void cs(constant SceneRayParams& _918 [[buffer(2)]], device Chunks& _1077
     }
     if ((!writing) && (t == 0u))
     {
-        _1202.counts[g] = s_total;
+        _1219.counts[g] = s_total;
         if (g == 0u)
         {
-            _1202.counts[gl_NumWorkGroups.x] = 0u;
+            _1219.counts[gl_NumWorkGroups.x] = 0u;
         }
     }
 }

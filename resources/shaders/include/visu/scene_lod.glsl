@@ -39,7 +39,7 @@ uint scene_lod_word(uint shows, uint from, uint come, uint frame)
 // the level for `dist`, or none past the model's cull distance
 uint scene_lod_want(SceneModel m, float dist, float rowScale, float lodScale)
 {
-    if (m.bias.y > 0.0 && dist > m.bias.y) {
+    if (m.bias.y > 0.0 && dist > m.bias.y && rowScale >= 0.0) {
         return SCENE_LOD_GONE;
     }
     return scene_lod_pick(m, dist, rowScale, lodScale);

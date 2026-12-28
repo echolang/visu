@@ -1,0 +1,451 @@
+/**
+ * A story under way. `advance` once an update; only the lines the current step waits at are looked at, and
+ * nothing is allocated.
+ *
+ * Every track goes on until it stands at something, so lines that take no time all run in one update. When
+ * the first track is through, the next step begins, one step an update.
+ */
+
+namespace visu::story;
+
+private struct SeatedTerm
+{
+    public function<bool()> $ask;
+    public bool $negated;
+    public float32 $held;
+
+    /**
+     * Seconds it has been so.
+     */
+    public float32 $since = 0.0f;
+}
+
+private struct SeatedOp
+{
+    public StoryOpKind $kind;
+    public bool $also = false;
+    public StoryAct? $act = null;
+
+    /**
+     * The act's number in its step.
+     */
+    public int32 $number = 0;
+    public array<SeatedTerm> $terms = array<SeatedTerm>();
+    public float32 $seconds = 0.0f;
+    public int32 $to = -1;
+    public int32 $line = 0;
+
+    public constructor(StoryOpKind $kind)
+    {
+        $this->kind = $kind;
+    }
+}
+
+private struct SeatedStep
+{
+    public array<array<SeatedOp>> $tracks = array<array<SeatedOp>>();
+}
+
+private struct TrackState
+{
+    /**
+     * The line it stands at, -1 before it is set going.
+     */
+    public int32 $at = -1;
+
+    /**
+     * The act it stands at was begun; seconds it stands there.
+     */
+    public bool $begun = false;
+    public float32 $stood = 0.0f;
+}
+
+public class StoryRun
+{
+    public const Story $story;
+    private array<SeatedStep> $steps;
+    private array<TrackState> $states;
+
+    /**
+     * Acts of this step that are taken back when it is left.
+     */
+    private array<int32> $lasting;
+    private int32 $step = 0;
+    private bool $fresh = true;
+    private bool $ended = false;
+
+    private constructor(Story $story, array<SeatedStep> $steps, usize $tracks, usize $acts)
+    {
+        $this->story = $story;
+        $this->steps = $steps;
+        $this->states = arr::room<TrackState>($tracks);
+        $this->lasting = arr::room<int32>($acts);
+    }
+
+    /**
+     * Look every word of `$story` up in `$words`. In a load.
+     */
+    public static function seat(Story $story, const StoryWords& $words) : result<StoryRun, StoryError>
+    {
+        array<SeatedStep> $steps = array<SeatedStep>();
+        usize $most = 0;
+        int32 $acts = 0;
+        foreach ($story->steps as const &$step) {
+            SeatedStep $seated = SeatedStep();
+            int32 $number = 0;
+            foreach ($step->tracks as const &$track) {
+                array<SeatedOp> $ops = array<SeatedOp>();
+                foreach ($track as const &$op) {
+                    SeatedOp $made = guard seatOp($op, $words) else ($why) {
+                        return .error(.line($story->id, $op->line, $why));
+                    }
+                    $made->number = $number;
+                    $number = $number + 1;
+                    $ops[] = $made;
+                }
+
+                $seated->tracks->push($ops);
+            }
+
+            $most = std::math::max($most, $step->tracks->count());
+            $acts = std::math::max($acts, $number);
+            $steps[] = $seated;
+        }
+
+        return .ok(StoryRun($story, $steps, $most, $acts as usize));
+    }
+
+    public const function over() : bool
+    {
+        return $this->ended;
+    }
+
+    /**
+     * The step it is in.
+     */
+    public const function current() : string
+    {
+        return $this->story->steps[$this->step as usize]->name;
+    }
+
+    /**
+     * The line of the file each track that is under way stands at.
+     */
+    public const function lines() : array<int32>
+    {
+        array<int32> $out = array<int32>();
+        foreach ($this->states as $k => const &$state) {
+            const array<SeatedOp>& $ops = $this->steps[$this->step as usize]->tracks[$k];
+            if ($state->at >= 0 && ($state->at as usize) < $ops->count()) {
+                $out[] = $ops[$state->at as usize]->line;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * `$dt` seconds on.
+     */
+    public function advance(float32 $dt) : void
+    {
+        if ($this->ended) {
+            return;
+        }
+
+        if ($this->fresh) {
+            $this->begin();
+        }
+
+        int32 $here = $this->step;
+        usize $count = $this->steps[$here as usize]->tracks->count();
+        for (usize $k = 0; $k < $count; $k++) {
+            int32 $go = $this->track($k, $dt);
+            if ($go >= 0) {
+                $this->enter($go);
+                return;
+            }
+
+            if ($this->ended || $this->fresh) {
+                // an act took the story somewhere else
+                return;
+            }
+        }
+
+        if ($this->states[0]->at >= $this->steps[$here as usize]->tracks[0]->count() as int32) {
+            $this->enter($here + 1);
+        }
+    }
+
+    /**
+     * Leave this step and go to step `$name`. False when there is none.
+     */
+    public function jump(const string& $name) : bool
+    {
+        int32 $to = $this->story->step($name);
+        if ($to < 0) {
+            return false;
+        }
+
+        $this->enter($to);
+        return true;
+    }
+
+    /**
+     * On to the next step, as if this one were through.
+     */
+    public function skip() : void
+    {
+        if (!$this->ended) {
+            $this->enter($this->step + 1);
+        }
+    }
+
+    /**
+     * Take back what the step holds, without going on: the scene goes.
+     */
+    public function release() : void
+    {
+        foreach ($this->lasting as $number) {
+            StoryAct $act = guard $this->numbered($number) else {
+                continue;
+            }
+            function<void()>? $leave = $act->leave;
+            if ($leave != null) {
+                function<void()> $back = guard $leave;
+                $back();
+            }
+        }
+
+        $this->lasting->clear();
+    }
+
+    public const function progress() : StoryProgress
+    {
+        StoryProgress $out = StoryProgress();
+        $out->over = $this->ended;
+        if ($this->ended) {
+            return $out;
+        }
+
+        $out->step = $this->current();
+        $out->hash = $this->story->steps[$this->step as usize]->hash;
+        if ($this->fresh) {
+            return $out;
+        }
+
+        foreach ($this->states as const &$state) {
+            $out->at->push($state->at);
+        }
+
+        $out->lasting = $this->lasting->clone();
+        return $out;
+    }
+
+    /**
+     * Go on from `$from`, before the first `advance`. A step that reads otherwise now, or is to begin afresh,
+     * begins again; one that is gone begins the story again. What an act was in the middle of it does again.
+     */
+    public function resume(const StoryProgress& $from) : void
+    {
+        $this->ended = $from->over;
+        if ($from->over) {
+            return;
+        }
+
+        $this->step = std::math::max($this->story->step($from->step), 0);
+        $this->fresh = true;
+        const StoryStep& $step = $this->story->steps[$this->step as usize];
+        if ($step->name != $from->step || $step->afresh || $step->hash != $from->hash || $from->at->count() != $step->tracks->count()) {
+            return;
+        }
+
+        foreach ($from->at as $k => $at) {
+            if ($at < -1 || $at > $step->tracks[$k]->count() as int32) {
+                return;
+            }
+        }
+
+        $this->fresh = false;
+        $this->states->clear();
+        foreach ($from->at as $at) {
+            TrackState $state = TrackState();
+            $state->at = $at;
+            $this->states[] = $state;
+        }
+
+        $this->lasting->clear();
+        foreach ($from->lasting as $number) {
+            StoryAct $act = guard $this->numbered($number) else {
+                continue;
+            }
+            if ($act->leave == null) {
+                continue;
+            }
+
+            $this->lasting[] = $number;
+            function<void()> $begin = $act->begin;
+            $begin();
+        }
+    }
+
+    private function enter(int32 $step) : void
+    {
+        $this->release();
+        if ($step >= $this->steps->count() as int32) {
+            $this->ended = true;
+            return;
+        }
+
+        $this->step = $step;
+        $this->ended = false;
+        $this->fresh = true;
+    }
+
+    private function begin() : void
+    {
+        $this->fresh = false;
+        $this->states->clear();
+        SeatedStep& $step = $this->steps[$this->step as usize];
+        foreach ($step->tracks as &$track) {
+            $this->states[] = TrackState();
+            foreach ($track as &$op) {
+                foreach ($op->terms as &$term) {
+                    $term->since = 0.0f;
+                }
+            }
+        }
+
+        $this->states[0]->at = 0;
+    }
+
+    /**
+     * Track `$k` as far as it goes. The step it asks for, or -1.
+     */
+    private function track(usize $k, float32 $dt) : int32
+    {
+        int32 $step = $this->step;
+        // only the first thing it stands at has waited these seconds
+        float32 $left = $dt;
+        while (true) {
+            TrackState& $state = $this->states[$k];
+            array<SeatedOp>& $ops = $this->steps[$step as usize]->tracks[$k];
+            if ($state->at < 0 || $state->at >= $ops->count() as int32) {
+                return -1;
+            }
+
+            SeatedOp& $op = $ops[$state->at as usize];
+            int32 $next = $state->at + 1;
+            if ($op->kind == StoryOpKind::go) {
+                return $op->to;
+            }
+
+            if ($op->kind == StoryOpKind::rest) {
+                $state->stood = $state->stood + $left;
+                if ($state->stood < $op->seconds) {
+                    return -1;
+                }
+            } else if ($op->kind == StoryOpKind::wait) {
+                if (!holds($op, $left)) {
+                    return -1;
+                }
+            } else if ($op->kind == StoryOpKind::fork) {
+                if (!holds($op, 0.0f)) {
+                    $next = $op->to;
+                }
+            } else if ($op->kind == StoryOpKind::arm) {
+                $this->states[$op->to as usize]->at = 0;
+            } else {
+                StoryAct $act = guard $op->act;
+                if (!$state->begun) {
+                    $state->begun = true;
+                    if ($act->leave != null) {
+                        $this->lasting[] = $op->number;
+                    }
+
+                    function<void()> $begin = $act->begin;
+                    $begin();
+                    if ($this->fresh || $this->ended || $this->step != $step) {
+                        return -1;
+                    }
+                }
+
+                function<bool()>? $done = $act->done;
+                if (!$op->also && $done != null) {
+                    function<bool()> $ask = guard $done;
+                    if (!$ask()) {
+                        return -1;
+                    }
+                }
+            }
+
+            $state->at = $next;
+            $state->begun = false;
+            $state->stood = 0.0f;
+            $left = 0.0f;
+        }
+
+        return -1;
+    }
+
+    private const function numbered(int32 $number) : StoryAct?
+    {
+        foreach ($this->steps[$this->step as usize]->tracks as const &$track) {
+            foreach ($track as const &$op) {
+                if ($op->number == $number) {
+                    return $op->act;
+                }
+            }
+        }
+
+        return null;
+    }
+}
+
+/**
+ * Whether all terms hold, `$dt` seconds after they were last asked. All are asked, as each counts its own time.
+ */
+private function holds(SeatedOp& $op, float32 $dt) : bool
+{
+    bool $all = true;
+    foreach ($op->terms as &$term) {
+        function<bool()> $ask = $term->ask;
+        if ($ask() == $term->negated) {
+            $term->since = 0.0f;
+            $all = false;
+            continue;
+        }
+
+        $term->since = $term->since + $dt;
+        if ($term->since < $term->held) {
+            $all = false;
+        }
+    }
+
+    return $all;
+}
+
+private function seatOp(const StoryOp& $op, const StoryWords& $words) : result<SeatedOp, string>
+{
+    SeatedOp $out = SeatedOp($op->kind);
+    $out->also = $op->also;
+    $out->seconds = $op->seconds;
+    $out->to = $op->to;
+    $out->line = $op->line;
+    if ($op->kind == StoryOpKind::act) {
+        StoryAct $act = guard $words->act($op->words) else ($why) {
+            return .error($why);
+        }
+        $out->act = $act;
+        return .ok($out);
+    }
+
+    foreach ($op->terms as const &$term) {
+        function<bool()> $ask = guard $words->ask($term->words) else ($why) {
+            return .error($why);
+        }
+        $out->terms->push(SeatedTerm($ask, $term->negated, $term->held, 0.0f));
+    }
+
+    return .ok($out);
+}

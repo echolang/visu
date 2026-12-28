@@ -162,18 +162,27 @@ void main()
 #else
     float keyVis = 1.0;
     vec3 keyDir = moonKey ? u_moon_direction.xyz : u_sun_direction.xyz;
+    vec3 toKey = -normalize(keyDir);
+    // a pictured crown is shaded by its own leaves the more the deeper they lie. The solid that throws
+    // its shadow is far too plain to say it: look for shadow from where the light comes in
+    float wayOut = 0.0;
+    if (gbuffer.crown > 0.0) {
+        wayOut = leaf_way_out(s.N, toKey, leaf_unpack(gbuffer.finish).y);
+    }
     bool keyed = u_shadow.y > 0.5 && (through_lit || s.sheen > 0.0 || dot(s.N, keyDir) < 0.0);
 #ifdef VISU_RTSHADOW
     vec2 traced = texture(rtshadow, v_uv).rg;
+    traced.y = gbuffer.crown > 0.0 ? 0.0 : traced.y;
     if (keyed && traced.y < 1.0) {
 #else
     if (keyed) {
 #endif
-        int cascade = csm_pick(s.P);
+        vec3 at = s.P + toKey * (wayOut * gbuffer.crown);
+        int cascade = csm_pick(at);
         keyVis = 1.0 - shadow_sample(
             shadowmap,
-            s.P,
-            s.N,
+            at,
+            gbuffer.crown > 0.0 ? toKey : s.N,
             normalize(keyDir),
             u_light_space[cascade],
             cascade,
@@ -183,7 +192,7 @@ void main()
 #ifdef VISU_RTSHADOW
     keyVis = mix(keyVis, traced.x, traced.y);
 #endif
-    keyVis *= gbuffer.sunlit;
+    keyVis *= gbuffer.sunlit * exp(-LEAF_PICTURED * wayOut);
 #endif
 
     // a leaf's own crown dims the light behind it but does not stop it: only what stands beyond does
@@ -194,8 +203,7 @@ void main()
         leaf.x *= u_shade.z;
 #ifndef VISU_PEOPLE
         if (u_shadow.y > 0.5) {
-            vec3 toKey = -normalize(moonKey ? u_moon_direction.xyz : u_sun_direction.xyz);
-            vec3 past = s.P + toKey * u_shade.w;
+            vec3 past = s.P + toKey * max(u_shade.w, wayOut * gbuffer.crown);
             int c = csm_pick(past);
             beyond = 1.0 - shadow_sample(shadowmap, past, toKey, toKey, u_light_space[c], c, u_shadow.y > 1.5);
         }

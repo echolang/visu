@@ -1,0 +1,200 @@
+/**
+ * StoryRun: the order things happen in, waiting, watching, and going on from a save.
+ */
+
+use visu::runtime::{Arg, Args};
+use visu::story::{Story, StoryAct, StoryError, StoryHead, StoryProgress, StoryRun, StoryWords, parseStory};
+
+/**
+ * A world of switches that writes down what it is told.
+ */
+class Fake
+{
+    public string $log = '';
+    public bool $a = false;
+    public bool $b = false;
+    public bool $talking = false;
+
+    public constructor()
+    {
+    }
+
+    public function words() : StoryWords
+    {
+        Fake $me = $this;
+        StoryWords $w = StoryWords();
+        $w->verb('do', [Arg::text('what')], function(Args $args) : result<StoryAct, string> {
+            string $what = $args->text('what');
+            if ($what == 'nonsense') {
+                return .error('nobody knows nonsense');
+            }
+            return .ok(StoryAct(function() : void {
+                $me->log->append("{$what} ");
+            }));
+        });
+        $w->verb('say', [Arg::text('what')], function(Args $args) : result<StoryAct, string> {
+            string $what = $args->text('what');
+            return .ok(StoryAct(function() : void {
+                $me->log->append("{$what} ");
+                $me->talking = true;
+            })->until(() => !$me->talking));
+        });
+        $w->verb('goal', [Arg::text('what')], function(Args $args) : result<StoryAct, string> {
+            string $what = $args->text('what');
+            return .ok(StoryAct(function() : void {
+                $me->log->append("+{$what} ");
+            })->lasting(function() : void {
+                $me->log->append("-{$what} ");
+            }));
+        });
+        $w->condition('a', array<Arg>(), function(Args $args) : result<function<bool()>, string> {
+            return .ok(() => $me->a);
+        });
+        $w->condition('b', array<Arg>(), function(Args $args) : result<function<bool()>, string> {
+            return .ok(() => $me->b);
+        });
+        return $w;
+    }
+
+    public function seat(const string& $text) : StoryRun
+    {
+        Story $story = guard parseStory('t', $text, array<StoryHead>());
+        StoryRun $run = guard StoryRun::seat($story, $this->words());
+        return $run;
+    }
+}
+
+function steps(StoryRun $run, int32 $n) : void
+{
+    for (int32 $i = 0; $i < $n; $i++) {
+        $run->advance(0.1f);
+    }
+}
+
+test lines_run_in_order_and_wait
+{
+    Fake $f = Fake();
+    StoryRun $r = $f->seat("step one\n    do x\n    say y\n    do z\n    wait 1\n    do w\nstep two\n    also say v\n    do u\n");
+    $r->advance(0.1f);
+    assert($f->log == 'x y ', 'waits for what is said');
+    $f->talking = false;
+    $r->advance(0.1f);
+    assert($f->log == 'x y z ', 'goes on');
+    steps($r, 8);
+    assert($f->log == 'x y z ', 'rests');
+    steps($r, 6);
+    assert($f->log == 'x y z w v u ', 'also does not wait');
+    assert($r->over(), 'over');
+}
+
+test a_when_watches_beside_and_fires_once
+{
+    Fake $f = Fake();
+    StoryRun $r = $f->seat("step one\n    when a for 0.5\n        do hint\n    do x\n    wait b\nstep two\n    do y\n");
+    steps($r, 3);
+    $f->a = true;
+    steps($r, 3);
+    $f->a = false;
+    steps($r, 1);
+    $f->a = true;
+    steps($r, 4);
+    assert($f->log == 'x ', 'a break starts the count over');
+    steps($r, 10);
+    assert($f->log == 'x hint ', 'once');
+    $f->b = true;
+    steps($r, 3);
+    assert($f->log == 'x hint y ', 'the step goes on by its own lines');
+}
+
+test conditions_join_and_negate
+{
+    Fake $f = Fake();
+    StoryRun $r = $f->seat("step one\n    wait a and not b\n    do x\n");
+    $f->a = true;
+    $f->b = true;
+    steps($r, 3);
+    assert($f->log == '', 'not yet');
+    $f->b = false;
+    steps($r, 1);
+    assert($f->log == 'x ', 'now');
+}
+
+test a_story_branches
+{
+    Fake $f = Fake();
+    StoryRun $r = $f->seat("step one\n    if a\n        do yes\n        go three\n    do no\nstep two\n    do two\nstep three\n    do three\n");
+    $f->a = true;
+    steps($r, 5);
+    assert($f->log == 'yes three ', 'the branch');
+    Fake $g = Fake();
+    steps($g->seat("step one\n    if a\n        do yes\n        go three\n    do no\nstep two\n    do two\nstep three\n    do three\n"), 5);
+    assert($g->log == 'no two three ', 'the other');
+}
+
+test what_lasts_is_taken_back_with_its_step
+{
+    Fake $f = Fake();
+    StoryRun $r = $f->seat("step one\n    goal g\n    wait a\nstep two\n    goal h\n    wait b\n");
+    steps($r, 2);
+    assert($f->log == '+g ', 'held');
+    $f->a = true;
+    steps($r, 3);
+    assert($f->log == '+g -g +h ', 'taken back');
+    $r->skip();
+    assert($f->log == '+g -g +h -h ' && $r->over(), 'and on a skip');
+}
+
+test a_save_goes_on_where_it_was
+{
+    string $text = "step one\n    do x\nstep two\n    goal g\n    when a\n        do hint\n    do y\n    wait b\n    do z\n";
+    Fake $f = Fake();
+    StoryRun $r = $f->seat($text);
+    $f->a = true;
+    steps($r, 4);
+    assert($f->log == 'x +g y hint ', 'so far');
+    StoryProgress $p = $r->progress();
+
+    Fake $g = Fake();
+    StoryRun $s = $g->seat($text);
+    $s->resume($p);
+    $g->a = true;
+    steps($s, 3);
+    assert($g->log == '+g ', 'the goal is back and nothing is said twice');
+    $g->b = true;
+    steps($s, 2);
+    assert($g->log == '+g z -g ', 'on to the end');
+
+    Fake $h = Fake();
+    StoryRun $t = $h->seat("step one\n    do x\nstep two\n    do other\n    wait b\n");
+    $t->resume($p);
+    steps($t, 2);
+    assert($h->log == 'other ', 'a step that reads otherwise begins again');
+
+    StoryRun $u = $f->seat($text);
+    $r->skip();
+    $u->resume($r->progress());
+    assert($u->over(), 'over stays over');
+}
+
+test a_step_may_begin_afresh
+{
+    string $text = "step one afresh\n    do x\n    wait a\n";
+    Fake $f = Fake();
+    StoryRun $r = $f->seat($text);
+    steps($r, 2);
+    Fake $g = Fake();
+    StoryRun $s = $g->seat($text);
+    $s->resume($r->progress());
+    steps($s, 2);
+    assert($g->log == 'x ', 'again');
+}
+
+test an_unknown_word_is_refused_with_its_line
+{
+    Fake $f = Fake();
+    foreach (["step a\n    do x\n    dance\n", "step a\n    do x\n    wait c\n", "step a\n    do x\n    do nonsense\n", "step a\n    do x\n    do\n"] as const &$text) {
+        Story $story = guard parseStory('t', $text, array<StoryHead>());
+        result<StoryRun, StoryError> $r = StoryRun::seat($story, $f->words());
+        assert($r->failed() && $r->failure()->message()->contains('t.story:3:'), 'line 3');
+    }
+}

@@ -3,7 +3,7 @@
  *
  *   0 rgba16f  xyz camera-relative position, a coverage
  *   1 rgba16f  xyz world normal
- *   2 rgba8    rgb albedo
+ *   2 rgba8    rgb albedo, a how large a crown it is a picture of (1 = it is none)
  *   3 rgba8    r roughness, g metallic, b AO, a finish (visu/finish.glsl, 1 = plain)
  *   4 rgba16f  rgb emissive
  *   5 r8       GBufferId code / 255
@@ -68,6 +68,13 @@ void gbuffer_motion(vec3 position, vec3 previous)
 void gbuffer_finish(float finish)
 {
     gbuffer_out_material.a = finish;
+}
+
+// after `gbuffer_write`: this is a picture of a plant that fills a ball of `metres`. A plain solid
+// throws its shadow, so it asks for its own light from outside of that ball (lightpass.frag)
+void gbuffer_crown(float metres)
+{
+    gbuffer_out_albedo.a = 1.0 - clamp(metres / GBUFFER_CROWN_MOST, 1.0 / 255.0, 1.0);
 }
 
 void gbuffer_write(

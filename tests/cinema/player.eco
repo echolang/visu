@@ -10,6 +10,11 @@ use visu::signal::{Dispatcher, Flow};
 
 private class Hill : Stage
 {
+    /**
+     * A van goes 10 metres an update along x.
+     */
+    public float32 $share = 1.0f;
+
     public constructor()
     {
     }
@@ -19,8 +24,17 @@ private class Hill : Stage
         return 100.0f + $x;
     }
 
+    public function between(float32 $share) : void
+    {
+        $this->share = $share;
+    }
+
     public function mark(const string& $name) : Pose?
     {
+        if ($name == 'van') {
+            return Pose(Vec3(10.0f * $this->share, 0.0f, 0.0f), Quat(), Vec3(1.0f));
+        }
+
         if ($name != 'house') {
             return null;
         }
@@ -235,4 +249,29 @@ test a_place_that_is_never_whole_holds_a_cut_only_so_long
     }
 
     assert($p->rolling && $waits <= 41, 'ten times the settling and no more');
+}
+
+test a_look_that_follows_something_goes_with_every_picture
+{
+    World $w = World();
+    Film $film = guard parseFilm('x', '{ "shots": [
+        { "seconds": 1, "move": { "mark": "van", "lift": [0, 2, 8] }, "aim": { "mark": "van" } },
+        { "seconds": 1, "move": { "at": [0, 0, 0] }, "aim": { "at": [0, 0, 9] } }] }');
+    Hill $hill = Hill();
+    Reel $reel = guard Reel::seat($film, $hill, channelsOf($w));
+    CinematicPlayer $p = CinematicPlayer(busOf($w));
+    $p->start($reel);
+    float64 $now = visu::runtime::seconds();
+    bool $a = $p->advance($now, cutting: true);
+    // two pictures of one update
+    $hill->between(0.25f);
+    bool $b = $p->advance($now + 0.01, cutting: false);
+    assert(std::math::abs($p->moment->eye->x - 2.5f) < 0.001f, 'a quarter of the way');
+    $hill->between(0.75f);
+    bool $c = $p->advance($now + 0.02, cutting: false);
+    assert(std::math::abs($p->moment->eye->x - 7.5f) < 0.001f, 'three quarters');
+    // the next shot has to wait for an update, the van does not
+    $hill->between(0.9f);
+    bool $d = $p->advance($now + 1.2, cutting: false);
+    assert($p->moment->shot == 0 && std::math::abs($p->moment->eye->x - 9.0f) < 0.001f, 'nor does it stop before a cut');
 }

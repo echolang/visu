@@ -1,7 +1,7 @@
 /**
  * GBuffer reads for the deferred light pass.
  * 0 position (camera-relative xyz in the attachment; gbuffer.P is world),
- * 1 normal (a: the key light the clouds hold back, cloud_shade.frag), 2 albedo, 3 material (roughness, metallic, AO, finish),
+ * 1 normal (a: the key light the clouds hold back, cloud_shade.frag), 2 albedo (a: gbuffer_crown), 3 material (roughness, metallic, AO, finish),
  * 4 emissive, 5 id (GBufferId / 255), 6+ environment / IBL, 11 shadow,
  * 12 screen-space AO, with the enclosure's light beside it (enclosure.frag) when a frame has one.
  */
@@ -35,6 +35,8 @@ struct GBuffer
     // the enclosure's share of diffuse and specular ambient; meaningless unless u_ibl.w is 1
     vec2 openness;
     vec3 emissive;
+    // metres of the ball a pictured plant fills, 0 for everything else
+    float crown;
     uint id;
     float coverage;
 };
@@ -59,6 +61,7 @@ GBuffer gbuffer_make(vec2 uv, vec4 position)
     gbuffer.N = normal.rgb;
     gbuffer.sunlit = 1.0 - normal.a;
     gbuffer.albedo = albedo.rgb;
+    gbuffer.crown = (1.0 - albedo.a) * GBUFFER_CROWN_MOST;
     gbuffer.roughness = material.r;
     gbuffer.metallic = material.g;
     gbuffer.finish = material.a;

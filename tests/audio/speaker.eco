@@ -1,0 +1,97 @@
+/**
+ * Speaker: turns, words and time, without a device.
+ */
+
+use visu::audio::{Caption, Speaker, SpokenLine};
+
+function talker() : Speaker
+{
+    Speaker $s = Speaker();
+    SpokenLine $a = SpokenLine();
+    $a->who = 'Tony';
+    $a->seconds = 2.0f;
+    $a->captions = [Caption(0.0f, 'Hello.'), Caption(1.0f, 'Nice car.')];
+    SpokenLine $b = SpokenLine();
+    $b->seconds = 1.0f;
+    $b->captions = [Caption(0.0f, 'Bye.')];
+    guard $s->put('a', $a);
+    guard $s->put('b', $b);
+    return $s;
+}
+
+function told(const Speaker& $s) : string
+{
+    return $s->words();
+}
+
+test a_line_shows_its_words_in_time
+{
+    Speaker $s = talker();
+    assert($s->find('c') == -1, 'unknown');
+    $s->say($s->find('a'));
+    $s->update(0.5f);
+    assert(told($s) == 'Hello.' && $s->who() == 'Tony', 'first');
+    $s->update(0.75f);
+    assert(told($s) == 'Nice car.', 'second');
+    $s->update(1.0f);
+    assert(!$s->speaking() && told($s) == '', 'over');
+}
+
+test lines_take_turns
+{
+    Speaker $s = talker();
+    int32 $a = $s->find('a');
+    int32 $b = $s->find('b');
+    $s->say($a);
+    $s->say($b);
+    $s->say($b);
+    $s->update(1.0f);
+    assert($s->saying($a) && $s->saying($b), 'one speaks, one waits');
+    $s->update(1.0f);
+    assert(!$s->saying($a) && $s->saying($b) && told($s) == '', 'a breath');
+    $s->update(0.5f);
+    assert(told($s) == 'Bye.', 'its turn');
+    $s->update(1.0f);
+    assert(!$s->speaking(), 'said once');
+}
+
+test a_held_line_goes_on_where_it_was
+{
+    Speaker $s = talker();
+    $s->say($s->find('a'));
+    $s->update(0.5f);
+    $s->hold(true);
+    $s->update(10.0f);
+    assert(told($s) == 'Hello.', 'held');
+    $s->hold(false);
+    $s->update(0.75f);
+    assert(told($s) == 'Nice car.', 'on');
+    $s->hush();
+    assert(!$s->speaking(), 'hushed');
+}
+
+test a_recorded_line_is_heard_for_as_long_as_it_says
+{
+    ma::Engine $engine = effectsEngine();
+    Speaker $s = Speaker($engine);
+    SpokenLine $line = SpokenLine();
+    $line->file = 'tests/audio/resources/sine.wav';
+    $line->seconds = 0.2f;
+    guard $s->put('tone', $line);
+    assert(heard($engine) == 0.0f, 'silent before');
+    $s->say(0);
+    $s->update(0.0f);
+    assert(heard($engine) > 0.05f, 'heard');
+    $s->hold(true);
+    heard($engine);
+    assert(heard($engine) == 0.0f, 'held');
+    $s->hold(false);
+    assert(heard($engine) > 0.0f, 'on');
+    $s->update(0.3f);
+    heard($engine);
+    assert(heard($engine) == 0.0f, 'over');
+    $line->file = 'tests/audio/resources/none.wav';
+    assert($s->put('none', $line)->failed(), 'says what is missing');
+    $s->say($s->find('none'));
+    assert($s->speaking(), 'and is read all the same');
+}
