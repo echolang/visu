@@ -1,0 +1,117 @@
+/**
+ * The recipes and pools of a folder, `<name>.recipe` and `<name>.pool`, read when somebody asks and kept until
+ * `forget`.
+ */
+
+namespace visu::recipe;
+
+use visu::asset::AssetIndex;
+
+public class RecipeBook
+{
+    public const RecipeSteps $steps;
+    private std::fs::path $folder;
+    private map<string, Recipe> $recipes;
+    private map<string, Pool> $pools;
+
+    /**
+     * What `tag:` lines of a pool are looked up in. Without one such a line is refused.
+     */
+    private AssetIndex? $assets;
+
+    public constructor(std::fs::path $folder, RecipeSteps $steps, AssetIndex? $assets = null)
+    {
+        $this->assets = $assets;
+        $this->folder = $folder;
+        $this->steps = $steps;
+        $this->recipes = map<string, Recipe>();
+        $this->pools = map<string, Pool>();
+    }
+
+    /**
+     * The names of all recipes there are, by the alphabet.
+     */
+    public const function names() : array<string>
+    {
+        return $this->files('.recipe');
+    }
+
+    /**
+     * The names of all pools there are.
+     */
+    public const function poolNames() : array<string>
+    {
+        return $this->files('.pool');
+    }
+
+    private const function files(const string& $ending) : array<string>
+    {
+        array<string> $out = array<string>();
+        std::fs::dir $dir = guard std::fs::opendir($this->folder) else {
+            return $out;
+        }
+        foreach ($dir as $entry) {
+            string $name = $entry->name();
+            if ($name->ends($ending)) {
+                $out[] = string($name->sub(0, $name->size() - $ending->size()));
+            }
+        }
+
+        $out->sort();
+        return $out;
+    }
+
+    public function recipe(const string& $name) : result<Recipe, RecipeError>
+    {
+        if (!$this->recipes->has($name)) {
+            std::fs::path $path = $this->folder / "{$name}.recipe";
+            string $text = guard std::fs::readfile($path) else {
+                return .error(.io("{$name}.recipe", 'there is no such recipe'));
+            }
+            Recipe $read = guard parseRecipe($name, $text, $this->steps) else ($e) {
+                return .error($e);
+            }
+            $this->recipes[$name] = $read;
+        }
+
+        return .ok($this->recipes[$name]);
+    }
+
+    public function pool(const string& $name) : result<Pool, RecipeError>
+    {
+        if (!$this->pools->has($name)) {
+            std::fs::path $path = $this->folder / "{$name}.pool";
+            string $text = guard std::fs::readfile($path) else {
+                return .error(.io("{$name}.pool", 'there is no such pool'));
+            }
+            Pool $read = guard parsePool($name, $text, $this->assets) else ($e) {
+                return .error($e);
+            }
+            $this->pools[$name] = $read;
+        }
+
+        return .ok($this->pools[$name]);
+    }
+
+    /**
+     * Write a recipe or a pool of one's own into the book, over what a file says.
+     */
+    public function keep(Recipe $recipe) : void
+    {
+        $this->recipes[$recipe->name] = $recipe;
+    }
+
+    public function keep(Pool $pool) : void
+    {
+        $this->pools[$pool->name] = $pool;
+    }
+
+    /**
+     * Read all of it anew: somebody edited a file.
+     */
+    public function forget() : void
+    {
+        $this->recipes = map<string, Recipe>();
+        $this->pools = map<string, Pool>();
+    }
+}

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import sys
 
@@ -55,6 +56,19 @@ def test_vmod_shorthand_roundtrip(tmp_path: Path):
     assert compact["lod"] == [6, 14]
     assert compact["sway"] == 0.03
     assert "parts" not in compact
+
+
+def test_an_export_keeps_the_labels(tmp_path: Path):
+    path = tmp_path / "kit.vmod"
+    vmod.dump(path, {"parts": {"a": {"lod": []}, "b": {"lod": []}}, "nodes": [{"name": "a", "part": "a"}, {"name": "b", "part": "b"}]})
+    data = json.loads(path.read_text())
+    data = {"type": "tree", "tags": ["oak"], **data}
+    data["parts"]["b"]["label"] = "Oak"
+    path.write_text(json.dumps(data))
+    vmod.dump(path, vmod.load(path))
+    again = json.loads(path.read_text())
+    assert again["type"] == "tree" and again["tags"] == ["oak"]
+    assert again["parts"]["b"]["label"] == "Oak" and "label" not in again["parts"]["a"]
 
 
 def test_vmat_roundtrip(tmp_path: Path):

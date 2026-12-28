@@ -1,0 +1,239 @@
+/**
+ * The steps every recipe can take:
+ *
+ *     fill <surface> from <pool> [share <0..1>] [mess <0..1>] [gap <m>] [rows <n>] [loose]
+ *     row <surface> from <pool> [count <n>] [z <m>] [mess <0..1>] [loose]
+ *     scatter <surface> from <pool> count <n> [loose]
+ *     stack <surface> from <pool> [count <n>] [x <m>] [z <m>] [loose]
+ *     part <model> [at <x> <y> <z>] [turn <deg>] [on <name>] [as <name>] [loose]
+ */
+
+namespace visu::recipe;
+
+use visu::math::{Quat, Vec3, radians};
+
+/**
+ * Metres between two things that stand side by side, and how much more a mess leaves at most.
+ */
+private const float32 FILL_GAP = 0.012f;
+private const float32 FILL_MESS = 0.05f;
+
+/**
+ * How often another thing is drawn when one does not fit, and tries for a spot of a scattered one.
+ */
+private const int32 FILL_DRAWS = 8;
+private const int32 SCATTER_TRIES = 40;
+private const int32 FILL_MOST = 256;
+
+public function basicSteps() : RecipeSteps
+{
+    RecipeSteps $steps = RecipeSteps();
+    RecipeOption $from = RecipeOption('from', .text);
+    RecipeOption $count = RecipeOption('count', .number);
+    RecipeOption $mess = RecipeOption('mess', .number);
+    RecipeOption $loose = RecipeOption('loose', .flag);
+    $steps->add(RecipeStep('fill', 'surface', [$from, RecipeOption('share', .number), $mess, RecipeOption('gap', .number), RecipeOption('rows', .number), $loose], function(RecipeCall $call) : void {
+        fill($call);
+    }));
+    $steps->add(RecipeStep('row', 'surface', [$from, $count, RecipeOption('z', .number), $mess, $loose], function(RecipeCall $call) : void {
+        lineUp($call);
+    }));
+    $steps->add(RecipeStep('scatter', 'surface', [$from, $count, $loose], function(RecipeCall $call) : void {
+        scatter($call);
+    }));
+    $steps->add(RecipeStep('stack', 'surface', [$from, $count, RecipeOption('x', .number), RecipeOption('z', .number), $loose], function(RecipeCall $call) : void {
+        pile($call);
+    }));
+    $steps->add(RecipeStep('part', 'model', [RecipeOption('at', .point), RecipeOption('turn', .number), RecipeOption('on', .text), RecipeOption('as', .text), $loose], function(RecipeCall $call) : void {
+        string $made = $call->place($call->subject(), $call->point('at'), about($call->number('turn', 0.0f)), $call->text('on'), $call->text('as'));
+    }));
+    return $steps;
+}
+
+/**
+ * A thing in a row of `fill`, where it stands along the row, and the chance that is its own.
+ */
+private struct Filled
+{
+    public RecipeThing $it;
+    public PoolEntry $entry;
+    public RecipeDice $dice;
+    public float32 $x;
+}
+
+private struct FilledRow
+{
+    public array<Filled> $things;
+    public float32 $deep;
+
+    /**
+     * What is left of the width.
+     */
+    public float32 $left;
+}
+
+/**
+ * Rows from the back to the front, each from end to end. What stands where is settled first, as if it was full;
+ * `share` then takes things away one by one, so turning it moves nothing that stays.
+ */
+private function fill(RecipeCall $call) : void
+{
+    RecipeBed $bed = guard $call->bed() else {
+        return;
+    }
+    Pool $pool = guard $call->pool() else {
+        return;
+    }
+    float32 $share = $call->number('share', 1.0f);
+    float32 $mess = std::math::clamp($call->number('mess', 0.0f), 0.0f, 1.0f);
+    float32 $gap = std::math::max($call->number('gap', FILL_GAP), 0.0f);
+    int32 $rows = std::math::min($call->number('rows', 64.0f), 64.0f) as int32;
+    float32 $depth = $bed->surface->halfZ * 2.0f;
+    array<FilledRow> $all = array<FilledRow>();
+    for (int32 $r = 0; $r < $rows && $call->fault->empty(); $r++) {
+        FilledRow $row = filledRow($call, $bed, $pool, $call->dice->of($r), $mess, $gap, $depth);
+        if ($row->things->empty()) {
+            break;
+        }
+
+        $depth = $depth - $row->deep - $gap;
+        $all[] = $row;
+    }
+
+    float32 $between = std::math::max($depth + $gap, 0.0f) / ($all->count() as float32 + 1.0f);
+    float32 $z = $between - $bed->surface->halfZ;
+    foreach ($all as const &$row) {
+        float32 $aside = $row->left / ($row->things->count() as float32 + 1.0f);
+        foreach ($row->things as $i => const &$one) {
+            if ($one->dice->unit(1) >= $share) {
+                continue;
+            }
+
+            float32 $x = $one->x + $aside * ($i as float32 + 1.0f) - $bed->surface->halfX;
+            float32 $spare = ($row->deep - $one->it->deep) * 0.5f;
+            int32 $high = $one->dice->whole(3, 1, $one->entry->stack);
+            bool $put = $call->put($bed, $one->it, $x, $z + $row->deep * 0.5f + $spare * $one->dice->sway(2) * $mess, $high);
+        }
+
+        $z = $z + $row->deep + $gap + $between;
+    }
+}
+
+private function filledRow(RecipeCall $call, RecipeBed $bed, Pool $pool, RecipeDice $dice, float32 $mess, float32 $gap, float32 $depth) : FilledRow
+{
+    float32 $width = $bed->surface->halfX * 2.0f;
+    FilledRow $row = FilledRow(array<Filled>(), 0.0f, 0.0f);
+    float32 $x = 0.0f;
+    PoolEntry $entry = $pool->at(0.0f);
+    int32 $more = 0;
+    for (int32 $k = 0; $k < FILL_MOST; $k++) {
+        RecipeDice $own = $dice->of($k);
+        RecipeThing? $fits = null;
+        for (int32 $try = 0; $try < FILL_DRAWS && $fits == null; $try++) {
+            if ($more <= 0) {
+                $entry = $pool->at($own->unit(100 + $try));
+                $more = $own->whole(200 + $try, $entry->least, $entry->most);
+            }
+
+            RecipeThing $drawn = guard $call->draw($entry, $own, $mess) else {
+                return $row;
+            }
+            if ($drawn->wide <= $width - $x && $drawn->deep <= $depth && $drawn->high <= $bed->room()) {
+                $fits = $drawn;
+            } else {
+                $more = 0;
+            }
+        }
+
+        RecipeThing $it = guard $fits else {
+            break;
+        }
+        $more = $more - 1;
+        $row->things->push(Filled($it, $entry, $own, $x + $it->wide * 0.5f));
+        $row->deep = std::math::max($row->deep, $it->deep);
+        $x = $x + $it->wide + $gap + FILL_MESS * $mess * $own->unit(4);
+    }
+
+    $row->left = std::math::max($width - $x, 0.0f);
+    return $row;
+}
+
+/**
+ * One line of things, evenly apart, across the middle of the surface or `z` metres before it.
+ */
+private function lineUp(RecipeCall $call) : void
+{
+    RecipeBed $bed = guard $call->bed() else {
+        return;
+    }
+    Pool $pool = guard $call->pool() else {
+        return;
+    }
+    int32 $count = std::math::clamp($call->number('count', 5.0f), 0.0f, FILL_MOST as float32) as int32;
+    float32 $mess = std::math::clamp($call->number('mess', 0.0f), 0.0f, 1.0f);
+    float32 $z = $call->number('z', 0.0f);
+    float32 $step = $bed->surface->halfX * 2.0f / (std::math::max($count, 1) as float32);
+    for (int32 $i = 0; $i < $count; $i++) {
+        RecipeDice $own = $call->dice->of($i);
+        RecipeThing $it = guard $call->draw($pool->at($own->unit(100)), $own, $mess) else {
+            return;
+        }
+        float32 $spare = std::math::max($step - $it->wide, 0.0f) * 0.5f;
+        bool $put = $call->put($bed, $it, ($i as float32 + 0.5f) * $step - $bed->surface->halfX + $spare * $own->sway(2) * $mess, $z);
+    }
+}
+
+/**
+ * Things anywhere on the surface, where there is room for them.
+ */
+private function scatter(RecipeCall $call) : void
+{
+    RecipeBed $bed = guard $call->bed() else {
+        return;
+    }
+    Pool $pool = guard $call->pool() else {
+        return;
+    }
+    int32 $count = std::math::clamp($call->number('count', 5.0f), 0.0f, FILL_MOST as float32) as int32;
+    for (int32 $i = 0; $i < $count; $i++) {
+        RecipeDice $own = $call->dice->of($i);
+        RecipeThing $it = guard $call->draw($pool->at($own->unit(100)), $own, 1.0f) else {
+            return;
+        }
+        float32 $x = std::math::max($bed->surface->halfX - $it->wide * 0.5f, 0.0f);
+        float32 $z = std::math::max($bed->surface->halfZ - $it->deep * 0.5f, 0.0f);
+        for (int32 $try = 0; $try < SCATTER_TRIES; $try++) {
+            if ($call->put($bed, $it, $own->sway(1000 + $try * 2) * $x, $own->sway(1001 + $try * 2) * $z)) {
+                break;
+            }
+        }
+    }
+}
+
+/**
+ * One pile of one thing.
+ */
+private function pile(RecipeCall $call) : void
+{
+    RecipeBed $bed = guard $call->bed() else {
+        return;
+    }
+    Pool $pool = guard $call->pool() else {
+        return;
+    }
+    int32 $count = std::math::clamp($call->number('count', 3.0f), 0.0f, 64.0f) as int32;
+    if ($count < 1) {
+        return;
+    }
+
+    RecipeDice $own = $call->dice;
+    RecipeThing $it = guard $call->draw($pool->at($own->unit(100)), $own, 0.0f) else {
+        return;
+    }
+    bool $put = $call->put($bed, $it, $call->number('x', 0.0f), $call->number('z', 0.0f), $count);
+}
+
+private function about(float32 $degrees) : Quat
+{
+    return Quat(angleAxis: radians($degrees), Vec3(0.0f, 1.0f, 0.0f));
+}

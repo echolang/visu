@@ -8,6 +8,12 @@ use std::io;
 use json;
 use visu::app::slashDir;
 
+private struct ModelUse
+{
+    public string $path;
+    public string $model;
+}
+
 public class Kitchen
 {
     private array<Cooker> $cookers;
@@ -19,6 +25,11 @@ public class Kitchen
     private map<string, bool> $seen;
 
     /**
+     * Models of other assets that `.vmod` files use, by the file that does.
+     */
+    private array<ModelUse> $uses;
+
+    /**
      * What the directory being refreshed was made from, or null for a whole cook.
      */
     private Larder? $larder = null;
@@ -27,10 +38,12 @@ public class Kitchen
     {
         $this->cookers = array<Cooker>();
         $this->seen = map<string, bool>();
+        $this->uses = array<ModelUse>();
     }
 
     /**
-     * Texture png, sound wav/flac/mp3, material vmat, model glb/gltf. Games add more with `add`.
+     * Texture png, sound wav/flac/mp3, material vmat, model glb/gltf,
+     * assembly vmod. Games add more with `add`.
      */
     public static function defaults() : Kitchen
     {
@@ -40,6 +53,7 @@ public class Kitchen
         $k->add(SoundCooker());
         $k->add(MaterialCooker());
         $k->add(ModelCooker());
+        $k->add(AssemblyCooker());
         return $k;
     }
 
@@ -55,8 +69,12 @@ public class Kitchen
     {
         array<PackItem> $items = array<PackItem>();
         $this->seen->clear();
+        $this->uses->clear();
         string $root = slashDir($sourceRoot);
         guard $this->walk($root, '', json::object(), $items) else ($e) {
+            return .error($e);
+        }
+        guard $this->settle() else ($e) {
             return .error($e);
         }
         guard writeDirectory($outRoot, $items) else ($e) {
@@ -79,11 +97,15 @@ public class Kitchen
     {
         array<PackItem> $none = array<PackItem>();
         $this->seen->clear();
+        $this->uses->clear();
         Larder $larder = Larder($outRoot, $salt, $whole);
         $this->larder = $larder;
         status<AssetError> $walked = $this->walk(slashDir($sourceRoot), '', json::object(), $none);
         $this->larder = null;
         guard $walked else ($e) {
+            return .error($e);
+        }
+        guard $this->settle() else ($e) {
             return .error($e);
         }
         guard $larder->close() else ($e) {
@@ -119,6 +141,7 @@ public class Kitchen
         array<string> $subs = array<string>();
         array<string> $files = array<string>();
         map<string, bool> $pngStems = map<string, bool>();
+        map<string, bool> $meshStems = map<string, bool>();
         array<string> $folderVtex = array<string>();
         map<string, string> $sidecarVtex = map<string, string>();
 
@@ -137,6 +160,8 @@ public class Kitchen
             string $stem = stripExt($name);
             if ($lower->ends('.png')) {
                 $pngStems[$stem] = true;
+            } else if ($lower->ends('.glb') || $lower->ends('.gltf')) {
+                $meshStems[$stem] = true;
             }
 
             $files[] = $entry->path()->string();
@@ -170,7 +195,13 @@ public class Kitchen
         foreach ($files as $path) {
             string $name = dirBase($path);
             string $lower = str::lower($name);
-            if ($lower->ends('.vtex') || $lower->ends('.vmod')) {
+            if ($lower->ends('.vmod')) {
+                guard $this->note($path) else ($e) {
+                    return .error($e);
+                }
+            }
+
+            if ($lower->ends('.vtex') || ($lower->ends('.vmod') && $meshStems->has(stripExt($name)))) {
                 continue;
             }
 
@@ -246,6 +277,48 @@ public class Kitchen
             $next->append(dirBase($sub));
             guard $this->walk($sub, $next, $sheet, $items) else ($e) {
                 return .error($e);
+            }
+        }
+
+        return .ok;
+    }
+
+    /**
+     * Remember which models of other assets the `.vmod` at `$path` uses. Read on every cook, as the model
+     * may go while the file stays as it was.
+     */
+    private function note(const string& $path) : status<AssetError>
+    {
+        string $text = guard std::fs::readfile($path) else ($e) {
+            return .error(.io($path, $e->message()));
+        }
+        if (!$text->contains('"use"')) {
+            return .ok;
+        }
+
+        json::Value $root = guard json::parse($text) else ($e) {
+            return .error(.corrupt($path, $e->message()));
+        }
+        Assembly $doc = guard parseAssembly($path, $root, stripExt(dirBase($path))) else ($e) {
+            return .error($e);
+        }
+        foreach ($doc->parts as const &$part) {
+            if ($part->foreign) {
+                $this->uses[] = ModelUse($path, $part->model);
+            }
+        }
+
+        return .ok;
+    }
+
+    /**
+     * Everything is walked: whether every model that is used is there.
+     */
+    private const function settle() : status<AssetError>
+    {
+        foreach ($this->uses as const &$use) {
+            if (!$this->seen->has($use->model)) {
+                return .error(.corrupt($use->path, "uses '{$use->model}', which nothing here cooks to"));
             }
         }
 

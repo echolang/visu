@@ -1,0 +1,126 @@
+/**
+ * What an asset is called and what it is, for whoever looks for it: said in its `.vmod` as `label`, `type`,
+ * `tags` and `of`. The engine knows no type and no tag, the words are the game's.
+ */
+
+namespace visu::asset;
+
+use json;
+
+public struct AssetLabel
+{
+    /**
+     * Its name in plain words, '' while nobody gave it one.
+     */
+    public string $label = '';
+
+    /**
+     * The one kind of thing it is.
+     */
+    public string $type = '';
+
+    /**
+     * Where it belongs and what it is like, as many as fit.
+     */
+    public array<string> $tags;
+
+    /**
+     * The id of the asset it is another form of, as broken or as cut for a corner. '' for one that is itself.
+     */
+    public string $of = '';
+
+    public constructor()
+    {
+        $this->tags = array<string>();
+    }
+
+    public constructor(string $label, string $type, array<string> $tags, string $of = '')
+    {
+        $this->label = $label;
+        $this->type = $type;
+        $this->tags = $tags;
+        $this->of = $of;
+    }
+
+    public const function has(const string& $tag) : bool
+    {
+        foreach ($this->tags as const &$own) {
+            if ($own == $tag) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * This one, and `$other` wherever it says nothing itself: a part of a kit is what its kit is.
+     */
+    public const function over(const AssetLabel& $other) : AssetLabel
+    {
+        AssetLabel $out = $this;
+        if ($out->label->empty()) {
+            $out->label = $other->label;
+        }
+
+        if ($out->type->empty()) {
+            $out->type = $other->type;
+        }
+
+        if ($out->tags->empty()) {
+            $out->tags = $other->tags;
+        }
+
+        if ($out->of->empty()) {
+            $out->of = $other->of;
+        }
+
+        return $out;
+    }
+}
+
+internal function parseLabel(const string& $id, json::Value $rec) : result<AssetLabel, AssetError>
+{
+    AssetLabel $label = AssetLabel(vmatStr($rec, 'label', ''), vmatStr($rec, 'type', ''), array<string>(), vmatStr($rec, 'of', ''));
+    json::Value $said = guard $rec->get('tags') else {
+        return .ok($label);
+    }
+    array<json::Value> $list = guard $said->asArray() else {
+        return .error(.decode($id, 'tags must be an array of words'));
+    }
+    foreach ($list as $item) {
+        string $tag = guard $item->asStr() else {
+            return .error(.decode($id, 'tags must be an array of words'));
+        }
+        $label->tags[] = $tag;
+    }
+
+    return .ok($label);
+}
+
+/**
+ * Write what `$label` says into `$rec`, and nothing of what it leaves open.
+ */
+internal function labelJson(const AssetLabel& $label, json::Value $rec) : void
+{
+    if (!$label->label->empty()) {
+        $rec['label'] = json::str($label->label);
+    }
+
+    if (!$label->type->empty()) {
+        $rec['type'] = json::str($label->type);
+    }
+
+    if (!$label->tags->empty()) {
+        json::Value $tags = json::arr();
+        foreach ($label->tags as const &$tag) {
+            $tags[] = json::str($tag);
+        }
+
+        $rec['tags'] = $tags;
+    }
+
+    if (!$label->of->empty()) {
+        $rec['of'] = json::str($label->of);
+    }
+}

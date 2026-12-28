@@ -1,0 +1,50 @@
+/**
+ * `.vmod` without a glTF of its name beside it: an assembly made of other assets' models alone.
+ */
+
+namespace visu::asset;
+
+public class AssemblyCooker : Cooker
+{
+    public constructor()
+    {
+    }
+
+    public function kind() : string
+    {
+        return KIND_ASSEMBLY;
+    }
+
+    public function accepts(const string& $path) : bool
+    {
+        return str::lower($path)->ends('.vmod');
+    }
+
+    public function cook(const Source& $src) : result<array<PackItem>, AssetError>
+    {
+        string $id = parentId($src->id);
+        if ($id->empty()) {
+            $id = $src->id;
+        }
+
+        Assembly? $read = guard loadSiblingVmod($src->path, '', $id) else ($e) {
+            return .error($e);
+        }
+        Assembly $doc = guard $read else {
+            return .error(.io($src->path, 'is gone'));
+        }
+        if ($doc->nodes->empty()) {
+            return .error(.decode($src->id, 'has no nodes and no mesh beside it'));
+        }
+
+        foreach ($doc->parts as const &$part) {
+            if ($part->model->empty()) {
+                return .error(.decode($src->id, "part '{$part->name}' has no mesh here, say whose it uses"));
+            }
+        }
+
+        array<PackItem> $items = array<PackItem>();
+        $items[] = PackItem($id, KIND_ASSEMBLY, encodeAssembly($doc));
+        return .ok($items);
+    }
+}

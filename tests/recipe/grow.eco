@@ -1,0 +1,181 @@
+/**
+ * Recipes: the same seed gives the same assembly, nothing stands in anything else or over the edge, one dial moves
+ * nothing it has no business with, and a wrong line is refused by its number.
+ */
+
+use json;
+use visu::asset::{Assembly, AssemblyNode, AssemblySurface, Blob, encodeAssembly, parseAssembly};
+use visu::geo::AABB;
+use visu::math::{Vec3, equal, length};
+use visu::recipe::{Pool, Recipe, RecipeBook, RecipeError, RecipeKitchen, RecipeSettings, basicSteps, growRecipe, parsePool, parseRecipe};
+
+/**
+ * Jars of 9 cm, a loaf of 30, a tin nobody has room for.
+ */
+class TestKitchen : RecipeKitchen
+{
+    public constructor()
+    {
+    }
+
+    public function box(const string& $model) : AABB?
+    {
+        if ($model == 'a/jar') {
+            return AABB(Vec3(-0.045f, 0.0f, -0.045f), Vec3(0.045f, 0.14f, 0.045f));
+        }
+        if ($model == 'a/loaf') {
+            return AABB(Vec3(-0.15f, 0.0f, -0.06f), Vec3(0.15f, 0.11f, 0.06f));
+        }
+        if ($model == 'a/tall') {
+            return AABB(Vec3(-0.05f, 0.0f, -0.05f), Vec3(0.05f, 0.9f, 0.05f));
+        }
+        return null;
+    }
+
+    public function surfaces(const string& $id) : array<AssemblySurface>
+    {
+        if ($id != 'a/shelf') {
+            return array<AssemblySurface>();
+        }
+        return [AssemblySurface('low', Vec3(0.0f, 0.2f, 0.0f), 0.6f, 0.16f, 0.35f), AssemblySurface('high', Vec3(0.0f, 0.6f, 0.0f), 0.6f, 0.16f, 0.35f)];
+    }
+}
+
+function bookOf(const string& $text) : RecipeBook
+{
+    RecipeBook $book = RecipeBook('nowhere', basicSteps());
+    Recipe $recipe = guard parseRecipe('t', $text, $book->steps);
+    $book->keep($recipe);
+    Pool $all = guard parsePool('all', "a/jar weight 3 group 2..4 round stack 2\na/loaf turn free\na/tall weight 9\n");
+    $book->keep($all);
+    Pool $jars = guard parsePool('jars', 'a/jar round');
+    $book->keep($jars);
+    return $book;
+}
+
+function grown(const string& $text, int32 $seed = 1, string $dial = '', string $to = '') : Assembly
+{
+    RecipeSettings $as = RecipeSettings();
+    $as->seed = $seed;
+    if (!$dial->empty()) {
+        $as->dials[$dial] = $to;
+    }
+    Assembly $a = guard growRecipe('x', 't', bookOf($text), TestKitchen(), $as);
+    return $a;
+}
+
+function written(Assembly $a) : string
+{
+    Blob $blob = encodeAssembly($a);
+    return "{$a->nodes->count()} {$blob->bytes}";
+}
+
+function recipeRefusal(const string& $text) : string
+{
+    result<Recipe, RecipeError> $read = parseRecipe('t', $text, basicSteps());
+    assert($read->failed(), 'the line is refused');
+    return $read->failure()->message();
+}
+
+function larder() : string
+{
+    return "use a/shelf as shelf\ndial fill 0..1 = 0.7 \"How full\"\ndial mess 0..1 = 0.3\npick stock all | jars\n\neach surface of shelf as board\n    fill board from $stock share $fill mess $mess loose\n";
+}
+
+test the_same_seed_gives_the_same_assembly
+{
+    assert(written(grown(larder(), 7)) == written(grown(larder(), 7)), 'twice the same');
+    assert(written(grown(larder(), 7)) != written(grown(larder(), 8)), 'another seed is another shelf');
+}
+
+test nothing_stands_in_anything_else_or_over_the_edge
+{
+    TestKitchen $kitchen = TestKitchen();
+    for (int32 $seed = 1; $seed < 60; $seed++) {
+        Assembly $a = grown(larder(), $seed, 'fill', '1');
+        assert($a->nodes->count() > 10, 'it is full');
+        array<AABB> $boxes = array<AABB>();
+        foreach ($a->nodes as $node) {
+            assert($node->part != 'a/tall', 'what is too high is left out');
+            if (!$node->parent->empty()) {
+                continue;
+            }
+            AABB $box = guard $kitchen->box($node->part);
+            Vec3 $size = $box->max - $box->min;
+            float32 $around = std::math::min($size->x, $size->z) * 0.5f - 0.001f;
+            Vec3 $p = $node->position;
+            assert(std::math::abs($p->x) + $around <= 0.601f && std::math::abs($p->z) + $around <= 0.161f, 'on its board');
+            AABB $core = AABB($p - Vec3($around * 0.7f, 0.0f, $around * 0.7f), $p + Vec3($around * 0.7f, 0.1f, $around * 0.7f));
+            foreach ($boxes as const &$other) {
+                assert(!$core->intersects($other), 'beside the others');
+            }
+            $boxes[] = $core;
+        }
+    }
+}
+
+test turning_one_dial_moves_nothing_that_stays
+{
+    Assembly $full = grown(larder(), 3, 'fill', '1');
+    Assembly $half = grown(larder(), 3, 'fill', '0.5');
+    assert($half->nodes->count() < $full->nodes->count() && !$half->nodes->empty(), 'fewer');
+    foreach ($half->nodes as $node) {
+        bool $there = !$node->parent->empty();
+        foreach ($full->nodes as $other) {
+            $there = $there || ($other->part == $node->part && length($other->position - $node->position) < 0.0001f);
+        }
+        assert($there, 'where it was');
+    }
+    assert(grown(larder(), 3, 'fill', '0')->nodes->empty(), 'nothing at all');
+}
+
+test a_stack_goes_along_with_its_lowest
+{
+    Assembly $a = grown("use a/shelf as shelf\nstack low from jars count 9 x 0.2 loose\n");
+    assert($a->nodes->count() == 2, 'as many as there is room for');
+    assert($a->nodes[1]->parent == $a->nodes[0]->name && equal($a->nodes[1]->position->y, 0.14f), 'one on the other');
+    assert($a->nodes[0]->loose && equal($a->nodes[0]->position->x, 0.2f) && equal($a->nodes[0]->position->y, 0.2f), 'on the board');
+}
+
+test it_counts_chooses_and_repeats
+{
+    string $text = "dial n 1..5 = 3 whole\npick kind loaf | jar\nrepeat $n as i\n    let x = $i * 0.5 + max(1, 0)\n    if $kind == jar\n        part a/jar at $x 0 0\n    else\n        part a/loaf at $x 0 -1 turn 90\n";
+    Assembly $a = grown($text, 1, 'n', '4');
+    assert($a->nodes->count() == 4 && $a->nodes[3]->part == 'a/loaf' && equal($a->nodes[3]->position->x, 2.5f), 'the sum');
+    assert(equal($a->nodes[3]->position->z, -1.0f), 'a number below nothing');
+    assert(grown($text, 1, 'n', '99')->nodes->count() == 5, 'a dial is held to its ends');
+}
+
+test where_it_was_grown_from_comes_back
+{
+    Assembly $a = grown(larder(), 5, 'mess', '0.9');
+    json::Value $root = guard json::parse(encodeAssembly($a)->bytes);
+    Assembly $again = guard parseAssembly('x', $root, '');
+    $origin = guard $again->origin;
+    assert($origin->recipe == 't' && $origin->seed == 5 && $origin->dials['stock'] == 'all', 'recipe, seed and pick');
+    RecipeSettings $as = RecipeSettings();
+    $as->seed = $origin->seed;
+    $as->dials = $origin->dials;
+    Assembly $once = guard growRecipe('x', 't', bookOf(larder()), TestKitchen(), $as);
+    assert(written($once) == written($a), 'and gives the same again');
+}
+
+test a_wrong_line_is_named
+{
+    assert(recipeRefusal("dial a 0..1 = 2\nfill b from c\n")->starts('t.recipe:1:'), 'a dial outside its ends');
+    assert(recipeRefusal("use a/shelf as s\n\nfill low from jars share $nope\n")->contains('nope'), 'a name nobody gave');
+    assert(recipeRefusal("use a/shelf as s\n\nfill low from jars share $nope\n")->starts('t.recipe:3:'), 'by its line');
+    assert(recipeRefusal("paint low\n")->contains('no step'), 'a step nobody knows');
+    assert(recipeRefusal("fill low colour red\n")->contains('colour'), 'an option nobody knows');
+    assert(recipeRefusal("if 1\nfill low from jars\n")->contains('nothing indented'), 'an empty block');
+    assert(recipeRefusal("pick a b | c\nif $a == d\n    fill low from jars\n")->contains("'d'"), 'a choice nobody has');
+    assert(recipeRefusal("let a = (1 + 2\nfill low from jars\n")->contains('bracket'), 'an open bracket');
+}
+
+test what_is_missing_is_said_while_it_grows
+{
+    result<Assembly, RecipeError> $a = growRecipe('x', 't', bookOf("use a/shelf as s\nfill low from gone\n"), TestKitchen(), RecipeSettings());
+    assert($a->failed() && $a->failure()->message()->contains('gone'), 'no such pool');
+    result<Assembly, RecipeError> $b = growRecipe('x', 't', bookOf("use a/shelf as s\nfill middle from jars\n"), TestKitchen(), RecipeSettings());
+    assert($b->failed() && $b->failure()->message()->starts('t.recipe:2:'), 'no such surface');
+}

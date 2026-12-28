@@ -1,0 +1,105 @@
+/**
+ * Reads a `.pool` file.
+ */
+
+namespace visu::recipe;
+
+use visu::asset::{AssetIndex, AssetQuery};
+use visu::script::{SourceLine, cutLines};
+
+public function parsePool(const string& $name, const string& $text, AssetIndex? $assets = null) : result<Pool, RecipeError>
+{
+    string $file = "{$name}.pool";
+    array<SourceLine> $lines = guard cutLines($text) else ($e) {
+        return .error(.line($file, $e->line, $e->why));
+    }
+    array<PoolEntry> $entries = array<PoolEntry>();
+    map<string, bool> $named = map<string, bool>();
+    foreach ($lines as const &$line) {
+        $named[$line->words[0]->text] = true;
+    }
+
+    foreach ($lines as const &$line) {
+        PoolEntry $entry = PoolEntry($line->words[0]->text);
+        array<string> $words = $line->from(1);
+        usize $i = 0;
+        while ($i < $words->count()) {
+            string $word = $words[$i];
+            if ($word == 'round') {
+                $entry->round = true;
+                $entry->free = true;
+                $i = $i + 1;
+                continue;
+            }
+
+            if ($i + 1 >= $words->count()) {
+                return .error(.line($file, $line->number, "'{$word}' says nothing"));
+            }
+
+            string $value = $words[$i + 1];
+            $i = $i + 2;
+            if ($word == 'turn' && $value == 'free') {
+                $entry->free = true;
+                continue;
+            }
+
+            Span $span = guard spanOf($value) else {
+                return .error(.line($file, $line->number, "'{$word} {$value}' is no number"));
+            }
+            bool $counts = $span->least >= 1.0f && $span->most <= 64.0f;
+            if ($word == 'weight' && $span->least > 0.0f) {
+                $entry->weight = $span->least;
+            } else if ($word == 'turn') {
+                $entry->turn = $span->least;
+            } else if ($word == 'group' && $counts) {
+                $entry->least = $span->least as int32;
+                $entry->most = $span->most as int32;
+            } else if ($word == 'stack' && $counts) {
+                $entry->stack = $span->least as int32;
+            } else {
+                return .error(.line($file, $line->number, "does not know '{$word} {$value}'"));
+            }
+        }
+
+        if (!asksIndex($entry->model)) {
+            $entries[] = $entry;
+            continue;
+        }
+
+        AssetIndex $index = guard $assets else {
+            return .error(.line($file, $line->number, "'{$entry->model}': there are no labels to look in"));
+        }
+        array<usize> $rows = array<usize>();
+        $index->list(AssetQuery(str::replace($entry->model, '+', ' ')), $rows);
+        foreach ($rows as $row) {
+            string $model = $index->entries[$row]->model;
+            // what has a line of its own stands as that line says
+            if ($model->empty() || $named->has($model)) {
+                continue;
+            }
+
+            PoolEntry $each = $entry;
+            $each->model = $model;
+            $named[$model] = true;
+            $entries[] = $each;
+        }
+
+        if ($rows->empty()) {
+            return .error(.line($file, $line->number, "nothing is '{$entry->model}'"));
+        }
+    }
+
+    if ($entries->empty()) {
+        return .error(.line($file, 1, 'is empty'));
+    }
+
+    return .ok(Pool($name, $entries));
+}
+
+/**
+ * Whether a pool's line begins with what to look for, `tag:jar+glass` or `type:food`, not with a model.
+ */
+private function asksIndex(const string& $word) : bool
+{
+    return $word->starts('tag:') || $word->starts('type:');
+}

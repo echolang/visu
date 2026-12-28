@@ -1,0 +1,241 @@
+/**
+ * Assets by what they are: filled once at load, asked by lists and by recipes. Never in a displayed frame that is
+ * not showing a list anew.
+ */
+
+namespace visu::asset;
+
+use json;
+use visu::math::length;
+
+public struct TagCount
+{
+    public string $tag;
+    public int32 $count;
+}
+
+public class AssetIndex
+{
+    public array<AssetEntry> $entries;
+
+    public constructor()
+    {
+        $this->entries = array<AssetEntry>();
+    }
+
+    /**
+     * Every assembly `$assets` has, by id.
+     */
+    public static function of(Assets $assets) : result<AssetIndex, AssetError>
+    {
+        AssetIndex $index = AssetIndex();
+        foreach ($assets->ids(KIND_ASSEMBLY) as $id) {
+            // read and let go: a list needs the labels, not a thousand trees of nodes
+            Blob $blob = guard $assets->blob($id) else ($e) {
+                return .error($e);
+            }
+            json::Value $root = guard json::parse($blob->bytes) else ($e) {
+                return .error(.decode($id, $e->message()));
+            }
+            Assembly $all = guard parseAssembly($id, $root, '') else ($e) {
+                return .error($e);
+            }
+            $index->add($all);
+        }
+
+        $index->sort();
+        return .ok($index);
+    }
+
+    public function add(AssetEntry $entry) : void
+    {
+        $this->entries[] = $entry;
+    }
+
+    /**
+     * Put `$all` in: itself when it is one model, each part when it is a kit, and both when its parts stand in
+     * places of their own, as the sails of a windmill do, or are models of other assets, as the food on a counter.
+     */
+    public function add(const Assembly& $all) : void
+    {
+        if ($all->parts->empty()) {
+            return;
+        }
+
+        if ($all->parts->count() == 1) {
+            const AssemblyPart& $only = $all->parts[0];
+            AssetEntry $entry = AssetEntry($all->id, '', $all->label, $only->model);
+            $entry->skinned = $only->skinned;
+            $entry->surfaces = !$all->surfaces->empty();
+            $this->entries[] = $entry;
+            return;
+        }
+
+        // what other assets lend is in by itself
+        array<AssemblyPart> $own = array<AssemblyPart>();
+        bool $skinned = false;
+        foreach ($all->parts as $part) {
+            $skinned = $skinned || $part->skinned;
+            if ($all->owns($part)) {
+                $own[] = $part;
+            }
+        }
+
+        if (standsApart($all) || $own->count() < $all->parts->count()) {
+            string $model = '';
+            if ($own->count() == 1) {
+                $model = $own[0]->model;
+            }
+
+            AssetEntry $entry = AssetEntry($all->id, '', $all->label, $model);
+            $entry->skinned = $skinned;
+            $entry->surfaces = !$all->surfaces->empty();
+            $this->entries[] = $entry;
+        }
+
+        if ($own->count() < 2 && $own->count() < $all->parts->count()) {
+            return;
+        }
+
+        foreach ($own as $part) {
+            AssetEntry $entry = AssetEntry($all->id, $part->name, $part->label->over($all->label), $part->model);
+            $entry->skinned = $part->skinned;
+            $this->entries[] = $entry;
+        }
+    }
+
+    public function sort() : void
+    {
+        $this->entries->sort(key: (const AssetEntry& $entry) : string => $entry->id);
+    }
+
+    /**
+     * The row of what `$word` means: the id itself, else the first thing of that name, else the first that has the
+     * word in its id, else in its label. Null when nothing has.
+     */
+    public const function find(const string& $word) : usize?
+    {
+        if ($word->empty()) {
+            return null;
+        }
+
+        foreach ($this->entries as $i => const &$entry) {
+            if ($entry->id == $word) {
+                return $i;
+            }
+        }
+
+        foreach ($this->entries as $i => const &$entry) {
+            if ($entry->name() == $word) {
+                return $i;
+            }
+        }
+
+        foreach ($this->entries as $i => const &$entry) {
+            if ($entry->id->contains($word)) {
+                return $i;
+            }
+        }
+
+        string $low = str::lower($word);
+        foreach ($this->entries as $i => const &$entry) {
+            if (str::lower($entry->label->label)->contains($low)) {
+                return $i;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The row of id `$id` itself.
+     */
+    public const function row(const string& $id) : usize?
+    {
+        foreach ($this->entries as $i => const &$entry) {
+            if ($entry->id == $id) {
+                return $i;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Write the rows that fit `$query` into `$into`, in order.
+     */
+    public const function list(const AssetQuery& $query, array<usize>& $into) : void
+    {
+        $into->clear();
+        foreach ($this->entries as $i => const &$entry) {
+            if ($query->fits($entry)) {
+                $into[] = $i;
+            }
+        }
+    }
+
+    /**
+     * The types there are, by the alphabet.
+     */
+    public const function types() : array<string>
+    {
+        map<string, bool> $seen = map<string, bool>();
+        foreach ($this->entries as const &$entry) {
+            if (!$entry->label->type->empty()) {
+                $seen[$entry->label->type] = true;
+            }
+        }
+
+        array<string> $out = $seen->keys();
+        $out->sort();
+        return $out;
+    }
+
+    /**
+     * The tags of `$rows` and how many have each, the commonest first.
+     */
+    public const function tally(const array<usize>& $rows) : array<TagCount>
+    {
+        map<string, int32> $seen = map<string, int32>();
+        foreach ($rows as $row) {
+            foreach ($this->entries[$row]->label->tags as const &$tag) {
+                int32 $n = 1;
+                if ($seen->has($tag)) {
+                    $n = $seen[$tag] + 1;
+                }
+
+                $seen[$tag] = $n;
+            }
+        }
+
+        array<TagCount> $out = array<TagCount>();
+        array<string> $tags = $seen->keys();
+        $tags->sort();
+        foreach ($tags as $tag) {
+            $out[] = TagCount($tag, $seen[$tag]);
+        }
+
+        // stable, so by the alphabet among equals
+        $out->sort(key: (const TagCount& $each) : int32 => -$each->count);
+        return $out;
+    }
+}
+
+/**
+ * Whether the nodes of `$all` make one thing: they stand in different places, or something moves them.
+ * The pieces of a kit all lie on the origin.
+ */
+public function standsApart(const Assembly& $all) : bool
+{
+    if ($all->clips->count() > 0) {
+        return true;
+    }
+
+    foreach ($all->nodes as $node) {
+        if (!$node->parent->empty() || length($node->position) > 0.01f) {
+            return true;
+        }
+    }
+
+    return false;
+}

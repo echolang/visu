@@ -15,41 +15,97 @@ internal function uiChips(
     float32 $width
 ) : bool
 {
-    ChipStyle $st = $ui->theme->chips;
     bool $changed = false;
     float32 $x = 0.0f;
-    uint64 $base = $ui->makeId($id, '');
-    $ui->beginColumn($st->gap);
-    $ui->beginLine($st->gap);
+    uint64 $base = beginChips($ui, $id);
     foreach ($choices as $i => const &$choice) {
-        // the caption is a tile's: its colours, its click, its clipped text
-        Vec2 $text = $ui->measureText($choice->label, $ui->theme->tile->fontSize, false);
-        float32 $w = $text->x + $st->pad * 2.0f;
-        if ($x > 0.0f && $x + $w > $width) {
-            $ui->end();
-            $ui->beginLine($st->gap);
-            $x = 0.0f;
-        }
-
-        $x = $x + $w + $st->gap;
         uint64 $wid = $base * 31 + ($i as uint64) + 1;
         if ($ui->click($wid) && $value != $choice->id) {
             $value = $choice->id;
             $changed = true;
         }
 
-        int32 $p = $ui->tiles->count() as int32;
-        $ui->tiles[] = TileRun(null, $choice->label, $value == $choice->id, $text);
-        Node $n = Node();
-        $n->kind = .tile;
-        $n->payload = $p;
-        $n->id = $wid;
-        $n->radius = $ui->theme->tile->radius;
-        $n->measured = Vec2($w, $st->height);
-        $ui->push($n);
+        chip($ui, $choice->label, $value == $choice->id, $wid, $width, $x);
     }
 
     $ui->end();
     $ui->end();
     return $changed;
+}
+
+/**
+ * Chips of which any number may be on: a click puts one into `$on` or takes it out.
+ */
+internal function uiTags(
+    Ui $ui,
+    const array<Choice>& $choices,
+    array<string>& $on,
+    const string& $id,
+    float32 $width
+) : bool
+{
+    bool $changed = false;
+    float32 $x = 0.0f;
+    uint64 $base = beginChips($ui, $id);
+    foreach ($choices as $i => const &$choice) {
+        uint64 $wid = $base * 31 + ($i as uint64) + 1;
+        int32 $at = -1;
+        foreach ($on as $k => const &$each) {
+            if ($each == $choice->id) {
+                $at = $k as int32;
+            }
+        }
+
+        if ($ui->click($wid)) {
+            $changed = true;
+            if ($at >= 0) {
+                $on->remove($at as usize);
+                $at = -1;
+            } else {
+                $on[] = $choice->id;
+                $at = 0;
+            }
+        }
+
+        chip($ui, $choice->label, $at >= 0, $wid, $width, $x);
+    }
+
+    $ui->end();
+    $ui->end();
+    return $changed;
+}
+
+private function beginChips(Ui $ui, const string& $id) : uint64
+{
+    uint64 $base = $ui->makeId($id, '');
+    $ui->beginColumn($ui->theme->chips->gap);
+    $ui->beginLine($ui->theme->chips->gap);
+    return $base;
+}
+
+/**
+ * One chip at `$x` of the line, or first on a new one where it does not fit any more.
+ */
+private function chip(Ui $ui, const string& $label, bool $lit, uint64 $wid, float32 $width, float32& $x) : void
+{
+    ChipStyle $st = $ui->theme->chips;
+    // the caption is a tile's: its colours, its click, its clipped text
+    Vec2 $text = $ui->measureText($label, $ui->theme->tile->fontSize, false);
+    float32 $w = $text->x + $st->pad * 2.0f;
+    if ($x > 0.0f && $x + $w > $width) {
+        $ui->end();
+        $ui->beginLine($st->gap);
+        $x = 0.0f;
+    }
+
+    $x = $x + $w + $st->gap;
+    int32 $p = $ui->tiles->count() as int32;
+    $ui->tiles[] = TileRun(null, $label, $lit, $text);
+    Node $n = Node();
+    $n->kind = .tile;
+    $n->payload = $p;
+    $n->id = $wid;
+    $n->radius = $ui->theme->tile->radius;
+    $n->measured = Vec2($w, $st->height);
+    $ui->push($n);
 }
