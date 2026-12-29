@@ -132,7 +132,12 @@ static inline __attribute__((always_inline))
 float2 cloud_place(thread const float2& at, texture2d<float> u_cloud_map, sampler u_cloud_mapSmplr, constant CloudUniforms& _378)
 {
     float2 m = u_cloud_map.sample(u_cloud_mapSmplr, ((at - _378.u_cloud_wind.xy) * _378.u_cloud_layer.z), level(0.0)).xy;
-    return float2(fast::min((((m.x - 1.0) + _378.u_cloud_layer.w) * 1.5) / fast::max(_378.u_cloud_layer.w, 0.0500000007450580596923828125), 1.0), m.y);
+    float2 place = float2(fast::min((((m.x - 1.0) + _378.u_cloud_layer.w) * 1.5) / fast::max(_378.u_cloud_layer.w, 0.0500000007450580596923828125), 1.0), m.y);
+    if (_378.u_cloud_wind.w > 0.0)
+    {
+        place.x = fast::max(place.x, _378.u_cloud_wind.w * (0.62000000476837158203125 + (0.37999999523162841796875 * m.y)));
+    }
+    return place;
 }
 
 static inline __attribute__((always_inline))
@@ -148,7 +153,7 @@ float2 cloud_volume(texture2d_array<float> volume, sampler volumeSmplr, thread c
 static inline __attribute__((always_inline))
 float cloud_depth(thread const float3& at, thread const float& h, thread const float2& place, thread const float& lod, constant CloudUniforms& _378, texture2d_array<float> u_cloud_lumps, sampler u_cloud_lumpsSmplr)
 {
-    float up = h / mix(0.300000011920928955078125, 1.0, place.y);
+    float up = h / mix(mix(0.300000011920928955078125, 1.0, place.y), 1.0, _378.u_cloud_wind.w);
     float inside = place.x - (up * up);
     if ((inside <= 0.0) || (h <= 0.0))
     {
@@ -215,10 +220,10 @@ float toward_light(thread const float3& at, thread const float& h, thread const 
 }
 
 static inline __attribute__((always_inline))
-float fog_integral(thread const float& dy, thread const float& len, constant FogUniforms& _595)
+float fog_integral(thread const float& dy, thread const float& len, constant FogUniforms& _618)
 {
-    float k = _595.u_fog_density.y;
-    float d0 = _595.u_fog_density.x;
+    float k = _618.u_fog_density.y;
+    float d0 = _618.u_fog_density.x;
     float x = fast::max((k * dy) * len, -60.0);
     if (abs(x) < 9.9999997473787516355514526367188e-05)
     {
@@ -228,51 +233,51 @@ float fog_integral(thread const float& dy, thread const float& len, constant Fog
 }
 
 static inline __attribute__((always_inline))
-float fog_phase(thread const float& mu, constant FogUniforms& _595)
+float fog_phase(thread const float& mu, constant FogUniforms& _618)
 {
-    float param = _595.u_fog_sun_light.w;
+    float param = _618.u_fog_sun_light.w;
     float param_1 = mu;
     float forward = phase_hg(param, param_1);
-    return mix(0.079577468335628509521484375, forward, _595.u_fog_to_moon.w);
+    return mix(0.079577468335628509521484375, forward, _618.u_fog_to_moon.w);
 }
 
 static inline __attribute__((always_inline))
-float3 fog_medium(thread const float3& dir, thread const float& lit_sun, thread const float& lit_moon, constant FogUniforms& _595)
+float3 fog_medium(thread const float3& dir, thread const float& lit_sun, thread const float& lit_moon, constant FogUniforms& _618)
 {
-    float param = dot(dir, _595.u_fog_model.xyz);
-    float3 light = _595.u_fog_ambient.xyz + (_595.u_fog_sun_light.xyz * (fog_phase(param, _595) * lit_sun));
-    if (_595.u_fog_moon_light.w > 0.5)
+    float param = dot(dir, _618.u_fog_model.xyz);
+    float3 light = _618.u_fog_ambient.xyz + (_618.u_fog_sun_light.xyz * (fog_phase(param, _618) * lit_sun));
+    if (_618.u_fog_moon_light.w > 0.5)
     {
-        float param_1 = dot(dir, _595.u_fog_to_moon.xyz);
-        light += (_595.u_fog_moon_light.xyz * (fog_phase(param_1, _595) * lit_moon));
+        float param_1 = dot(dir, _618.u_fog_to_moon.xyz);
+        light += (_618.u_fog_moon_light.xyz * (fog_phase(param_1, _618) * lit_moon));
     }
-    return _595.u_fog_albedo.xyz * (light * _595.u_fog_albedo.w);
+    return _618.u_fog_albedo.xyz * (light * _618.u_fog_albedo.w);
 }
 
 static inline __attribute__((always_inline))
-float3 fog_height(thread const float3& color, thread const float3& dir, thread const float& len, thread const float& lit_sun, thread const float& lit_moon, thread const float3& rays, constant FogUniforms& _595)
+float3 fog_height(thread const float3& color, thread const float3& dir, thread const float& len, thread const float& lit_sun, thread const float& lit_moon, thread const float3& rays, constant FogUniforms& _618)
 {
-    if (_595.u_fog_density.w < 0.5)
+    if (_618.u_fog_density.w < 0.5)
     {
         return color;
     }
-    float cutoff = _595.u_fog_params.y;
+    float cutoff = _618.u_fog_params.y;
     if ((cutoff > 0.0) && (len > cutoff))
     {
         return color;
     }
     float dy = dir.y;
-    float start = _595.u_fog_params.x;
+    float start = _618.u_fog_params.x;
     float param = dy;
     float param_1 = len;
-    float optical = fog_integral(param, param_1, _595);
+    float optical = fog_integral(param, param_1, _618);
     float param_2 = dy;
     float param_3 = fast::min(len, start);
-    float t = fast::max(exp(-(optical - fog_integral(param_2, param_3, _595))), 1.0 - _595.u_fog_density.z);
+    float t = fast::max(exp(-(optical - fog_integral(param_2, param_3, _618))), 1.0 - _618.u_fog_density.z);
     float3 param_4 = dir;
     float param_5 = lit_sun;
     float param_6 = lit_moon;
-    return ((color * t) + (fog_medium(param_4, param_5, param_6, _595) * (1.0 - t))) + rays;
+    return ((color * t) + (fog_medium(param_4, param_5, param_6, _618) * (1.0 - t))) + rays;
 }
 
 static inline __attribute__((always_inline))
@@ -311,37 +316,37 @@ float3 aerial_fetch(thread const float2& uv, thread const float& k, thread const
     float2 param = uv;
     float param_1 = k;
     float2 at = aerial_atlas(param, param_1);
-    float3 _780 = float3(at, 0.0);
-    float4 light = u_aerial.sample(u_aerialSmplr, _780.xy, uint(rint(_780.z)), level(0.0));
-    float3 _787 = float3(at, 1.0);
-    float4 sun_m = u_aerial.sample(u_aerialSmplr, _787.xy, uint(rint(_787.z)), level(0.0));
+    float3 _803 = float3(at, 0.0);
+    float4 light = u_aerial.sample(u_aerialSmplr, _803.xy, uint(rint(_803.z)), level(0.0));
+    float3 _810 = float3(at, 1.0);
+    float4 sun_m = u_aerial.sample(u_aerialSmplr, _810.xy, uint(rint(_810.z)), level(0.0));
     depth = float2(light.w, sun_m.w);
     return light.xyz + (sun_m.xyz * mie_sun);
 }
 
 static inline __attribute__((always_inline))
-float3 aerial_apply(thread const float3& color, thread const float3& dir, thread const float& len, constant FogUniforms& _595, texture2d_array<float> u_aerial, sampler u_aerialSmplr)
+float3 aerial_apply(thread const float3& color, thread const float3& dir, thread const float& len, constant FogUniforms& _618, texture2d_array<float> u_aerial, sampler u_aerialSmplr)
 {
-    if (_595.u_fog_aerial.w <= 0.0)
+    if (_618.u_fog_aerial.w <= 0.0)
     {
         return color;
     }
-    float param = len * _595.u_fog_aerial.w;
+    float param = len * _618.u_fog_aerial.w;
     float s = fast::min(aerial_slice(param), 31.0);
     float k = floor(s);
     float f = s - k;
     float3 param_1 = dir;
     float2 uv = aerial_uv(param_1);
-    float param_2 = _595.u_fog_aerial.z;
-    float param_3 = dot(dir, _595.u_fog_model.xyz);
+    float param_2 = _618.u_fog_aerial.z;
+    float param_3 = dot(dir, _618.u_fog_model.xyz);
     float mie_sun = phase_mie(param_2, param_3);
     float2 param_4 = uv;
     float param_5 = fast::min(k + 1.0, 31.0);
     float param_6 = mie_sun;
     float2 param_7;
-    float3 _853 = aerial_fetch(param_4, param_5, param_6, param_7, u_aerial, u_aerialSmplr);
+    float3 _876 = aerial_fetch(param_4, param_5, param_6, param_7, u_aerial, u_aerialSmplr);
     float2 d_far = param_7;
-    float3 far = _853;
+    float3 far = _876;
     float2 d_near = float2(0.0);
     float3 near = float3(0.0);
     if (k >= 0.0)
@@ -350,17 +355,17 @@ float3 aerial_apply(thread const float3& color, thread const float3& dir, thread
         float param_9 = k;
         float param_10 = mie_sun;
         float2 param_11;
-        float3 _870 = aerial_fetch(param_8, param_9, param_10, param_11, u_aerial, u_aerialSmplr);
+        float3 _893 = aerial_fetch(param_8, param_9, param_10, param_11, u_aerial, u_aerialSmplr);
         d_near = param_11;
-        near = _870;
+        near = _893;
     }
     float2 depth = mix(d_near, d_far, float2(f));
-    float3 transmittance = exp(-((_595.u_fog_aerial_extinction.xyz * depth.x) + (float3(_595.u_fog_aerial_extinction.w) * depth.y)));
+    float3 transmittance = exp(-((_618.u_fog_aerial_extinction.xyz * depth.x) + (float3(_618.u_fog_aerial_extinction.w) * depth.y)));
     return (color * transmittance) + mix(near, far, float3(f));
 }
 
 static inline __attribute__((always_inline))
-float3 fog_surface(thread float3& color, thread const float3& relative, thread const float& lit_sun, thread const float& lit_moon, thread const float3& rays, constant FogUniforms& _595, texture2d_array<float> u_aerial, sampler u_aerialSmplr)
+float3 fog_surface(thread float3& color, thread const float3& relative, thread const float& lit_sun, thread const float& lit_moon, thread const float3& rays, constant FogUniforms& _618, texture2d_array<float> u_aerial, sampler u_aerialSmplr)
 {
     float len = length(relative);
     if (len < 0.001000000047497451305389404296875)
@@ -374,26 +379,26 @@ float3 fog_surface(thread float3& color, thread const float3& relative, thread c
     float param_3 = lit_sun;
     float param_4 = lit_moon;
     float3 param_5 = rays;
-    color = fog_height(param, param_1, param_2, param_3, param_4, param_5, _595);
+    color = fog_height(param, param_1, param_2, param_3, param_4, param_5, _618);
     float3 param_6 = color;
     float3 param_7 = dir;
     float param_8 = len;
-    return aerial_apply(param_6, param_7, param_8, _595, u_aerial, u_aerialSmplr);
+    return aerial_apply(param_6, param_7, param_8, _618, u_aerial, u_aerialSmplr);
 }
 
 static inline __attribute__((always_inline))
-float3 fog_apply(thread const float3& color, thread const float3& relative, constant FogUniforms& _595, texture2d_array<float> u_aerial, sampler u_aerialSmplr)
+float3 fog_apply(thread const float3& color, thread const float3& relative, constant FogUniforms& _618, texture2d_array<float> u_aerial, sampler u_aerialSmplr)
 {
     float3 param = color;
     float3 param_1 = relative;
     float param_2 = 1.0;
     float param_3 = 1.0;
     float3 param_4 = float3(0.0);
-    float3 _950 = fog_surface(param, param_1, param_2, param_3, param_4, _595, u_aerial, u_aerialSmplr);
-    return _950;
+    float3 _973 = fog_surface(param, param_1, param_2, param_3, param_4, _618, u_aerial, u_aerialSmplr);
+    return _973;
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant CloudUniforms& _378 [[buffer(2)]], constant CameraUniforms& _166 [[buffer(3)]], constant FogUniforms& _595 [[buffer(5)]], texture2d<float> u_cloud_map [[texture(0)]], texture2d_array<float> u_cloud_lumps [[texture(1)]], texture2d_array<float> u_cloud_fine [[texture(2)]], texture2d<float> gbuffer_position [[texture(3)]], texture2d_array<float> u_aerial [[texture(14)]], sampler u_cloud_mapSmplr [[sampler(0)]], sampler u_cloud_lumpsSmplr [[sampler(1)]], sampler u_cloud_fineSmplr [[sampler(2)]], sampler gbuffer_positionSmplr [[sampler(3)]], sampler u_aerialSmplr [[sampler(14)]], float4 gl_FragCoord [[position]])
+fragment fs_out fs(fs_in in [[stage_in]], constant CloudUniforms& _378 [[buffer(2)]], constant CameraUniforms& _166 [[buffer(3)]], constant FogUniforms& _618 [[buffer(5)]], texture2d<float> u_cloud_map [[texture(0)]], texture2d_array<float> u_cloud_lumps [[texture(1)]], texture2d_array<float> u_cloud_fine [[texture(2)]], texture2d<float> gbuffer_position [[texture(3)]], texture2d_array<float> u_aerial [[texture(14)]], sampler u_cloud_mapSmplr [[sampler(0)]], sampler u_cloud_lumpsSmplr [[sampler(1)]], sampler u_cloud_fineSmplr [[sampler(2)]], sampler gbuffer_positionSmplr [[sampler(3)]], sampler u_aerialSmplr [[sampler(14)]], float4 gl_FragCoord [[position]])
 {
     fs_out out = {};
     if (covered(_378, in.v_uv, gbuffer_position, gbuffer_positionSmplr))
@@ -422,10 +427,10 @@ fragment fs_out fs(fs_in in [[stage_in]], constant CloudUniforms& _378 [[buffer(
         return out;
     }
     int steps = int(_378.u_cloud_march.x);
-    float _1223 = fast::min(fast::max((end - near) / float(steps), ((_378.u_cloud_layer.y * 2.2000000476837158203125) / float(steps)) + (near * 0.0040000001899898052215576171875)), ((_378.u_cloud_layer.y * 6.0) / float(steps)) + (near * 0.006000000052154064178466796875));
+    float _1246 = fast::min(fast::max((end - near) / float(steps), ((_378.u_cloud_layer.y * 2.2000000476837158203125) / float(steps)) + (near * 0.0040000001899898052215576171875)), ((_378.u_cloud_layer.y * 6.0) / float(steps)) + (near * 0.006000000052154064178466796875));
     uint3 param_5 = uint3(uint2(texel), 7u);
-    uint3 _1233 = cloud_hash(param_5);
-    float _noise = fract((float(_1233.x >> 8u) / 16777216.0) + _378.u_cloud_eye.w);
+    uint3 _1256 = cloud_hash(param_5);
+    float _noise = fract((float(_1256.x >> 8u) / 16777216.0) + _378.u_cloud_eye.w);
     float radius = _378.u_cloud_above.w + _378.u_cloud_eye.y;
     float mu = dot(dir, _378.u_cloud_to_light.xyz);
     float g = _378.u_cloud_to_light.w;
@@ -446,9 +451,9 @@ fragment fs_out fs(fs_in in [[stage_in]], constant CloudUniforms& _378 [[buffer(
     float reach = 0.0;
     float weight = 0.0;
     float lod = fast::clamp(log2(near / 6000.0), 0.0, 3.0);
-    float _1314 = near + (_noise * _1223);
-    float dt = _1223;
-    float t = _1314;
+    float _1337 = near + (_noise * _1246);
+    float dt = _1246;
+    float t = _1337;
     int i = 0;
     for (; (i < steps) && (t < end); i++, t += dt)
     {
@@ -491,6 +496,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant CloudUniforms& _378 [[buffer(
         float direct = dot(rounds, phase) * mix(1.0, powder, 0.5 - (0.5 * mu));
         float open = 0.550000011920928955078125 + (0.449999988079071044921875 * exp((-5.0) * depth_in));
         float3 around = mix(_378.u_cloud_below.xyz, _378.u_cloud_above.xyz, float3(fast::clamp(0.1500000059604644775390625 + (h * 0.949999988079071044921875), 0.0, 1.0))) * open;
+        around *= (1.0 + (_378.u_cloud_wind.w * (0.4199999868869781494140625 - (0.949999988079071044921875 * place.y))));
         float3 light = (_378.u_cloud_light.xyz * (direct * _378.u_cloud_light.w)) + around;
         float pass = exp(((-density) * _378.u_cloud_shape.x) * dt);
         float share = seen * (1.0 - pass);
@@ -512,7 +518,21 @@ fragment fs_out fs(fs_in in [[stage_in]], constant CloudUniforms& _378 [[buffer(
     float dist = reach / weight;
     float3 param_30 = sent / float3(weight);
     float3 param_31 = dir * dist;
-    float3 color = fog_apply(param_30, param_31, _595, u_aerial, u_aerialSmplr);
+    float3 color = fog_apply(param_30, param_31, _618, u_aerial, u_aerialSmplr);
+    if (_378.u_cloud_wind.w > 0.0)
+    {
+        float3 param_32 = sent / float3(weight);
+        float3 param_33 = dir;
+        float param_34 = dist;
+        float3 behind = aerial_apply(param_32, param_33, param_34, _618, u_aerial, u_aerialSmplr);
+        float3 param_35 = behind;
+        float3 param_36 = dir;
+        float param_37 = dist;
+        float param_38 = 1.0;
+        float param_39 = 1.0;
+        float3 param_40 = float3(0.0);
+        color = mix(color, fog_height(param_35, param_36, param_37, param_38, param_39, param_40, _618), float3(fast::min(_378.u_cloud_wind.w * 4.0, 1.0)));
+    }
     opacity *= (1.0 - smoothstep(_378.u_cloud_below.w * 0.550000011920928955078125, _378.u_cloud_below.w, dist));
     out.fragment_color = float4(fast::min(color, float3(65504.0)) * opacity, opacity);
     return out;

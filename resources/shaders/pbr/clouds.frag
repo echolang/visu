@@ -146,6 +146,8 @@ void main()
         // little of the sky is seen from deep between the lumps
         float open = 0.55 + 0.45 * exp(-5.0 * depth_in);
         vec3 around = open * mix(u_cloud_below.rgb, u_cloud_above.rgb, clamp(0.15 + h * 0.95, 0.0, 1.0));
+        // where a closed sheet hangs deeper it is darker below: all the shape an overcast sky has
+        around *= 1.0 + u_cloud_wind.w * (0.42 - 0.95 * place.y);
         vec3 light = u_cloud_light.rgb * (direct * u_cloud_light.w) + around;
 
         float pass = exp(-density * u_cloud_shape.x * dt);
@@ -166,6 +168,11 @@ void main()
     float opacity = 1.0 - seen;
     float dist = reach / weight;
     vec3 color = fog_apply(sent / weight, dir * dist);
+    if (u_cloud_wind.w > 0.0) {
+        // under a closed sheet the haze is thick and near: the far air lies behind it, or it turns brown
+        vec3 behind = aerial_apply(sent / weight, dir, dist);
+        color = mix(color, fog_height(behind, dir, dist, 1.0, 1.0, vec3(0.0)), min(u_cloud_wind.w * 4.0, 1.0));
+    }
     opacity *= 1.0 - smoothstep(u_cloud_below.w * 0.55, u_cloud_below.w, dist);
     fragment_color = vec4(min(color, vec3(65504.0)) * opacity, opacity);
 }

@@ -170,6 +170,17 @@ public class DeferredRenderer
     public GroundGlow $groundGlow;
 
     /**
+     * Small shadows of the key light near the eye, looked for on the screen.
+     */
+    public ContactShadows $contact;
+    private KeyLightData $keyData;
+
+    /**
+     * Depth in the textures of what is near, for every material that has it.
+     */
+    public Parallax $parallax;
+
+    /**
      * What lies on floors and walls; nothing until a `DecalSystem` fills it.
      */
     public DecalTable $decals;
@@ -199,6 +210,29 @@ public class DeferredRenderer
      * What the grass, the trees and the leaves of the scene move in. Calm until an app sets it.
      */
     public Wind $wind;
+
+    /**
+     * What falls round the eye; nothing until a weather says so.
+     */
+    public Precipitation $fall;
+
+    /**
+     * What stands under a roof, for whatever falls and what it wets.
+     */
+    public ShelterMap $shelter;
+
+    /**
+     * Flashes of lightning: the weather's `LightningPart` strikes them.
+     */
+    public Lightning $lightning = Lightning();
+    private FallPass? $fallPass = null;
+
+    /**
+     * How wet, flooded and white everything out in the open is; nothing until a weather says so.
+     */
+    public SurfaceWeather $surfaces;
+    private SurfaceWeatherPass? $surfacePass = null;
+    private SurfaceWeatherPass? $mirrorSurfacePass = null;
 
     /**
      * Brushes and gizmos an editor lays over the ground; none until it shows some.
@@ -235,6 +269,13 @@ public class DeferredRenderer
      */
     private Atmosphere? $atmosphere;
     private CloudLayer? $cloudLayer = null;
+
+    /**
+     * What the clouds leave of this frame's light, and the sky's light cubes under them, made when
+     * the sky first closes.
+     */
+    private SkyVeil $veil = SkyVeil();
+    private VeiledSky $veiled;
     private PostChain $post;
 
     /**
@@ -302,9 +343,13 @@ public class DeferredRenderer
         $this->environment = null;
         $this->atmosphere = null;
         $this->post = PostChain($device, $this->background);
+        $this->veiled = VeiledSky($device);
+        $this->fall = Precipitation();
+        $this->shelter = ShelterMap($device);
+        $this->surfaces = SurfaceWeather();
         $this->aa = null;
         $this->transparent = null;
-        $this->sunShadows = SunShadows($device, $settings->smoothShadows);
+        $this->sunShadows = SunShadows($device, $settings->smoothShadows, $settings->restingShadows);
         $this->geometry = GeometryFillers();
         $this->drawers = arr::room<SceneDrawer>(8);
         $this->fillers = arr::room<GeometryFiller?>(8);
@@ -324,6 +369,10 @@ public class DeferredRenderer
         $this->screenReflections = ScreenReflections($device, $settings->screenReflections);
         $this->skyShade = SkyShade($device);
         $this->groundGlow = GroundGlow($device, $settings->groundGlow);
+        $this->contact = ContactShadows($settings->contactShadows);
+        $this->keyData = KeyLightData();
+        $this->parallax = Parallax();
+        $this->parallax->enabled = $settings->parallax;
         $this->decals = DecalTable($device, $settings->decals);
         $this->leaves = LeafLight($settings->leaves);
         $this->people = PeopleLight();
@@ -385,6 +434,9 @@ public class DeferredRenderer
         $this->clouds->resolution = $q->cloudResolution;
         $this->clouds->steps = $q->cloudSteps;
         $this->clouds->lightSteps = $q->cloudLightSteps;
+        $this->fall->detail = $q->fallDetail;
+        $this->fall->splashes = $q->fallSplashes;
+        $this->surfaces->ripples = $q->fallSplashes;
         Exposure $exposure = $this->exposure;
         $exposure->auto = $q->toneMapping;
         $this->exposure = $exposure;
@@ -392,6 +444,9 @@ public class DeferredRenderer
         $map->local = $q->toneMapping;
         $this->toneMap = $map;
         $this->bloom->enabled = $q->bloom;
+        $this->contact->enabled = $q->contactShadows;
+        $this->parallax->enabled = $q->parallax;
+        $this->parallax->reach = $q->parallaxReach;
         $this->grade->enabled = $q->colorGrading;
         $this->enclosures->rooms->enabled = $q->roomReflections;
         $this->screenReflections->enabled = $q->screenReflections;
@@ -561,6 +616,7 @@ public class DeferredRenderer
     {
         assert($this->gpu != null, 'DeferredRenderer.render before load');
         DeferredGpu $gpu = guard $this->gpu;
+        $this->rays->settle();
         if (!$this->warmed && $this->view->isScene()) {
             $this->warmed = true;
             guard warmPipelines($ctx, $gpu) else ($e) {
@@ -601,13 +657,29 @@ public class DeferredRenderer
         $pipeline->add(GBufferPass($gpu->camera, $wide, $high, velocity: $aa->temporal));
         GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
         $gbuffer->depthRead = $aa->temporal;
-        DirectionalLight $key = keyLight($this->sun, $this->moon);
+        $this->coverSky($ctx, $env);
+        CameraData? $eye = $ctx->frame->find<CameraData>();
+        if ($eye != null) {
+            CameraData $view = guard $eye;
+            $this->lightning->step(visu::runtime::seconds(), $view);
+            $this->sky->flash = $this->lightning->light();
+        }
+
+        DirectionalLight $sun = veiled($this->sun, $this->veil);
+        Moon $moon = $this->moon;
+        $moon->light = veiled($moon->light, $this->veil);
+        DirectionalLight $key = keyLight($sun, $moon);
         // with neither sun nor moon up the cascades and the traced shadow would shade nothing
         bool $keyed = $scene && $this->shadows != null && $key->intensity > 0.0f && $ctx->frame->find<CameraData>() != null;
+        $this->keyData->toward = $key->direction * -1.0f;
+        $this->keyData->up = $keyed;
+        $ctx->frame->set($this->keyData);
+        $ctx->frame->set($this->parallax);
         if ($scene) {
             $this->addOcclusion($ctx, $gpu);
             // a room that is due is one more view of the cull
             $this->enclosures->look($this->scene);
+            $this->seekShelter($ctx);
             $this->addDepthViews($ctx, $key, $keyed);
             $this->outline->reset();
             $ctx->frame->set($this->outline);
@@ -626,6 +698,11 @@ public class DeferredRenderer
             $this->personShadows->lay($this->scene, $key->direction, $this->people, ground: $this->rayShadows->enabled);
         }
 
+        // the drawers have laid their ground under it by now
+        if ($scene && $this->shelter->due) {
+            $pipeline->add(ShelterPass($gpu, $this->scene, $this->shelter));
+        }
+
         // drawn before the geometry: the cull that found their triangles ran already
         if ($this->scene->people->count() > 0) {
             $pipeline->add(PersonShadowPass($this->scene, $this->personShadows));
@@ -634,6 +711,10 @@ public class DeferredRenderer
         $pipeline->add(GeometryPass($gbuffer, $this->geometry, $gpu->camera, $this->splitGeometry));
         if ($this->decals->active() && $this->scene->bank != null) {
             $this->addDecals($pipeline, $gpu);
+        }
+
+        if ($scene && $this->surfaces->active()) {
+            $this->addSurfaces($ctx, $gpu, $gbuffer);
         }
 
         if ($scene && $this->enclosures->rooms->camera != null) {
@@ -648,7 +729,7 @@ public class DeferredRenderer
 
         // the key light's traced shadow: after the G-buffer and the ray scene, before the light
         if ($keyed && $this->rayShadows->enabled) {
-            $this->rayShadows->add($ctx, $gpu, $this->personShadows, $key, moonKeyed($this->sun, $this->moon));
+            $this->rayShadows->add($ctx, $gpu, $this->personShadows, $key, moonKeyed($sun, $moon));
         } else {
             $this->rayShadows->idle();
         }
@@ -681,7 +762,7 @@ public class DeferredRenderer
         if ($env != null) {
             Environment $environment = guard $env;
             $pipeline->add(EnvironmentPass($gpu, $environment));
-            $pipeline->add(IblPass($gpu, $environment));
+            $pipeline->add(IblPass($gpu, $environment, $this->veiledSky($gpu, $environment)));
         }
 
         if (!$scene) {
@@ -694,7 +775,7 @@ public class DeferredRenderer
 
         if ($this->renderSkybox && ($env?->isProbe() ?? false)) {
             CloudLayer $clouds = guard $this->cloudLayer;
-            $clouds->begin($ctx, $this->clouds, $key, share: keySettled($this->sun, $this->moon));
+            $clouds->begin($ctx, $this->clouds, $key, share: keySettled($sun, $moon));
         }
 
         // the clouds' shade is known by now, and nothing has read the emissive yet
@@ -702,8 +783,13 @@ public class DeferredRenderer
             $pipeline->add(GroundGlowPass($gpu, $this->groundGlow, $key));
         }
 
-        $this->post->addGodRays($ctx, $gpu, $this->godRays, $this->fog, $this->sun, $this->moon);
-        $this->addLighting($ctx, $gpu, $env, $output);
+        // after the clouds: it takes its share of the light they leave
+        if ($keyed && $this->contact->active()) {
+            $pipeline->add(ContactShadowPass($gpu, $this->contact, $key));
+        }
+
+        $this->post->addGodRays($ctx, $gpu, $this->godRays, $this->fog, $sun, $moon);
+        $this->addLighting($ctx, $gpu, $env, $output, $sun, $moon);
         if ($this->groundMarks->active()) {
             $pipeline->add(GroundMarksPass($gpu, $this->groundMarks, $output));
         }
@@ -711,6 +797,37 @@ public class DeferredRenderer
         if ($outlining) {
             $pipeline->add(OutlinePass($gpu, $output, $this->outlineStyles, $this->outline->bounds));
         }
+    }
+
+    /**
+     * Find out how far the clouds close the sky of this frame. Only the procedural sky has any.
+     */
+    private function coverSky(RenderContext $ctx, Environment? $env) : void
+    {
+        $this->veil = SkyVeil();
+        CameraData $camera = guard $ctx->frame->find<CameraData>() else {
+            return;
+        }
+        Atmosphere $air = guard $this->atmosphere;
+        Clouds $clouds = Clouds();
+        if ($this->renderSkybox && ($env?->isProbe() ?? false)) {
+            $clouds = $this->clouds;
+        }
+
+        $this->veil = $air->cover($clouds, $this->sun, $this->moon, $this->sky, $camera->position);
+    }
+
+    /**
+     * What stands in for the sky's light cubes this frame: null under an open sky.
+     */
+    private function veiledSky(DeferredGpu $gpu, Environment $env) : VeiledSkyPass?
+    {
+        if (!$this->veil->active()) {
+            return null;
+        }
+
+        $this->veiled->ensure($env->ibl);
+        return VeiledSkyPass($gpu, $this->veiled, $env, $this->veil->uniforms());
     }
 
     private function addDecals(Pipeline $pipeline, DeferredGpu $gpu) : void
@@ -739,6 +856,11 @@ public class DeferredRenderer
         $views->mirror = null;
         $views->outline = $scene;
         $views->motion = $gbuffer->velocity != null;
+        $views->shelter = null;
+        if ($scene && $this->shelter->due) {
+            $views->shelter = $this->shelter;
+        }
+
         TransparentPass $transparent = guard $this->transparent;
         $transparent->reset($this->glazing);
         WaterFrame? $water = $ctx->frame->find<WaterFrame>();
@@ -836,7 +958,7 @@ public class DeferredRenderer
     private function addDepthViews(RenderContext $ctx, const DirectionalLight& $key, bool $keyed) : void
     {
         if ($this->scene->active()) {
-            if ($keyed || $this->scene->mainViews) {
+            if ($keyed || $this->scene->mainViews || $this->shelter->due) {
                 $ctx->pipeline->add(SceneCullPass($this->scene));
             }
 
@@ -851,7 +973,7 @@ public class DeferredRenderer
                 $crown = $this->leaves->crown;
             }
 
-            $this->sunShadows->add($ctx->pipeline, $key, $quality, $crown);
+            $this->sunShadows->add($ctx->pipeline, $key, $quality, $crown, $this->scene);
         }
     }
 
@@ -859,16 +981,16 @@ public class DeferredRenderer
      * The light pass, the sky behind it, the water and its mirror, then the tone map into
      * `$output`.
      */
-    private function addLighting(RenderContext $ctx, DeferredGpu $gpu, Environment? $env, TargetRef $output) : void
+    private function addLighting(RenderContext $ctx, DeferredGpu $gpu, Environment? $env, TargetRef $output, const DirectionalLight& $sun, const Moon& $moon) : void
     {
         Pipeline $pipeline = $ctx->pipeline;
         Atmosphere $air = guard $this->atmosphere;
         Vec4 $clear = $this->post->clear($this->toneMap, $this->background);
         Vec3 $eye = $ctx->frame->get<CameraData>()->position;
-        FogLighting $fogLit = $air->lighting($this->sun, $this->moon, $this->sky, $this->aerial, $eye);
+        FogLighting $fogLit = $air->lighting($sun, $moon, $this->sky, $this->aerial, $eye);
         // before the light pass, so its read orders the refill ahead of every pass that fogs
-        TextureRef $aerial = $air->aerial($pipeline, $this->sky, $this->moon, $eye, $fogLit->aerialScale > 0.0f);
-        LightPass $lighting = LightPass($gpu, $env, $this->sun, $this->sky, $this->moon, $this->fog, $clear, $fogLit, $aerial);
+        TextureRef $aerial = $air->aerial($pipeline, $this->sky, $moon, $eye, $fogLit->aerialScale > 0.0f);
+        LightPass $lighting = LightPass($gpu, $env, $sun, $this->sky, $moon, $this->fog, $clear, $fogLit, $aerial);
         $lighting->occludeDirect = $this->occludeDirect;
         $lighting->leafThrough = $this->leaves->through();
         $lighting->leafCrown = $this->leaves->crown;
@@ -876,7 +998,7 @@ public class DeferredRenderer
         $pipeline->add($lighting);
         if ($this->people->active() && lightingOf($env) == Lighting::ibl) {
             if ($ctx->frame->find<ShadowMapData>() != null) {
-                $pipeline->add(PeopleShadowPass($gpu, $this->personShadows, keyLight($this->sun, $this->moon)->direction));
+                $pipeline->add(PeopleShadowPass($gpu, $this->personShadows, keyLight($sun, $moon)->direction));
             }
 
             $pipeline->add(PeoplePass($lighting));
@@ -886,12 +1008,12 @@ public class DeferredRenderer
         if ($this->renderSkybox && $env != null) {
             Environment $environment = guard $env;
             if ($environment->isProbe()) {
-                TextureRef $table = $air->mainSkyView($pipeline, $this->sky, $this->moon, $eye);
+                TextureRef $table = $air->mainSkyView($pipeline, $this->sky, $moon, $eye);
                 CloudLayer $clouds = guard $this->cloudLayer;
-                $clouds->march($ctx, $this->clouds, $this->sky, $this->moon, $this->fog, $fogLit, $aerial);
-                $pipeline->add(SkyPass($gpu, $this->sky, $this->fog, $this->sun, $this->moon, $table, $fogLit));
+                $clouds->march($ctx, $this->clouds, $this->sky, $this->moon, $this->fog, $fogLit, $aerial, $this->veil, $air->open);
+                $pipeline->add(SkyPass($gpu, $this->sky, $this->fog, $sun, $moon, $table, $fogLit));
             } else {
-                $pipeline->add(SkyboxPass($gpu, $this->sky, $this->fog, $this->sun, $this->moon, $fogLit));
+                $pipeline->add(SkyboxPass($gpu, $this->sky, $this->fog, $sun, $moon, $fogLit));
             }
         }
 
@@ -910,8 +1032,10 @@ public class DeferredRenderer
         if ($waterNow != null) {
             WaterFrame $held = guard $waterNow;
             if ($held->active) {
+                $held->rings = $this->surfaces->rings();
+                $held->hazed = $this->veil->active();
                 if ($held->mirror) {
-                    $this->addMirror($ctx, $gpu, $env, $held, $lighting, $fogLit);
+                    $this->addMirror($ctx, $gpu, $env, $held, $lighting, $fogLit, $sun, $moon);
                 }
 
                 $pipeline->add(WaterPass($gpu, $held, $lighting));
@@ -926,6 +1050,10 @@ public class DeferredRenderer
         $present = $aa->resolve($ctx, $this->antiAliasing, $present);
         // before the lens: a reflection is not out of focus because the camera is
         $this->screenReflections->keep($pipeline, $gpu, $present, $ctx->frame->get<CameraData>(), $aa->width, $aa->height, seen: $this->enclosures->seen && $this->enclosures->glows);
+        if ($this->fall->falling() || $this->lightning->active()) {
+            $present = $this->addFall($pipeline, $gpu, $present, $fogLit, $aa->width, $aa->height);
+        }
+
         if ($this->motionBlur->shutter > 0.0f && $aa->temporal) {
             $present = addMotionBlur($pipeline, $gpu, $this->motionBlur, $present, $aa->width, $aa->height);
         }
@@ -935,8 +1063,68 @@ public class DeferredRenderer
         }
 
         TargetRef $resolved = $aa->target($ctx, $this->antiAliasing, $output);
-        $this->post->addToneMap($ctx, $gpu, $this->toneMap, $this->exposure, $this->bloom, $this->grade, $this->sun, $this->moon, $this->sky, $resolved, $present, $this->enclosures);
+        $this->post->addToneMap($ctx, $gpu, $this->toneMap, $this->exposure, $this->bloom, $this->grade, $sun, $moon, $this->sky, $resolved, $present, $this->enclosures);
         $aa->finish($ctx, $this->antiAliasing, $output);
+    }
+
+    /**
+     * Lay out the map of what keeps the rain off, in a frame somebody asks it.
+     */
+    private function seekShelter(RenderContext $ctx) : void
+    {
+        $this->scene->sheltered = null;
+        CameraData $camera = guard $ctx->frame->find<CameraData>() else {
+            return;
+        }
+        $this->fall->step(visu::runtime::seconds(), $camera->position);
+        if (!$this->shelter->enabled || (!$this->fall->falling() && !$this->surfaces->active())) {
+            $this->shelter->idle();
+            return;
+        }
+
+        $this->shelter->want($camera->position);
+        $this->scene->sheltered = $this->shelter->frustum;
+        $ctx->frame->set(ShelterData($ctx->pipeline->importTexture('shelter.map', $this->shelter->texture())));
+    }
+
+    private function addSurfaces(RenderContext $ctx, DeferredGpu $gpu, GBufferData $gbuffer) : void
+    {
+        CameraData $camera = guard $ctx->frame->find<CameraData>() else {
+            return;
+        }
+        if ($this->surfacePass == null) {
+            $this->surfacePass = SurfaceWeatherPass($gpu, $this->surfaces, $this->shelter, mirrored: false);
+            $this->mirrorSurfacePass = SurfaceWeatherPass($gpu, $this->surfaces, $this->shelter, mirrored: true);
+        }
+
+        SurfaceWeatherPass $pass = guard $this->surfacePass;
+        $pass->on($gbuffer, $camera);
+        $ctx->pipeline->add($pass);
+        WaterFrame $water = guard $ctx->frame->find<WaterFrame>() else {
+            return;
+        }
+        GBufferData $mirror = guard $water->gbuffer else {
+            return;
+        }
+        if ($water->active && $water->mirror && $this->surfaces->snow > 0.0f) {
+            SurfaceWeatherPass $second = guard $this->mirrorSurfacePass;
+            $second->on($mirror, $water->camera);
+            $ctx->pipeline->add($second);
+        }
+    }
+
+    private function addFall(Pipeline $pipeline, DeferredGpu $gpu, TextureRef $scene, const FogLighting& $light, int32 $width, int32 $height) : TextureRef
+    {
+        if ($this->fallPass == null) {
+            $this->fallPass = FallPass($gpu, $this->fall, $this->shelter, $this->lightning);
+        }
+
+        FallPass $pass = guard $this->fallPass;
+        TargetRef $target = $pipeline->createTarget('fall', $width, $height);
+        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .rgba16f));
+        $pass->over($scene, $target, $light);
+        $pipeline->add($pass);
+        return $output;
     }
 
     /**
@@ -949,7 +1137,9 @@ public class DeferredRenderer
         Environment? $env,
         WaterFrame $water,
         LightPass $lighting,
-        FogLighting $fogLit
+        FogLighting $fogLit,
+        const DirectionalLight& $sun,
+        const Moon& $moon
     ) : void
     {
         Pipeline $pipeline = $ctx->pipeline;
@@ -964,7 +1154,7 @@ public class DeferredRenderer
         TextureRef? $mirrorTable = null;
         if ($environment->isProbe()) {
             Atmosphere $air = guard $this->atmosphere;
-            $mirrorTable = $air->mirrorSkyView($pipeline, $this->sky, $this->moon, $water->camera->position);
+            $mirrorTable = $air->mirrorSkyView($pipeline, $this->sky, $moon, $water->camera->position);
         }
 
         $pipeline->add(MirrorSkyPass(
@@ -972,8 +1162,8 @@ public class DeferredRenderer
             $water,
             $this->sky,
             $this->fog,
-            $this->sun,
-            $this->moon,
+            $sun,
+            $moon,
             $environment->isProbe(),
             $fogLit,
             $mirrorTable
@@ -1058,6 +1248,11 @@ public class DeferredRenderer
         $this->aa?->destroy();
         $this->aa = null;
         $this->transparent = null;
+        $this->veiled->destroy();
+        $this->shelter->destroy();
+        $this->fallPass = null;
+        $this->surfacePass = null;
+        $this->mirrorSurfacePass = null;
         $this->cloudLayer?->destroy();
         $this->cloudLayer = null;
         Atmosphere? $air = $this->atmosphere;

@@ -1,0 +1,425 @@
+/**
+ * The weather of a place, and the one thing to ask about it:
+ *
+ *     $weather->raining();   $weather->now->temperature;   $weather->windAt($x, $z);
+ *     $weather->kind();      $weather->ground->wetness;    $weather->fallen($from, $to);
+ *
+ * It comes from a `WeatherSource`. The console, a film or a mission may `hold` another over it and
+ * `release` it again; both blend. Time is the app's: `step` takes its hours, and seconds only for
+ * the blending. `WeatherSystem` steps it and shows it through its `WeatherPart`s.
+ */
+
+namespace visu::weather;
+
+use std::math;
+use visu::graphics::Wind;
+use visu::math::Vec2;
+use visu::signal::Dispatcher;
+
+/**
+ * Longest stretch of air taken as steady when the ground is worked out, in hours.
+ */
+internal const float64 WEATHER_STRETCH = 0.5;
+
+/**
+ * Hours before the first moment the ground is worked out from: nothing older is still seen.
+ */
+internal const float64 WEATHER_MEMORY = 240.0;
+
+/**
+ * Seconds a change by hand takes, when nobody says.
+ */
+public const float32 WEATHER_BLEND = 4.0f;
+
+public class Weather
+{
+    /**
+     * The air right now, as it is shown.
+     */
+    public Conditions $now;
+
+    /**
+     * What it has left on the ground.
+     */
+    public GroundState $ground;
+
+    /**
+     * The hour of the app's calendar all of it stands at.
+     */
+    public float64 $hours = 0.0;
+
+    /**
+     * Every weather there is a name for.
+     */
+    public array<WeatherPreset> $presets;
+
+    /**
+     * Flashes called for by hand.
+     */
+    public StrikeCall $strikes;
+    private WeatherSource $source;
+    private Wind $wind;
+    private Dispatcher? $bus;
+
+    /**
+     * What is held over the source, and how far the last change has blended in.
+     */
+    private bool $held = false;
+    private Conditions $over = Conditions();
+    private string $word = '';
+    private Conditions $before = Conditions();
+    private float32 $blended = 1.0f;
+    private float32 $blendSeconds = 0.0f;
+    private bool $begun = false;
+    private WeatherKind $kind = .fair;
+    private float32 $caught = 0.0f;
+
+    /**
+     * What stands over all of it for a film, and the ground there is under it meanwhile.
+     */
+    private bool $staged = false;
+    private Conditions $scenery = Conditions();
+    private GroundState $kept = GroundState();
+
+    public constructor(WeatherSource $source, Wind $wind, Dispatcher? $bus = null)
+    {
+        $this->source = $source;
+        $this->wind = $wind;
+        $this->bus = $bus;
+        $this->strikes = StrikeCall();
+        $this->presets = standardWeathers();
+        $this->now = $source->at(0.0);
+        $this->ground = GroundState();
+        $this->kind = weatherKindOf($this->now);
+    }
+
+    public const function kind() : WeatherKind
+    {
+        return $this->kind;
+    }
+
+    public const function raining() : bool
+    {
+        return $this->now->rain >= WEATHER_FALLS;
+    }
+
+    public const function snowing() : bool
+    {
+        return $this->now->snow >= WEATHER_FALLS;
+    }
+
+    public const function storming() : bool
+    {
+        return $this->kind == WeatherKind::storm;
+    }
+
+    public const function cloudKind() : CloudKind
+    {
+        return cloudKindOf($this->now);
+    }
+
+    /**
+     * World height of the clouds' undersides.
+     */
+    public const function cloudBase() : float32
+    {
+        return $this->now->base;
+    }
+
+    /**
+     * About how far one sees, in metres: what rain, snow and fog leave of it.
+     */
+    public const function sight() : float32
+    {
+        return 3.0f / math::max($this->now->haze, 0.00005f);
+    }
+
+    /**
+     * How much of the sun comes down on the whole, 0 to 1: what lies between the clouds, and what a
+     * closed sky lets through.
+     */
+    public const function sunShare() : float32
+    {
+        float32 $open = 1.0f - math::clamp($this->now->coverage, 0.0f, 1.0f);
+        return (0.05f + 0.95f * $open) * (1.0f - 0.25f * $this->now->veil);
+    }
+
+    /**
+     * Metres a second the air moves at world `$x`, `$z`, along x and z, the gust that stands there
+     * included.
+     */
+    public const function windAt(float32 $x, float32 $z) : Vec2
+    {
+        Vec2 $way = $this->wind->direction();
+        float32 $gust = 0.5f + $this->wind->gustAt($x, $z);
+        float32 $speed = visu::graphics::WIND_SPEED * $this->wind->force() * $gust;
+        return Vec2($way->x * $speed, $way->y * $speed);
+    }
+
+    /**
+     * The same for the whole place, without its gusts.
+     */
+    public const function breeze() : Vec2
+    {
+        Vec2 $way = $this->wind->direction();
+        float32 $speed = visu::graphics::WIND_SPEED * $this->wind->force();
+        return Vec2($way->x * $speed, $way->y * $speed);
+    }
+
+    /**
+     * The air `$ahead` hours from now by the source, whatever is held over it: the forecast.
+     */
+    public const function expect(float64 $ahead) : Conditions
+    {
+        return $this->source->at($this->hours + $ahead);
+    }
+
+    /**
+     * Millimetres of water the source brings down from hour `$from` to `$to` of the calendar. Walks
+     * them half an hour at a time: for a forecast or a load, not for a frame.
+     */
+    public const function fallen(float64 $from, float64 $to) : float32
+    {
+        float32 $sum = 0.0f;
+        float64 $at = $from;
+        while ($at < $to) {
+            float64 $span = math::min(WEATHER_STRETCH, $to - $at);
+            Conditions $air = $this->source->at($at + $span * 0.5);
+            $sum = $sum + ($air->rain + $air->snow) * ($span as float32);
+            $at = $at + $span;
+        }
+
+        return $sum;
+    }
+
+    /**
+     * Take the weather from `$source` from now on, at once, the ground with it.
+     */
+    public function follow(WeatherSource $source) : void
+    {
+        $this->source = $source;
+        $this->begun = false;
+    }
+
+    /**
+     * Put a named weather beside the others, or in place of the one that has its name.
+     */
+    public function offer(WeatherPreset $preset) : void
+    {
+        foreach ($this->presets as &$row) {
+            if ($row->name == $preset->name) {
+                $row = $preset;
+                return;
+            }
+        }
+
+        $this->presets->push($preset);
+    }
+
+    public const function preset(const string& $name) : WeatherPreset?
+    {
+        foreach ($this->presets as const &$row) {
+            if ($row->name == $name) {
+                return $row;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Hold `$air` over the source, blended in over `$seconds`. `$word` is what it is called.
+     */
+    public function hold(Conditions $air, float32 $seconds = WEATHER_BLEND, string $word = 'by hand') : void
+    {
+        $this->held = true;
+        $this->over = $air;
+        $this->word = $word;
+        $this->blend($seconds);
+    }
+
+    /**
+     * Hold the weather called `$name`. False when there is none.
+     */
+    public function hold(named: const string& $name, float32 $seconds = WEATHER_BLEND) : bool
+    {
+        WeatherPreset $row = guard $this->preset($name) else {
+            return false;
+        }
+        $this->hold($row->air, $seconds, $row->name);
+        return true;
+    }
+
+    /**
+     * Back to the source over `$seconds`.
+     */
+    public function release(float32 $seconds = WEATHER_BLEND) : void
+    {
+        if (!$this->held) {
+            return;
+        }
+
+        $this->held = false;
+        $this->word = '';
+        $this->blend($seconds);
+    }
+
+    /**
+     * What is held: a preset's name, 'by hand', or '' while the source has it.
+     */
+    public const function holding() : string
+    {
+        return $this->word;
+    }
+
+    /**
+     * Show the weather called `$name` at once over everything else, on the ground days of it leave, until
+     * `unstage`: for a film. It is seen and never lived, no rain of it is told. False when there is none.
+     */
+    public function stage(const string& $name) : bool
+    {
+        WeatherPreset $row = guard $this->preset($name) else {
+            return false;
+        }
+        if (!$this->staged) {
+            $this->kept = $this->ground;
+        }
+
+        $this->staged = true;
+        $this->scenery = $row->air;
+        $this->blended = 1.0f;
+        $this->settle();
+        return true;
+    }
+
+    /**
+     * Back to what there is, at once, as it was left.
+     */
+    public function unstage() : void
+    {
+        if (!$this->staged) {
+            return;
+        }
+
+        $this->staged = false;
+        $this->blended = 1.0f;
+        $this->ground = $this->kept;
+    }
+
+    public const function onStage() : bool
+    {
+        return $this->staged;
+    }
+
+    /**
+     * Set what lies on the ground, as if it had come down.
+     */
+    public function lay(GroundState $ground) : void
+    {
+        $this->ground = $ground;
+    }
+
+    /**
+     * The ground as the weather of the last days left it. What is held lies over all of them.
+     */
+    public function settle() : void
+    {
+        GroundState $ground = GroundState();
+        float64 $at = $this->hours - WEATHER_MEMORY;
+        while ($at < $this->hours) {
+            Conditions $air = $this->wanted($at + WEATHER_STRETCH * 0.5);
+            $ground = $ground->after($air, WEATHER_STRETCH as float32);
+            $at = $at + WEATHER_STRETCH;
+        }
+
+        $this->ground = $ground;
+    }
+
+    /**
+     * Move on to hour `$hours` of the app's calendar, `$seconds` of the eye's time later. A first
+     * step, one back or one of days begins anew: the ground is worked out, and nobody is told of the
+     * rain between.
+     */
+    public function step(float64 $hours, float32 $seconds) : void
+    {
+        float64 $since = $hours - $this->hours;
+        $this->hours = $hours;
+        if (!$this->begun || $since < 0.0 || $since > WEATHER_MEMORY) {
+            $this->begun = true;
+            $this->blended = 1.0f;
+            $this->show($this->wanted($hours));
+            $this->settle();
+            $this->caught = 0.0f;
+            return;
+        }
+
+        if ($this->blended < 1.0f) {
+            $this->blended = math::min($this->blended + $seconds / $this->blendSeconds, 1.0f);
+        }
+
+        float64 $left = $since;
+        while ($left > WEATHER_STRETCH) {
+            $left = $left - WEATHER_STRETCH;
+            $this->pass($this->wanted($hours - $left - WEATHER_STRETCH * 0.5), WEATHER_STRETCH as float32);
+        }
+
+        float32 $t = $this->blended;
+        Conditions $air = mix($this->before, $this->wanted($hours), $t * $t * (3.0f - 2.0f * $t));
+        $this->pass($air, $left as float32);
+        $this->show($air);
+        $this->tell();
+    }
+
+    private function blend(float32 $seconds) : void
+    {
+        $this->before = $this->now;
+        $this->blendSeconds = $seconds;
+        $this->blended = 0.0f;
+        if (!$this->begun || $seconds <= 0.0f) {
+            $this->blended = 1.0f;
+        }
+    }
+
+    private const function wanted(float64 $hours) : Conditions
+    {
+        if ($this->staged) {
+            return $this->scenery;
+        }
+
+        if ($this->held) {
+            return $this->over;
+        }
+
+        return $this->source->at($hours);
+    }
+
+    private function pass(const Conditions& $air, float32 $hours) : void
+    {
+        $this->ground = $this->ground->after($air, $hours);
+        if (!$this->staged) {
+            $this->caught = $this->caught + $air->rain * $hours;
+        }
+    }
+
+    private function show(const Conditions& $air) : void
+    {
+        $this->now = $air;
+        WeatherKind $kind = weatherKindOf($air);
+        if ($kind == $this->kind) {
+            return;
+        }
+
+        WeatherKind $was = $this->kind;
+        $this->kind = $kind;
+        $this->bus?->dispatch(WeatherChanged($was, $kind));
+    }
+
+    private function tell() : void
+    {
+        int32 $whole = $this->caught as int32;
+        if ($whole > 0) {
+            $this->caught = $this->caught - ($whole as float32);
+            $this->bus?->dispatch(RainFell($whole));
+        }
+    }
+}

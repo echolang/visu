@@ -1,0 +1,58 @@
+/**
+ * A chunk with a long list draws every member of it, block after block, and once the eye is well
+ * past the reach of its small kinds the cull does not walk those any more.
+ */
+
+use visu::components::StaticModel;
+use visu::ecs::Entity;
+use visu::geo::Transform;
+use visu::math::Vec3;
+
+/**
+ * Members of the one chunk, half of them a kind that is gone past `FADE_GONE`.
+ */
+internal const int32 BLOCK_MEMBERS = 1000;
+
+/**
+ * Triangles of a box, the same at both its levels.
+ */
+internal const int32 BLOCK_TRIANGLES = 12;
+
+private function crowdDraws(FadeStage $stage, string $when, int32 $members, int32 $pairs) : void
+{
+    int32 $drawn = $stage->renderer->scene->triangles($stage->renderer->scene->main, 0) / BLOCK_TRIANGLES;
+    string $stats = $stage->renderer->scene->stats($stage->renderer->scene->main);
+    echo "chunkblocks: {$when}: {$drawn} drawn, {$stats}";
+    assert($drawn == $members, 'every member that shows, once');
+    assert($stats->starts("scene.main: chunk pairs {$pairs}/"), 'as many blocks as there is to walk');
+}
+
+public function checkChunkBlocks(GpuContext $gpu) : void
+{
+    visu::runtime::pinClock();
+    FadeStage $stage = FadeStage($gpu);
+    for (int32 $i = 0; $i < BLOCK_MEMBERS; $i++) {
+        Entity $e = $stage->world->create();
+        Vec3 $at = Vec3((($i % 40) as float32) * 0.1f - 2.0f, (($i / 40) as float32) * 0.1f - 1.25f, 0.0f);
+        Transform $small = Transform();
+        $small->position = $at;
+        $small->scale = Vec3(0.02f);
+        $stage->world->attach($e, $small);
+        string $kind = 'solid';
+        if ($i % 2 == 0) {
+            $kind = 'ends';
+        }
+        $stage->world->attach($e, StaticModel($kind));
+    }
+
+    $stage->frames(FADE_GONE - 1.0f, 30);
+    crowdDraws($stage, 'near', BLOCK_MEMBERS, 8);
+    // gone, but not so far that one could not still be fading
+    $stage->frames(FADE_GONE * 1.1f, 14);
+    crowdDraws($stage, 'past the reach', BLOCK_MEMBERS / 2, 8);
+    $stage->frames(FADE_GONE * 1.4f, 14);
+    crowdDraws($stage, 'well past it', BLOCK_MEMBERS / 2, 4);
+    $stage->frames(FADE_GONE - 1.0f, 14);
+    crowdDraws($stage, 'back', BLOCK_MEMBERS, 8);
+    $stage->bank->destroy();
+}

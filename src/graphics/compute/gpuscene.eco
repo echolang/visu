@@ -111,6 +111,11 @@ public const uint32 SCENE_VIEW_ROOM = 8;
 public const uint32 SCENE_VIEW_OCCLUDED = 64;
 
 /**
+ * Nothing of the active set draws: only what rests.
+ */
+public const uint32 SCENE_VIEW_RESTING = 32;
+
+/**
  * Nothing draws while the water that mirrors lies behind them.
  */
 public const uint32 SCENE_VIEW_WATER = 128;
@@ -557,6 +562,11 @@ public class GpuScene
     public array<AABB> $changed;
 
     /**
+     * The same boxes for the sun's resting maps (`SunShadows`), which empty it when they have looked.
+     */
+    internal array<AABB> $settled;
+
+    /**
      * World boxes where only rows of the active set moved: the atlas lays those over what it keeps of
      * the rest. Folded like `changed`.
      */
@@ -574,6 +584,12 @@ public class GpuScene
      */
     public SceneCullSet $persons;
     public array<Frustum> $people;
+
+    /**
+     * What keeps the rain off (`ShelterMap`): its set, and the view of a frame that draws it.
+     */
+    public SceneCullSet $roofs;
+    internal Frustum? $sheltered = null;
 
     /**
      * Cells a side of the window the last page cull walked round each light, 0 when it walked
@@ -725,7 +741,11 @@ public class GpuScene
      */
     private int32 $moverRoom;
     private array<int32> $homeOf;
-    private array<int32> $slotOf;
+
+    /**
+     * The metres past which each model is gone, 0 for never, by its scene row.
+     */
+    private array<float32> $modelReach;
     private array<bool> $pinnedTo;
     private array<SceneViewGpu> $views;
     private TransientSlice? $standIn;
@@ -782,11 +802,13 @@ public class GpuScene
         $this->lodBias = 1.0f;
         $this->palette = null;
         $this->changed = arr::room<AABB>(SCENE_CHANGED_MAX as usize);
+        $this->settled = arr::room<AABB>(SCENE_CHANGED_MAX as usize);
         $this->moved = arr::room<AABB>(SCENE_CHANGED_MAX as usize);
         $this->cascades = SceneCullSet('scene.cascades', false, 16384, 262144, 1048576, 1048576, SHADOW_CASCADES, SCENE_SHADOW_BUCKETS, 0);
-        $this->pages = SceneCullSet('scene.pages', false, 8192, 65536, 524288, 0, 1, SCENE_SHADOW_BUCKETS, 0);
-        $this->persons = SceneCullSet('scene.persons', false, 256, 4096, 65536, 1048576, PERSON_SHADOW_TILES, SCENE_SHADOW_BUCKETS, 0);
+        $this->pages = SceneCullSet('scene.pages', false, 16384, 65536, 524288, 0, 1, SCENE_SHADOW_BUCKETS, 0);
+        $this->persons = SceneCullSet('scene.persons', false, 1024, 4096, 65536, 1048576, PERSON_SHADOW_TILES, SCENE_SHADOW_BUCKETS, 0);
         $this->people = arr::room<Frustum>(PERSON_SHADOW_TILES as usize);
+        $this->roofs = SceneCullSet('scene.roofs', false, 1024, 8192, 65536, 1048576, 1, SCENE_SHADOW_BUCKETS, 0);
         $this->pageWindow = 0;
         $this->moverRoom = 0;
         $this->main = SceneCullSet('scene.main', true, 4096, 65536, 262144, 4194304, SCENE_MAIN_PASSES, SCENE_CLASSES_MAX, SCENE_DEPTH_BINS);
@@ -819,7 +841,7 @@ public class GpuScene
         $this->freeTriples = array<int32>();
         $this->poseCount = 0;
         $this->homeOf = array<int32>();
-        $this->slotOf = array<int32>();
+        $this->modelReach = array<float32>();
         $this->pinnedTo = array<bool>();
         $this->views = arr::room<SceneViewGpu>(SCENE_PASSES_MAX as usize);
         $this->standIn = null;
@@ -831,7 +853,7 @@ public class GpuScene
         $this->alphaIndexed = null;
         $this->alpha = null;
         $this->scan = null;
-        $this->jobs = arr::room<SceneCullJob>(4);
+        $this->jobs = arr::room<SceneCullJob>(5);
         $this->modelRefs = array<Model?>();
         $this->raysWanted = false;
         $this->wind = Wind();
@@ -983,6 +1005,11 @@ public class GpuScene
             $row->rayBottom = $bottoms->ranges->firstBottom as uint32;
         }
 
+        while ($this->modelReach->count() <= ($index as usize)) {
+            $this->modelReach[] = 0.0f;
+        }
+
+        $this->modelReach[$index as usize] = $row->cullDistance;
         while ($this->modelRefs->count() <= ($index as usize)) {
             $this->modelRefs->push(null);
         }
@@ -1028,7 +1055,6 @@ public class GpuScene
         $this->freeSingles->reserve($rows as usize);
         $this->freeTriples->reserve($movers as usize);
         $this->homeOf->reserve($rows as usize);
-        $this->slotOf->reserve($rows as usize);
         $this->pinnedTo->reserve($rows as usize);
         $this->occluders->reserve($rows);
         $this->chunks->reserve($rows);
@@ -1059,7 +1085,6 @@ public class GpuScene
         $this->poseRows[] = 0;
         $this->movingAt[] = -1;
         $this->homeOf[] = SCENE_HOME_NONE;
-        $this->slotOf[] = -1;
         $this->pinnedTo[] = false;
         return $id;
     }
@@ -1187,7 +1212,7 @@ public class GpuScene
 
         int32 $home = $this->homeOf[$id as usize];
         if ($home >= 0) {
-            $this->chunks->grow($home, $row->bounds, sceneFlags($row));
+            $this->rest($id, $home, $row);
         }
 
         $this->instances->set($id, sceneInstance($row, $pose, $flags, $home));
@@ -1244,6 +1269,7 @@ public class GpuScene
     public function change(const AABB& $box) : void
     {
         foldBox($this->changed, $box, SCENE_CHANGED_MAX);
+        foldBox($this->settled, $box, SCENE_CHANGED_MAX);
     }
 
     /**
@@ -1280,14 +1306,15 @@ public class GpuScene
         $this->freeTriples->clear();
         $this->poseCount = 0;
         $this->homeOf->clear();
-        $this->slotOf->clear();
         $this->pinnedTo->clear();
         $this->transitions = 0;
         $this->changed->clear();
+        $this->settled->clear();
         $this->moved->clear();
         $this->cascades->culled = false;
         $this->pages->culled = false;
         $this->persons->culled = false;
+        $this->roofs->culled = false;
         $this->main->culled = false;
         $this->occluders->clear();
         $this->mainViews = false;
@@ -1406,6 +1433,7 @@ public class GpuScene
     {
         $this->cascades->culled = false;
         $this->persons->culled = false;
+        $this->roofs->culled = false;
         $this->main->culled = false;
         CameraData $camera = guard $ctx->frame->find<CameraData>() else {
             return;
@@ -1424,10 +1452,13 @@ public class GpuScene
             int32 $c = 0;
             float32 $mapTexels = $held->map->width as float32;
             while ($c < SHADOW_CASCADES) {
-                SceneViewGpu $v = SceneViewGpu($held->cascades[$c]->frustum, $c);
-                $v->minRadius = mem::bit_cast<uint32, float32>(cascadeTexel($held->cascades[$c], $mapTexels) * $this->minCasterTexels);
+                SceneViewGpu $v = SceneViewGpu($held->draws[$c]->frustum, $c);
+                $v->minRadius = mem::bit_cast<uint32, float32>(cascadeTexel($held->draws[$c], $mapTexels) * $this->minCasterTexels);
                 if ($c < RECEIVER_CASCADES && $this->receivers->ready()) {
                     $v->tests = SCENE_VIEW_RECEIVERS;
+                }
+                if ($held->draws[$c]->rests) {
+                    $v->tests = $v->tests | SCENE_VIEW_RESTING;
                 }
 
                 $this->views[] = $v;
@@ -1446,6 +1477,11 @@ public class GpuScene
 
         if ($this->people->count() > 0) {
             $this->jobs[] = $this->personJob($camera);
+        }
+
+        if ($this->sheltered != null) {
+            Frustum $over = guard $this->sheltered;
+            $this->jobs[] = $this->roofJob($camera, $over);
         }
 
         if ($this->mainViews) {
@@ -1581,6 +1617,18 @@ public class GpuScene
         return $this->job($camera, $this->persons, $slice, null, $this->views->count() as int32, PERSON_SHADOW_TILES, SCENE_SHADOW_BUCKETS, SCENE_INSTANCE_CASTS, 1.0f);
     }
 
+    private function roofJob(CameraData $camera, const Frustum& $over) : SceneCullJob
+    {
+        SceneViewGpu $v = SceneViewGpu($over, 0);
+        $v->tests = SCENE_VIEW_RESTING;
+        // a pot keeps nothing dry
+        $v->minRadius = mem::bit_cast<uint32, float32>(0.35f);
+        $this->views->clear();
+        $this->views[] = $v;
+        TransientSlice $slice = transientRows<SceneViewGpu>($this->device, $this->views, 1);
+        return $this->job($camera, $this->roofs, $slice, null, 1, 1, SCENE_SHADOW_BUCKETS, SCENE_INSTANCE_CASTS, SCENE_CASCADE_CHUNK_SHARE);
+    }
+
     /**
      * Cull `$count` views the GPU wrote into `$views` (inactive ones carry pass
      * `SCENE_PASS_NONE`) into the page set, all drawing in pass 0. Every live view carries a
@@ -1624,11 +1672,20 @@ public class GpuScene
     }
 
     /**
-     * Record pass `$pass` of a depth set that draws by index, both buckets. The cull gives either
+     * Record the shelter map into an open depth encoder with its camera at slot 1: the solid bucket
+     * alone, as rain comes through leaves.
+     */
+    internal function drawShelter(RenderEncoder $enc) : void
+    {
+        $this->drawIndexed($enc, $this->roofs, 0, cut: false);
+    }
+
+    /**
+     * Record pass `$pass` of a depth set that draws by index, both buckets or without `$cut` the solid one. The cull gives either
      * these draws their triangles or, when those pass the index buffer, the ones behind them
      * their whole items.
      */
-    private function drawIndexed(RenderEncoder $enc, SceneCullSet $set, int32 $pass) : void
+    private function drawIndexed(RenderEncoder $enc, SceneCullSet $set, int32 $pass, cut: bool $cutOut = true) : void
     {
         $this->ensurePasses();
         GpuPass $opaque = guard $this->opaque else {
@@ -1660,6 +1717,10 @@ public class GpuScene
         $enc->drawIndexedIndirect($args, $set->drawOffset($solid));
         $opaque->bind($enc);
         $enc->drawIndirect($args, $set->drawOffset($whole + $solid));
+        if (!$cutOut) {
+            return;
+        }
+
         $alphaIndexed->bind($enc);
         $this->bindTable($enc, $bank);
         $enc->drawIndexedIndirect($args, $set->drawOffset($cut));
@@ -1843,6 +1904,7 @@ public class GpuScene
         $this->cascades->destroy();
         $this->pages->destroy();
         $this->persons->destroy();
+        $this->roofs->destroy();
         $this->main->destroy();
         $this->occluders->destroy();
         $this->occlusion->destroy();
@@ -1979,13 +2041,13 @@ public class GpuScene
     ) : SceneCullJob
     {
         assert($views <= SCENE_VIEWS_MAX, 'gpu scene: more views than a set culls');
-        // a set's views together see at most `$chunkShare` of the candidates: every occupied
-        // chunk and every block of the active set. Grows as the chunks fill, never shrinks
+        // a set's views together see at most `$chunkShare` of the candidates: every block of an
+        // occupied chunk and of the active set. Grows as the chunks fill, never shrinks
         // the active set is sized for the movers it was reserved for, so a wake burst fits
         int32 $active = std::math::max($this->activeCount(), $this->moverRoom);
         if ($chunkShare > 0.0f) {
             int32 $blocks = ($active + SCENE_ACTIVE_BLOCK_ROWS - 1) / SCENE_ACTIVE_BLOCK_ROWS;
-            int32 $candidates = $this->chunks->occupiedCount() + $blocks;
+            int32 $candidates = $this->chunks->blockCount() + $blocks;
             $set->fitChunks((($candidates as float32) * $chunkShare) as int32 + 1);
         }
 
@@ -2065,7 +2127,7 @@ public class GpuScene
         GpuShaders $shaders = $this->device->gpuShaders;
         ComputeProgram $argsKernel = sceneKernel($this->device, $shaders, 'scene_args');
         ComputeProgram $triangleKernel = sceneKernel($this->device, $shaders, 'scene_triangles');
-        ComputeProgram $indexKernel = sceneKernel($this->device, $shaders, 'scene_indices');
+        ComputeProgram $indexKernel = sceneKernel($this->device, $shaders, 'scene_indices+packed');
         GpuScan $scan = $this->ensureScan();
         Buffer $chunkTable = $this->chunks->table->buffer();
         Buffer $lists = $this->chunks->list->buffer();
@@ -2169,6 +2231,7 @@ public class GpuScene
             $enc->bindStorage(2, $bank->arena->detailBuffer());
             $enc->bindStorage(3, sceneHeld($set->indices));
             if (!$set->gbuffer) {
+                $enc->bindStorage(4, sceneHeld($set->counters));
                 $enc->dispatchIndirect(sceneHeld($set->args), (SCENE_ARGS_TRIANGLES * 4) as uint64);
                 continue;
             }
@@ -2176,6 +2239,7 @@ public class GpuScene
             $enc->bindStorage(4, $this->instances->buffer());
             $enc->bindStorage(5, sceneHeld($set->drawItems));
             $enc->bindStorage(6, $this->poses->buffer());
+            $enc->bindStorage(7, sceneHeld($set->counters));
             $this->wind->bind($enc, 1, 6);
             $enc->dispatchIndirect(sceneHeld($set->args), (SCENE_ARGS_TRIANGLES * 4) as uint64);
         }
@@ -2364,30 +2428,51 @@ public class GpuScene
         if ($active) {
             if ($home != SCENE_HOME_ACTIVE) {
                 $this->leaveHome($id);
-                $this->joinHome($id, SCENE_HOME_ACTIVE);
+                $this->joinHome($id, SCENE_HOME_ACTIVE, 0.0f);
             }
 
             return SCENE_HOME_ACTIVE;
         }
 
         int32 $chunk = $this->chunks->at($row->bounds->center());
-        if ($home != $chunk) {
-            $this->leaveHome($id);
-            $this->joinHome($id, $chunk);
-        }
-
-        $this->chunks->grow($chunk, $row->bounds, sceneFlags($row));
+        $this->rest($id, $chunk, $row);
         return $chunk;
     }
 
-    private function joinHome(int32 $id, int32 $home) : void
+    /**
+     * Row `$id` rests in `$chunk` as `$row`, in the part of its list the kind belongs to.
+     */
+    private function rest(int32 $id, int32 $chunk, const SceneRow& $row) : void
+    {
+        float32 $reach = $this->reachOf($row);
+        if ($this->homeOf[$id as usize] != $chunk || !$this->chunks->suits($chunk, $id, $reach)) {
+            $this->leaveHome($id);
+            $this->joinHome($id, $chunk, $reach);
+        }
+
+        $this->chunks->grow($chunk, $row->bounds, sceneFlags($row));
+    }
+
+    /**
+     * The metres past which `$row` is gone, 0 for never.
+     */
+    private const function reachOf(const SceneRow& $row) : float32
+    {
+        if ($row->lodBias < 0.0f || ($row->model as usize) >= $this->modelReach->count()) {
+            return 0.0f;
+        }
+
+        return $this->modelReach[$row->model as usize];
+    }
+
+    private function joinHome(int32 $id, int32 $home, float32 $reach) : void
     {
         int32 $list = $home;
         if ($home == SCENE_HOME_ACTIVE) {
             $list = $this->chunks->active();
         }
 
-        $this->slotOf[$id as usize] = $this->chunks->join($list, $id);
+        $this->chunks->join($list, $id, $reach);
         $this->homeOf[$id as usize] = $home;
         $this->transitions = $this->transitions + 1;
     }
@@ -2404,14 +2489,8 @@ public class GpuScene
             $list = $this->chunks->active();
         }
 
-        int32 $slot = $this->slotOf[$id as usize];
-        int32 $moved = $this->chunks->leave($list, $slot);
-        if ($moved >= 0) {
-            $this->slotOf[$moved as usize] = $slot;
-        }
-
+        $this->chunks->leave($list, $id);
         $this->homeOf[$id as usize] = SCENE_HOME_NONE;
-        $this->slotOf[$id as usize] = -1;
     }
 
     /**
@@ -2560,9 +2639,11 @@ internal const int32 SCENE_CASCADE_TRIANGLES_MAX = 8388608;
 internal const int32 SCENE_CASCADE_ROWS = 1000000;
 
 /**
- * The share of the scene's candidates (occupied chunks plus active blocks) the main set's views
+ * The share of the scene's candidates (blocks of occupied chunks and of the active set) the main set's views
  * and the five cascades see together at most. Measured on a whole-map scatter of 19 793 occupied
- * chunks: the camera saw up to 7 876, the mirror a few, the cascades up to 2 951.
+ * chunks: the camera saw up to 7 876, the mirror a few, the cascades up to 2 951. Two cascades that
+ * rest (`RestingMaps`) may both be drawn whole on the frame after a jump, each over all of the map: 20 051
+ * of 10 900 chunks on 8 km. What is dropped there would be missing for as long as the map is kept.
  */
 internal const float32 SCENE_MAIN_CHUNK_SHARE = 1.1f;
 
@@ -2570,7 +2651,7 @@ internal const float32 SCENE_MAIN_CHUNK_SHARE = 1.1f;
  * Active rows one chunk pair names (`visu/scene.glsl` SCENE_ACTIVE_BLOCK_ROWS).
  */
 internal const int32 SCENE_ACTIVE_BLOCK_ROWS = 256;
-internal const float32 SCENE_CASCADE_CHUNK_SHARE = 1.1f;
+internal const float32 SCENE_CASCADE_CHUNK_SHARE = 2.2f;
 
 /**
  * `$rows` times `$perRow`, at most `SCENE_CAP_MAX`.

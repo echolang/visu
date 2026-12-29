@@ -4,7 +4,7 @@
  * (front-face culled, since the reflection reverses winding; both faces stay unculled; no bias,
  * as the mirror is half resolution) and the outline mask (the mask's own depth keeps the front
  * surface, both faces, so two-sided cards outline too). Rigid or skinned, plain or parallax pick
- * the program. A cut-out class also has a depth pre-pass per view (depth only, its cutout) and
+ * the program; the mirror takes the plain one, as does the camera while `Parallax` is off. A cut-out class also has a depth pre-pass per view (depth only, its cutout) and
  * its shading pipeline then tests depth equal and writes none, so each pixel shades once. Built the first time a class draws, after the bank registered it at a load step;
  * a raster knob that flips (wireframe) drops them all.
  */
@@ -43,6 +43,17 @@ internal class ScenePasses : ScenePassTable
     private array<GpuPass?> $cameraDepthMotion;
 
     /**
+     * The camera's pipelines of the classes with parallax while it is off: the plain programs.
+     */
+    private array<GpuPass?> $cameraFlat;
+    private array<GpuPass?> $cameraFlatMotion;
+
+    /**
+     * Whether those classes march this frame. `ModelSystem` sets it from the renderer's `Parallax`.
+     */
+    public bool $parallax = true;
+
+    /**
      * Draw the camera with the motion programs this frame. `ModelSystem` sets it from the
      * views each frame.
      */
@@ -60,6 +71,8 @@ internal class ScenePasses : ScenePassTable
         $this->mirrorDepth = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
         $this->cameraMotion = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
         $this->cameraDepthMotion = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->cameraFlat = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->cameraFlatMotion = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
         $this->wireframe = false;
         $this->reset(false);
     }
@@ -79,6 +92,8 @@ internal class ScenePasses : ScenePassTable
         $this->mirrorDepth->clear();
         $this->cameraMotion->clear();
         $this->cameraDepthMotion->clear();
+        $this->cameraFlat->clear();
+        $this->cameraFlatMotion->clear();
         GpuPass? $none = null;
         int32 $i = 0;
         while ($i < SCENE_CLASSES_MAX) {
@@ -90,6 +105,8 @@ internal class ScenePasses : ScenePassTable
             $this->mirrorDepth[] = $none;
             $this->cameraMotion[] = $none;
             $this->cameraDepthMotion[] = $none;
+            $this->cameraFlat[] = $none;
+            $this->cameraFlatMotion[] = $none;
             $i = $i + 1;
         }
     }
@@ -112,6 +129,12 @@ internal class ScenePasses : ScenePassTable
                 } else {
                     $this->camera[$k as usize] = $this->build($c, 0, false);
                     $this->cameraMotion[$k as usize] = $this->build($c, 0, true);
+                    if ($c->parallax) {
+                        SceneClass $flat = $c;
+                        $flat->parallax = false;
+                        $this->cameraFlat[$k as usize] = $this->build($flat, 0, false);
+                        $this->cameraFlatMotion[$k as usize] = $this->build($flat, 0, true);
+                    }
                     $this->mirror[$k as usize] = $this->build($c, 1, false);
                     if ($c->cutout && !$this->wireframe) {
                         $this->cameraDepth[$k as usize] = $this->prepass($c, 0, false);
@@ -138,6 +161,12 @@ internal class ScenePasses : ScenePassTable
 
     public const function camera(int32 $k) : GpuPass?
     {
+        if (!$this->parallax && $this->cameraFlat[$k as usize] != null) {
+            if ($this->motion) {
+                return $this->cameraFlatMotion[$k as usize];
+            }
+            return $this->cameraFlat[$k as usize];
+        }
         if ($this->motion) {
             return $this->cameraMotion[$k as usize];
         }
@@ -254,7 +283,9 @@ internal class ScenePasses : ScenePassTable
             return GpuPass($this->program('impostor_pull'), VertexLayout::none(), $raster);
         }
 
-        return GpuPass($this->program(modelProgram($c->skinned, $c->parallax, false, $motion)), VertexLayout::none(), $raster);
+        // half as sharp, and seen in ripples: the mirror marches nothing
+        bool $marches = $c->parallax && $view == 0;
+        return GpuPass($this->program(modelProgram($c->skinned, $marches, false, $motion)), VertexLayout::none(), $raster);
     }
 
     private function program(const string& $name) : ShaderProgram

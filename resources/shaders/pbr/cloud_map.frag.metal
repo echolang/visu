@@ -82,8 +82,8 @@ float3 cloud_cell(thread const int3& cell, thread const int& period, thread cons
 {
     int3 c = spvSMod(spvSMod(cell, int3(period)) + int3(period), int3(period));
     uint3 param = uint3(c) + uint3(seed * 101u);
-    uint3 _130 = cloud_hash(param);
-    return float3(_130 >> uint3(8u)) / float3(16777215.0);
+    uint3 _136 = cloud_hash(param);
+    return float3(_136 >> uint3(8u)) / float3(16777215.0);
 }
 
 static inline __attribute__((always_inline))
@@ -131,6 +131,43 @@ float cloud_worley(thread const float3& p, thread const int& period, thread cons
     return 1.0 - sqrt(nearest);
 }
 
+static inline __attribute__((always_inline))
+float streaks(thread const float2& uv)
+{
+    float3 param = float3(uv * 3.0, 0.5);
+    int param_1 = 3;
+    uint param_2 = 31u;
+    float3 param_3 = float3(uv * 7.0, 0.5);
+    int param_4 = 7;
+    uint param_5 = 32u;
+    float bend = (cloud_perlin(param, param_1, param_2) * 0.1599999964237213134765625) + (cloud_perlin(param_3, param_4, param_5) * 0.0500000007450580596923828125);
+    float2 at = float2(uv.x + (bend * 0.5), uv.y + bend);
+    float3 param_6 = float3(at * float2(4.0, 12.0), 0.5);
+    int param_7 = 4;
+    uint param_8 = 33u;
+    float sum = 0.5 * cloud_perlin(param_6, param_7, param_8);
+    float3 param_9 = float3(at * float2(5.0, 30.0), 0.5);
+    int param_10 = 5;
+    uint param_11 = 34u;
+    sum += (0.4199999868869781494140625 * cloud_perlin(param_9, param_10, param_11));
+    float3 param_12 = float3(at * float2(9.0, 63.0), 0.5);
+    int param_13 = 9;
+    uint param_14 = 35u;
+    sum += (0.300000011920928955078125 * cloud_perlin(param_12, param_13, param_14));
+    float3 param_15 = float3(at * float2(16.0, 128.0), 0.5);
+    int param_16 = 16;
+    uint param_17 = 36u;
+    sum += (0.20000000298023223876953125 * cloud_perlin(param_15, param_16, param_17));
+    float3 param_18 = float3(uv * 4.0, 0.5);
+    int param_19 = 4;
+    uint param_20 = 37u;
+    float3 param_21 = float3(uv * 9.0, 0.5);
+    int param_22 = 9;
+    uint param_23 = 38u;
+    float fields = cloud_perlin(param_18, param_19, param_20) + (0.5 * cloud_perlin(param_21, param_22, param_23));
+    return fast::clamp((0.5 + (0.89999997615814208984375 * sum)) + (0.550000011920928955078125 * fields), 0.0, 1.0);
+}
+
 fragment fs_out fs(fs_in in [[stage_in]])
 {
     fs_out out = {};
@@ -174,7 +211,8 @@ fragment fs_out fs(fs_in in [[stage_in]])
     int param_28 = 11;
     uint param_29 = 8u;
     float tall = ((0.0500000007450580596923828125 + (0.75 * big)) + (0.800000011920928955078125 * cloud_perlin(param_27, param_28, param_29))) + (groups * 0.25);
-    out.fragment_color = float4(even, fast::clamp(tall, 0.0, 1.0), 0.0, 1.0);
+    float2 param_30 = in.v_uv;
+    out.fragment_color = float4(even, fast::clamp(tall, 0.0, 1.0), streaks(param_30), 1.0);
     return out;
 }
 

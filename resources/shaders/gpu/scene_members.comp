@@ -3,7 +3,7 @@
 #pragma visu variant occlusion OCCLUSION=1
 #pragma visu variant receivers RECEIVERS=1
 
-// visu::graphics::GpuScene, the member stage: one workgroup per chunk pair walks the chunk's
+// visu::graphics::GpuScene, the member stage: one workgroup per chunk pair walks a block of the chunk's
 // members (or one block of the active set) in list order. An instance passes when it carries
 // every flag the set and the view require, when its candidate source is this list (a row of the
 // active set is never drawn from a chunk, nor a chunk member from the active set), when its box
@@ -242,7 +242,7 @@ void main()
     uint cp = gl_WorkGroupID.x;
     uint t = gl_LocalInvocationID.x;
     uvec2 from = chunkPairs[cp];
-    uint v = from.y;
+    uint v = from.y & SCENE_CHUNK_VIEW_MASK;
     SceneView view = views[v];
     uint pass = view.meta.x;
     uint keys = u_counts.w;
@@ -257,8 +257,10 @@ void main()
         count = min(SCENE_ACTIVE_BLOCK_ROWS, u_counts.y - block * SCENE_ACTIVE_BLOCK_ROWS);
     } else {
         SceneChunk c = chunks[from.x];
-        first = c.range.x;
-        count = c.range.y;
+        // the last block may run into small kinds the chunk stage left out: they are gone one by one
+        uint skip = (from.y >> SCENE_CHUNK_BLOCK_SHIFT) * SCENE_CHUNK_BLOCK_ROWS;
+        first = c.range.x + skip;
+        count = min(c.range.y - skip, SCENE_CHUNK_BLOCK_ROWS);
     }
 
     bool writing = u_mode.x == 1u;

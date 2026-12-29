@@ -95,14 +95,32 @@ layout(location = 9) flat in uint v_wear;
 #ifdef MODEL_PARALLAX
 #include "visu/camera.glsl"
 
-uint g_height;
-
 #include "visu/parallax.glsl"
+#include "visu/parallax_light.glsl"
 
-float parallax_height(vec2 uv, vec2 dx, vec2 dy)
+// the height map's slot, where on it this pixel is, and tiles from its lowest to its highest
+uint g_height;
+vec2 g_uv;
+float g_lod;
+float g_depth;
+// the height that lies on the mesh
+float g_middle;
+// the marched uv jumps from stone to stone: every map is read with the derivatives it had before
+vec2 g_dx;
+vec2 g_dy;
+
+float map_height(vec2 off)
 {
-    return table_sample_grad(g_height, MODEL_TABLE_SAMPLER, uv, dx, dy).r;
+    return (table_sample_lod(g_height, MODEL_TABLE_SAMPLER, g_uv + off, g_lod).r - g_middle) * g_depth;
 }
+
+#define PARALLAX_HEIGHT map_height
+#define PARALLAX_MARCH map_march
+#include "visu/parallax_march.glsl"
+
+#define MAP_SAMPLE(slot, uv) table_sample_grad(slot, MODEL_TABLE_SAMPLER, uv, g_dx, g_dy)
+#else
+#define MAP_SAMPLE(slot, uv) table_sample(slot, MODEL_TABLE_SAMPLER, uv)
 #endif
 
 #ifdef PREPASS
@@ -181,24 +199,37 @@ void main()
 #ifdef MODEL_PARALLAX
     g_height = mat.maps1.w;
     vec3 to_eye = u_camera_position.xyz - v_position;
-    float depth = mat.factors.w * parallax_fade(length(to_eye), mat.uv_scale.w);
-    if (depth > 1e-5) {
-        vec2 dx = dFdx(uv);
-        vec2 dy = dFdy(uv);
-        uv = parallax_offset(uv, parallax_view(t, b, n, normalize(to_eye)), depth, mat.uv_scale.z, dx, dy);
+    float near_by = parallax_fade(length(to_eye), mat.uv_scale.w * u_parallax_reach.x);
+    g_dx = dFdx(uv);
+    g_dy = dFdy(uv);
+    float held = 0.0;
+    float open = 1.0;
+    if (near_by > 0.001) {
+        g_uv = uv;
+        g_lod = parallax_lod(g_dx, g_dy, table_size(g_height));
+        g_depth = mat.factors.w * near_by;
+        g_middle = fract(mat.uv_scale.z);
+        // no material that marches is glass: its row keeps the share of its shadows there
+        ParallaxField field = parallax_field(g_depth, g_middle, floor(mat.uv_scale.z), 0.6 * near_by, mat.emissive.a * u_parallax_key.w * near_by);
+        // the bitangent goes up the picture, as normal maps have it, and v down
+        vec3 down = -b;
+        ParallaxHit hit = map_march(field, parallax_view(t, down, n, normalize(to_eye)), parallax_view(t, down, n, u_parallax_key.xyz));
+        uv += hit.at;
+        held = hit.held;
+        open = hit.open;
     }
 #endif
 
     vec3 albedo = mat.base_color.rgb;
     float alpha = 1.0;
     if ((flags & MODEL_MAP_ALBEDO) != 0) {
-        vec4 sampled = table_sample(mat.maps0.x, MODEL_TABLE_SAMPLER, uv);
+        vec4 sampled = MAP_SAMPLE(mat.maps0.x, uv);
         albedo = sampled.rgb;
         alpha = sampled.a;
     }
 
     if ((flags & MODEL_MAP_ALPHA) != 0) {
-        alpha = table_sample(mat.maps1.y, MODEL_TABLE_SAMPLER, uv).r;
+        alpha = MAP_SAMPLE(mat.maps1.y, uv).r;
     }
 
     // cut-out: the cutoff is the material's, 0 disables the test
@@ -227,10 +258,10 @@ void main()
     if ((flags & MODEL_MAP_NORMAL) != 0) {
 #ifdef SKINNED
         // a person's map keeps z: how long the mean normal is says how smooth the spot is
-        vec3 tn = table_sample(mat.maps0.y, MODEL_TABLE_SAMPLER, uv).rgb * 2.0 - 1.0;
+        vec3 tn = MAP_SAMPLE(mat.maps0.y, uv).rgb * 2.0 - 1.0;
         smooth_by = length(tn);
 #else
-        vec3 tn = tangent_normal(table_sample(mat.maps0.y, MODEL_TABLE_SAMPLER, uv).rg);
+        vec3 tn = tangent_normal(MAP_SAMPLE(mat.maps0.y, uv).rg);
 #endif
         n = normalize(mat3(t, b, n) * tn);
     }
@@ -270,23 +301,28 @@ void main()
 
     float roughness = mat.factors.x;
     if ((flags & MODEL_MAP_ROUGHNESS) != 0) {
-        roughness = table_sample(mat.maps0.z, MODEL_TABLE_SAMPLER, uv).r;
+        roughness = MAP_SAMPLE(mat.maps0.z, uv).r;
     }
 
     float metallic = mat.factors.y;
     if ((flags & MODEL_MAP_METALLIC) != 0) {
-        metallic = table_sample(mat.maps0.w, MODEL_TABLE_SAMPLER, uv).r;
+        metallic = MAP_SAMPLE(mat.maps0.w, uv).r;
     }
 
     float ao = 1.0;
     if ((flags & MODEL_MAP_AO) != 0) {
-        ao = table_sample(mat.maps1.x, MODEL_TABLE_SAMPLER, uv).r;
+        ao = MAP_SAMPLE(mat.maps1.x, uv).r;
     }
 
 #ifndef SKINNED
     if (v_wear != 0u) {
         surface_wear(v_wear, mat.surface.y > 0.0, v_surface, v_normal.y, flags, dFdx(v_position), dFdy(v_position), n, albedo, roughness, ao);
     }
+#endif
+
+#ifdef MODEL_PARALLAX
+    ao *= open;
+    albedo *= parallax_dim(open);
 #endif
 
     vec3 emissive = vec3(0.0);
@@ -297,7 +333,7 @@ void main()
     const bool glows = true;
 #endif
     if (glows && dot(mat.emissive.rgb, vec3(1.0)) > 0.0) {
-        emissive = mat.emissive.rgb * table_sample(mat.maps1.z, MODEL_TABLE_SAMPLER, uv).rgb;
+        emissive = mat.emissive.rgb * MAP_SAMPLE(mat.maps1.z, uv).rgb;
     }
 
 #ifdef SKINNED
@@ -339,6 +375,10 @@ void main()
 #endif
     gbuffer_write(v_position, n, albedo, metallic, roughness, emissive, ao, kind);
     gbuffer_finish(kind == GBUFFER_ID_FOLIAGE ? leaf_pack(mat.detail.w, v_tint.a) : mat.detail.w);
+#ifdef MODEL_PARALLAX
+    // where the clouds and the contact shadows lay theirs over it
+    gbuffer_out_normal.a = held;
+#endif
 #ifdef VISU_GBUFFER_MOTION
     gbuffer_motion(v_position, v_previous);
 #endif

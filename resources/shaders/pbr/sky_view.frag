@@ -13,6 +13,13 @@ layout(location = 4) out vec4 lut_ground;
 
 #include "visu/sky_view.glsl"
 
+layout(std140, set = 0, binding = 3) uniform SkyVeilUniforms {
+    // rgb the clouds' mean radiance from below, w how far they close the sky (visu::graphics::SkyVeil)
+    vec4 u_deck;
+};
+
+#include "visu/overcast.glsl"
+
 const float LUT_HALF_MAX = 65504.0;
 
 void main()
@@ -24,6 +31,17 @@ void main()
 
     if (s.t_ground > 0.0) {
         ground = s.transmittance * sky_ground(dir, s.t_ground);
+    }
+
+    // under a closed sky what is left at its rim is the cloud's own grey, and no star
+    if (u_deck.w > 0.0) {
+        float open = 1.0 - u_deck.w;
+        s.sun_r *= open;
+        s.sun_m *= open;
+        s.moon_r *= open;
+        s.moon_m *= open;
+        s.transmittance *= open;
+        ground = ground * open + overcast(dir, u_deck.rgb, 0.05) * (u_deck.w / u_sky_ground.w);
     }
 
     lut_sun_r = vec4(min(s.sun_r, vec3(LUT_HALF_MAX)), s.transmittance.r);

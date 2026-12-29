@@ -1,9 +1,9 @@
 #version 450
 
-// visu::graphics::GpuScene, the triangle stage of a G-buffer set: one workgroup per draw item
-// writes its meshlet's triangles as indices from the item's first triangle on. An index names the
+// visu::graphics::GpuScene, the triangle stage of a G-buffer set: one workgroup per SCENE_TRIANGLE_ITEMS draw
+// items, each with its share of the threads, writes a meshlet's triangles as indices from the item's first triangle on. An index names the
 // item and a meshlet-local vertex, `(item << 6) | local`, so the indexed draw shades each vertex
-// of a meshlet once. The first thread also writes the item's draw record, everything the vertex
+// of a meshlet once. The first of an item's threads also writes the item's draw record, everything the vertex
 // program needs besides the vertex (SceneDrawItem), so a vertex reads one record instead of the
 // meshlet and the instance. With the meshlet debug view on, the record's tint is a colour hashed
 // from the meshlet id instead of the instance's, so the shading shows every meshlet's cut
@@ -47,6 +47,13 @@ layout(std430, set = 2, binding = 6) readonly buffer Poses {
     ScenePose poses[];
 };
 
+layout(std430, set = 2, binding = 7) readonly buffer Counters {
+    uint counters[];
+};
+
+// threads an item has, and how far apart the triangles are one of them writes
+#define SCENE_ITEM_THREADS (64u / SCENE_TRIANGLE_ITEMS)
+
 // SceneDrawItem.wind of a rigid row: nothing is looked up for one that neither sways nor has leaves
 uvec4 item_wind(SceneInstance inst, bool leaf)
 {
@@ -83,11 +90,15 @@ uvec2 debug_tint(uint id)
 
 void main()
 {
-    uint i = gl_WorkGroupID.x;
-    uint t = gl_LocalInvocationID.x;
+    uint i = gl_WorkGroupID.x * SCENE_TRIANGLE_ITEMS + gl_LocalInvocationID.x / SCENE_ITEM_THREADS;
+    uint lane = gl_LocalInvocationID.x % SCENE_ITEM_THREADS;
+    if (i >= counters[SCENE_COUNTER_ITEMS]) {
+        return;
+    }
+
     uvec4 item = items[i];
     SceneMeshlet m = meshlets[item.x];
-    if (t == 0u) {
+    if (lane == 0u) {
         SceneInstance inst = instances[item.y];
         SceneDrawItem d;
         // a skin's palette rows, this frame's here and last frame's in extra.w; a rigid row's
@@ -107,18 +118,12 @@ void main()
         drawItems[i] = d;
     }
 
-    if (t >= m.range.z) {
-        return;
-    }
-
-    uint at = item.w + t;
-    if (at >= u_caps.w) {
-        return;
-    }
-
-    uint tri = detail[m.range.y + t];
     uint name = i << 6u;
-    indices[at * 3u] = name | (tri & 0xFFu);
-    indices[at * 3u + 1u] = name | ((tri >> 8u) & 0xFFu);
-    indices[at * 3u + 2u] = name | ((tri >> 16u) & 0xFFu);
+    for (uint t = lane; t < m.range.z && item.w + t < u_caps.w; t += SCENE_ITEM_THREADS) {
+        uint at = item.w + t;
+        uint tri = detail[m.range.y + t];
+        indices[at * 3u] = name | (tri & 0xFFu);
+        indices[at * 3u + 1u] = name | ((tri >> 8u) & 0xFFu);
+        indices[at * 3u + 2u] = name | ((tri >> 16u) & 0xFFu);
+    }
 }

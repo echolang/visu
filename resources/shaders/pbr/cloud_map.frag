@@ -1,12 +1,26 @@
 #version 450
 
 // Fills the clouds' map from above once: r where a cloud stands, spread evenly over 0 to 1 so a
-// threshold covers exactly that share of the sky, g how tall it grows.
+// threshold covers exactly that share of the sky, g how tall it grows, b the streaks of the high clouds.
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 fragment_color;
 
 #include "visu/cloud_noise.glsl"
+
+// streaks along u: every octave runs across v many times for once along u, and repeats a whole number
+// of times both ways, so the tile still joins itself
+float streaks(vec2 uv)
+{
+    float bend = cloud_perlin(vec3(uv * 3.0, 0.5), 3, 31u) * 0.16 + cloud_perlin(vec3(uv * 7.0, 0.5), 7, 32u) * 0.05;
+    vec2 at = vec2(uv.x + bend * 0.5, uv.y + bend);
+    float sum = 0.50 * cloud_perlin(vec3(at * vec2(4.0, 12.0), 0.5), 4, 33u);
+    sum += 0.42 * cloud_perlin(vec3(at * vec2(5.0, 30.0), 0.5), 5, 34u);
+    sum += 0.30 * cloud_perlin(vec3(at * vec2(9.0, 63.0), 0.5), 9, 35u);
+    sum += 0.20 * cloud_perlin(vec3(at * vec2(16.0, 128.0), 0.5), 16, 36u);
+    float fields = cloud_perlin(vec3(uv * 4.0, 0.5), 4, 37u) + 0.5 * cloud_perlin(vec3(uv * 9.0, 0.5), 9, 38u);
+    return clamp(0.5 + 0.9 * sum + 0.55 * fields, 0.0, 1.0);
+}
 
 void main()
 {
@@ -24,5 +38,5 @@ void main()
     float even = 1.0 / (1.0 + exp(-9.6 * (raw - 0.599)));
     // a wide cloud grows tall, a small one stays low
     float tall = 0.05 + 0.75 * big + 0.8 * cloud_perlin(p * 11.0, 11, 8u) + groups * 0.25;
-    fragment_color = vec4(even, clamp(tall, 0.0, 1.0), 0.0, 1.0);
+    fragment_color = vec4(even, clamp(tall, 0.0, 1.0), streaks(v_uv), 1.0);
 }

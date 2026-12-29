@@ -28,6 +28,12 @@ vec4 table_sample_lod(uint tex, uint samp, vec2 uv, float lod)
     return textureLod(sampler2D(u_tableTextures[nonuniformEXT(tex)], u_tableSamplers[nonuniformEXT(samp)]), uv, lod);
 }
 
+// texels of mip 0
+vec2 table_size(uint tex)
+{
+    return vec2(textureSize(sampler2D(u_tableTextures[nonuniformEXT(tex)], u_tableSamplers[0]), 0));
+}
+
 // texel `p` of mip `lod`, unfiltered (sampler 0 only names the image)
 vec4 table_fetch(uint tex, ivec2 p, int lod)
 {

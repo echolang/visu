@@ -46,6 +46,8 @@ struct CameraUniforms
     float4x4 u_inverse_projection_view;
     float4 u_camera_position;
     float4 u_resolution;
+    float4x4 u_prev_projection_view;
+    float4 u_jitter;
 };
 
 struct fs_out
@@ -120,7 +122,7 @@ float sky_phase_mie(thread const float& mu, constant SkyUniforms& _713)
 {
     float g = _713.u_sky_mie.z;
     float gg = g * g;
-    return (0.119366206228733062744140625 * ((1.0 - gg) * (1.0 + (mu * mu)))) / ((2.0 + gg) * pow((1.0 + gg) - ((2.0 * g) * mu), 1.5));
+    return (0.119366206228733062744140625 * ((1.0 - gg) * (1.0 + (mu * mu)))) / ((2.0 + gg) * powr((1.0 + gg) - ((2.0 * g) * mu), 1.5));
 }
 
 static inline __attribute__((always_inline))
@@ -291,7 +293,7 @@ float3 sky_stars(thread const float3& dir, thread const float3& transmittance, t
     float3 at = (cell + float3(0.20000000298023223876953125)) + (sky_hash3(param_1) * 0.60000002384185791015625);
     float d = length(p - at);
     float core = exp(((-d) * d) * 60.0);
-    float mag = (pow(h / 0.04500000178813934326171875, 6.0) * 3.5) + 0.119999997317790985107421875;
+    float mag = (powr(h / 0.04500000178813934326171875, 6.0) * 3.5) + 0.119999997317790985107421875;
     float3 param_2 = cell + float3(9.0);
     float _1270 = sky_hash(param_2);
     float warm = _1270;

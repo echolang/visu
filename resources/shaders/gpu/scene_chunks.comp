@@ -9,7 +9,8 @@
 // whose box meets the view and whose members' flags can meet what it requires (a block always
 // passes, but in a view of what rests; its rows are tested one by one). Mode 0 counts each tile's chunk pairs; mode 1, after
 // the counts were scanned into offsets (view after view, tile after tile), writes them, so the
-// chunk pairs come out view after view and in chunk order within a view
+// chunk pairs come out view after view and in chunk order within a view. A chunk is one pair for
+// every SCENE_CHUNK_BLOCK_ROWS members, without its small kinds once the eye is past their reach
 layout(local_size_x = 256) in;
 
 #include "visu/scenecull.glsl"
@@ -119,6 +120,15 @@ void main()
     }
 
     uint own = keep ? 1u : 0u;
+    if (keep && spatialCandidate) {
+        SceneChunk c = chunks[name];
+        uint walked = c.range.y;
+        // a room's picture is taken from its own eye, not from the one levels go by
+        if ((view.meta.z & SCENE_VIEW_ROOM) == 0u && scene_box_distance(u_eye.xyz, c.lo.xyz, c.hi.xyz) > c.hi.w * SCENE_SMALL_GONE) {
+            walked = uint(c.lo.w);
+        }
+        own = (walked + SCENE_CHUNK_BLOCK_ROWS - 1u) / SCENE_CHUNK_BLOCK_ROWS;
+    }
     s_scan[t] = own;
     barrier();
     for (uint o = 1u; o < 256u; o <<= 1u) {
@@ -140,8 +150,8 @@ void main()
 
     if (keep) {
         uint at = tiles[g] + s_scan[t] - own;
-        if (at < u_caps.x) {
-            chunkPairs[at] = uvec2(name, v);
+        for (uint b = 0u; b < own && at + b < u_caps.x; b++) {
+            chunkPairs[at + b] = uvec2(name, v | (b << SCENE_CHUNK_BLOCK_SHIFT));
         }
     }
 }

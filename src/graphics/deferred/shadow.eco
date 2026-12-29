@@ -16,6 +16,11 @@ use visu::math::{
 public const int32 SHADOW_CASCADES = 5;
 
 /**
+ * Frames a map that is drawn aside is spread over: the quarters of its square.
+ */
+internal const int32 SHADOW_PIECES = 4;
+
+/**
  * Class so `ShadowQuality?` can be a renderer field; Echo crashes on optional structs.
  * Null quality means shadows are off.
  */
@@ -134,6 +139,17 @@ public struct ShadowCascade
      * a frustum with nothing in it (`SunShadows`).
      */
     public bool $drawn = true;
+
+    /**
+     * Holds only what rests, all round the eye (`SunShadows.rest`): nothing of the scene's active set
+     * is drawn into it.
+     */
+    public bool $rests = false;
+
+    /**
+     * Which piece of a map drawn aside this is, 0 to `SHADOW_PIECES` - 1; -1 is drawn into its layer.
+     */
+    public int32 $piece = -1;
 }
 
 /**
@@ -365,6 +381,68 @@ internal function shadowCascade(
     Vec3[8] $corners = shadowSliceCorners($invPV, $lastSplit, $split);
     Vec3 $center = shadowCenter($corners);
     float32 $radius = shadowRadius($corners, $center) * $wide;
+    return shadowSquare(
+        $index,
+        $center,
+        $radius,
+        $lightDir,
+        $quality,
+        -($nearClip + $lastSplit * $clipRange),
+        -($nearClip + $split * $clipRange)
+    );
+}
+
+/**
+ * How far the corners of the slice of `$view` that ends at `$splitViewZ` are from the eye.
+ */
+internal function shadowReachOf(const CameraData& $view, float32 $splitViewZ) : float32
+{
+    float32 $tan = 1.0f / $view->projection->c1->y;
+    float32 $side = $tan * ($view->resolutionX as float32) / ($view->resolutionY as float32);
+    return -$splitViewZ * math::sqrt(1.0f + $tan * $tan + $side * $side);
+}
+
+/**
+ * The part of the square of `$lightSpace` that piece `$piece` draws: a quarter, a little over its edges.
+ */
+internal function shadowPiece(const Mat4& $lightSpace, int32 $piece) : Frustum
+{
+    float32 $x = 0.98f;
+    float32 $y = 0.98f;
+    if (($piece % 2) == 0) {
+        $x = -$x;
+    }
+
+    if ($piece < 2) {
+        $y = -$y;
+    }
+
+    Mat4 $m = $lightSpace;
+    $m->c0 = shadowCrop($m->c0, $x, $y);
+    $m->c1 = shadowCrop($m->c1, $x, $y);
+    $m->c2 = shadowCrop($m->c2, $x, $y);
+    $m->c3 = shadowCrop($m->c3, $x, $y);
+    return Frustum(zeroOne: $m);
+}
+
+private function shadowCrop(Vec4 $c, float32 $x, float32 $y) : Vec4
+{
+    return Vec4($c->x * 1.96f - $c->w * $x, $c->y * 1.96f - $c->w * $y, $c->z, $c->w);
+}
+
+/**
+ * The cascade that covers `$radius` metres round `$center`, seen along `$lightDir`.
+ */
+internal function shadowSquare(
+    int32 $index,
+    Vec3 $center,
+    float32 $radius,
+    Vec3 $lightDir,
+    const ShadowQuality& $quality,
+    float32 $nearViewZ,
+    float32 $splitViewZ
+) : ShadowCascade
+{
     Vec3 $up = Vec3(0.0f, 1.0f, 0.0f);
     if (math::abs(dot($lightDir, $up)) > 0.99f) {
         $up = Vec3(0.0f, 0.0f, 1.0f);
@@ -387,8 +465,6 @@ internal function shadowCascade(
 
     Mat4 $projection = clipZeroOne($glOrtho);
     Mat4 $lightSpace = $projection * $lightView;
-    float32 $nearViewZ = -($nearClip + $lastSplit * $clipRange);
-    float32 $splitViewZ = -($nearClip + $split * $clipRange);
     return ShadowCascade(
         $index,
         $lightSpace,

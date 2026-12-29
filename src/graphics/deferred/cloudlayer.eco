@@ -9,7 +9,7 @@
 namespace visu::graphics;
 
 use std::math;
-use visu::math::{Vec2, Vec3, Vec4};
+use visu::math::{Vec2, Vec3, Vec4, mix};
 
 /**
  * Sides and slices of the volumes, texels of the map from above. The slices mirror
@@ -82,6 +82,12 @@ internal class CloudData
      */
     public TextureRef? $seen = null;
     public CloudSheetUniforms $sheet = CloudSheetUniforms();
+
+    /**
+     * The clouds far over them, and whether the sky is drawn with a veil: under those, or closed.
+     */
+    public HighCloudUniforms $high = HighCloudUniforms();
+    public bool $veiled = false;
 
     public constructor(TextureRef $map, TextureRef $shadow, Sampler $wrap, CloudShadeUniforms $shade)
     {
@@ -187,7 +193,7 @@ internal class CloudLayer
 
     /**
      * The march and its gathering, for a frame that draws the sky. After `begin`, before the pass
-     * that draws the sky.
+     * that draws the sky. `$open` is the sky's light on top of them, `$veil` what they leave below.
      */
     public function march(
         RenderContext $ctx,
@@ -196,7 +202,9 @@ internal class CloudLayer
         const Moon& $moon,
         const HeightFog& $fog,
         const FogLighting& $fogLit,
-        TextureRef $aerial
+        TextureRef $aerial,
+        const SkyVeil& $veil,
+        Vec3 $open
     ) : void
     {
         CloudData $data = guard $ctx->frame->find<CloudData>() else {
@@ -217,8 +225,13 @@ internal class CloudLayer
         $u->previous = $history->prevProjectionView;
         $u->toLight = Vec4(-$light->direction, 0.75f);
         $u->light = Vec4($light->color * $light->intensity, $clouds->brightness);
-        $u->above = Vec4($fogLit->ambient * (1.25f * $clouds->ambient), SKY_PLANET_RADIUS);
-        $u->below = Vec4($fogLit->ambient * (0.62f * $clouds->ambient), $clouds->distance);
+        $u->above = Vec4($open * (1.25f * $clouds->ambient), SKY_PLANET_RADIUS);
+        Vec3 $below = $fogLit->ambient * 0.62f;
+        if ($veil->active()) {
+            $below = mix($below, $veil->deck, $veil->closed);
+        }
+
+        $u->below = Vec4($below * $clouds->ambient, $clouds->distance);
         float32 $kept = 0.0f;
         // a stalled or restarted clock would drag the old picture a long way
         if ($history->kept($camera) && $since >= 0.0f && $since < 0.5f) {
@@ -251,6 +264,8 @@ internal class CloudLayer
         $this->resolvePass->prepare($u, $this->marchPass->now, $written, $before);
         $pipeline->add($this->resolvePass);
         $data->seen = $written;
+        $data->high = highClouds($clouds, $sky, $moon, $open, $camera->position, $now);
+        $data->veiled = $veil->active() || $clouds->high > 0.0f;
 
         CloudSheetUniforms $sheet = CloudSheetUniforms();
         $sheet->place = $data->shade->place;
@@ -259,6 +274,12 @@ internal class CloudLayer
         Vec3 $lit = $light->color * ($light->intensity * $clouds->brightness);
         $sheet->bright = Vec4($above + $lit * 0.10f, $clouds->distance);
         $sheet->dark = Vec4($above * 0.7f + $lit * 0.045f, $clouds->thickness);
+        if ($veil->active()) {
+            Vec3 $deck = $veil->deck * $clouds->ambient;
+            $sheet->bright = Vec4(mix(Vec3($sheet->bright->x, $sheet->bright->y, $sheet->bright->z), $deck * 1.15f, $veil->closed), $clouds->distance);
+            $sheet->dark = Vec4(mix(Vec3($sheet->dark->x, $sheet->dark->y, $sheet->dark->z), $deck * 0.9f, $veil->closed), $clouds->thickness);
+        }
+
         $data->sheet = $sheet;
     }
 

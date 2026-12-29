@@ -80,6 +80,13 @@
 // a chunk pair naming a block of the active set instead of a chunk
 #define SCENE_ACTIVE_BLOCK 0x80000000u
 #define SCENE_ACTIVE_BLOCK_ROWS 256u
+// members of a spatial chunk one chunk pair walks; the pair names the block over its view
+#define SCENE_CHUNK_BLOCK_ROWS 128u
+#define SCENE_CHUNK_BLOCK_SHIFT 16u
+#define SCENE_CHUNK_VIEW_MASK 0xFFFFu
+// past this share of their reach the small kinds of a chunk are gone, a fade that runs included: it
+// begins 3 % past the reach and is over before the eye moved a tenth of the distance
+#define SCENE_SMALL_GONE 1.2
 
 struct SceneMeshlet {
     // model-space centre, radius
@@ -181,7 +188,9 @@ struct SceneModel {
 // a spatial chunk: the box its members reach, their slice of the member list and the union of
 // their flags
 struct SceneChunk {
+    // w how many members lead the slice that may be seen from afar
     vec4 lo;
+    // w the metres past which every member behind those is gone
     vec4 hi;
     // x first member, y members, z flags of every member or'ed, w the largest member's
     // bounding radius (float bits)

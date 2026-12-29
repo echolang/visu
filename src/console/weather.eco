@@ -1,0 +1,152 @@
+/**
+ * `weather`: what the sky does, by name or by number. Whatever is set here is held over the app's own
+ * weather until `weather auto`.
+ */
+
+namespace visu::console;
+
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
+use visu::weather::{Conditions, GroundState, WEATHER_BLEND, Weather, WeatherPreset};
+
+public class WeatherConsole : VerbSource
+{
+    private Weather $weather;
+
+    public constructor(Weather $weather)
+    {
+        $this->weather = $weather;
+    }
+
+    public function declare(VerbSet $set) : void
+    {
+        Weather $w = $this->weather;
+        Verb $v = $set->verb('weather', 'Clouds, rain, snow, wind and what they leave behind', .world);
+        $v->bare([Arg::live('name', function() : array<string> {
+            array<string> $names = arr::room<string>($w->presets->count());
+            foreach ($w->presets as const &$row) {
+                $names[] = $row->name;
+            }
+
+            return $names;
+        })->maybe(), Arg::number('seconds')->maybe()->atLeast(0.0f)], function(Args $a, DebugConsole $console) : void {
+            if (!$a->has('name')) {
+                tellWeather($w, $console);
+                return;
+            }
+
+            if (!$w->hold(named: $a->text('name'), $a->number('seconds', WEATHER_BLEND))) {
+                $console->writeError("weather: there is no '{$a->text('name')}'");
+            }
+        });
+        $v->action('auto', 'Back to the weather there would be', [Arg::number('seconds')->maybe()->atLeast(0.0f)], function(Args $a, DebugConsole $console) : void {
+            $w->release($a->number('seconds', WEATHER_BLEND));
+        });
+        $v->action('expect', 'What it will be like in so many hours', [Arg::number('hours')], function(Args $a, DebugConsole $console) : void {
+            tellAir($w->expect($a->number('hours') as float64), $console);
+        });
+        $v->action('settle', 'Work the ground out anew, as days of this weather leave it', array<Arg>(), function(Args $a, DebugConsole $console) : void {
+            $w->settle();
+        });
+        $v->action('strike', 'A flash of lightning before the eye, so many metres off', [Arg::number('metres')->maybe()->atLeast(100.0f)], function(Args $a, DebugConsole $console) : void {
+            $w->strikes->call($a->number('metres', 2500.0f));
+        });
+        $this->air($v, $w);
+        $this->ground($v, $w);
+    }
+
+    private function air(Verb $v, Weather $w) : void
+    {
+        $this->number($v, $w, 'coverage', 'Share of the sky the low clouds stand in', Span(0.0f, 1.0f), (const Conditions& $c) => $c->coverage, function(Conditions& $c, float32 $x) : void {
+            $c->coverage = $x;
+        });
+        $this->number($v, $w, 'heap', '1 for heaps, 0 for one closed sheet', Span(0.0f, 1.0f), (const Conditions& $c) => $c->heap, function(Conditions& $c, float32 $x) : void {
+            $c->heap = $x;
+        });
+        $this->number($v, $w, 'base', 'Height of their undersides', Span(600.0f, 3000.0f), (const Conditions& $c) => $c->base, function(Conditions& $c, float32 $x) : void {
+            $c->base = $x;
+        });
+        $this->number($v, $w, 'thickness', 'How much higher they reach', Span(100.0f, 5000.0f), (const Conditions& $c) => $c->thickness, function(Conditions& $c, float32 $x) : void {
+            $c->thickness = $x;
+        });
+        $this->number($v, $w, 'veil', 'Share of the sky under high ice clouds', Span(0.0f, 1.0f), (const Conditions& $c) => $c->veil, function(Conditions& $c, float32 $x) : void {
+            $c->veil = $x;
+        });
+        $this->number($v, $w, 'wind', 'Against the usual one', Span(0.0f, 4.0f), (const Conditions& $c) => $c->wind, function(Conditions& $c, float32 $x) : void {
+            $c->wind = $x;
+        });
+        $this->number($v, $w, 'gusts', 'How much it comes in squalls', Span(0.0f, 1.0f), (const Conditions& $c) => $c->gusts, function(Conditions& $c, float32 $x) : void {
+            $c->gusts = $x;
+        });
+        $this->number($v, $w, 'pour', 'Millimetres an hour', Span(0.0f, 40.0f), (const Conditions& $c) => $c->rain, function(Conditions& $c, float32 $x) : void {
+            $c->rain = $x;
+        });
+        $this->number($v, $w, 'flakes', 'Millimetres of water an hour', Span(0.0f, 10.0f), (const Conditions& $c) => $c->snow, function(Conditions& $c, float32 $x) : void {
+            $c->snow = $x;
+        });
+        $this->number($v, $w, 'haze', 'Extinction per metre', Span(0.0f, 0.02f, curve: 3.0f), (const Conditions& $c) => $c->haze, function(Conditions& $c, float32 $x) : void {
+            $c->haze = $x;
+        });
+        $this->number($v, $w, 'temperature', 'Degrees Celsius', Span(-10.0f, 40.0f), (const Conditions& $c) => $c->temperature, function(Conditions& $c, float32 $x) : void {
+            $c->temperature = $x;
+        });
+        $this->number($v, $w, 'lightning', 'Flashes a minute', Span(0.0f, 20.0f), (const Conditions& $c) => $c->lightning, function(Conditions& $c, float32 $x) : void {
+            $c->lightning = $x;
+        });
+    }
+
+    private function ground(Verb $v, Weather $w) : void
+    {
+        $v->number('wetness', 'How wet the ground is', Span(0.0f, 1.0f), () => $w->ground->wetness, function(float32 $x) : void {
+            GroundState $g = $w->ground;
+            $g->wetness = $x;
+            $w->lay($g);
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->number('puddles', 'How full the puddles stand', Span(0.0f, 1.0f), () => $w->ground->puddles, function(float32 $x) : void {
+            GroundState $g = $w->ground;
+            $g->puddles = $x;
+            $w->lay($g);
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->number('white', 'How much is under snow', Span(0.0f, 1.0f), () => $w->ground->snow, function(float32 $x) : void {
+            GroundState $g = $w->ground;
+            $g->snow = $x;
+            $w->lay($g);
+        })->atLeast(0.0f)->atMost(1.0f);
+    }
+
+    private function number(
+        Verb $v,
+        Weather $w,
+        string $name,
+        string $help,
+        Span $span,
+        function<float32(const Conditions&)> $read,
+        function<void(Conditions&, float32)> $write
+    ) : void
+    {
+        $v->number($name, $help, $span, function() : float32 {
+            Conditions $now = $w->now;
+            return $read($now);
+        }, function(float32 $x) : void {
+            Conditions $air = $w->now;
+            $write($air, $x);
+            $w->hold($air, 0.0f);
+        });
+    }
+}
+
+private function tellWeather(const Weather& $w, DebugConsole $console) : void
+{
+    string $from = $w->holding();
+    if ($from->empty()) {
+        $from = 'its own';
+    }
+
+    $console->writeLine("{$w->kind()->word()} ({$from}), {$w->cloudKind()->word()} at {$w->cloudBase():.0f} m, sun {$w->sunShare():.2f}");
+    tellAir($w->now, $console);
+    $console->writeLine("ground: wet {$w->ground->wetness:.2f}, puddles {$w->ground->puddles:.2f}, snow {$w->ground->snow:.2f}");
+}
+
+private function tellAir(const Conditions& $air, DebugConsole $console) : void
+{
+    $console->writeLine("{$air->temperature:.1f} C, rain {$air->rain:.1f} mm/h, snow {$air->snow:.1f} mm/h, wind {$air->wind:.2f}, clouds {$air->coverage:.2f}");
+}

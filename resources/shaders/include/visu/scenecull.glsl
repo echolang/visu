@@ -72,6 +72,10 @@ layout(std140, set = 0, binding = 0) uniform SceneCullParams {
 #define SCENE_ARGS_DRAW_BASE 12u
 #define SCENE_DRAW_WORDS 5u
 
+// items one workgroup of the triangle stage writes, each with an equal share of its threads: most of
+// a wide view is cards of two triangles, which leave a workgroup of their own idle
+#define SCENE_TRIANGLE_ITEMS 8u
+
 // keys a pass may sort by: G-buffer classes times depth bins
 #define SCENE_KEYS_MAX 256u
 #define SCENE_SEGMENTS_MAX 128u

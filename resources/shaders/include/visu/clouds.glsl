@@ -23,7 +23,8 @@ layout(std140, set = 0, binding = VISU_CLOUD_SLOT) uniform CloudUniforms {
     vec4 u_cloud_layer;
     // x extinction (1/m), y how deep the lumps cut, z how deep the fine ones do, w sharpness
     vec4 u_cloud_shape;
-    // xy metres the wind has carried the tile, z metres the fine lumps have risen
+    // xy metres the wind has carried the tile, z metres the fine lumps have risen, w how much of the
+    // layer is one flat sheet (visu::graphics::cloudSheet)
     vec4 u_cloud_wind;
     // xyz unit vector towards the light, w forward anisotropy
     vec4 u_cloud_to_light;
@@ -75,7 +76,12 @@ vec2 cloud_place(vec2 at)
 {
     vec2 m = textureLod(u_cloud_map, (at - u_cloud_wind.xy) * u_cloud_layer.z, 0.0).rg;
     // steep at the rim, so a cloud has a side and not a brim
-    return vec2(min((m.x - 1.0 + u_cloud_layer.w) * 1.5 / max(u_cloud_layer.w, 0.05), 1.0), m.y);
+    vec2 place = vec2(min((m.x - 1.0 + u_cloud_layer.w) * 1.5 / max(u_cloud_layer.w, 0.05), 1.0), m.y);
+    if (u_cloud_wind.w > 0.0) {
+        // a sheet stands everywhere, a little deeper here than there
+        place.x = max(place.x, u_cloud_wind.w * (0.62 + 0.38 * m.y));
+    }
+    return place;
 }
 
 /**
@@ -85,7 +91,7 @@ vec2 cloud_place(vec2 at)
 float cloud_depth(vec3 at, float h, vec2 place, float lod)
 {
     // a dome over a flat base: the farther in, the higher the cloud reaches
-    float up = h / mix(0.30, 1.0, place.y);
+    float up = h / mix(mix(0.30, 1.0, place.y), 1.0, u_cloud_wind.w);
     float inside = place.x - up * up;
     if (inside <= 0.0 || h <= 0.0) {
         return 0.0;

@@ -1,0 +1,206 @@
+/**
+ * The rules of the weather: mixing, names read off numbers, holding and letting go, and a ground that
+ * ends the same whether time was watched or skipped.
+ */
+
+use visu::graphics::Wind;
+use visu::signal::{Dispatcher, Flow};
+use visu::weather::{CloudKind, Conditions, GroundState, RainFell, SteadyWeather, Weather, WeatherChanged, WeatherKind, WeatherPreset, WeatherSource, cloudKindOf, mix, standardWeather, standardWeathers, weatherKindOf};
+
+function weatherNear(float32 $a, float32 $b, float32 $slack) : bool
+{
+    return std::math::abs($a - $b) <= $slack;
+}
+
+/**
+ * Dry until hour 10, then four millimetres an hour until 13.
+ */
+class WeatherOfADay : WeatherSource
+{
+    public constructor()
+    {
+    }
+
+    public const function at(float64 $hours) : Conditions
+    {
+        if ($hours >= 10.0 && $hours < 13.0) {
+            return standardWeather('rain');
+        }
+
+        return Conditions();
+    }
+}
+
+class WeatherHeard
+{
+    public int32 $millimetres = 0;
+    public int32 $changes = 0;
+    public WeatherKind $last = .fair;
+
+    public constructor()
+    {
+    }
+}
+
+test every_weather_is_what_it_is_called
+{
+    foreach (standardWeathers() as const &$row) {
+        assert(weatherKindOf($row->air)->word() == $row->name, 'named after what it is');
+    }
+}
+
+test clouds_have_their_kinds
+{
+    assert(cloudKindOf(standardWeather('fair')) == CloudKind::cumulus);
+    assert(cloudKindOf(standardWeather('overcast')) == CloudKind::stratus);
+    assert(cloudKindOf(standardWeather('rain')) == CloudKind::nimbostratus);
+    assert(cloudKindOf(standardWeather('snow')) == CloudKind::nimbostratus);
+    assert(cloudKindOf(standardWeather('storm')) == CloudKind::cumulonimbus);
+}
+
+test a_mixture_ends_exactly_at_its_ends
+{
+    Conditions $a = standardWeather('fair');
+    Conditions $b = standardWeather('storm');
+    assert(mix($a, $b, 0.0f)->thickness == $a->thickness && mix($a, $b, 1.0f)->rain == $b->rain);
+    assert(weatherNear(mix($a, $b, 0.5f)->rain, $b->rain * 0.5f, 0.001f));
+}
+
+test one_long_stretch_is_many_short_ones
+{
+    foreach (standardWeathers() as const &$row) {
+        GroundState $from = GroundState(0.3f, 0.6f, 0.5f);
+        GroundState $once = $from->after($row->air, 7.0f);
+        GroundState $often = $from;
+        for (int32 $i = 0; $i < 700; $i++) {
+            $often = $often->after($row->air, 0.01f);
+        }
+
+        assert(weatherNear($once->wetness, $often->wetness, 0.02f), 'wet');
+        assert(weatherNear($once->puddles, $often->puddles, 0.02f), 'puddles');
+        assert(weatherNear($once->snow, $often->snow, 0.01f), 'snow');
+    }
+}
+
+test rain_wets_and_the_sun_dries
+{
+    GroundState $wet = GroundState()->after(standardWeather('rain'), 1.0f);
+    assert($wet->wetness > 0.8f && $wet->puddles > 0.4f, 'an hour of rain');
+    GroundState $damp = $wet->after(standardWeather('fair'), 1.0f);
+    assert($damp->wetness < $wet->wetness * 0.5f, 'an hour of sun');
+    assert($wet->after(standardWeather('fair'), 48.0f)->bare(), 'two days of it');
+}
+
+test snow_lies_in_the_frost_and_melts_in_the_warmth
+{
+    GroundState $white = GroundState()->after(standardWeather('snow'), 3.0f);
+    assert($white->snow == 1.0f, 'three hours cover it');
+    Conditions $frost = Conditions($temperature: -3.0f);
+    assert($white->after($frost, 72.0f)->snow == 1.0f, 'and it stays');
+    Conditions $mild = Conditions($temperature: 9.0f);
+    GroundState $melting = $white->after($mild, 3.0f);
+    assert($melting->snow > 0.0f && $melting->snow < 1.0f && $melting->wetness > 0.2f, 'until it is warm');
+    assert($white->after($mild, 24.0f)->snow == 0.0f);
+}
+
+test weather_follows_its_source_and_tells
+{
+    Dispatcher $bus = Dispatcher();
+    WeatherHeard $heard = WeatherHeard();
+    $bus->register<RainFell>(function(const RainFell& $r) : Flow {
+        $heard->millimetres = $heard->millimetres + $r->millimetres;
+        return .proceed;
+    });
+    $bus->register<WeatherChanged>(function(const WeatherChanged& $c) : Flow {
+        $heard->changes = $heard->changes + 1;
+        $heard->last = $c->to;
+        return .proceed;
+    });
+    Weather $w = Weather(WeatherOfADay(), Wind(), $bus);
+    $w->step(9.0, 0.0f);
+    assert(!$w->raining() && $w->ground->bare() && $heard->changes == 0);
+    assert($w->expect(2.0)->rain > 0.0f, 'the forecast knows');
+    float32 $due = $w->fallen(9.0, 20.0);
+    for (int32 $i = 1; $i <= 1100; $i++) {
+        $w->step(9.0 + ($i as float64) * 0.01, 0.02f);
+        if ($i == 200) {
+            assert($w->raining() && $w->kind() == WeatherKind::rain && $w->ground->wetness > 0.5f);
+        }
+    }
+
+    assert($heard->changes == 2 && $heard->last == WeatherKind::fair);
+    assert(weatherNear($heard->millimetres as float32, $due, 1.5f), 'every millimetre');
+}
+
+test a_night_slept_through_wets_the_ground_the_same
+{
+    Weather $watched = Weather(WeatherOfADay(), Wind());
+    Weather $slept = Weather(WeatherOfADay(), Wind());
+    $watched->step(8.0, 0.0f);
+    $slept->step(8.0, 0.0f);
+    for (int32 $i = 1; $i <= 600; $i++) {
+        $watched->step(8.0 + ($i as float64) * 0.01, 0.02f);
+    }
+
+    $slept->step(14.0, 0.02f);
+    assert(weatherNear($watched->ground->wetness, $slept->ground->wetness, 0.06f), 'watched or slept');
+    Weather $loaded = Weather(WeatherOfADay(), Wind());
+    $loaded->step(14.0, 0.0f);
+    assert(weatherNear($loaded->ground->wetness, $slept->ground->wetness, 0.06f), 'and so does a load');
+}
+
+test a_hold_blends_in_and_out
+{
+    Weather $w = Weather(SteadyWeather(), Wind());
+    $w->step(1.0, 0.0f);
+    assert($w->hold(named: 'rain', 2.0f) && $w->holding() == 'rain');
+    assert($w->now->rain == 0.0f);
+    $w->step(1.0, 1.0f);
+    assert($w->now->rain > 1.0f && $w->now->rain < 4.0f, 'half way');
+    $w->step(1.0, 1.0f);
+    assert($w->now->rain == standardWeather('rain')->rain, 'there');
+    $w->release(0.0f);
+    $w->step(1.0, 0.0f);
+    assert($w->now->rain == 0.0f && $w->holding() == '', 'and back at once');
+    assert(!$w->hold(named: 'frogs'));
+    $w->offer(WeatherPreset('frogs', Conditions($rain: 1.0f)));
+    assert($w->hold(named: 'frogs', 0.0f));
+}
+
+test a_film_shows_a_weather_nobody_lives_through
+{
+    Dispatcher $bus = Dispatcher();
+    WeatherHeard $heard = WeatherHeard();
+    $bus->register<RainFell>(function(const RainFell& $r) : Flow {
+        $heard->millimetres = $heard->millimetres + $r->millimetres;
+        return .proceed;
+    });
+    Weather $w = Weather(SteadyWeather(), Wind(), $bus);
+    $w->step(500.0, 0.0f);
+    $w->hold(named: 'storm', 0.0f);
+    $w->step(500.5, 1.0f);
+    float32 $wet = $w->ground->wetness;
+    int32 $fell = $heard->millimetres;
+    assert($fell >= 6 && $wet > 0.5f, 'a storm goes on');
+    assert(!$w->stage('hail'), 'there is no such weather');
+    assert($w->stage('fair') && $w->ground->bare(), 'the film has its dry ground at once');
+    $w->step(501.0, 1.0f);
+    assert(!$w->raining() && $w->ground->bare(), 'and no rain');
+    assert($w->stage('downpour'), 'then its own');
+    $w->step(502.0, 1.0f);
+    assert($w->raining() && $heard->millimetres == $fell, 'which waters nothing');
+    $w->unstage();
+    assert($w->ground->wetness == $wet, 'the ground is as it was left');
+    $w->step(502.1, 1.0f);
+    assert($w->storming() && $w->holding() == 'storm', 'and the storm goes on');
+}
+
+test wet_and_white_roads_hold_less
+{
+    GroundState $ground = GroundState();
+    assert(visu::weather::gripUnder($ground) == 1.0f, 'a dry one all there is');
+    $ground->wetness = 1.0f;
+    assert(weatherNear(visu::weather::gripUnder($ground), 0.8f, 0.001f), 'a wet one less');
+    $ground->snow = 1.0f;
+    assert(weatherNear(visu::weather::gripUnder($ground), 0.5f, 0.001f), 'a white one half');
+}

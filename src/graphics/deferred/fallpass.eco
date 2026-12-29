@@ -1,0 +1,291 @@
+/**
+ * Draws what falls (`Precipitation`) over the resolved frame: a copy of it with the far sheets in it,
+ * the lightning, then the drops, the bunches and the splashes. After TAA, which would wipe out anything a pixel wide
+ * that is gone by the next frame. dcapture: `pool:fall.attachment.color_output`.
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::math::{Vec2, Vec3, Vec4};
+
+/**
+ * Mirrors FallUniforms in visu/fall.glsl; std140, vec4 members only.
+ */
+internal struct FallUniforms
+{
+    /**
+     * xyz where the box begins, as shares of it, w its side.
+     */
+    public Vec4 $box = Vec4(0.0f);
+
+    /**
+     * xyz metres a second against the eye, w the seconds a drop is smeared over.
+     */
+    public Vec4 $velocity = Vec4(0.0f);
+
+    /**
+     * x the kind (`FallKind`), y half a drop's width in metres, z its opacity, w how hard it comes down.
+     */
+    public Vec4 $look = Vec4(0.0f);
+
+    /**
+     * rgb the light from all round, w the seconds.
+     */
+    public Vec4 $ambient = Vec4(0.0f);
+
+    /**
+     * rgb what the sun or the moon brings, w how much of it goes on ahead through a drop; xyz the way to it.
+     */
+    public Vec4 $key = Vec4(0.0f);
+    public Vec4 $toward = Vec4(0.0f);
+    public Vec4 $shelter = Vec4(0.0f);
+    public Vec4 $clusterHead = Vec4(0.0f);
+    public Vec4 $clusterZ = Vec4(0.0f);
+    public Vec4 $vsm = Vec4(0.0f);
+}
+
+/**
+ * What one draw places. The codes are visu/fall.glsl's.
+ */
+internal enum FallKind
+{
+    case drops;
+    case bunches;
+    case splashes;
+    case flakes;
+    case flurries;
+
+    public const function code() : float32
+    {
+        return match ($this) {
+            FallKind::drops => 0.0f,
+            FallKind::bunches => 1.0f,
+            FallKind::splashes => 2.0f,
+            FallKind::flakes => 3.0f,
+            FallKind::flurries => 4.0f,
+        };
+    }
+
+    public const function snow() : bool
+    {
+        return $this->code() > 2.5f;
+    }
+
+    public const function side() : float32
+    {
+        return match ($this) {
+            FallKind::drops => FALL_NEAR,
+            FallKind::bunches => FALL_FAR,
+            FallKind::splashes => FALL_SPLASH,
+            FallKind::flakes => FALL_FLAKE,
+            FallKind::flurries => FALL_FAR,
+        };
+    }
+
+    /**
+     * How many there are when it comes down as hard as it can.
+     */
+    public const function most() : int32
+    {
+        return match ($this) {
+            FallKind::drops => FALL_DROPS,
+            FallKind::bunches => FALL_BUNCHES,
+            FallKind::splashes => FALL_SPLASHES,
+            FallKind::flakes => FALL_DROPS,
+            FallKind::flurries => FALL_BUNCHES,
+        };
+    }
+}
+
+internal class FallPass : Pass
+{
+    private DeferredGpu $gpu;
+    private Precipitation $fall;
+    private ShelterMap $shelter;
+    private Lightning $lightning;
+    private FogLighting $light = FogLighting();
+    private TextureRef? $source = null;
+    private TargetRef? $target = null;
+
+    public constructor(DeferredGpu $gpu, Precipitation $fall, ShelterMap $shelter, Lightning $lightning)
+    {
+        $this->gpu = $gpu;
+        $this->fall = $fall;
+        $this->shelter = $shelter;
+        $this->lightning = $lightning;
+    }
+
+    /**
+     * Point it at this frame.
+     */
+    public function over(TextureRef $source, TargetRef $target, const FogLighting& $light) : void
+    {
+        $this->source = $source;
+        $this->target = $target;
+        $this->light = $light;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.fall';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        TextureRef $source = guard $this->source;
+        TargetRef $target = guard $this->target;
+        $io->reads($source);
+        $io->reads($frame->get<GBufferData>()->position);
+        ShelterData? $roofs = $frame->find<ShelterData>();
+        if ($roofs != null) {
+            ShelterData $held = guard $roofs;
+            $io->reads($held->map);
+        }
+
+        $io->writes($target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        ShaderProgram $copy = guard $this->gpu->shaders->program('fall_sheets') else ($e) {
+            return .error(.shader($e));
+        }
+        ShaderProgram $drops = guard $this->gpu->shaders->program('fall') else ($e) {
+            return .error(.shader($e));
+        }
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        TargetRef $target = guard $this->target;
+        FallUniforms $u = $this->shared($ctx, $target, $camera->position);
+        Texture $roofs = $this->shelter->readable();
+        RenderEncoder $enc = guard $ctx->beginRender($target, overwrite: true) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->quadPass($copy, Raster::none())->bind($enc);
+        $this->gpu->camera->bind($enc);
+        $this->bindLights($ctx, $enc, $u);
+        guard $this->bindInputs($ctx, $enc, $roofs) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        float32 $rain = fallShareOf($this->fall->rain, FALL_RAIN_FULL);
+        float32 $snow = fallShareOf($this->fall->snow, FALL_SNOW_FULL);
+        FallUniforms $sheets = $u;
+        $sheets->look = Vec4(0.0f, 0.0f, $rain, $snow);
+        $sheets->velocity = Vec4($this->fall->velocity($snow > $rain), FALL_SMEAR);
+        $enc->upload($sheets, slot: 0);
+        $this->gpu->quad->draw($enc);
+        if ($this->lightning->active()) {
+            guard $this->flash($ctx, $enc, $u->toward->w) else ($e) {
+                $enc->endRender();
+                return .error($e);
+            }
+        }
+
+        if (!$this->fall->falling()) {
+            $enc->endRender();
+            return .ok;
+        }
+
+        Raster $raster = Raster::none();
+        $raster->depthWrite = false;
+        $raster->blend = .premultiplied;
+        $this->gpu->barePass($drops, $raster)->bind($enc);
+        if ($rain > 0.0f) {
+            $this->draw($enc, $u, .drops, $rain);
+            $this->draw($enc, $u, .bunches, $rain);
+            if ($this->fall->splashes) {
+                $this->draw($enc, $u, .splashes, $rain);
+            }
+        }
+
+        if ($snow > 0.0f) {
+            $this->draw($enc, $u, .flakes, $snow);
+            $this->draw($enc, $u, .flurries, $snow);
+        }
+
+        $enc->endRender();
+        return .ok;
+    }
+
+    /**
+     * Lit clouds and the bolt, added on. The drops after it want their own textures back.
+     */
+    private function flash(RenderContext $ctx, RenderEncoder $enc, float32 $pixels) : status<PipelineError>
+    {
+        ShaderProgram $program = guard $this->gpu->shaders->program('lightning') else ($e) {
+            return .error(.shader($e));
+        }
+        Raster $raster = Raster::none();
+        $raster->depthWrite = false;
+        $raster->blend = .premultiplied;
+        $this->gpu->quadPass($program, $raster)->bind($enc);
+        LightningUniforms $u = $this->lightning->uniforms();
+        $u->tint = Vec4($u->tint->xyz(), $pixels);
+        $enc->upload($u, slot: 0);
+        try bindPooled($ctx, $enc, 0, $ctx->frame->get<GBufferData>()->position, $this->gpu->point);
+        $this->gpu->quad->draw($enc);
+        TextureRef $source = guard $this->source;
+        return bindPooled($ctx, $enc, 0, $source, $this->gpu->linear);
+    }
+
+    private function draw(RenderEncoder $enc, const FallUniforms& $shared, FallKind $kind, float32 $hard) : void
+    {
+        FallUniforms $u = $shared;
+        $u->box = $this->fall->shift($kind->snow(), $kind->side());
+        if ($kind == FallKind::splashes) {
+            $u->box = $this->fall->stands($kind->side());
+        }
+
+        $u->velocity = Vec4($this->fall->velocity($kind->snow()), FALL_SMEAR);
+        float32 $half = 0.0007f + 0.0009f * $hard;
+        if ($kind->snow()) {
+            $half = 0.0055f;
+        }
+
+        $u->look = Vec4($kind->code(), $half, 1.0f, $hard);
+        $enc->upload($u, slot: 0);
+        float32 $many = ($kind->most() as float32) * $hard * math::clamp($this->fall->detail, 0.0f, 1.0f);
+        $enc->draw(0, 6, $many as int32 + 1);
+    }
+
+    private function shared(RenderContext $ctx, TargetRef $target, Vec3 $eye) : FallUniforms
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        FallUniforms $u = FallUniforms();
+        Vec3 $key = $this->light->sun;
+        Vec3 $toward = $this->light->toSun;
+        if ($key->x + $key->y + $key->z <= 0.0f) {
+            $key = $this->light->moon;
+            $toward = $this->light->toMoon;
+        }
+
+        $u->ambient = Vec4($this->light->ambient * $this->fall->brightness, visu::runtime::seconds() as float32);
+        $u->key = Vec4($key * $this->fall->brightness, 0.6f);
+        $u->toward = Vec4($toward, ($gbuffer->target->width as float32) / ($target->width as float32));
+        $u->shelter = Vec4(0.0f);
+        if ($ctx->frame->find<ShelterData>() != null) {
+            $u->shelter = $this->shelter->place($eye);
+        }
+
+        return $u;
+    }
+
+    private function bindLights(RenderContext $ctx, RenderEncoder $enc, FallUniforms& $u) : void
+    {
+        LightUniforms $lights = LightUniforms(Vec4(0.0f), Vec4(0.0f), Vec4(0.0f));
+        bindClusters($enc, $this->gpu, $ctx->frame->find<LightClusterData>(), null, $lights);
+        $u->clusterHead = $lights->clusterHead;
+        $u->clusterZ = $lights->clusterZ;
+        $u->vsm = $lights->vsm;
+    }
+
+    private function bindInputs(RenderContext $ctx, RenderEncoder $enc, Texture $roofs) : status<PipelineError>
+    {
+        TextureRef $source = guard $this->source;
+        try bindPooled($ctx, $enc, 0, $source, $this->gpu->linear);
+        try bindPooled($ctx, $enc, 1, $ctx->frame->get<GBufferData>()->position, $this->gpu->point);
+        $enc->bindTexture(2, $roofs, $this->gpu->point);
+        return .ok;
+    }
+}

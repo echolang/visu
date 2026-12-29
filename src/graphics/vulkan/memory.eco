@@ -597,3 +597,32 @@ internal function vkOneShotCopyImage(Device $device, Texture $src, Texture $dst)
 
     vkSubmitSetup($device);
 }
+
+/**
+ * Record the copy of the top level of `$src` into layer `$layer` of `$dst`, which is left to be sampled.
+ */
+internal function vkRecordCopyLayer(vk::CommandBuffer $cmd, Texture $src, Texture $dst, int32 $layer) : void
+{
+    uint32 $aspect = vkAspect($src->desc->format);
+    vkRecordBarrier($cmd, $src->handle->image, $src->state, .transferSrc, $aspect);
+    vkRecordBarrier($cmd, $dst->handle->image, $dst->state, .transferDst, $aspect);
+    vk::ImageCopy $region = vk::ImageCopy();
+    $region->srcSubresource->aspectMask = $aspect;
+    $region->srcSubresource->layerCount = 1;
+    $region->dstSubresource->aspectMask = $aspect;
+    $region->dstSubresource->baseArrayLayer = $layer as uint32;
+    $region->dstSubresource->layerCount = 1;
+    $region->extent->width = $src->desc->width as uint32;
+    $region->extent->height = $src->desc->height as uint32;
+    $region->extent->depth = 1;
+    vk::CmdCopyImage(
+        $cmd,
+        $src->handle->image,
+        vk::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        $dst->handle->image,
+        vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1,
+        &$region
+    );
+    vkRecordBarrier($cmd, $dst->handle->image, .transferDst, .shaderRead, $aspect);
+}

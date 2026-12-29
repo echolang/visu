@@ -123,66 +123,66 @@ struct ChunkPairs
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(256u, 1u, 1u);
 
 static inline __attribute__((always_inline))
-uint scene_spatial_candidates(constant SceneCullParams& _245)
+uint scene_spatial_candidates(constant SceneCullParams& _260)
 {
-    if (_245.u_local.x > 0u)
+    if (_260.u_local.x > 0u)
     {
-        return _245.u_local.x * _245.u_local.x;
+        return _260.u_local.x * _260.u_local.x;
     }
-    return _245.u_counts.x;
+    return _260.u_counts.x;
 }
 
 static inline __attribute__((always_inline))
-uint scene_active_blocks(constant SceneCullParams& _245)
+uint scene_active_blocks(constant SceneCullParams& _260)
 {
-    return ((_245.u_counts.y + 256u) - 1u) / 256u;
+    return ((_260.u_counts.y + 256u) - 1u) / 256u;
 }
 
 static inline __attribute__((always_inline))
-uint scene_chunk_tiles(constant SceneCullParams& _245)
+uint scene_chunk_tiles(constant SceneCullParams& _260)
 {
-    return max((((scene_spatial_candidates(_245) + scene_active_blocks(_245)) + 255u) / 256u), 1u);
+    return max((((scene_spatial_candidates(_260) + scene_active_blocks(_260)) + 255u) / 256u), 1u);
 }
 
 static inline __attribute__((always_inline))
-uint2 scene_grid_cell(thread const float2& p, constant SceneCullParams& _245)
+uint2 scene_grid_cell(thread const float2& p, constant SceneCullParams& _260)
 {
-    float2 f = floor((p - _245.u_grid.xy) / float2(_245.u_grid.z));
-    float2 most = float2(float(_245.u_local.y - 1u), float(_245.u_local.z - 1u));
+    float2 f = floor((p - _260.u_grid.xy) / float2(_260.u_grid.z));
+    float2 most = float2(float(_260.u_local.y - 1u), float(_260.u_local.z - 1u));
     return uint2(fast::clamp(f, float2(0.0), most));
 }
 
 static inline __attribute__((always_inline))
 bool scene_box_front(thread const float4& p, thread const float3& lo, thread const float3& hi)
 {
-    float _81;
+    float _96;
     if (p.x >= 0.0)
     {
-        _81 = hi.x;
+        _96 = hi.x;
     }
     else
     {
-        _81 = lo.x;
+        _96 = lo.x;
     }
-    float _94;
+    float _109;
     if (p.y >= 0.0)
     {
-        _94 = hi.y;
+        _109 = hi.y;
     }
     else
     {
-        _94 = lo.y;
+        _109 = lo.y;
     }
-    float _107;
+    float _122;
     if (p.z >= 0.0)
     {
-        _107 = hi.z;
+        _122 = hi.z;
     }
     else
     {
-        _107 = lo.z;
+        _122 = lo.z;
     }
-    float3 corner = float3(_81, _94, _107);
+    float3 corner = float3(_96, _109, _122);
     return ((((p.x * corner.x) + (p.y * corner.y)) + (p.z * corner.z)) + p.w) >= 0.0;
 }
 
@@ -205,20 +205,20 @@ bool scene_box_visible(thread const SceneView& v, thread const float3& lo, threa
 static inline __attribute__((always_inline))
 bool scene_box_reached(thread const SceneView& v, thread const float3& lo, thread const float3& hi)
 {
-    bool _175 = (v.meta.z & 1u) != 0u;
-    bool _188;
-    if (_175)
+    bool _190 = (v.meta.z & 1u) != 0u;
+    bool _203;
+    if (_190)
     {
         float4 param = v.clip;
         float3 param_1 = lo;
         float3 param_2 = hi;
-        _188 = !scene_box_front(param, param_1, param_2);
+        _203 = !scene_box_front(param, param_1, param_2);
     }
     else
     {
-        _188 = _175;
+        _203 = _190;
     }
-    if (_188)
+    if (_203)
     {
         return false;
     }
@@ -262,9 +262,9 @@ int2 receiver_level_at(thread const int& cascade, thread const int& level0)
 }
 
 static inline __attribute__((always_inline))
-bool receivers_miss(thread const int& cascade, thread const float3& lo, thread const float3& hi, constant ReceiverParams& _348, texture2d<float> u_receivers, sampler u_receiversSmplr)
+bool receivers_miss(thread const int& cascade, thread const float3& lo, thread const float3& hi, constant ReceiverParams& _363, texture2d<float> u_receivers, sampler u_receiversSmplr)
 {
-    float4x4 m = _348.u_receiver_light[cascade];
+    float4x4 m = _363.u_receiver_light[cascade];
     float3 c = (m * float4((lo + hi) * 0.5, 1.0)).xyz;
     float3 h = (hi - lo) * 0.5;
     float3 e = ((abs(m[0].xyz) * h.x) + (abs(m[1].xyz) * h.y)) + (abs(m[2].xyz) * h.z);
@@ -278,17 +278,17 @@ bool receivers_miss(thread const int& cascade, thread const float3& lo, thread c
     int level0 = 0;
     for (;;)
     {
-        bool _448 = level0 < 6;
-        bool _464;
-        if (_448)
+        bool _463 = level0 < 6;
+        bool _479;
+        if (_463)
         {
-            _464 = any(((b >> int2(level0)) - (a >> int2(level0))) > int2(1));
+            _479 = any(((b >> int2(level0)) - (a >> int2(level0))) > int2(1));
         }
         else
         {
-            _464 = _448;
+            _479 = _463;
         }
-        if (_464)
+        if (_479)
         {
             level0++;
             continue;
@@ -304,96 +304,102 @@ bool receivers_miss(thread const int& cascade, thread const float3& lo, thread c
     int2 p = a >> int2(level0);
     int2 q = b >> int2(level0);
     float far = fast::max(fast::max(u_receivers.read(uint2((at + p)), 0).x, u_receivers.read(uint2((at + q)), 0).x), fast::max(u_receivers.read(uint2((at + int2(p.x, q.y))), 0).x, u_receivers.read(uint2((at + int2(q.x, p.y))), 0).x));
-    bool _528 = far < 0.0;
-    bool _539;
-    if (!_528)
+    bool _543 = far < 0.0;
+    bool _554;
+    if (!_543)
     {
-        _539 = (c.z - e.z) > far;
+        _554 = (c.z - e.z) > far;
     }
     else
     {
-        _539 = _528;
+        _554 = _543;
     }
-    return _539;
+    return _554;
 }
 
-kernel void cs(constant SceneCullParams& _245 [[buffer(2)]], device Chunks& _731 [[buffer(6)]], device Views& _580 [[buffer(7)]], constant ReceiverParams& _348 [[buffer(4)]], device Occupied& _708 [[buffer(8)]], device ChunkPairs& _913 [[buffer(9)]], device Tiles& _606 [[buffer(10)]], texture2d<float> u_receivers [[texture(7)]], sampler u_receiversSmplr [[sampler(7)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
+static inline __attribute__((always_inline))
+float scene_box_distance(thread const float3& eye, thread const float3& lo, thread const float3& hi)
+{
+    return length(fast::clamp(eye, lo, hi) - eye);
+}
+
+kernel void cs(constant SceneCullParams& _260 [[buffer(2)]], device Chunks& _746 [[buffer(6)]], device Views& _595 [[buffer(7)]], constant ReceiverParams& _363 [[buffer(4)]], device Occupied& _723 [[buffer(8)]], device ChunkPairs& _989 [[buffer(9)]], device Tiles& _621 [[buffer(10)]], texture2d<float> u_receivers [[texture(7)]], sampler u_receiversSmplr [[sampler(7)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
 {
     threadgroup spvUnsafeArray<uint, 256> s_scan;
     uint t = gl_LocalInvocationID.x;
-    uint spatial = scene_spatial_candidates(_245);
-    uint total = spatial + scene_active_blocks(_245);
-    uint perView = scene_chunk_tiles(_245);
+    uint spatial = scene_spatial_candidates(_260);
+    uint total = spatial + scene_active_blocks(_260);
+    uint perView = scene_chunk_tiles(_260);
     uint g = gl_WorkGroupID.x;
     uint v = g / perView;
     uint i = ((g - (v * perView)) * 256u) + t;
-    SceneView _585;
-    _585.planes[0] = _580.views[v].planes[0];
-    _585.planes[1] = _580.views[v].planes[1];
-    _585.planes[2] = _580.views[v].planes[2];
-    _585.planes[3] = _580.views[v].planes[3];
-    _585.planes[4] = _580.views[v].planes[4];
-    _585.planes[5] = _580.views[v].planes[5];
-    _585.meta = _580.views[v].meta;
-    _585.clip = _580.views[v].clip;
-    _585.sphere = _580.views[v].sphere;
-    _585.eye = _580.views[v].eye;
-    SceneView view = _585;
+    SceneView _600;
+    _600.planes[0] = _595.views[v].planes[0];
+    _600.planes[1] = _595.views[v].planes[1];
+    _600.planes[2] = _595.views[v].planes[2];
+    _600.planes[3] = _595.views[v].planes[3];
+    _600.planes[4] = _595.views[v].planes[4];
+    _600.planes[5] = _595.views[v].planes[5];
+    _600.meta = _595.views[v].meta;
+    _600.clip = _595.views[v].clip;
+    _600.sphere = _595.views[v].sphere;
+    _600.eye = _595.views[v].eye;
+    SceneView view = _600;
     bool empty = view.meta.x == 4294967295u;
     if (empty)
     {
-        if ((_245.u_mode.x == 0u) && (t == 0u))
+        if ((_260.u_mode.x == 0u) && (t == 0u))
         {
-            _606.tiles[g] = 0u;
+            _621.tiles[g] = 0u;
         }
         return;
     }
-    uint require = (_245.u_mode.y | view.meta.y) | 1u;
+    uint require = (_260.u_mode.y | view.meta.y) | 1u;
     uint name = 2147483648u | (i - spatial);
     bool spatialCandidate = i < spatial;
-    bool _634;
+    bool _649;
     if (spatialCandidate)
     {
-        _634 = _245.u_local.x > 0u;
+        _649 = _260.u_local.x > 0u;
     }
     else
     {
-        _634 = spatialCandidate;
+        _649 = spatialCandidate;
     }
-    if (_634)
+    if (_649)
     {
-        float reach = view.sphere.w + _245.u_grid.w;
+        float reach = view.sphere.w + _260.u_grid.w;
         float2 param = view.sphere.xz - float2(reach);
-        uint2 lo = scene_grid_cell(param, _245);
+        uint2 lo = scene_grid_cell(param, _260);
         float2 param_1 = view.sphere.xz + float2(reach);
-        uint2 hi = scene_grid_cell(param_1, _245);
-        uint2 cell = lo + uint2(i % _245.u_local.x, i / _245.u_local.x);
-        bool _678 = cell.x <= hi.x;
-        bool _686;
-        if (_678)
+        uint2 hi = scene_grid_cell(param_1, _260);
+        uint2 cell = lo + uint2(i % _260.u_local.x, i / _260.u_local.x);
+        bool _693 = cell.x <= hi.x;
+        bool _701;
+        if (_693)
         {
-            _686 = cell.y <= hi.y;
+            _701 = cell.y <= hi.y;
         }
         else
         {
-            _686 = _678;
+            _701 = _693;
         }
-        uint _687;
-        if (_686)
+        uint _702;
+        if (_701)
         {
-            _687 = ((cell.y * _245.u_local.y) + cell.x) + 1u;
+            _702 = ((cell.y * _260.u_local.y) + cell.x) + 1u;
         }
         else
         {
-            _687 = 4294967295u;
+            _702 = 4294967295u;
         }
-        name = _687;
+        name = _702;
     }
     else
     {
         if (spatialCandidate)
         {
-            name = _708.occupied[i];
+            name = _723.occupied[i];
         }
     }
     bool keep = false;
@@ -401,77 +407,77 @@ kernel void cs(constant SceneCullParams& _245 [[buffer(2)]], device Chunks& _731
     {
         if (spatialCandidate && (name != 4294967295u))
         {
-            SceneChunk _736;
-            _736.lo = _731.chunks[name].lo;
-            _736.hi = _731.chunks[name].hi;
-            _736.range = _731.chunks[name].range;
-            SceneChunk c = _736;
-            float lean = as_type<float>(_245.u_debug.z);
+            SceneChunk _751;
+            _751.lo = _746.chunks[name].lo;
+            _751.hi = _746.chunks[name].hi;
+            _751.range = _746.chunks[name].range;
+            SceneChunk c = _751;
+            float lean = as_type<float>(_260.u_debug.z);
             float3 lo_1 = c.lo.xyz - float3(lean, 0.0, lean);
             float3 hi_1 = c.hi.xyz + float3(lean, 0.0, lean);
-            bool _759 = c.range.y > 0u;
-            bool _768;
-            if (_759)
+            bool _774 = c.range.y > 0u;
+            bool _783;
+            if (_774)
             {
-                _768 = (c.range.z & require) == require;
+                _783 = (c.range.z & require) == require;
             }
             else
             {
-                _768 = _759;
+                _783 = _774;
             }
-            bool _778;
-            if (_768)
+            bool _793;
+            if (_783)
             {
                 SceneView param_2 = view;
                 float3 param_3 = lo_1;
                 float3 param_4 = hi_1;
-                _778 = scene_box_visible(param_2, param_3, param_4);
+                _793 = scene_box_visible(param_2, param_3, param_4);
             }
             else
             {
-                _778 = _768;
+                _793 = _783;
             }
-            bool _788;
-            if (_778)
+            bool _803;
+            if (_793)
             {
                 SceneView param_5 = view;
                 float3 param_6 = lo_1;
                 float3 param_7 = hi_1;
-                _788 = scene_box_reached(param_5, param_6, param_7);
+                _803 = scene_box_reached(param_5, param_6, param_7);
             }
             else
             {
-                _788 = _778;
+                _803 = _793;
             }
-            bool _807;
-            if (_788)
+            bool _822;
+            if (_803)
             {
                 SceneView param_8 = view;
                 float3 param_9 = c.lo.xyz;
                 float3 param_10 = c.hi.xyz;
                 float param_11 = as_type<float>(c.range.w);
-                _807 = !scene_too_small(param_8, param_9, param_10, param_11);
+                _822 = !scene_too_small(param_8, param_9, param_10, param_11);
             }
             else
             {
-                _807 = _788;
+                _822 = _803;
             }
-            keep = _807;
-            bool _815;
+            keep = _822;
+            bool _830;
             if (keep)
             {
-                _815 = (view.meta.z & 256u) != 0u;
+                _830 = (view.meta.z & 256u) != 0u;
             }
             else
             {
-                _815 = keep;
+                _830 = keep;
             }
-            if (_815)
+            if (_830)
             {
                 int param_12 = int(view.meta.x);
                 float3 param_13 = lo_1;
                 float3 param_14 = hi_1;
-                keep = !receivers_miss(param_12, param_13, param_14, _348, u_receivers, u_receiversSmplr);
+                keep = !receivers_miss(param_12, param_13, param_14, _363, u_receivers, u_receiversSmplr);
             }
         }
         else
@@ -483,6 +489,33 @@ kernel void cs(constant SceneCullParams& _245 [[buffer(2)]], device Chunks& _731
         }
     }
     uint own = uint(keep);
+    if (keep && spatialCandidate)
+    {
+        SceneChunk _865;
+        _865.lo = _746.chunks[name].lo;
+        _865.hi = _746.chunks[name].hi;
+        _865.range = _746.chunks[name].range;
+        SceneChunk c_1 = _865;
+        uint walked = c_1.range.y;
+        bool _873 = (view.meta.z & 8u) == 0u;
+        bool _894;
+        if (_873)
+        {
+            float3 param_15 = _260.u_eye.xyz;
+            float3 param_16 = c_1.lo.xyz;
+            float3 param_17 = c_1.hi.xyz;
+            _894 = scene_box_distance(param_15, param_16, param_17) > (c_1.hi.w * 1.2000000476837158203125);
+        }
+        else
+        {
+            _894 = _873;
+        }
+        if (_894)
+        {
+            walked = uint(c_1.lo.w);
+        }
+        own = ((walked + 128u) - 1u) / 128u;
+    }
     s_scan[t] = own;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint o = 1u; o < 256u; o = o << 1u)
@@ -496,20 +529,40 @@ kernel void cs(constant SceneCullParams& _245 [[buffer(2)]], device Chunks& _731
         s_scan[t] += add;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (_245.u_mode.x == 0u)
+    if (_260.u_mode.x == 0u)
     {
         if (t == 0u)
         {
-            _606.tiles[g] = s_scan[255];
+            _621.tiles[g] = s_scan[255];
         }
         return;
     }
     if (keep)
     {
-        uint at = (_606.tiles[g] + s_scan[t]) - own;
-        if (at < _245.u_caps.x)
+        uint at = (_621.tiles[g] + s_scan[t]) - own;
+        uint b = 0u;
+        for (;;)
         {
-            _913.chunkPairs[at] = uint2(name, v);
+            bool _976 = b < own;
+            bool _985;
+            if (_976)
+            {
+                _985 = (at + b) < _260.u_caps.x;
+            }
+            else
+            {
+                _985 = _976;
+            }
+            if (_985)
+            {
+                _989.chunkPairs[at + b] = uint2(name, v | (b << 16u));
+                b++;
+                continue;
+            }
+            else
+            {
+                break;
+            }
         }
     }
 }

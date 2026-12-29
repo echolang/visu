@@ -138,7 +138,7 @@ uint scene_matrix_at(thread const uint& first, thread const uint& n, thread cons
     return ((_38.u_counts.w * first) + (k * n)) + (cp - first);
 }
 
-kernel void cs(constant SceneCullParams& _38 [[buffer(2)]], device Counters& _170 [[buffer(6)]], device Args& _125 [[buffer(7)]], device Matrix& _300 [[buffer(8)]], device PairItems& _585 [[buffer(9)]], device Tiles& _177 [[buffer(11)]], device Views& _242 [[buffer(12)]], device PairWalk& _339 [[buffer(13)]], device WalkItems& _381 [[buffer(14)]], device WalkTriangles& _400 [[buffer(15)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+kernel void cs(constant SceneCullParams& _38 [[buffer(2)]], device Counters& _170 [[buffer(6)]], device Args& _125 [[buffer(7)]], device Matrix& _300 [[buffer(8)]], device PairItems& _597 [[buffer(9)]], device Tiles& _177 [[buffer(11)]], device Views& _242 [[buffer(12)]], device PairWalk& _339 [[buffer(13)]], device WalkItems& _381 [[buffer(14)]], device WalkTriangles& _400 [[buffer(15)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
 {
     uint t = gl_LocalInvocationID.x;
     uint _step = _38.u_mode.x;
@@ -263,28 +263,38 @@ kernel void cs(constant SceneCullParams& _38 [[buffer(2)]], device Counters& _17
             _170.counters[3] = tkept;
             _170.counters[7] = triangles - tkept;
         }
+        uint _459;
+        if (scene_indexed(_38))
+        {
+            _459 = ((kept_2 + 8u) - 1u) / 8u;
+        }
+        else
+        {
+            _459 = kept_2;
+        }
+        uint _packed = _459;
         uint param_4 = 8u;
-        uint param_5 = whole ? 0u : kept_2;
+        uint param_5 = whole ? 0u : _packed;
         dispatch_args(param_4, param_5, _125);
     }
     uint drawKeys = scene_draw_keys(_38);
-    uint _469;
+    uint _481;
     if (_38.u_mode.z == 0u)
     {
-        _469 = 1u;
+        _481 = 1u;
     }
     else
     {
-        _469 = _38.u_mode.z;
+        _481 = _38.u_mode.z;
     }
-    uint span = _469;
+    uint span = _481;
     uint draws = _38.u_mode.w * drawKeys;
-    uint _579;
-    uint _594;
-    uint _614;
-    uint _629;
-    uint _644;
-    uint _682;
+    uint _591;
+    uint _606;
+    uint _626;
+    uint _641;
+    uint _656;
+    uint _694;
     for (uint s = t; s < draws; s += 128u)
     {
         uint pass = s / drawKeys;
@@ -304,76 +314,76 @@ kernel void cs(constant SceneCullParams& _38 [[buffer(2)]], device Counters& _17
         uint p0 = min(_300.matrix[m0], pairs);
         uint p1 = min(_300.matrix[m1], pairs);
         uint walk_1 = _170.counters[273];
-        bool _556 = p0 < pairs;
-        bool _564;
-        if (_556)
-        {
-            _564 = _339.pairWalk[p0] < walk_1;
-        }
-        else
-        {
-            _564 = _556;
-        }
-        bool in0 = _564;
-        bool _568 = p1 < pairs;
+        bool _568 = p0 < pairs;
         bool _576;
         if (_568)
         {
-            _576 = _339.pairWalk[p1] < walk_1;
+            _576 = _339.pairWalk[p0] < walk_1;
         }
         else
         {
             _576 = _568;
         }
-        bool in1 = _576;
+        bool in0 = _576;
+        bool _580 = p1 < pairs;
+        bool _588;
+        if (_580)
+        {
+            _588 = _339.pairWalk[p1] < walk_1;
+        }
+        else
+        {
+            _588 = _580;
+        }
+        bool in1 = _588;
         if (in0)
         {
-            _579 = _585.pairItems[p0];
+            _591 = _597.pairItems[p0];
         }
         else
         {
-            _579 = itemsTotal;
+            _591 = itemsTotal;
         }
-        uint i0 = _579;
+        uint i0 = _591;
         if (in1)
         {
-            _594 = _585.pairItems[p1];
+            _606 = _597.pairItems[p1];
         }
         else
         {
-            _594 = itemsTotal;
+            _606 = itemsTotal;
         }
-        uint i1 = _594;
+        uint i1 = _606;
         uint at = 12u + (s * 5u);
         if (indexed)
         {
             if (in0)
             {
-                _614 = _585.pairItems[(_38.u_caps.y + 1u) + p0];
+                _626 = _597.pairItems[(_38.u_caps.y + 1u) + p0];
             }
             else
             {
-                _614 = trianglesTotal;
+                _626 = trianglesTotal;
             }
-            uint t0 = _614;
+            uint t0 = _626;
             if (in1)
             {
-                _629 = _585.pairItems[(_38.u_caps.y + 1u) + p1];
+                _641 = _597.pairItems[(_38.u_caps.y + 1u) + p1];
             }
             else
             {
-                _629 = trianglesTotal;
+                _641 = trianglesTotal;
             }
-            uint t1 = _629;
+            uint t1 = _641;
             if (whole)
             {
-                _644 = 0u;
+                _656 = 0u;
             }
             else
             {
-                _644 = (t1 - t0) * 3u;
+                _656 = (t1 - t0) * 3u;
             }
-            _125.args[at] = _644;
+            _125.args[at] = _656;
             _125.args[at + 1u] = 1u;
             _125.args[at + 2u] = t0 * 3u;
             _125.args[at + 3u] = 0u;
@@ -384,13 +394,13 @@ kernel void cs(constant SceneCullParams& _38 [[buffer(2)]], device Counters& _17
         {
             if (indexed && (!whole))
             {
-                _682 = 0u;
+                _694 = 0u;
             }
             else
             {
-                _682 = (i1 - i0) * 192u;
+                _694 = (i1 - i0) * 192u;
             }
-            _125.args[at] = _682;
+            _125.args[at] = _694;
             _125.args[at + 1u] = 1u;
             _125.args[at + 2u] = i0 * 192u;
             _125.args[at + 3u] = 0u;

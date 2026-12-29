@@ -67,9 +67,14 @@ public class IblPass : Pass
 {
     private DeferredGpu $gpu;
     private Environment $environment;
+    private VeiledSkyPass? $veil;
 
-    public constructor(DeferredGpu $gpu, Environment $environment)
+    /**
+     * `$veil` draws what stands in for the maps under a covered sky, null under an open one.
+     */
+    public constructor(DeferredGpu $gpu, Environment $environment, VeiledSkyPass? $veil = null)
     {
+        $this->veil = $veil;
         $this->gpu = $gpu;
         $this->environment = $environment;
     }
@@ -93,15 +98,29 @@ public class IblPass : Pass
         }
 
         TextureRef $brdf = $pipeline->importTexture('ibl.brdf', $env->brdf);
-        $frame->set(IblData(
-            $a->irradiance,
-            $a->prefilter,
-            $b->irradiance,
-            $b->prefilter,
-            $brdf,
-            $env->ibl->prefilterMips,
-            $env->blend->weight
-        ));
+        if ($this->veil != null && $env->lighting() == Lighting::ibl) {
+            VeiledSkyPass $veil = guard $this->veil;
+            IblStateRefs $grey = $veil->join($pipeline, $a, $b);
+            $frame->set(IblData(
+                $grey->irradiance,
+                $grey->prefilter,
+                $grey->irradiance,
+                $grey->prefilter,
+                $brdf,
+                $env->ibl->prefilterMips,
+                0.0f
+            ));
+        } else {
+            $frame->set(IblData(
+                $a->irradiance,
+                $a->prefilter,
+                $b->irradiance,
+                $b->prefilter,
+                $brdf,
+                $env->ibl->prefilterMips,
+                $env->blend->weight
+            ));
+        }
 
         if ($pending < 0) {
             return;

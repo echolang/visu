@@ -47,25 +47,40 @@ struct Indices
 
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
 
-kernel void cs(device Items& _26 [[buffer(6)]], constant SceneCullParams& _64 [[buffer(2)]], device Meshlets& _40 [[buffer(7)]], device Detail& _76 [[buffer(8)]], device Indices& _92 [[buffer(9)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+kernel void cs(device Items& _30 [[buffer(6)]], constant SceneCullParams& _78 [[buffer(2)]], device Meshlets& _44 [[buffer(7)]], device Detail& _93 [[buffer(8)]], device Indices& _104 [[buffer(9)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
 {
-    uint i = gl_WorkGroupID.x;
-    uint t = gl_LocalInvocationID.x;
-    uint4 item = _26.items[i];
-    uint4 range = _40.meshlets[item.x].range;
-    if (t >= range.z)
-    {
-        return;
-    }
-    uint at = item.w + t;
-    if (at >= _64.u_caps.w)
-    {
-        return;
-    }
-    uint tri = _76.detail[range.y + t];
+    uint i = (gl_WorkGroupID.x * 1u) + (gl_LocalInvocationID.x / 64u);
+    uint4 item = _30.items[i];
+    uint4 range = _44.meshlets[item.x].range;
     uint name = i << 6u;
-    _92.indices[at * 3u] = name | (tri & 255u);
-    _92.indices[(at * 3u) + 1u] = name | ((tri >> 8u) & 255u);
-    _92.indices[(at * 3u) + 2u] = name | ((tri >> 16u) & 255u);
+    uint _57 = gl_LocalInvocationID.x % 64u;
+    uint t = _57;
+    for (;;)
+    {
+        bool _68 = t < range.z;
+        bool _83;
+        if (_68)
+        {
+            _83 = (item.w + t) < _78.u_caps.w;
+        }
+        else
+        {
+            _83 = _68;
+        }
+        if (_83)
+        {
+            uint at = item.w + t;
+            uint tri = _93.detail[range.y + t];
+            _104.indices[at * 3u] = name | (tri & 255u);
+            _104.indices[(at * 3u) + 1u] = name | ((tri >> 8u) & 255u);
+            _104.indices[(at * 3u) + 2u] = name | ((tri >> 16u) & 255u);
+            t += 64u;
+            continue;
+        }
+        else
+        {
+            break;
+        }
+    }
 }
 

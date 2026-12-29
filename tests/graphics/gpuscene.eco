@@ -5,7 +5,7 @@
  */
 
 use visu::geo::{AABB, Pose};
-use visu::graphics::{Device, GpuScene, SCENE_CHUNKS_MAX, SceneRow};
+use visu::graphics::{Device, GpuScene, SCENE_CHUNKS_MAX, SceneChunks, SceneRow};
 use visu::math::{Mat4, Quat, Vec3, Vec4, scale, translate};
 use visu::geo::decomposePose;
 
@@ -203,4 +203,73 @@ test model_pose_bounds_match_the_matrix_box
     AABB $slow = $local->transformed($world);
     float32 $err = visu::math::length($fast->min - $slow->min) + visu::math::length($fast->max - $slow->max);
     assert($err < 0.0005f, 'the pose box is the matrix box');
+}
+
+/**
+ * Every row of `$ids` sits where the lists say, small kinds (every third) behind the rest.
+ */
+internal function chunkPartsHold(const SceneChunks& $chunks, const array<int32>& $ids) : bool
+{
+    int32 $leading = 0;
+    foreach ($ids as $id) {
+        int32 $slot = $chunks->slot($id);
+        if ($slot < 0) {
+            continue;
+        }
+
+        if ($chunks->member(1, $slot) != $id) {
+            return false;
+        }
+
+        bool $leads = $slot < $chunks->farMembers(1);
+        if ($leads == ($id % 3 == 0)) {
+            return false;
+        }
+
+        if ($leads) {
+            $leading = $leading + 1;
+        }
+    }
+
+    return $leading == $chunks->farMembers(1);
+}
+
+test gpu_scene_small_kinds_stay_behind_the_rest
+{
+    Device $device = Device();
+    SceneChunks $chunks = SceneChunks($device);
+    $chunks->layout(AABB(Vec3(0.0f), Vec3(256.0f, 100.0f, 256.0f)), 64.0f);
+    array<int32> $ids = array<int32>();
+    for (int32 $i = 0; $i < 300; $i++) {
+        float32 $reach = 0.0f;
+        if ($i % 3 == 0) {
+            $reach = 75.0f;
+        } else if ($i % 3 == 1) {
+            $reach = 520.0f;
+        }
+
+        $chunks->join(1, $i, $reach);
+        $ids[] = $i;
+        assert(chunkPartsHold($chunks, $ids), 'both parts packed as it fills');
+    }
+
+    assert($chunks->farMembers(1) == 200 && $chunks->members(1) == 300, 'a kind seen past the small reach leads too');
+    assert($chunks->blockCount() == 3, 'three hundred members in three blocks');
+    assert($chunks->suits(1, 0, 75.0f) && $chunks->suits(1, 0, 60.0f), 'a shorter reach needs nothing');
+    assert(!$chunks->suits(1, 0, 130.0f) && !$chunks->suits(1, 0, 0.0f) && !$chunks->suits(1, 1, 75.0f), 'a farther one, or another part, does');
+
+    // out of both parts, from the front, the middle and the end
+    for (int32 $i = 0; $i < 300; $i++) {
+        int32 $id = ($i * 7) % 300;
+        $chunks->leave(1, $id);
+        assert($chunks->slot($id) == -1, 'it is out');
+        assert(chunkPartsHold($chunks, $ids), 'both parts packed as it empties');
+        if ($i == 171) {
+            assert($chunks->blockCount() == 1, '128 left are one block');
+        }
+    }
+
+    assert($chunks->members(1) == 0 && $chunks->farMembers(1) == 0, 'empty');
+    assert($chunks->blockCount() == 0 && $chunks->occupiedCount() == 0, 'and nothing to walk');
+    $device->shutdown();
 }
