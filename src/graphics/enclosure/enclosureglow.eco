@@ -4,9 +4,9 @@
  * changes; this is the other half, solved over the same voxels and probes whenever the key light
  * has moved, a lamp has changed or a wall has.
  *
- * One building at a time, a bounded number of probes a frame, always from the dark, so the same
- * walls under the same lights give the same light. A sun that moves on meanwhile waits for the
- * next solve; an edit starts this one over. The light shown fades to the new one. With nothing
+ * One building at a time, the one the eye is in first, then those in view, a bounded number of probes a
+ * frame, always from the dark, so the same walls under the same lights give the same light. A sun that
+ * moves on meanwhile waits for the next solve, `GLOW_REST` later; an edit starts this one over. The light shown fades to the new one. With nothing
  * changed it adds no pass.
  *
  * What the lamps put on the walls themselves is kept from solve to solve, sweep by sweep, so a sun that
@@ -32,17 +32,28 @@ private const int32 GLOW_FIRST = 4;
 private const int32 GLOW_FADE = 12;
 
 /**
+ * Lamps that cost a probe as much again as its rays do, in a solve that walks to them.
+ */
+private const int32 GLOW_LAMPS_DEAR = 6;
+
+/**
  * Words of a probe while it is solved and once shown.
  */
 private const int32 GLOW_WORK_WORDS = 12;
 private const int32 GLOW_SHOWN_WORDS = 6;
 
 /**
- * What the key light may do before a building is solved again: turn half a degree (its cosine), or
- * change by this share.
+ * What the key light may do before a building is solved again: turn this far (the cosine), or change by
+ * this share. For the one the eye is in half a degree, for the others in view 2, out of view 4.
  */
-private const float32 GLOW_TURN = 0.99996f;
-private const float32 GLOW_CHANGE = 0.02f;
+private const float32[3] GLOW_TURN = [0.99996f, 0.99939f, 0.99756f];
+private const float32[3] GLOW_CHANGE = [0.02f, 0.08f, 0.16f];
+
+/**
+ * Frames a building rests between two solves when only the key light went on a little: at dusk it does so
+ * all the time, and the house one stands in, with its lamps, is the dearest of all.
+ */
+private const int64 GLOW_REST = 90;
 
 /**
  * `visu/enclosure_direct.glsl`'s uniform (std140).
@@ -110,6 +121,7 @@ internal class EnclosureGlow
     private int32 $at = 0;
     private int32 $faded = 0;
     private int32 $turn = 0;
+    private int64 $frame = 0;
     public int32 $traced = 0;
 
     /**
@@ -129,9 +141,10 @@ internal class EnclosureGlow
      * Choose what to solve this frame, in a frame where the sky's share is not being solved for
      * the same building. Whether there is anything.
      */
-    public function plan(const array<Enclosure?>& $slots, const DirectionalLight& $key, LightTable? $table) : bool
+    public function plan(const array<Enclosure?>& $slots, const DirectionalLight& $key, LightTable? $table, CameraData? $view = null, int64 $frame = 0) : bool
     {
         $this->traced = 0;
+        $this->frame = $frame;
         if ($this->job != null) {
             Enclosure $on = guard $this->job;
             if (!$on->pending() && $on->glow->wanted == $this->edit) {
@@ -143,18 +156,20 @@ internal class EnclosureGlow
             $this->job = null;
         }
 
-        for (int32 $i = 0; $i < ENCLOSURE_SLOTS; $i++) {
-            int32 $slot = ($this->turn + $i) % ENCLOSURE_SLOTS;
-            Enclosure $e = guard $slots[$slot as usize] else {
-                continue;
-            }
-            if ($e->pending() || $e->lit->count() == 0 || !$this->stale($e, $key, $table)) {
-                continue;
-            }
+        for (int32 $rank = 0; $rank < 3; $rank++) {
+            for (int32 $i = 0; $i < ENCLOSURE_SLOTS; $i++) {
+                int32 $slot = ($this->turn + $i) % ENCLOSURE_SLOTS;
+                Enclosure $e = guard $slots[$slot as usize] else {
+                    continue;
+                }
+                if ($e->pending() || $e->lit->count() == 0 || $e->nearness($view) != $rank || !$this->stale($e, $key, $table, $rank)) {
+                    continue;
+                }
 
-            $this->start($e);
-            $this->turn = ($slot + 1) % ENCLOSURE_SLOTS;
-            return true;
+                $this->start($e);
+                $this->turn = ($slot + 1) % ENCLOSURE_SLOTS;
+                return true;
+            }
         }
 
         return false;
@@ -168,6 +183,14 @@ internal class EnclosureGlow
         return ($this->job?->slot ?? -1) == $e->slot;
     }
 
+    /**
+     * The building worked on, null for none.
+     */
+    public const function on() : Enclosure?
+    {
+        return $this->job;
+    }
+
     public function forget(Enclosure $gone) : void
     {
         if ($this->job == $gone) {
@@ -176,9 +199,10 @@ internal class EnclosureGlow
     }
 
     /**
-     * One frame of the solve: as many probes as the budget holds, or one step of the fade.
+     * One frame of the solve: as many probes as the budget holds, or one step of the fade. `$hurry`: a
+     * building with no light yet takes more of them.
      */
-    public function step(RenderContext $ctx, Buffer $blocks, Buffer $probes) : void
+    public function step(RenderContext $ctx, Buffer $blocks, Buffer $probes, bool $hurry) : void
     {
         Enclosure $e = guard $this->job else {
             return;
@@ -190,7 +214,12 @@ internal class EnclosureGlow
         $enc->barrier();
 
         int32 $budget = GLOW_BUDGET;
-        if (!$e->glow->lit) {
+        if (!$this->keeps) {
+            // at dusk every house has its lamps lit anew, two dozen in the largest
+            $budget = $budget * GLOW_LAMPS_DEAR / (GLOW_LAMPS_DEAR + $e->glow->lights->count);
+        }
+
+        if (!$e->glow->lit && $hurry) {
             $budget = $budget * GLOW_FIRST;
         }
 
@@ -218,13 +247,17 @@ internal class EnclosureGlow
      * Whether `$e` was solved for other walls or other lights than it has now. Leaves its lights
      * in the scratch. The lamps are only read again when one changed somewhere.
      */
-    private function stale(Enclosure $e, const DirectionalLight& $key, LightTable? $table) : bool
+    private function stale(Enclosure $e, const DirectionalLight& $key, LightTable? $table, int32 $rank) : bool
     {
         GlowState $was = $e->glow;
         $turn = conjugate($e->pose->orientation);
         $this->lights->toward = $turn * ($key->direction * -1.0f);
         $this->lights->key = $key->color * $key->intensity;
-        bool $stale = $was->solved != $was->wanted || turned($was->lights, $this->lights);
+        bool $stale = $was->solved != $was->wanted || turned($was->lights, $this->lights, $rank);
+        if ($stale && $was->solved == $was->wanted && $this->frame - $was->through < GLOW_REST) {
+            // an hour set by hand does not wait
+            $stale = turned($was->lights, $this->lights, 2);
+        }
 
         int64 $version = $table?->steady ?? 0;
         if (!$stale && $version == $was->lamps) {
@@ -354,6 +387,7 @@ internal class EnclosureGlow
         $this->faded++;
         if ($this->faded >= GLOW_FADE) {
             $glow->solves++;
+            $glow->through = $this->frame;
             $this->job = null;
         }
     }
@@ -452,9 +486,9 @@ internal function fillRegion(Enclosure $e, int32[4]& $first, int32[4]& $region) 
 }
 
 /**
- * Whether the key light moved or changed enough to see.
+ * Whether the key light moved or changed enough to see in a building of `Enclosure.nearness` `$rank`.
  */
-internal function turned(const GlowLights& $was, const GlowLights& $now) : bool
+internal function turned(const GlowLights& $was, const GlowLights& $now, int32 $rank = 0) : bool
 {
     float32 $before = strength(Vec4($was->key, 0.0f));
     float32 $after = strength(Vec4($now->key, 0.0f));
@@ -464,7 +498,7 @@ internal function turned(const GlowLights& $was, const GlowLights& $now) : bool
 
     $by = $now->key - $was->key;
     float32 $most = std::math::max(std::math::abs($by->x), std::math::max(std::math::abs($by->y), std::math::abs($by->z)));
-    return $most > GLOW_CHANGE * std::math::max($before, $after) || dot($was->toward, $now->toward) < GLOW_TURN;
+    return $most > GLOW_CHANGE[$rank] * std::math::max($before, $after) || dot($was->toward, $now->toward) < GLOW_TURN[$rank];
 }
 
 private function sameLamps(const GlowLights& $a, const GlowLights& $b) : bool

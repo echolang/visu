@@ -7,8 +7,8 @@
 use visu::asset::{CookedModel, MODEL_VERTEX_BYTES, ModelLodDesc, ModelPrimitive};
 use visu::geo::AABB;
 use visu::graphics::{
-    ArenaRanges, FormMeshlet, IndexType, MESHLET_CONE_OPEN, MESHLET_TRIANGLES, MESHLET_VERTICES,
-    ModelForm, formDensities, modelForm
+    ARENA_SKINNED_WORDS, ArenaRanges, FormMeshlet, IndexType, MESHLET_CONE_OPEN, MESHLET_TRIANGLES, MESHLET_VERTICES,
+    ModelForm, formDensities, formJoints, modelForm
 };
 use visu::math::{Vec3, cross, dot, length, normalize};
 
@@ -261,4 +261,40 @@ test a_model_without_uvs_asks_for_nothing
 {
     ModelForm $form = modelForm(meshletSheet(4, 0.0f));
     assert(formDensities($form, 1)[0] == 0.0f);
+}
+
+/**
+ * A skin of `$n` vertices, each moved by the two joints after its number, the second by nothing when
+ * `$idle`.
+ */
+private function jointedForm(int32 $n, bool $idle) : ModelForm
+{
+    ModelForm $form = ModelForm(ARENA_SKINNED_WORDS);
+    for (int32 $v = 0; $v < $n; $v++) {
+        for (int32 $w = 0; $w < 12; $w++) {
+            $form->words[] = 0;
+        }
+        $form->words[] = (($v + 100) as uint32) | ((($v + 101) as uint32) << 8);
+        uint32 $weights = 0x7F80;
+        if ($idle) {
+            $weights = 0xFF;
+        }
+        $form->words[] = $weights;
+        $form->words[] = 0;
+        $form->words[] = 0;
+        $form->vertexList[] = $v as uint32;
+    }
+    return $form;
+}
+
+test a_skins_meshlet_names_the_joints_that_move_it
+{
+    uint32[4] $joints;
+    assert(formJoints(jointedForm(3, false), 0, 3, $joints), 'four joints fit');
+    assert($joints[0] == (100 | (101 << 8) | (102 << 16) | ((103 as uint32) << 24)), 'each once');
+    assert($joints[1] == 0x64646464 && $joints[3] == 0x64646464, 'then the first again');
+    assert(formJoints(jointedForm(3, true), 0, 3, $joints), 'three joints fit');
+    assert($joints[0] == (100 | (101 << 8) | (102 << 16) | ((100 as uint32) << 24)), 'one without weight moves nothing');
+    assert(formJoints(jointedForm(16, true), 0, 16, $joints), 'sixteen fit');
+    assert(!formJoints(jointedForm(16, false), 0, 16, $joints), 'seventeen do not');
 }

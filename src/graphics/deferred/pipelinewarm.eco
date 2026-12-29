@@ -1,0 +1,63 @@
+/**
+ * Builds the pipelines of passes that first run in the middle of play: the first person who comes near,
+ * the first light shafts of an evening. A driver builds one when it is first bound to a target of its
+ * formats, some milliseconds each on the CPU, so they are bound here, on targets of a few texels, in the
+ * first frame of a scene.
+ */
+
+namespace visu::graphics;
+
+/**
+ * Bind every program that waits for its first use. Once a renderer, outside any encoder.
+ */
+internal function warmPipelines(RenderContext $ctx, DeferredGpu $gpu) : status<ShaderError>
+{
+    visu::profile::begin('pipelines');
+    $light = warmTarget($ctx->device, .rgba16f);
+    $more = warmTarget($ctx->device, .rgba16f);
+    $seen = warmTarget($ctx->device, .rgba8);
+    array<string> $shafts = ['godrays', 'godrays+clouds', 'godrays_resolve'];
+    array<string> $shades = ['people_shadow'];
+    if ($ctx->device->limits()->rayQuery) {
+        $shades[] = 'people_shadow+rtshadow';
+    }
+
+    try warmOn($ctx, $gpu, [$light], $shafts);
+    try warmOn($ctx, $gpu, [$seen], $shades);
+    try warmOn($ctx, $gpu, [$light, $more], ['lightpass+people_ibl', 'lightpass+people_ibl_spot']);
+    $light->destroy();
+    $more->destroy();
+    $seen->destroy();
+    visu::profile::end();
+    return .ok;
+}
+
+private function warmOn(RenderContext $ctx, DeferredGpu $gpu, array<Texture> $targets, array<string> $programs) : status<ShaderError>
+{
+    RenderPassDesc $desc = RenderPassDesc();
+    foreach ($targets as $target) {
+        ColorTarget $color = ColorTarget($target);
+        $color->load = .dontCare;
+        $color->store = .dontCare;
+        $desc->colors[] = $color;
+    }
+
+    RenderEncoder $enc = $ctx->device->beginRender($desc);
+    foreach ($programs as $name) {
+        ShaderProgram $program = guard $gpu->shaders->program($name) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $gpu->quadPass($program, Raster::none())->bind($enc);
+    }
+
+    $enc->endRender();
+    return .ok;
+}
+
+private function warmTarget(Device $device, PixelFormat $format) : Texture
+{
+    TextureDesc $desc = TextureDesc($format: $format, $width: 4, $height: 4);
+    $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET;
+    return Texture($device, 'pipelines.warm', $desc);
+}

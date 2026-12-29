@@ -4,8 +4,8 @@
  * comes in through the openings, bounces included. The share is geometry only, so the hour, the
  * weather and the moon never dirty it: the light pass scales whatever sky there is.
  *
- * An edit bumps the enclosure's `wanted` state. One building at a time is solved, a bounded
- * number of probes a frame, always from the dark, so the same walls give the same light whatever
+ * An edit bumps the enclosure's `wanted` state. One building at a time is solved, the one the eye is in
+ * first, a bounded number of probes a frame, always from the dark, so the same walls give the same light whatever
  * stood there before. A state asked for meanwhile starts the solve over and the stale one is
  * never shown. Until the new state is through the old one stays up, then it fades over.
  *
@@ -106,6 +106,17 @@ public class Enclosures
     private EnclosureGlow $glow;
     private DirectionalLight $key;
     private LightTable? $lamps = null;
+
+    /**
+     * Whose picture the buildings are lit for, null for nobody's.
+     */
+    private CameraData? $view = null;
+
+    /**
+     * Every building of the scene has had its light once. Before that one hurries, after it a new one only
+     * when the eye is in it.
+     */
+    private bool $opened = false;
 
     /**
      * An enclosure in this frame's view has bounced light to shade by.
@@ -398,10 +409,12 @@ public class Enclosures
     }
 
     /**
-     * The lights the insides bounce from now on: the key light and the lamps, null for none.
+     * The lights the insides bounce from now on: the key light and the lamps, null for none. `$view` says
+     * which building goes first.
      */
-    public function light(const DirectionalLight& $key, LightTable? $lamps) : void
+    public function light(const DirectionalLight& $key, LightTable? $lamps, CameraData? $view = null) : void
     {
+        $this->view = $view;
         $this->key = $key;
         $this->lamps = $lamps;
     }
@@ -424,7 +437,38 @@ public class Enclosures
      */
     public function bouncing() : bool
     {
-        return $this->bounce && $this->glow->plan($this->slots, $this->key, $this->lamps);
+        return $this->bounce && $this->glow->plan($this->slots, $this->key, $this->lamps, $this->view, $this->frame);
+    }
+
+    /**
+     * Whether there are buildings and each of them shows its light.
+     */
+    private const function litOnce() : bool
+    {
+        int32 $held = 0;
+        foreach ($this->slots as $slot) {
+            Enclosure $e = guard $slot else {
+                continue;
+            }
+            if ($e->pending() || $e->filling || ($this->bounce && $e->lit->count() > 0 && !$e->glow->lit)) {
+                return false;
+            }
+
+            $held++;
+        }
+
+        return $held > 0;
+    }
+
+    /**
+     * Whether a building that shows no light yet may take several times the budget.
+     */
+    private const function hurries(Enclosure? $e) : bool
+    {
+        Enclosure $asked = guard $e else {
+            return false;
+        }
+        return !$this->opened || $asked->nearness($this->view) == 0;
     }
 
     /**
@@ -434,13 +478,17 @@ public class Enclosures
     {
         $this->frame++;
         $this->traced = 0;
-        if ($this->queued() > 0 || $this->blocks->queued() > 0) {
+        bool $solving = $this->queued() > 0;
+        if ($solving || $this->blocks->queued() > 0) {
             $pipeline->add(EnclosureSolvePass($this));
         }
 
-        if ($this->bouncing()) {
+        // one of the two a frame once the scene stands, or a house one walks up to costs both at once
+        if ((!$solving || !$this->opened) && $this->bouncing()) {
             $pipeline->add(EnclosureGlowPass($this));
         }
+
+        $this->opened = $this->opened || $this->litOnce();
 
         if ($this->bounce && $this->rooms->working()) {
             $pipeline->add(RoomLightPass($this));
@@ -541,7 +589,7 @@ public class Enclosures
     internal function bounceStep(RenderContext $ctx) : void
     {
         Buffer $probes = guard $this->shownProbes;
-        $this->glow->step($ctx, $this->blocks->buffer(), $probes);
+        $this->glow->step($ctx, $this->blocks->buffer(), $probes, $this->hurries($this->glow->on()));
     }
 
     /**
@@ -589,7 +637,7 @@ public class Enclosures
         }
 
         int32 $budget = ENCLOSURE_BUDGET;
-        if ($e->shown == 0) {
+        if ($e->shown == 0 && $this->hurries($e)) {
             $budget = $budget * ENCLOSURE_FIRST;
         }
 
@@ -613,7 +661,7 @@ public class Enclosures
 
     /**
      * The building to work on: the one under way, from the start when it was edited since, else
-     * the one that has waited longest.
+     * the one the eye is in, else the one that has waited longest.
      */
     private function next() : Enclosure?
     {
@@ -623,7 +671,14 @@ public class Enclosures
                 Enclosure $e = guard $slot else {
                     continue;
                 }
-                if ($e->pending() && ($pick == null || $e->since < ($pick?->since ?? 0))) {
+                if (!$e->pending()) {
+                    continue;
+                }
+                if ($e->nearness($this->view) == 0 && $this->view != null) {
+                    $pick = $e;
+                    break;
+                }
+                if ($pick == null || $e->since < ($pick?->since ?? 0)) {
                     $pick = $e;
                 }
             }

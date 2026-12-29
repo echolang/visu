@@ -30,6 +30,17 @@ public const uint32 SCENE_MESHLET_SKINNED = 1;
 public const uint32 SCENE_MESHLET_LEAF = 2;
 
 /**
+ * Of a skin that names the joints that move it in `cone`, by which a view tells whether it is in there.
+ */
+public const uint32 SCENE_MESHLET_JOINTED = 4;
+
+/**
+ * Metres `MeshArena.rewrite` may take a vertex from where it was built with its meshlet still found
+ * by its joints (`SKIN_STRAY` in scene_meshlets.comp). A blink stays under it.
+ */
+public const float32 SKIN_STRAY = 0.03f;
+
+/**
  * Bucket of a meshlet whose material casts no shadow: every depth view skips it.
  */
 public const uint32 SCENE_BUCKET_NONE = 0xFFFFFFFF;
@@ -42,7 +53,7 @@ private const int32 ARENA_DOUBLES = 16777216;
 /**
  * One meshlet as the kernels and the pulling programs read it, 64 bytes (std430 `vec4, vec4,
  * uvec4, uvec4`). `sphere` is the model-space centre and radius, `cone` the normal cone (axis,
- * sine cutoff, `MESHLET_CONE_OPEN` never culls); `range` its first vertex-list entry and its
+ * sine cutoff, `MESHLET_CONE_OPEN` never culls), or a skin's joints as raw bytes; `range` its first vertex-list entry and its
  * first triangle word (both in the detail buffer), its triangles and flags; `material` its
  * shadow bucket, material index, G-buffer class and vertex count.
  */
@@ -271,9 +282,20 @@ public class MeshArena
                     $marks = $marks | SCENE_MESHLET_LEAF;
                 }
 
+                Vec4 $cone = Vec4($m->axis->x, $m->axis->y, $m->axis->z, $cutoff);
+                if ($m->jointed) {
+                    $marks = $marks | SCENE_MESHLET_JOINTED;
+                    $cone = Vec4(
+                        mem::bit_cast<float32, uint32>($m->joints[0]),
+                        mem::bit_cast<float32, uint32>($m->joints[1]),
+                        mem::bit_cast<float32, uint32>($m->joints[2]),
+                        mem::bit_cast<float32, uint32>($m->joints[3])
+                    );
+                }
+
                 $this->meshlets[($firstMeshlet + $k) as usize] = SceneMeshletGpu(
                     $sphere: Vec4($m->center->x, $m->center->y, $m->center->z, $m->radius),
-                    $cone: Vec4($m->axis->x, $m->axis->y, $m->axis->z, $cutoff),
+                    $cone: $cone,
                     $firstVertex: ($firstVertex + $m->firstVertex) as uint32,
                     $firstTriangle: ($firstTriangle + $m->firstTriangle) as uint32,
                     $triangles: $m->triangles as uint32,
@@ -333,12 +355,12 @@ public class MeshArena
                 $m->material = $slot->material as uint32;
                 $m->bucket = $slot->bucket;
                 $m->gclass = $slot->gclass as uint32;
-                $m->flags = $m->flags & SCENE_MESHLET_SKINNED;
+                $m->flags = $m->flags & (SCENE_MESHLET_SKINNED | SCENE_MESHLET_JOINTED);
                 if ($slot->leaf) {
                     $m->flags = $m->flags | SCENE_MESHLET_LEAF;
                 }
 
-                if ($slot->doubleSided) {
+                if ($slot->doubleSided && ($m->flags & SCENE_MESHLET_JOINTED) == 0) {
                     $m->cone->w = MESHLET_CONE_OPEN;
                 }
             }
@@ -376,16 +398,39 @@ public class MeshArena
     /**
      * Take vertices `$first` to `$first + $count` of `$model` from `$words`, which holds the whole
      * model's, and upload just those. A frame in flight may read some of both shapes, so this is
-     * for small steps of the same surface; the meshlets keep their bounds, which only a rigid
-     * model is culled by.
+     * for small steps of the same surface. The meshlets keep their bounds, so one that takes a vertex
+     * more than `SKIN_STRAY` from where it was built (`$stray` metres) has every view draw them all
+     * from then on.
      */
-    public function rewrite(const ArenaModel& $model, const array<uint32>& $words, int32 $first, int32 $count) : void
+    public function rewrite(const ArenaModel& $model, const array<uint32>& $words, int32 $first, int32 $count, float32 $stray) : void
     {
         assert(!$model->borrowed && $model->skinned, 'arena: only a skin with vertices of its own is rewritten');
         assert($first >= 0 && ($first + $count) * $model->stride <= $model->words, 'arena: past the vertices of the model');
         int32 $from = $first * $model->stride;
         int32 $n = $count * $model->stride;
         arenaUpload<uint32>($this->wordBuffer, $words, $from, $n, into: $model->firstWord + $from);
+        if ($stray > SKIN_STRAY) {
+            $this->loosen($model);
+        }
+    }
+
+    /**
+     * Forget which joints move the meshlets of `$model`. O(meshlets), and uploads them the first time.
+     */
+    private function loosen(const ArenaModel& $model) : void
+    {
+        bool $any = false;
+        for (int32 $i = $model->firstMeshlet; $i < $model->firstMeshlet + $model->meshlets; $i++) {
+            uint32 $flags = $this->meshlets[$i as usize]->flags;
+            if (($flags & SCENE_MESHLET_JOINTED) != 0) {
+                $this->meshlets[$i as usize]->flags = $flags & (SCENE_MESHLET_SKINNED | SCENE_MESHLET_LEAF);
+                $any = true;
+            }
+        }
+
+        if ($any) {
+            arenaUpload<SceneMeshletGpu>($this->meshletBuffer, $this->meshlets, $model->firstMeshlet, $model->meshlets);
+        }
     }
 
     /**

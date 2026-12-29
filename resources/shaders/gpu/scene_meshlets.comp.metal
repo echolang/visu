@@ -61,6 +61,14 @@ struct SceneView
     float4 eye;
 };
 
+struct SceneMeshlet
+{
+    float4 sphere;
+    float4 cone;
+    uint4 range;
+    uint4 material;
+};
+
 struct SceneCullParams
 {
     float4 u_eye;
@@ -84,6 +92,11 @@ struct WindUniforms
 struct PairWalk
 {
     uint pairWalk[1];
+};
+
+struct SkinRows
+{
+    float4 skinRows[1];
 };
 
 struct Counters
@@ -115,14 +128,6 @@ struct SceneInstance_1
 struct Instances
 {
     SceneInstance_1 instances[1];
-};
-
-struct SceneMeshlet
-{
-    float4 sphere;
-    float4 cone;
-    uint4 range;
-    uint4 material;
 };
 
 struct SceneMeshlet_1
@@ -179,11 +184,6 @@ struct PairItems
     uint pairItems[1];
 };
 
-struct PairTriangles
-{
-    uint pairTriangles[1];
-};
-
 struct Items
 {
     uint4 items[1];
@@ -192,30 +192,30 @@ struct Items
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(64u, 1u, 1u);
 
 static inline __attribute__((always_inline))
-bool scene_indexed(constant SceneCullParams& _257)
+bool scene_indexed(constant SceneCullParams& _272)
 {
-    bool _262 = _257.u_mode.z != 0u;
-    bool _270;
-    if (!_262)
+    bool _277 = _272.u_mode.z != 0u;
+    bool _285;
+    if (!_277)
     {
-        _270 = _257.u_debug.w != 0u;
+        _285 = _272.u_debug.w != 0u;
     }
     else
     {
-        _270 = _262;
+        _285 = _277;
     }
-    return _270;
+    return _285;
 }
 
 static inline __attribute__((always_inline))
-uint pair_of(thread const uint& f, thread const uint& pairCount, device PairWalk& _463)
+uint pair_of(thread const uint& f, thread const uint& pairCount, device PairWalk& _478)
 {
     uint lo = 0u;
     uint hi = pairCount;
     while ((hi - lo) > 1u)
     {
         uint mid = (lo + hi) / 2u;
-        if (_463.pairWalk[mid] <= f)
+        if (_478.pairWalk[mid] <= f)
         {
             lo = mid;
         }
@@ -225,6 +225,103 @@ uint pair_of(thread const uint& f, thread const uint& pairCount, device PairWalk
         }
     }
     return lo;
+}
+
+static inline __attribute__((always_inline))
+float4x4 scene_world(thread const ScenePose& p)
+{
+    return float4x4(float4(float4(p.r0.x, p.r1.x, p.r2.x, 0.0)), float4(float4(p.r0.y, p.r1.y, p.r2.y, 0.0)), float4(float4(p.r0.z, p.r1.z, p.r2.z, 0.0)), float4(float4(p.r0.w, p.r1.w, p.r2.w, 1.0)));
+}
+
+static inline __attribute__((always_inline))
+float stretch(thread const float3& x, thread const float3& y, thread const float3& z)
+{
+    float3 across = float3(length(x), length(y), length(z));
+    float3 along = float3(length(float3(x.x, y.x, z.x)), length(float3(x.y, y.y, z.y)), length(float3(x.z, y.z, z.z)));
+    float3 most = fast::max(across, along);
+    return fast::max(most.x, fast::max(most.y, most.z));
+}
+
+static inline __attribute__((always_inline))
+bool scene_sphere_behind(thread const float4& p, thread const float3& c, thread const float& r)
+{
+    return (dot(p.xyz, c) + p.w) < (-r);
+}
+
+static inline __attribute__((always_inline))
+bool skin_behind(thread const SceneView& v, thread const SceneMeshlet& c, thread const float4x4& world, thread const uint& base, device SkinRows& _620)
+{
+    uint4 joints = as_type<uint4>(c.cone);
+    uint planes = ((v.meta.z & 1u) != 0u) ? 7u : 6u;
+    uint behind = (1u << planes) - 1u;
+    float3 param = world[0].xyz;
+    float3 param_1 = world[1].xyz;
+    float3 param_2 = world[2].xyz;
+    float size = ((c.sphere.w * 1.00100004673004150390625) + 0.02999999932944774627685546875) * stretch(param, param_1, param_2);
+    float4 _689;
+    for (uint j = 0u; j < 16u; j++)
+    {
+        uint joint = (joints[j >> 2u] >> ((j & 3u) * 8u)) & 255u;
+        bool _599 = j > 0u;
+        bool _607;
+        if (_599)
+        {
+            _607 = joint == (joints.x & 255u);
+        }
+        else
+        {
+            _607 = _599;
+        }
+        if (_607)
+        {
+            break;
+        }
+        uint at = base + (joint * 3u);
+        float4 r0 = _620.skinRows[at];
+        float4 r1 = _620.skinRows[at + 1u];
+        float4 r2 = _620.skinRows[at + 2u];
+        float4 rest = float4(c.sphere.xyz, 1.0);
+        float3 centre = (world * float4(dot(r0, rest), dot(r1, rest), dot(r2, rest), 1.0)).xyz;
+        float3 param_3 = r0.xyz;
+        float3 param_4 = r1.xyz;
+        float3 param_5 = r2.xyz;
+        float radius = size * stretch(param_3, param_4, param_5);
+        uint here = 0u;
+        for (uint p = 0u; p < planes; p++)
+        {
+            bool _684 = (behind & (1u << p)) != 0u;
+            bool _705;
+            if (_684)
+            {
+                if (p < 6u)
+                {
+                    _689 = v.planes[p];
+                }
+                else
+                {
+                    _689 = v.clip;
+                }
+                float4 param_6 = _689;
+                float3 param_7 = centre;
+                float param_8 = radius;
+                _705 = scene_sphere_behind(param_6, param_7, param_8);
+            }
+            else
+            {
+                _705 = _684;
+            }
+            if (_705)
+            {
+                here |= (1u << p);
+            }
+        }
+        behind = here;
+        if (behind == 0u)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 static inline __attribute__((always_inline))
@@ -240,9 +337,9 @@ float scene_sway(thread const uint& flags)
 }
 
 static inline __attribute__((always_inline))
-float scene_sway_at(thread const uint& flags, thread const float& dist, constant WindUniforms& _281)
+float scene_sway_at(thread const uint& flags, thread const float& dist, constant WindUniforms& _296)
 {
-    if ((_281.u_wind.z <= 0.0) || (dist >= 400.0))
+    if ((_296.u_wind.z <= 0.0) || (dist >= 400.0))
     {
         return 0.0;
     }
@@ -257,16 +354,16 @@ float scene_swings(thread const uint& flags)
 }
 
 static inline __attribute__((always_inline))
-float4 wind_field(thread const float2& at, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _281)
+float4 wind_field(thread const float2& at, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _296)
 {
-    return map_wind.sample(map_windSmplr, ((at * _281.u_wind_tile.z) - _281.u_wind_tile.xy), level(0.0));
+    return map_wind.sample(map_windSmplr, ((at * _296.u_wind_tile.z) - _296.u_wind_tile.xy), level(0.0));
 }
 
 static inline __attribute__((always_inline))
-float wind_gust(thread const float2& at, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _281)
+float wind_gust(thread const float2& at, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _296)
 {
     float2 param = at;
-    return wind_field(param, map_wind, map_windSmplr, _281).w;
+    return wind_field(param, map_wind, map_windSmplr, _296).w;
 }
 
 static inline __attribute__((always_inline))
@@ -276,7 +373,7 @@ float wind_sine(thread const float& turns)
 }
 
 static inline __attribute__((always_inline))
-float2 wind_lean(thread const float2& root, thread const float& sway, thread const float& cycles, thread const float& gust, thread const float& time, constant WindUniforms& _281)
+float2 wind_lean(thread const float2& root, thread const float& sway, thread const float& cycles, thread const float& gust, thread const float& time, constant WindUniforms& _296)
 {
     float own = fract((root.x * 0.173099994659423828125) + (root.y * 0.317900002002716064453125));
     float swing = 0.4000000059604644775390625 + (0.60000002384185791015625 * gust);
@@ -284,16 +381,16 @@ float2 wind_lean(thread const float2& root, thread const float& sway, thread con
     float along = (0.25 + (0.5 * gust)) + ((0.25 * swing) * wind_sine(param));
     float param_1 = ((cycles + 5.0) * time) + (own * 7.0);
     float across = (0.1500000059604644775390625 * swing) * wind_sine(param_1);
-    float2 way = _281.u_wind.xy;
-    return ((way * along) + (float2(-way.y, way.x) * across)) * (sway * _281.u_wind.z);
+    float2 way = _296.u_wind.xy;
+    return ((way * along) + (float2(-way.y, way.x) * across)) * (sway * _296.u_wind.z);
 }
 
 static inline __attribute__((always_inline))
-float2 scene_lean_of(thread const ScenePose& pose, thread const uint& flags, thread const float& dist, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _281)
+float2 scene_lean_of(thread const ScenePose& pose, thread const uint& flags, thread const float& dist, texture2d<float> map_wind, sampler map_windSmplr, constant WindUniforms& _296)
 {
     uint param = flags;
     float param_1 = dist;
-    float sway = scene_sway_at(param, param_1, _281);
+    float sway = scene_sway_at(param, param_1, _296);
     if (sway <= 0.0)
     {
         return float2(0.0);
@@ -304,21 +401,9 @@ float2 scene_lean_of(thread const ScenePose& pose, thread const uint& flags, thr
     float2 param_4 = root;
     float param_5 = sway;
     float param_6 = scene_swings(param_2);
-    float param_7 = wind_gust(param_3, map_wind, map_windSmplr, _281);
-    float param_8 = _281.u_wind_before.z;
-    return wind_lean(param_4, param_5, param_6, param_7, param_8, _281);
-}
-
-static inline __attribute__((always_inline))
-float4x4 scene_world(thread const ScenePose& p)
-{
-    return float4x4(float4(float4(p.r0.x, p.r1.x, p.r2.x, 0.0)), float4(float4(p.r0.y, p.r1.y, p.r2.y, 0.0)), float4(float4(p.r0.z, p.r1.z, p.r2.z, 0.0)), float4(float4(p.r0.w, p.r1.w, p.r2.w, 1.0)));
-}
-
-static inline __attribute__((always_inline))
-bool scene_sphere_behind(thread const float4& p, thread const float3& c, thread const float& r)
-{
-    return (dot(p.xyz, c) + p.w) < (-r);
+    float param_7 = wind_gust(param_3, map_wind, map_windSmplr, _296);
+    float param_8 = _296.u_wind_before.z;
+    return wind_lean(param_4, param_5, param_6, param_7, param_8, _296);
 }
 
 static inline __attribute__((always_inline))
@@ -334,20 +419,20 @@ bool scene_sphere_visible(thread const SceneView& v, thread const float3& c, thr
             return false;
         }
     }
-    bool _221 = (v.meta.z & 1u) != 0u;
-    bool _232;
-    if (_221)
+    bool _236 = (v.meta.z & 1u) != 0u;
+    bool _247;
+    if (_236)
     {
         float4 param_3 = v.clip;
         float3 param_4 = c;
         float param_5 = r;
-        _232 = scene_sphere_behind(param_3, param_4, param_5);
+        _247 = scene_sphere_behind(param_3, param_4, param_5);
     }
     else
     {
-        _232 = _221;
+        _247 = _236;
     }
-    if (_232)
+    if (_247)
     {
         return false;
     }
@@ -361,17 +446,17 @@ bool scene_cone_backfacing(thread const float3& eye, thread const float3& c, thr
     return dot(d, axis) >= ((cutoff * length(d)) + r);
 }
 
-kernel void cs(constant SceneCullParams& _257 [[buffer(2)]], device Pairs& _534 [[buffer(6)]], constant WindUniforms& _281 [[buffer(3)]], device Meshlets& _568 [[buffer(7)]], device Instances& _554 [[buffer(8)]], device Poses& _601 [[buffer(9)]], device Views& _588 [[buffer(10)]], device PairItems& _898 [[buffer(11)]], device PairTriangles& _911 [[buffer(12)]], device Items& _931 [[buffer(13)]], device Counters& _499 [[buffer(14)]], device PairWalk& _463 [[buffer(15)]], device WalkItems& _837 [[buffer(16)]], device WalkTriangles& _849 [[buffer(17)]], texture2d<float> map_wind [[texture(6)]], sampler map_windSmplr [[sampler(6)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
+kernel void cs(constant SceneCullParams& _272 [[buffer(2)]], device Pairs& _779 [[buffer(6)]], constant WindUniforms& _296 [[buffer(3)]], device Meshlets& _811 [[buffer(7)]], device Instances& _799 [[buffer(8)]], device Poses& _844 [[buffer(9)]], device Views& _836 [[buffer(10)]], device PairItems& _1171 [[buffer(11)]], device SkinRows& _620 [[buffer(12)]], device Items& _1204 [[buffer(13)]], device Counters& _745 [[buffer(14)]], device PairWalk& _478 [[buffer(15)]], device WalkItems& _1110 [[buffer(16)]], device WalkTriangles& _1122 [[buffer(17)]], texture2d<float> map_wind [[texture(6)]], sampler map_windSmplr [[sampler(6)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]])
 {
     threadgroup spvUnsafeArray<uint, 64> s_keep;
     threadgroup spvUnsafeArray<uint, 64> s_tris;
     uint t = gl_LocalInvocationID.x;
     uint w = gl_WorkGroupID.x;
     uint f = (w * 64u) + t;
-    uint pairCount = _499.counters[1];
-    uint walk = _499.counters[273];
-    bool writing = _257.u_mode.x == 1u;
-    bool counted = scene_indexed(_257);
+    uint pairCount = _745.counters[1];
+    uint walk = _745.counters[273];
+    bool writing = _272.u_mode.x == 1u;
+    bool counted = scene_indexed(_272);
     bool keep = false;
     uint n = 0u;
     uint p = 0u;
@@ -382,101 +467,132 @@ kernel void cs(constant SceneCullParams& _257 [[buffer(2)]], device Pairs& _534 
     {
         uint param = f;
         uint param_1 = pairCount;
-        p = pair_of(param, param_1, _463);
-        pair = _534.pairs[p];
-        meshlet = pair.z + (f - _463.pairWalk[p]);
-        SceneInstance _560;
-        _560.lo = _554.instances[pair.x].lo;
-        _560.hi = _554.instances[pair.x].hi;
-        _560.meta = _554.instances[pair.x].meta;
-        _560.extra = _554.instances[pair.x].extra;
-        SceneInstance inst = _560;
-        SceneMeshlet _573;
-        _573.sphere = _568.meshlets[meshlet].sphere;
-        _573.cone = _568.meshlets[meshlet].cone;
-        _573.range = _568.meshlets[meshlet].range;
-        _573.material = _568.meshlets[meshlet].material;
-        SceneMeshlet c = _573;
+        p = pair_of(param, param_1, _478);
+        pair = _779.pairs[p];
+        meshlet = pair.z + (f - _478.pairWalk[p]);
+        SceneInstance _805;
+        _805.lo = _799.instances[pair.x].lo;
+        _805.hi = _799.instances[pair.x].hi;
+        _805.meta = _799.instances[pair.x].meta;
+        _805.extra = _799.instances[pair.x].extra;
+        SceneInstance inst = _805;
+        SceneMeshlet _816;
+        _816.sphere = _811.meshlets[meshlet].sphere;
+        _816.cone = _811.meshlets[meshlet].cone;
+        _816.range = _811.meshlets[meshlet].range;
+        _816.material = _811.meshlets[meshlet].material;
+        SceneMeshlet c = _816;
         if ((inst.meta.y & 4u) != 0u)
         {
-            keep = true;
+            bool _827 = (c.range.w & 4u) == 0u;
+            bool _868;
+            if (!_827)
+            {
+                uint _839 = pair.y & 255u;
+                ScenePose _851;
+                _851.r0 = _844.poses[inst.meta.z].r0;
+                _851.r1 = _844.poses[inst.meta.z].r1;
+                _851.r2 = _844.poses[inst.meta.z].r2;
+                ScenePose param_2 = _851;
+                SceneView _861;
+                _861.planes[0] = _836.views[_839].planes[0];
+                _861.planes[1] = _836.views[_839].planes[1];
+                _861.planes[2] = _836.views[_839].planes[2];
+                _861.planes[3] = _836.views[_839].planes[3];
+                _861.planes[4] = _836.views[_839].planes[4];
+                _861.planes[5] = _836.views[_839].planes[5];
+                _861.meta = _836.views[_839].meta;
+                _861.clip = _836.views[_839].clip;
+                _861.sphere = _836.views[_839].sphere;
+                _861.eye = _836.views[_839].eye;
+                SceneView param_3 = _861;
+                SceneMeshlet param_4 = c;
+                float4x4 param_5 = scene_world(param_2);
+                uint param_6 = uint(inst.hi.w + 0.5);
+                _868 = !skin_behind(param_3, param_4, param_5, param_6, _620);
+            }
+            else
+            {
+                _868 = _827;
+            }
+            keep = _868;
         }
         else
         {
-            uint _591 = pair.y & 255u;
-            SceneView _595;
-            _595.planes[0] = _588.views[_591].planes[0];
-            _595.planes[1] = _588.views[_591].planes[1];
-            _595.planes[2] = _588.views[_591].planes[2];
-            _595.planes[3] = _588.views[_591].planes[3];
-            _595.planes[4] = _588.views[_591].planes[4];
-            _595.planes[5] = _588.views[_591].planes[5];
-            _595.meta = _588.views[_591].meta;
-            _595.clip = _588.views[_591].clip;
-            _595.sphere = _588.views[_591].sphere;
-            _595.eye = _588.views[_591].eye;
-            SceneView view = _595;
-            ScenePose _607;
-            _607.r0 = _601.poses[inst.meta.z].r0;
-            _607.r1 = _601.poses[inst.meta.z].r1;
-            _607.r2 = _601.poses[inst.meta.z].r2;
-            ScenePose pose = _607;
-            float3 param_2 = _257.u_eye.xyz;
-            float3 param_3 = inst.lo.xyz;
-            float3 param_4 = inst.hi.xyz;
-            ScenePose param_5 = pose;
-            uint param_6 = inst.meta.y;
-            float param_7 = scene_box_distance(param_2, param_3, param_4);
-            lean = scene_lean_of(param_5, param_6, param_7, map_wind, map_windSmplr, _281);
+            uint _873 = pair.y & 255u;
+            SceneView _876;
+            _876.planes[0] = _836.views[_873].planes[0];
+            _876.planes[1] = _836.views[_873].planes[1];
+            _876.planes[2] = _836.views[_873].planes[2];
+            _876.planes[3] = _836.views[_873].planes[3];
+            _876.planes[4] = _836.views[_873].planes[4];
+            _876.planes[5] = _836.views[_873].planes[5];
+            _876.meta = _836.views[_873].meta;
+            _876.clip = _836.views[_873].clip;
+            _876.sphere = _836.views[_873].sphere;
+            _876.eye = _836.views[_873].eye;
+            SceneView view = _876;
+            ScenePose _882;
+            _882.r0 = _844.poses[inst.meta.z].r0;
+            _882.r1 = _844.poses[inst.meta.z].r1;
+            _882.r2 = _844.poses[inst.meta.z].r2;
+            ScenePose pose = _882;
+            float3 param_7 = _272.u_eye.xyz;
+            float3 param_8 = inst.lo.xyz;
+            float3 param_9 = inst.hi.xyz;
+            ScenePose param_10 = pose;
+            uint param_11 = inst.meta.y;
+            float param_12 = scene_box_distance(param_7, param_8, param_9);
+            lean = scene_lean_of(param_10, param_11, param_12, map_wind, map_windSmplr, _296);
             float leaning = length(lean);
-            ScenePose param_8 = pose;
-            float4x4 world = scene_world(param_8);
+            ScenePose param_13 = pose;
+            float4x4 world = scene_world(param_13);
             float sx = length(world[0].xyz);
             float sy = length(world[1].xyz);
             float sz = length(world[2].xyz);
             float scale = fast::max(sx, fast::max(sy, sz));
             bool even = (fast::min(sx, fast::min(sy, sz)) * 1.0099999904632568359375) >= scale;
-            bool _670 = _257.u_mode.z != 0u;
-            bool _677;
-            if (_670)
+            bool _944 = _272.u_mode.z != 0u;
+            bool _951;
+            if (_944)
             {
-                _677 = (view.meta.z & 4u) != 0u;
+                _951 = (view.meta.z & 4u) != 0u;
             }
             else
             {
-                _677 = _670;
+                _951 = _944;
             }
-            bool cones = (_677 && even) && (leaning <= 0.0);
+            bool cones = (_951 && even) && (leaning <= 0.0);
             float3 centre = (world * float4(c.sphere.xyz, 1.0)).xyz;
-            float _696 = centre.y;
-            float3 _701 = centre;
-            float2 _703 = _701.xz + (lean * (_696 - pose.r1.w));
-            centre.x = _703.x;
-            centre.z = _703.y;
+            float _970 = centre.y;
+            float3 _975 = centre;
+            float2 _977 = _975.xz + (lean * (_970 - pose.r1.w));
+            centre.x = _977.x;
+            centre.z = _977.y;
             float radius = ((c.sphere.w * scale) * (1.00100004673004150390625 + leaning)) + 0.001000000047497451305389404296875;
-            SceneView param_9 = view;
-            float3 param_10 = centre;
-            float param_11 = radius;
-            keep = scene_sphere_visible(param_9, param_10, param_11);
-            bool _728 = keep && cones;
-            bool _734;
-            if (_728)
+            SceneView param_14 = view;
+            float3 param_15 = centre;
+            float param_16 = radius;
+            keep = scene_sphere_visible(param_14, param_15, param_16);
+            bool _1001 = keep && cones;
+            bool _1007;
+            if (_1001)
             {
-                _734 = c.cone.w < 1.0;
+                _1007 = c.cone.w < 1.0;
             }
             else
             {
-                _734 = _728;
+                _1007 = _1001;
             }
-            if (_734)
+            if (_1007)
             {
                 float3 axis = fast::normalize(float3x3(world[0].xyz, world[1].xyz, world[2].xyz) * c.cone.xyz);
-                float3 param_12 = view.eye.xyz;
-                float3 param_13 = centre;
-                float param_14 = radius;
-                float3 param_15 = axis;
-                float param_16 = c.cone.w;
-                keep = !scene_cone_backfacing(param_12, param_13, param_14, param_15, param_16);
+                float3 param_17 = view.eye.xyz;
+                float3 param_18 = centre;
+                float param_19 = radius;
+                float3 param_20 = axis;
+                float param_21 = c.cone.w;
+                keep = !scene_cone_backfacing(param_17, param_18, param_19, param_20, param_21);
             }
         }
         if (keep)
@@ -506,10 +622,10 @@ kernel void cs(constant SceneCullParams& _257 [[buffer(2)]], device Pairs& _534 
     {
         if (t == 0u)
         {
-            _837.walkItems[w] = s_keep[63];
+            _1110.walkItems[w] = s_keep[63];
             if (counted)
             {
-                _849.walkTriangles[w] = s_tris[63];
+                _1122.walkTriangles[w] = s_tris[63];
             }
         }
         return;
@@ -518,42 +634,42 @@ kernel void cs(constant SceneCullParams& _257 [[buffer(2)]], device Pairs& _534 
     {
         return;
     }
-    uint at = (_837.walkItems[w] + s_keep[t]) - own;
+    uint at = (_1110.walkItems[w] + s_keep[t]) - own;
     uint leans = as_type<uint>(half2(lean));
     uint tri = leans;
     if (counted)
     {
-        tri = (_849.walkTriangles[w] + s_tris[t]) - n;
+        tri = (_1122.walkTriangles[w] + s_tris[t]) - n;
     }
-    if (f == _463.pairWalk[p])
+    if (f == _478.pairWalk[p])
     {
-        _898.pairItems[p] = min(at, _257.u_caps.z);
+        _1171.pairItems[p] = min(at, _272.u_caps.z);
         if (counted)
         {
-            _911.pairTriangles[p] = min(tri, _257.u_caps.w);
+            _1171.pairItems[(_272.u_caps.y + 1u) + p] = min(tri, _272.u_caps.w);
         }
     }
-    bool _925;
+    bool _1198;
     if (keep)
     {
-        _925 = at < _257.u_caps.z;
+        _1198 = at < _272.u_caps.z;
     }
     else
     {
-        _925 = keep;
+        _1198 = keep;
     }
-    if (_925)
+    if (_1198)
     {
-        uint _939;
-        if (_257.u_debug.w != 0u)
+        uint _1212;
+        if (_272.u_debug.w != 0u)
         {
-            _939 = leans;
+            _1212 = leans;
         }
         else
         {
-            _939 = pair.y;
+            _1212 = pair.y;
         }
-        _931.items[at] = uint4(meshlet, pair.x, _939, tri);
+        _1204.items[at] = uint4(meshlet, pair.x, _1212, tri);
     }
 }
 
