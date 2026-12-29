@@ -20,6 +20,11 @@ public class RayTracing
     private bool $live;
 
     /**
+     * Switched off, its GPU side still there: the frame being built may hold passes that trace.
+     */
+    private bool $ending;
+
+    /**
      * Held on by a flag (`ray.scene`) or the console whatever a feature requests, and its top
      * level built in every frame.
      */
@@ -62,6 +67,7 @@ public class RayTracing
         $this->casters = SceneRays($scene);
         $this->rays->add($this->casters);
         $this->live = false;
+        $this->ending = false;
         $this->pinned = $pinned;
         $this->meshes = array<RayMesh>();
         $this->nextMesh = 1;
@@ -80,7 +86,7 @@ public class RayTracing
 
     public const function on() : bool
     {
-        return $this->live;
+        return $this->live && !$this->ending;
     }
 
     /**
@@ -104,27 +110,39 @@ public class RayTracing
     /**
      * On: the bank builds every model's bottom levels (a one-off at this call, or when the scene
      * is handed its bank) and the scene sizes its rows at the next frame. A device without ray
-     * queries stays off.
+     * queries stays off. Off: nothing asks for it any more, and `settle` frees it before the next
+     * frame, as a settings screen applies while a frame is built.
      */
     private function enable(bool $on) : void
     {
         bool $want = $on && $this->supported();
-        if ($want == $this->live) {
+        $this->ending = $this->live && !$want;
+        if ($want == $this->live || $this->ending) {
             return;
         }
 
-        $this->live = $want;
-        $this->scene->wantRays($want);
-        if (!$want) {
-            $this->rays->destroy();
-            $this->casters->destroy();
-            $this->dropHeight();
-            return;
-        }
-
+        $this->live = true;
+        $this->scene->wantRays(true);
         $this->raiseMeshes();
         $this->ensureNoHeight();
         $this->raiseHeight();
+    }
+
+    /**
+     * Free what was switched off. Before a frame's first pass is added.
+     */
+    internal function settle() : void
+    {
+        if (!$this->ending) {
+            return;
+        }
+
+        $this->ending = false;
+        $this->live = false;
+        $this->scene->wantRays(false);
+        $this->rays->destroy();
+        $this->casters->destroy();
+        $this->dropHeight();
     }
 
     /**
@@ -374,7 +392,7 @@ public class RayTracing
             return 'ray: this device has no ray queries';
         }
 
-        if (!$this->live) {
+        if (!$this->on()) {
             return 'ray: off';
         }
 

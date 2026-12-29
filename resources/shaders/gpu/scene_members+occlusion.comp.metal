@@ -962,7 +962,7 @@ uint run_key(thread const SceneRun& run, thread const uint& bin, thread const ui
     return key;
 }
 
-kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& _1652 [[buffer(6)]], device Chunks& _1706 [[buffer(7)]], constant OcclusionParams& _819 [[buffer(4)]], device Lists& _1823 [[buffer(8)]], device Instances& _1255 [[buffer(9)]], device Models& _1407 [[buffer(10)]], device Runs& _1866 [[buffer(11)]], device Views& _1666 [[buffer(12)]], device Matrix& _1778 [[buffer(13)]], device Pairs& _2094 [[buffer(14)]], device Counters& _1743 [[buffer(15)]], device PairWalk& _2111 [[buffer(16)]], device Levels& _1470 [[buffer(17)]], texture2d<float> u_occlusion [[texture(7)]], sampler u_occlusionSmplr [[sampler(7)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& _1652 [[buffer(6)]], device Chunks& _1707 [[buffer(7)]], constant OcclusionParams& _819 [[buffer(4)]], device Lists& _1835 [[buffer(8)]], device Instances& _1255 [[buffer(9)]], device Models& _1407 [[buffer(10)]], device Runs& _1878 [[buffer(11)]], device Views& _1667 [[buffer(12)]], device Matrix& _1790 [[buffer(13)]], device Pairs& _2106 [[buffer(14)]], device Counters& _1755 [[buffer(15)]], device PairWalk& _2123 [[buffer(16)]], device Levels& _1470 [[buffer(17)]], texture2d<float> u_occlusion [[texture(7)]], sampler u_occlusionSmplr [[sampler(7)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
 {
     threadgroup spvUnsafeArray<uint, 256> s_base;
     threadgroup spvUnsafeArray<uint, 256> s_count;
@@ -971,19 +971,19 @@ kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& 
     uint cp = gl_WorkGroupID.x;
     uint t = gl_LocalInvocationID.x;
     uint2 from = _1652.chunkPairs[cp];
-    uint v = from.y;
-    SceneView _1671;
-    _1671.planes[0] = _1666.views[v].planes[0];
-    _1671.planes[1] = _1666.views[v].planes[1];
-    _1671.planes[2] = _1666.views[v].planes[2];
-    _1671.planes[3] = _1666.views[v].planes[3];
-    _1671.planes[4] = _1666.views[v].planes[4];
-    _1671.planes[5] = _1666.views[v].planes[5];
-    _1671.meta = _1666.views[v].meta;
-    _1671.clip = _1666.views[v].clip;
-    _1671.sphere = _1666.views[v].sphere;
-    _1671.eye = _1666.views[v].eye;
-    SceneView view = _1671;
+    uint v = from.y & 65535u;
+    SceneView _1672;
+    _1672.planes[0] = _1667.views[v].planes[0];
+    _1672.planes[1] = _1667.views[v].planes[1];
+    _1672.planes[2] = _1667.views[v].planes[2];
+    _1672.planes[3] = _1667.views[v].planes[3];
+    _1672.planes[4] = _1667.views[v].planes[4];
+    _1672.planes[5] = _1667.views[v].planes[5];
+    _1672.meta = _1667.views[v].meta;
+    _1672.clip = _1667.views[v].clip;
+    _1672.sphere = _1667.views[v].sphere;
+    _1672.eye = _1667.views[v].eye;
+    SceneView view = _1672;
     uint pass = view.meta.x;
     uint keys = _466.u_counts.w;
     uint require = (_466.u_mode.y | view.meta.y) | 1u;
@@ -993,28 +993,29 @@ kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& 
     if (fromActive)
     {
         uint block = from.x & 2147483647u;
-        SceneChunk _1710;
-        _1710.lo = _1706.chunks[0].lo;
-        _1710.hi = _1706.chunks[0].hi;
-        _1710.range = _1706.chunks[0].range;
-        SceneChunk set = _1710;
+        SceneChunk _1711;
+        _1711.lo = _1707.chunks[0].lo;
+        _1711.hi = _1707.chunks[0].hi;
+        _1711.range = _1707.chunks[0].range;
+        SceneChunk set = _1711;
         first = set.range.x + (block * 256u);
         count = min(256u, (_466.u_counts.y - (block * 256u)));
     }
     else
     {
-        SceneChunk _1730;
-        _1730.lo = _1706.chunks[from.x].lo;
-        _1730.hi = _1706.chunks[from.x].hi;
-        _1730.range = _1706.chunks[from.x].range;
-        SceneChunk c = _1730;
-        first = c.range.x;
-        count = c.range.y;
+        SceneChunk _1731;
+        _1731.lo = _1707.chunks[from.x].lo;
+        _1731.hi = _1707.chunks[from.x].hi;
+        _1731.range = _1707.chunks[from.x].range;
+        SceneChunk c = _1731;
+        uint skip = (from.y >> 16u) * 128u;
+        first = c.range.x + skip;
+        count = min((c.range.y - skip), 128u);
     }
     bool writing = _466.u_mode.x == 1u;
-    uint passFirst = _1743.counters[265u + pass];
-    uint passPairs = _1743.counters[(265u + pass) + 1u] - passFirst;
-    uint _1772;
+    uint passFirst = _1755.counters[265u + pass];
+    uint passPairs = _1755.counters[(265u + pass) + 1u] - passFirst;
+    uint _1784;
     for (uint k = t; k < keys; k += 64u)
     {
         if (writing)
@@ -1023,18 +1024,18 @@ kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& 
             uint param_1 = passPairs;
             uint param_2 = k;
             uint param_3 = cp;
-            _1772 = _1778.matrix[scene_matrix_at(param, param_1, param_2, param_3, _466)];
+            _1784 = _1790.matrix[scene_matrix_at(param, param_1, param_2, param_3, _466)];
         }
         else
         {
-            _1772 = 0u;
+            _1784 = 0u;
         }
-        s_base[k] = _1772;
+        s_base[k] = _1784;
         s_count[k] = 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint _1910;
-    uint _2084;
+    uint _1922;
+    uint _2096;
     for (uint i0 = 0u; i0 < count; i0 += 64u)
     {
         uint i = i0 + t;
@@ -1042,13 +1043,13 @@ kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& 
         uint row = 0u;
         if (i < count)
         {
-            row = _1823.lists[first + i];
+            row = _1835.lists[first + i];
             uint param_4 = row;
             SceneView param_5 = view;
             uint param_6 = require;
             bool param_7 = fromActive;
-            MemberDraw _1837 = member_runs(param_4, param_5, param_6, param_7, _466, _819, u_occlusion, u_occlusionSmplr, _1255, _1407, _1470);
-            draw = _1837;
+            MemberDraw _1849 = member_runs(param_4, param_5, param_6, param_7, _466, _819, u_occlusion, u_occlusionSmplr, _1255, _1407, _1470);
+            draw = _1849;
         }
         MemberDraw param_8 = draw;
         uint total = member_count(param_8);
@@ -1058,9 +1059,9 @@ kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& 
             MemberDraw param_9 = draw;
             uint param_10 = r;
             uint3 at = member_run(param_9, param_10);
-            SceneRun _1876;
-            _1876.range = _1866.runs[at.x].range;
-            SceneRun param_11 = _1876;
+            SceneRun _1888;
+            _1888.range = _1878.runs[at.x].range;
+            SceneRun param_11 = _1888;
             uint param_12 = draw.bin;
             uint param_13 = at.y;
             bool param_14 = at.z != 0u;
@@ -1075,13 +1076,13 @@ kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& 
         {
             if (t >= o)
             {
-                _1910 = s_offset[t - o];
+                _1922 = s_offset[t - o];
             }
             else
             {
-                _1910 = 0u;
+                _1922 = 0u;
             }
-            uint add = _1910;
+            uint add = _1922;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             s_offset[t] += add;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1093,9 +1094,9 @@ kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& 
             MemberDraw param_15 = draw;
             uint param_16 = r_1;
             uint3 named = member_run(param_15, param_16);
-            SceneRun _1963;
-            _1963.range = _1866.runs[named.x].range;
-            SceneRun param_17 = _1963;
+            SceneRun _1975;
+            _1975.range = _1878.runs[named.x].range;
+            SceneRun param_17 = _1975;
             uint param_18 = draw.bin;
             uint param_19 = named.y;
             bool param_20 = named.z != 0u;
@@ -1103,7 +1104,7 @@ kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& 
             if (key != 4294967295u)
             {
                 s_keyOf[at_1 + n] = key;
-                uint _1987 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&s_count[key], 1u, memory_order_relaxed);
+                uint _1999 = atomic_fetch_add_explicit((threadgroup atomic_uint*)&s_count[key], 1u, memory_order_relaxed);
                 n++;
             }
         }
@@ -1116,9 +1117,9 @@ kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& 
                 MemberDraw param_21 = draw;
                 uint param_22 = r_2;
                 uint3 named_1 = member_run(param_21, param_22);
-                SceneRun _2019;
-                _2019.range = _1866.runs[named_1.x].range;
-                SceneRun run = _2019;
+                SceneRun _2031;
+                _2031.range = _1878.runs[named_1.x].range;
+                SceneRun run = _2031;
                 SceneRun param_23 = run;
                 uint param_24 = draw.bin;
                 uint param_25 = named_1.y;
@@ -1141,15 +1142,15 @@ kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& 
                 {
                     if (((_466.u_fade.z >> min(run.range.z, 31u)) & 1u) != 0u)
                     {
-                        _2084 = named_1.y;
+                        _2096 = named_1.y;
                     }
                     else
                     {
-                        _2084 = 0u;
+                        _2096 = 0u;
                     }
-                    uint tag = _2084;
-                    _2094.pairs[slot] = uint4(row, v | (tag << 8u), run.range.x, run.range.y);
-                    _2111.pairWalk[slot] = run.range.y;
+                    uint tag = _2096;
+                    _2106.pairs[slot] = uint4(row, v | (tag << 8u), run.range.x, run.range.y);
+                    _2123.pairWalk[slot] = run.range.y;
                 }
                 n++;
             }
@@ -1170,7 +1171,7 @@ kernel void cs(constant SceneCullParams& _466 [[buffer(2)]], device ChunkPairs& 
             uint param_28 = passPairs;
             uint param_29 = k_2;
             uint param_30 = cp;
-            _1778.matrix[scene_matrix_at(param_27, param_28, param_29, param_30, _466)] = s_base[k_2];
+            _1790.matrix[scene_matrix_at(param_27, param_28, param_29, param_30, _466)] = s_base[k_2];
         }
     }
 }

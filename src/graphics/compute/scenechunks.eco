@@ -4,7 +4,9 @@
  * the rows that move or are being edited. Every row is in exactly one of them. A chunk owns one
  * slice of the shared member list, with slack; adding to a full slice moves that chunk's slice
  * somewhere roomier (a local copy, never a world rebuild), and removing swaps the last member
- * into the hole, so both are O(1) amortised and touch the GPU with a word or two. A chunk's box
+ * into the hole, so both are O(1) amortised and touch the GPU with a word or two. A slice is in two
+ * parts, first what may be seen from afar, then the small kinds that end within `SCENE_SMALL_REACH`,
+ * so the cull leaves the second part of a far chunk alone. A chunk's box
  * grows to cover whatever joins it and never shrinks between rebuilds, which keeps it
  * conservative for the cull. The active set is one more slice, the same way, at row 0 of the
  * chunk table; spatial chunk `c` is row `c + 1`. The cull walks only the chunks that hold
@@ -34,9 +36,21 @@ public const float32 SCENE_CHUNK_METRES = 64.0f;
 internal const int32 SCENE_CHUNK_ROOM = 16;
 
 /**
+ * Members of a spatial chunk one chunk pair walks (`visu/scene.glsl` SCENE_CHUNK_BLOCK_ROWS). A long
+ * list is many pairs, or the whole member stage waits for the one workgroup that walks it.
+ */
+internal const int32 SCENE_CHUNK_BLOCK_ROWS = 128;
+
+/**
+ * What is gone past this many metres is a small kind, listed behind the rest of its chunk.
+ */
+internal const float32 SCENE_SMALL_REACH = 260.0f;
+
+/**
  * One chunk row (std430 `SceneChunk`, 48 bytes): its box, its slice of the member list, the
  * union of its members' instance flags and the largest member's bounding radius (float bits),
- * which the screen-size cull tests a whole chunk by.
+ * which the screen-size cull tests a whole chunk by. `lo.w` is how many members lead the slice that
+ * may be seen from afar, `hi.w` the metres past which every other one is gone.
  */
 public struct SceneChunkGpu
 {
@@ -95,6 +109,23 @@ public class SceneChunks
      */
     private array<float32> $radius;
     private array<uint32> $members;
+
+    /**
+     * How many members lead each slice that may be seen from afar, and the farthest any small
+     * kind behind them was ever seen.
+     */
+    private array<int32> $far;
+    private array<float32> $reach;
+
+    /**
+     * Where each row sits in its slice, by row id; -1 for a row in none.
+     */
+    private array<int32> $slots;
+
+    /**
+     * Chunk pairs a view that sees every spatial chunk whole would walk.
+     */
+    private int32 $blocks;
     private ArenaRanges $ranges;
 
     public constructor(Device $device)
@@ -120,6 +151,10 @@ public class SceneChunks
         $this->flags = array<uint32>();
         $this->radius = array<float32>();
         $this->members = array<uint32>();
+        $this->far = array<int32>();
+        $this->reach = array<float32>();
+        $this->slots = array<int32>();
+        $this->blocks = 0;
         $this->ranges = ArenaRanges();
         $this->openGrid();
     }
@@ -164,6 +199,7 @@ public class SceneChunks
         $this->members->reserve($words as usize);
         $this->list->reserve($words);
         $this->occupiedRows->reserve($this->count as usize);
+        $this->slots->reserve($rows as usize);
     }
 
     /**
@@ -271,6 +307,57 @@ public class SceneChunks
     }
 
     /**
+     * How many of `$chunk`'s members may be seen from afar. They lead its slice.
+     */
+    public const function farMembers(int32 $chunk) : int32
+    {
+        return $this->far[$chunk as usize];
+    }
+
+    /**
+     * Chunk pairs a view that sees every spatial chunk whole would walk.
+     */
+    public const function blockCount() : int32
+    {
+        return $this->blocks;
+    }
+
+    /**
+     * Where row `$id` sits in its slice, -1 when it is in none.
+     */
+    public const function slot(int32 $id) : int32
+    {
+        if (($id as usize) >= $this->slots->count()) {
+            return -1;
+        }
+
+        return $this->slots[$id as usize];
+    }
+
+    /**
+     * The row at slot `$slot` of `$chunk`'s slice.
+     */
+    public const function member(int32 $chunk, int32 $slot) : int32
+    {
+        return $this->members[($this->first[$chunk as usize] + $slot) as usize] as int32;
+    }
+
+    /**
+     * Whether `$chunk`, which row `$id` is in, lists it right for a kind gone past `$reach` metres (0:
+     * never), so it need not leave and join again.
+     */
+    public const function suits(int32 $chunk, int32 $id, float32 $reach) : bool
+    {
+        usize $c = $chunk as usize;
+        bool $leads = $this->slots[$id as usize] < $this->far[$c];
+        if ($reach <= 0.0f || $reach > SCENE_SMALL_REACH) {
+            return $leads;
+        }
+
+        return !$leads && $reach <= $this->reach[$c];
+    }
+
+    /**
      * Chunks holding anything, and the most one holds: the `scene` verb.
      */
     public const function largest() : int32
@@ -286,21 +373,37 @@ public class SceneChunks
     }
 
     /**
-     * Put row `$id` at the end of `$chunk`'s slice and return its slot there.
+     * Put row `$id` into `$chunk`'s slice: behind the members seen from afar when it is gone past
+     * `$reach` metres, else (0: never gone) as the last of those, whose place the first small kind
+     * gives up.
      */
-    public function join(int32 $chunk, int32 $id) : int32
+    public function join(int32 $chunk, int32 $id, float32 $reach = 0.0f) : void
     {
         usize $c = $chunk as usize;
         if ($this->size[$c] >= $this->room[$c]) {
             $this->relocate($chunk);
         }
 
-        int32 $slot = $this->size[$c];
-        int32 $at = $this->first[$c] + $slot;
-        $this->members[$at as usize] = $id as uint32;
-        $this->list->set($at, $id as uint32);
-        $this->size[$c] = $slot + 1;
-        if ($slot == 0 && $chunk != 0) {
+        while ($this->slots->count() <= ($id as usize)) {
+            $this->slots[] = -1;
+        }
+
+        int32 $count = $this->size[$c];
+        int32 $slot = $count;
+        if ($reach <= 0.0f || $reach > SCENE_SMALL_REACH) {
+            $slot = $this->far[$c];
+            if ($slot != $count) {
+                $this->put($chunk, $count, $this->member($chunk, $slot));
+            }
+
+            $this->far[$c] = $slot + 1;
+        } else {
+            $this->reach[$c] = std::math::max($this->reach[$c], $reach);
+        }
+
+        $this->put($chunk, $slot, $id);
+        $this->resize($chunk, $count + 1);
+        if ($count == 0 && $chunk != 0) {
             int32 $k = $this->occupiedRows->count() as int32;
             $this->occupiedRows[] = $chunk;
             $this->occupiedAt[$c] = $k;
@@ -308,28 +411,33 @@ public class SceneChunks
         }
 
         $this->publish($chunk);
-        return $slot;
     }
 
     /**
-     * Take slot `$slot` out of `$chunk`: the last member moves into it. Returns the row that now
-     * sits at `$slot`, or -1 when the slot was the last.
+     * Take row `$id` out of `$chunk`: the last member of its part moves into its slot, and into
+     * that one's, when small kinds follow, the last of all.
      */
-    public function leave(int32 $chunk, int32 $slot) : int32
+    public function leave(int32 $chunk, int32 $id) : void
     {
         usize $c = $chunk as usize;
         int32 $last = $this->size[$c] - 1;
-        int32 $moved = -1;
-        if ($slot != $last) {
-            int32 $from = $this->first[$c] + $last;
-            int32 $to = $this->first[$c] + $slot;
-            uint32 $id = $this->members[$from as usize];
-            $this->members[$to as usize] = $id;
-            $this->list->set($to, $id);
-            $moved = $id as int32;
+        int32 $hole = $this->slots[$id as usize];
+        if ($hole < $this->far[$c]) {
+            int32 $end = $this->far[$c] - 1;
+            if ($hole != $end) {
+                $this->put($chunk, $hole, $this->member($chunk, $end));
+            }
+
+            $this->far[$c] = $end;
+            $hole = $end;
         }
 
-        $this->size[$c] = $last;
+        if ($hole != $last) {
+            $this->put($chunk, $hole, $this->member($chunk, $last));
+        }
+
+        $this->slots[$id as usize] = -1;
+        $this->resize($chunk, $last);
         if ($last == 0 && $chunk != 0) {
             int32 $k = $this->occupiedAt[$c];
             int32 $end = ($this->occupiedRows->count() as int32) - 1;
@@ -345,7 +453,24 @@ public class SceneChunks
         }
 
         $this->publish($chunk);
-        return $moved;
+    }
+
+    private function put(int32 $chunk, int32 $slot, int32 $id) : void
+    {
+        int32 $at = $this->first[$chunk as usize] + $slot;
+        $this->members[$at as usize] = $id as uint32;
+        $this->list->set($at, $id as uint32);
+        $this->slots[$id as usize] = $slot;
+    }
+
+    private function resize(int32 $chunk, int32 $count) : void
+    {
+        usize $c = $chunk as usize;
+        if ($chunk != 0) {
+            $this->blocks = $this->blocks + chunkBlocks($count) - chunkBlocks($this->size[$c]);
+        }
+
+        $this->size[$c] = $count;
     }
 
     /**
@@ -443,6 +568,10 @@ public class SceneChunks
         $this->occupiedRows = array<int32>();
         $this->occupiedAt = arr::room<int32>($n as usize);
         $this->members = array<uint32>();
+        $this->far = arr::room<int32>($n as usize);
+        $this->reach = arr::room<float32>($n as usize);
+        $this->slots->clear();
+        $this->blocks = 0;
         $this->ranges = ArenaRanges();
         int32 $c = 0;
         while ($c < $n) {
@@ -453,6 +582,8 @@ public class SceneChunks
             $this->bounded[] = false;
             $this->flags[] = 0;
             $this->radius[] = 0.0f;
+            $this->far[] = 0;
+            $this->reach[] = 0.0f;
             $this->occupiedAt[] = -1;
             $this->publish($c);
             $c = $c + 1;
@@ -499,14 +630,22 @@ public class SceneChunks
         usize $c = $chunk as usize;
         AABB $b = $this->bounds[$c];
         $this->table->set($chunk, SceneChunkGpu(
-            $lo: Vec4($b->min, 0.0f),
-            $hi: Vec4($b->max, 0.0f),
+            $lo: Vec4($b->min, $this->far[$c] as float32),
+            $hi: Vec4($b->max, $this->reach[$c]),
             $first: $this->first[$c] as uint32,
             $members: $this->size[$c] as uint32,
             $flags: $this->flags[$c],
             $radius: mem::bit_cast<uint32, float32>($this->radius[$c])
         ));
     }
+}
+
+/**
+ * Chunk pairs a list of `$members` is walked in.
+ */
+internal function chunkBlocks(int32 $members) : int32
+{
+    return ($members + SCENE_CHUNK_BLOCK_ROWS - 1) / SCENE_CHUNK_BLOCK_ROWS;
 }
 
 /**

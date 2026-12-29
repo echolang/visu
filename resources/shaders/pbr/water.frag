@@ -63,6 +63,7 @@ layout(std140, set = 0, binding = 2) uniform LightUniforms {
 #include "visu/lights.glsl"
 #include "visu/vsm_sample.glsl"
 #include "visu/cloud_shade.glsl"
+#include "visu/rain_rings.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D u_scene;
 layout(set = 1, binding = 1) uniform sampler2D u_bed;
@@ -220,6 +221,16 @@ void main()
     float facing = max(dot(planeN, V), 0.0);
     float fresnel = mix(0.04, 0.28, pow(1.0 - facing, 5.0));
     float rough = clamp(v_ripple.w, 0.02, 1.0);
+    float crest = 0.0;
+    if (v_extra.z > 0.0) {
+        // the rain: rings near by, and farther off a surface that shows no clear picture any more
+        float metres = distance(u_camera_position.xyz, v_world) * 2.0 / (abs(u_projection[1][1]) * u_resolution.y);
+        vec2 lean = rain_rings(v_world.xz, v_extra.y, v_extra.z, metres);
+        N = normalize(N - vec3(lean.x, 0.0, lean.y) * 0.4);
+        rough = mix(rough, max(rough, 0.3), v_extra.z);
+        // the side of a ring that leans away from the eye shows the sky, the near one the deep
+        crest = dot(lean, normalize(v_world.xz - u_camera_position.xz + vec2(1e-4)));
+    }
 
     vec2 pixel = gl_FragCoord.xy / max(u_resolution.xy, vec2(1.0));
     vec2 slide = N.xz * v_flow.z;
@@ -339,6 +350,9 @@ void main()
 
     // scene, mirror, probe and body are all linear radiance here; the tone-map pass encodes
     vec3 color = mix(refr, reflected, fresnel) + spec;
+    if (crest != 0.0) {
+        color = max(color + skyAmbient * clamp(crest, -0.35, 0.8) * 0.4, vec3(0.0));
+    }
 #ifdef WATER_RUNNING
     // white water where it breaks, and a thread of it where a quick stream meets its bank
     float bank = (1.0 - smoothstep(0.02, 0.22, thickness)) * min(length(v_current.xy) * 0.35, 0.45);

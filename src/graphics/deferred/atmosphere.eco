@@ -28,6 +28,16 @@ internal class Atmosphere
     private float32 $domeAltitude;
     private bool $domeValid;
 
+    /**
+     * What the clouds make of this frame's light: `cover`.
+     */
+    private SkyVeil $veil = SkyVeil();
+
+    /**
+     * The fog's ambient light of this frame as it would be without a veil: what falls on the clouds.
+     */
+    public Vec3 $open = Vec3(0.0f, 0.0f, 0.0f);
+
     public constructor(Device $device, DeferredGpu $gpu)
     {
         $this->device = $device;
@@ -43,15 +53,23 @@ internal class Atmosphere
     }
 
     /**
-     * The fog's lighting for an eye at `$eye`, the sky dome re-solved only when it moved.
+     * Take the frame's clouds, before anything asks for light. `$sun` and `$moon` as they shine on top
+     * of them. The veil this answers holds for every table and light of the frame.
      */
-    public function lighting(
-        const DirectionalLight& $sun,
-        const Moon& $moon,
-        const Sky& $sky,
-        const AerialPerspective& $aerial,
-        Vec3 $eye
-    ) : FogLighting
+    public function cover(const Clouds& $clouds, const DirectionalLight& $sun, const Moon& $moon, const Sky& $sky, Vec3 $eye) : SkyVeil
+    {
+        $this->veil = skyVeil($clouds);
+        if ($this->veil->active()) {
+            $this->veil->deck = deckLight($clouds, $this->openDome($sky, $eye), $sun, $moon);
+        }
+
+        return $this->veil;
+    }
+
+    /**
+     * The sky's own mean radiance over an eye at `$eye`, re-solved only when it moved.
+     */
+    public function openDome(const Sky& $sky, Vec3 $eye) : Vec3
     {
         Vec3 $toSun = normalize(-$sky->direction);
         float32 $climb = $toSun->y - $this->domeSunY;
@@ -77,7 +95,27 @@ internal class Atmosphere
             $this->domeValid = true;
         }
 
-        Vec3 $ambient = fogAmbient($this->dome, $sun, $moon, $sky);
+        return $this->dome;
+    }
+
+    /**
+     * The fog's lighting for an eye at `$eye`, under this frame's veil.
+     */
+    public function lighting(
+        const DirectionalLight& $sun,
+        const Moon& $moon,
+        const Sky& $sky,
+        const AerialPerspective& $aerial,
+        Vec3 $eye
+    ) : FogLighting
+    {
+        Vec3 $dome = $this->openDome($sky, $eye);
+        $this->open = fogAmbient($dome, $sun, $moon, $sky);
+        if ($this->veil->active()) {
+            $dome = visu::math::mix($dome, $this->veil->deck, $this->veil->closed);
+        }
+
+        Vec3 $ambient = fogAmbient($dome, $sun, $moon, $sky);
         return fogLighting($sun, $moon, $sky, $aerial, $ambient);
     }
 
@@ -90,9 +128,9 @@ internal class Atmosphere
         AtmosphereTable $table = guard $this->skyViewMain else {
             AtmosphereTable $fresh = AtmosphereTable($this->device, $this->gpu, skyViewTableDesc('sky.view', 'deferred.sky.view'));
             $this->skyViewMain = $fresh;
-            return $fresh->prepare($pipeline, $uniforms, true);
+            return $fresh->prepare($pipeline, $uniforms, true, $this->veil->uniforms());
         }
-        return $table->prepare($pipeline, $uniforms, true);
+        return $table->prepare($pipeline, $uniforms, true, $this->veil->uniforms());
     }
 
     /**
@@ -104,9 +142,9 @@ internal class Atmosphere
         AtmosphereTable $table = guard $this->skyViewMirror else {
             AtmosphereTable $fresh = AtmosphereTable($this->device, $this->gpu, skyViewTableDesc('reflect.sky.view', 'reflect.sky.view'));
             $this->skyViewMirror = $fresh;
-            return $fresh->prepare($pipeline, $uniforms, true);
+            return $fresh->prepare($pipeline, $uniforms, true, $this->veil->uniforms());
         }
-        return $table->prepare($pipeline, $uniforms, true);
+        return $table->prepare($pipeline, $uniforms, true, $this->veil->uniforms());
     }
 
     /**
@@ -118,9 +156,9 @@ internal class Atmosphere
         AtmosphereTable $table = guard $this->aerial else {
             AtmosphereTable $fresh = AtmosphereTable($this->device, $this->gpu, aerialTableDesc());
             $this->aerial = $fresh;
-            return $fresh->prepare($pipeline, $uniforms, $fill);
+            return $fresh->prepare($pipeline, $uniforms, $fill, $this->veil->uniforms());
         }
-        return $table->prepare($pipeline, $uniforms, $fill);
+        return $table->prepare($pipeline, $uniforms, $fill, $this->veil->uniforms());
     }
 
     public function destroy() : void

@@ -38,7 +38,12 @@ static inline __attribute__((always_inline))
 float2 cloud_place(thread const float2& at, texture2d<float> u_cloud_map, sampler u_cloud_mapSmplr, constant CloudUniforms& _91)
 {
     float2 m = u_cloud_map.sample(u_cloud_mapSmplr, ((at - _91.u_cloud_wind.xy) * _91.u_cloud_layer.z), level(0.0)).xy;
-    return float2(fast::min((((m.x - 1.0) + _91.u_cloud_layer.w) * 1.5) / fast::max(_91.u_cloud_layer.w, 0.0500000007450580596923828125), 1.0), m.y);
+    float2 place = float2(fast::min((((m.x - 1.0) + _91.u_cloud_layer.w) * 1.5) / fast::max(_91.u_cloud_layer.w, 0.0500000007450580596923828125), 1.0), m.y);
+    if (_91.u_cloud_wind.w > 0.0)
+    {
+        place.x = fast::max(place.x, _91.u_cloud_wind.w * (0.62000000476837158203125 + (0.37999999523162841796875 * m.y)));
+    }
+    return place;
 }
 
 static inline __attribute__((always_inline))
@@ -54,7 +59,7 @@ float2 cloud_volume(texture2d_array<float> volume, sampler volumeSmplr, thread c
 static inline __attribute__((always_inline))
 float cloud_depth(thread const float3& at, thread const float& h, thread const float2& place, thread const float& lod, constant CloudUniforms& _91, texture2d_array<float> u_cloud_lumps, sampler u_cloud_lumpsSmplr)
 {
-    float up = h / mix(0.300000011920928955078125, 1.0, place.y);
+    float up = h / mix(mix(0.300000011920928955078125, 1.0, place.y), 1.0, _91.u_cloud_wind.w);
     float inside = place.x - (up * up);
     if ((inside <= 0.0) || (h <= 0.0))
     {

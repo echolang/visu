@@ -14,9 +14,10 @@ struct ModelMaterial {
     // roughness, metallic, map presence flags, parallax relief in tiles (an impostor: the
     // pictures along each side of its atlas)
     vec4 factors;
-    // uv scale, parallax most steps, parallax fade in metres
+    // uv scale, parallax most steps and as its fraction the height that lies on the mesh, parallax fade in metres
     vec4 uv_scale;
-    // rgb multiplies the emissive map; zero writes black and skips the sample
+    // rgb multiplies the emissive map; zero writes black and skips the sample. a: how much a pane covers, on a
+    // surface with parallax how dark its own shadows are
     vec4 emissive;
     // x 1 when each copy is cropped by its seed, y breakup strength, z 1 / its size in metres,
     // w the detail map's table slot

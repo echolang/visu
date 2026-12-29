@@ -1,0 +1,67 @@
+/**
+ * The haze of the weather over the renderer's own fog. An app that writes the fog itself (a mist that
+ * follows the clock) leaves this part out and lays `hazed` over what it writes.
+ */
+
+namespace visu::weather;
+
+use std::math;
+use visu::graphics::{DeferredRenderer, HeightFog};
+
+public class FogPart : WeatherPart
+{
+    private DeferredRenderer $renderer;
+    private HeightFog $usual;
+    private float32 $written = 0.0f;
+
+    public constructor(DeferredRenderer $renderer)
+    {
+        $this->renderer = $renderer;
+        $this->usual = $renderer->fog;
+    }
+
+    public function apply(const Weather& $weather) : void
+    {
+        float32 $haze = $weather->now->haze;
+        if ($haze == $this->written) {
+            return;
+        }
+
+        $this->written = $haze;
+        $this->renderer->fog = hazed($this->usual, $haze);
+    }
+
+    public function release() : void
+    {
+        $this->renderer->fog = $this->usual;
+        $this->written = 0.0f;
+    }
+}
+
+/**
+ * How fast the weather's own haze thins with height (1/m): it fills the air up to the clouds, where a
+ * morning's mist lies in the valleys.
+ */
+internal const float32 HAZE_FALLOFF = 0.0014f;
+
+/**
+ * `$fog` with `$haze` (1/m) in the air besides. None leaves it as it is.
+ */
+public function hazed(HeightFog $fog, float32 $haze) : HeightFog
+{
+    if ($haze <= 0.0f) {
+        return $fog;
+    }
+
+    float32 $own = 0.0f;
+    if ($fog->enabled) {
+        $own = $fog->density;
+    }
+
+    float32 $share = $haze / ($haze + $own);
+    $fog->enabled = true;
+    $fog->density = $own + $haze;
+    // two layers as one: the thicker has the say in how it thins
+    $fog->heightFalloff = math::exp(math::log($fog->heightFalloff) * (1.0f - $share) + math::log(HAZE_FALLOFF) * $share);
+    return $fog;
+}

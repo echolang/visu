@@ -1,0 +1,65 @@
+/**
+ * Draws the shelter map (`ShelterMap`) after the scene's cull: the ground from its height texture, then
+ * the solid models that rest.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+internal class ShelterPass : Pass
+{
+    private DeferredGpu $gpu;
+    private GpuScene $scene;
+    private ShelterMap $shelter;
+
+    public constructor(DeferredGpu $gpu, GpuScene $scene, ShelterMap $shelter)
+    {
+        $this->gpu = $gpu;
+        $this->scene = $scene;
+        $this->shelter = $shelter;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.shelter';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        $io->writes($frame->get<ShelterData>()->map);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        Texture $map = $this->shelter->texture();
+        DepthTarget $depth = DepthTarget($map);
+        $depth->load = .clear;
+        $depth->store = .store;
+        $depth->clearDepth = 1.0f;
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->depth = $depth;
+        ShaderProgram $program = guard $this->gpu->shaders->program('shelter_ground') else ($e) {
+            return .error(.shader($e));
+        }
+        RenderEncoder $enc = $ctx->device->beginRender($desc);
+        Raster $raster = Raster::none();
+        $raster->depthTest = true;
+        $raster->depthWrite = true;
+        $raster->colorWrite = false;
+        for (usize $i = 0; $i < $this->shelter->groundCount(); $i++) {
+            ShelterGround $ground = $this->shelter->groundAt($i);
+            $this->gpu->quadPass($program, $raster)->bind($enc);
+            $enc->upload(ShelterGroundUniforms($this->shelter->world(), $ground->map, Vec4($ground->origin, SHELTER_DEEP)), slot: 0);
+            $enc->bindTexture(0, $ground->height, $this->gpu->point);
+            $this->gpu->quad->draw($enc);
+        }
+
+        CameraUniforms $camera = guard $this->shelter->camera;
+        $enc->upload($camera, slot: 1);
+        $this->scene->drawShelter($enc);
+        $enc->endRender();
+        $ctx->device->transitionTexture($map, .shaderRead);
+        return .ok;
+    }
+}

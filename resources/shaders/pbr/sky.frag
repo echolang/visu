@@ -4,6 +4,9 @@
 #pragma visu variant clouds VISU_CLOUDS=1
 // the water mirror's: the layer as a stack of flat sheets, read from its shadow map
 #pragma visu variant cloudsheet VISU_CLOUD_SHEET=1
+// the same two under a sky with high clouds, or one the low ones close (visu::graphics::SkyVeil)
+#pragma visu variant clouds_veiled VISU_CLOUDS=1 VISU_SKY_VEIL=1
+#pragma visu variant cloudsheet_veiled VISU_CLOUD_SHEET=1 VISU_SKY_VEIL=1
 
 layout(location = 0) in vec3 v_direction;
 layout(location = 0) out vec4 frag_color;
@@ -18,6 +21,9 @@ layout(set = 1, binding = 1) uniform sampler2DArray u_sky_view;
 
 #ifdef VISU_CLOUDS
 layout(set = 1, binding = 2) uniform sampler2D u_clouds;
+#endif
+#if defined(VISU_CLOUDS) && defined(VISU_SKY_VEIL)
+#include "visu/high_clouds.glsl"
 #endif
 #ifdef VISU_CLOUD_SHEET
 layout(set = 1, binding = 2) uniform sampler2D u_cloud_shadow;
@@ -35,6 +41,9 @@ void main()
 {
     vec3 dir = normalize(v_direction);
     vec3 color = min(sky_radiance_lut(dir, u_sky_view), vec3(65504.0));
+#if defined(VISU_CLOUDS) && defined(VISU_SKY_VEIL)
+    color = high_clouds(color, dir);
+#endif
     color = fog_apply_sky_rays(color, dir, gl_FragCoord.xy * u_resolution.zw);
 #ifdef VISU_CLOUDS
     // a texel with only land round it says -1; none of those lies beside a sky pixel

@@ -53,6 +53,11 @@ struct Poses
     ScenePose_1 poses[1];
 };
 
+struct Counters
+{
+    uint counters[1];
+};
+
 struct Items
 {
     uint4 items[1];
@@ -254,57 +259,61 @@ uint2 debug_tint(thread const uint& id)
     return uint2(as_type<uint>(half2(c.xy)), as_type<uint>(half2(float2(c.z, 0.0))));
 }
 
-kernel void cs(constant SceneCullParams& _250 [[buffer(2)]], device Items& _452 [[buffer(6)]], constant WindUniforms& _98 [[buffer(3)]], device Meshlets& _464 [[buffer(7)]], device Detail& _623 [[buffer(8)]], device Indices& _638 [[buffer(9)]], device Instances& _480 [[buffer(10)]], device DrawItems& _594 [[buffer(11)]], device Poses& _305 [[buffer(12)]], texture2d<float> map_wind [[texture(6)]], sampler map_windSmplr [[sampler(6)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
+kernel void cs(constant SceneCullParams& _250 [[buffer(2)]], device Items& _471 [[buffer(6)]], constant WindUniforms& _98 [[buffer(3)]], device Meshlets& _483 [[buffer(7)]], device Detail& _652 [[buffer(8)]], device Indices& _662 [[buffer(9)]], device Instances& _499 [[buffer(10)]], device DrawItems& _612 [[buffer(11)]], device Poses& _305 [[buffer(12)]], device Counters& _458 [[buffer(13)]], texture2d<float> map_wind [[texture(6)]], sampler map_windSmplr [[sampler(6)]], uint3 gl_WorkGroupID [[threadgroup_position_in_grid]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
 {
-    uint i = gl_WorkGroupID.x;
-    uint t = gl_LocalInvocationID.x;
-    uint4 item = _452.items[i];
-    SceneMeshlet _470;
-    _470.sphere = _464.meshlets[item.x].sphere;
-    _470.cone = _464.meshlets[item.x].cone;
-    _470.range = _464.meshlets[item.x].range;
-    _470.material = _464.meshlets[item.x].material;
-    SceneMeshlet m = _470;
-    if (t == 0u)
+    uint i = (gl_WorkGroupID.x * 8u) + (gl_LocalInvocationID.x / 8u);
+    uint lane = gl_LocalInvocationID.x % 8u;
+    if (i >= _458.counters[2])
     {
-        SceneInstance _486;
-        _486.lo = _480.instances[item.y].lo;
-        _486.hi = _480.instances[item.y].hi;
-        _486.meta = _480.instances[item.y].meta;
-        _486.extra = _480.instances[item.y].extra;
-        SceneInstance inst = _486;
+        return;
+    }
+    uint4 item = _471.items[i];
+    SceneMeshlet _489;
+    _489.sphere = _483.meshlets[item.x].sphere;
+    _489.cone = _483.meshlets[item.x].cone;
+    _489.range = _483.meshlets[item.x].range;
+    _489.material = _483.meshlets[item.x].material;
+    SceneMeshlet m = _489;
+    if (lane == 0u)
+    {
+        SceneInstance _505;
+        _505.lo = _499.instances[item.y].lo;
+        _505.hi = _499.instances[item.y].hi;
+        _505.meta = _499.instances[item.y].meta;
+        _505.extra = _499.instances[item.y].extra;
+        SceneInstance inst = _505;
         bool skinned = (inst.meta.y & 4u) != 0u;
         uint fade = item.z >> 8u;
-        uint _513;
+        uint _531;
         if (skinned)
         {
-            _513 = as_type<uint>(inst.hi.w);
+            _531 = as_type<uint>(inst.hi.w);
         }
         else
         {
-            _513 = inst.extra.w;
+            _531 = inst.extra.w;
         }
         SceneDrawItem d;
-        d.head = uint4(m.range.x, inst.meta.z, m.material.y | (fade << 16u), _513);
+        d.head = uint4(m.range.x, inst.meta.z, m.material.y | (fade << 16u), _531);
         d.extra = uint4(inst.extra.x, inst.extra.y, inst.meta.y, inst.extra.z);
-        uint4 _536;
+        uint4 _554;
         if (skinned)
         {
-            _536 = uint4(0u);
+            _554 = uint4(0u);
         }
         else
         {
             SceneInstance param = inst;
             bool param_1 = (m.range.w & 2u) != 0u;
-            _536 = item_wind(param, param_1, map_wind, map_windSmplr, _98, _250, _305);
+            _554 = item_wind(param, param_1, map_wind, map_windSmplr, _98, _250, _305);
         }
-        d.wind = _536;
+        d.wind = _554;
         if (_250.u_debug.x == 1u)
         {
             uint param_2 = item.x;
-            uint2 _560 = debug_tint(param_2);
-            d.extra.x = _560.x;
-            d.extra.y = _560.y;
+            uint2 _578 = debug_tint(param_2);
+            d.extra.x = _578.x;
+            d.extra.y = _578.y;
         }
         else
         {
@@ -315,25 +324,40 @@ kernel void cs(constant SceneCullParams& _250 [[buffer(2)]], device Items& _452 
                 d.extra.y = as_type<uint>(half2(float2(0.100000001490116119384765625, 0.0)));
             }
         }
-        SceneDrawItem_1 _599;
-        _599.head = d.head;
-        _599.extra = d.extra;
-        _599.wind = d.wind;
-        _594.drawItems[i] = _599;
+        SceneDrawItem_1 _617;
+        _617.head = d.head;
+        _617.extra = d.extra;
+        _617.wind = d.wind;
+        _612.drawItems[i] = _617;
     }
-    if (t >= m.range.z)
-    {
-        return;
-    }
-    uint at = item.w + t;
-    if (at >= _250.u_caps.w)
-    {
-        return;
-    }
-    uint tri = _623.detail[m.range.y + t];
     uint name = i << 6u;
-    _638.indices[at * 3u] = name | (tri & 255u);
-    _638.indices[(at * 3u) + 1u] = name | ((tri >> 8u) & 255u);
-    _638.indices[(at * 3u) + 2u] = name | ((tri >> 16u) & 255u);
+    uint t = lane;
+    for (;;)
+    {
+        bool _632 = t < m.range.z;
+        bool _642;
+        if (_632)
+        {
+            _642 = (item.w + t) < _250.u_caps.w;
+        }
+        else
+        {
+            _642 = _632;
+        }
+        if (_642)
+        {
+            uint at = item.w + t;
+            uint tri = _652.detail[m.range.y + t];
+            _662.indices[at * 3u] = name | (tri & 255u);
+            _662.indices[(at * 3u) + 1u] = name | ((tri >> 8u) & 255u);
+            _662.indices[(at * 3u) + 2u] = name | ((tri >> 16u) & 255u);
+            t += 8u;
+            continue;
+        }
+        else
+        {
+            break;
+        }
+    }
 }
 

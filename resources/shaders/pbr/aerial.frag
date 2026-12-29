@@ -11,6 +11,13 @@ layout(location = 1) out vec4 aerial_sun_m;
 #include "visu/sky.glsl"
 #include "visu/aerial.glsl"
 
+layout(std140, set = 0, binding = 3) uniform SkyVeilUniforms {
+    // rgb the clouds' mean radiance from below, w how far they close the sky (visu::graphics::SkyVeil)
+    vec4 u_deck;
+};
+
+#include "visu/overcast.glsl"
+
 const float AERIAL_HALF_MAX = 65504.0;
 
 void main()
@@ -32,6 +39,14 @@ void main()
         float mu_m = dot(dir, u_sky_moon.xyz);
         light += (u_sky_moon.w * scale) * u_sky_moon_color.rgb
             * (s.moon_r * sky_phase_rayleigh(mu_m) + s.moon_m * sky_phase_mie(mu_m));
+    }
+
+    // the same air under a closed sky: lit by the clouds from everywhere alike
+    if (u_deck.w > 0.0) {
+        float open = 1.0 - u_deck.w;
+        vec3 lost = 1.0 - exp(-(u_sky_rayleigh.xyz * s.depth.x + vec3(u_sky_mie.y) * s.depth.y));
+        light = light * open + u_deck.rgb * lost * (0.75 * u_deck.w);
+        s.sun_m *= open;
     }
 
     // the path's optical depth in metres of ground-level air, Rayleigh and Mie apart: the lookup

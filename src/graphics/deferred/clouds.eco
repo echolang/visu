@@ -88,6 +88,19 @@ public struct Clouds
     public float32 $scale = 16000.0f;
 
     /**
+     * 1 for heaps with sky between them, 0 for one flat sheet: at `coverage` 1 that closes the sky
+     * (`SkyVeil`), and the land lies in the light of the clouds instead of the sun's.
+     */
+    public float32 $heap = 1.0f;
+
+    /**
+     * Share of the sky under thin streaks of ice, `highBase` metres up. They come with the layer: none
+     * while it is off.
+     */
+    public float32 $high = 0.0f;
+    public float32 $highBase = 8500.0f;
+
+    /**
      * Metres a second the layer drifts, along x and z.
      */
     public Vec2 $wind = Vec2(8.0f, 3.5f);
@@ -141,6 +154,7 @@ public struct Clouds
             && $this->base == $other->base
             && $this->thickness == $other->thickness
             && $this->scale == $other->scale
+            && $this->heap == $other->heap
             && $this->lumps == $other->lumps;
     }
 }
@@ -149,6 +163,8 @@ operator (Clouds $a) == (Clouds $b) : bool
 {
     return $a->sameLayer($b)
         && $a->enabled == $b->enabled
+        && $a->high == $b->high
+        && $a->highBase == $b->highBase
         && $a->wind->x == $b->wind->x
         && $a->wind->y == $b->wind->y
         && $a->start->x == $b->start->x
@@ -190,7 +206,7 @@ internal struct CloudUniforms
     public Vec4 $shape = Vec4(0.0f);
 
     /**
-     * Metres the wind has carried the tile in xy, metres the wisps have risen in z.
+     * Metres the wind has carried the tile in xy, metres the wisps have risen in z, `cloudSheet` in w.
      */
     public Vec4 $wind = Vec4(0.0f);
 
@@ -268,6 +284,58 @@ internal struct CloudSheetUniforms
      */
     public Vec4 $bright = Vec4(0.0f);
     public Vec4 $dark = Vec4(0.0f);
+}
+
+/**
+ * The high clouds for the main view's sky; mirrors HighCloudUniforms in visu/high_clouds.glsl.
+ */
+internal struct HighCloudUniforms
+{
+    /**
+     * Metres drifted in xy, one over the tile's side in z, metres over the eye in w.
+     */
+    public Vec4 $place = Vec4(0.0f);
+
+    /**
+     * The light on them, the share of the sky they stand in in w; the sky's, the planet's radius in w.
+     */
+    public Vec4 $light = Vec4(0.0f);
+    public Vec4 $sky = Vec4(0.0f);
+
+    /**
+     * Towards that light.
+     */
+    public Vec4 $to = Vec4(0.0f);
+}
+
+/**
+ * Side of the tile of high clouds, metres, and how much faster than the low ones they go.
+ */
+internal const float32 HIGH_CLOUD_TILE = 46000.0f;
+internal const float32 HIGH_CLOUD_RACES = 2.5f;
+
+/**
+ * `$open` is the sky's own light, before any veil.
+ */
+internal function highClouds(const Clouds& $clouds, const Sky& $sky, const Moon& $moon, Vec3 $open, Vec3 $eye, float64 $seconds) : HighCloudUniforms
+{
+    HighCloudUniforms $u = HighCloudUniforms();
+    if ($clouds->high <= 0.0f) {
+        return $u;
+    }
+
+    float32 $speed = HIGH_CLOUD_RACES;
+    $u->place = Vec4(
+        cloudWrap($clouds->wind->x * $speed, HIGH_CLOUD_TILE, $seconds, $clouds->start->x * $speed),
+        cloudWrap($clouds->wind->y * $speed, HIGH_CLOUD_TILE, $seconds, $clouds->start->y * $speed),
+        1.0f / HIGH_CLOUD_TILE,
+        math::max($clouds->highBase - $eye->y, 500.0f)
+    );
+    DirectionalLight $light = cloudLight($clouds, $sky, $moon);
+    $u->light = Vec4($light->color * $light->intensity, math::clamp($clouds->high, 0.0f, 1.0f));
+    $u->sky = Vec4($open * 0.9f, SKY_PLANET_RADIUS);
+    $u->to = Vec4(-$light->direction, 0.0f);
+    return $u;
 }
 
 /**
@@ -389,7 +457,7 @@ internal function cloudDensityUniforms(const Clouds& $clouds, Vec2 $drift) : Clo
         cloudReach($clouds->coverage)
     );
     $u->shape = Vec4(CLOUD_EXTINCTION * math::max($clouds->density, 0.0f), cloudCut($clouds), $clouds->wisps, 7.0f);
-    $u->wind = Vec4($drift->x, $drift->y, 0.0f, 0.0f);
+    $u->wind = Vec4($drift->x, $drift->y, 0.0f, cloudSheet($clouds));
     return $u;
 }
 

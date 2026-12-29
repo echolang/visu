@@ -38,6 +38,11 @@ struct SkyUniforms
     float4 u_sky_ozone;
 };
 
+struct SkyVeilUniforms
+{
+    float4 u_deck;
+};
+
 struct fs_out
 {
     float4 aerial_light [[color(0)]];
@@ -226,10 +231,10 @@ float sky_phase_mie(thread const float& mu, constant SkyUniforms& _104)
 {
     float g = _104.u_sky_mie.z;
     float gg = g * g;
-    return (0.119366206228733062744140625 * ((1.0 - gg) * (1.0 + (mu * mu)))) / ((2.0 + gg) * pow((1.0 + gg) - ((2.0 * g) * mu), 1.5));
+    return (0.119366206228733062744140625 * ((1.0 - gg) * (1.0 + (mu * mu)))) / ((2.0 + gg) * powr((1.0 + gg) - ((2.0 * g) * mu), 1.5));
 }
 
-fragment fs_out fs(constant SkyUniforms& _104 [[buffer(4)]], float4 gl_FragCoord [[position]])
+fragment fs_out fs(constant SkyUniforms& _104 [[buffer(4)]], constant SkyVeilUniforms& _700 [[buffer(5)]], float4 gl_FragCoord [[position]])
 {
     fs_out out = {};
     float column = floor(gl_FragCoord.x);
@@ -255,6 +260,13 @@ fragment fs_out fs(constant SkyUniforms& _104 [[buffer(4)]], float4 gl_FragCoord
         float param_8 = mu_m;
         float param_9 = mu_m;
         light += ((_104.u_sky_moon_color.xyz * (_104.u_sky_moon.w * scale)) * ((s.moon_r * sky_phase_rayleigh(param_8)) + (s.moon_m * sky_phase_mie(param_9, _104))));
+    }
+    if (_700.u_deck.w > 0.0)
+    {
+        float open = 1.0 - _700.u_deck.w;
+        float3 lost = float3(1.0) - exp(-((_104.u_sky_rayleigh.xyz * s.depth.x) + (float3(_104.u_sky_mie.y) * s.depth.y)));
+        light = (light * open) + ((_700.u_deck.xyz * lost) * (0.75 * _700.u_deck.w));
+        s.sun_m *= open;
     }
     float rayleigh_depth = s.depth.x;
     float mie_depth = s.depth.y;

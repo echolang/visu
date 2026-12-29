@@ -1,0 +1,133 @@
+/**
+ * What the weather has left on the ground: how wet it is, how full the puddles stand and how much
+ * of it is white. It follows from the air of the last days alone. `after` solves a stretch of
+ * steady air in one go, so a night slept through ends where a night watched would.
+ */
+
+namespace visu::weather;
+
+use std::math;
+
+public struct GroundState
+{
+    /**
+     * 0 dry, 1 soaked through and shining.
+     */
+    public float32 $wetness = 0.0f;
+
+    /**
+     * How full the hollows stand, 0 to 1.
+     */
+    public float32 $puddles = 0.0f;
+
+    /**
+     * How much is under snow, 0 to 1.
+     */
+    public float32 $snow = 0.0f;
+
+    /**
+     * True while there is nothing on it at all.
+     */
+    public const function bare() : bool
+    {
+        return $this->wetness <= 0.0f && $this->puddles <= 0.0f && $this->snow <= 0.0f;
+    }
+
+    /**
+     * The ground `$hours` later under `$air` that stays as it is.
+     */
+    public const function after(const Conditions& $air, float32 $hours) : GroundState
+    {
+        if ($hours <= 0.0f) {
+            return $this;
+        }
+
+        float32 $melt = groundMelt($air);
+        float32 $gain = $air->snow * GROUND_COVER_PER_MM - $melt;
+        // what melts wets the ground, but only until the last of it is gone
+        if ($this->snow > 0.0f && $gain < 0.0f) {
+            float32 $left = $this->snow / -$gain;
+            if ($left < $hours) {
+                GroundState $clear = $this->under($air, $left, $gain, $melt);
+                $clear->snow = 0.0f;
+                return $clear->under($air, $hours - $left, 0.0f, 0.0f);
+            }
+
+            return $this->under($air, $hours, $gain, $melt);
+        }
+
+        return $this->under($air, $hours, math::max($gain, 0.0f), 0.0f);
+    }
+
+    /**
+     * A stretch over which snow gains `$gain` an hour and `$melt` of it runs off.
+     */
+    private const function under(const Conditions& $air, float32 $hours, float32 $gain, float32 $melt) : GroundState
+    {
+        float32 $water = $air->rain + $melt * GROUND_MELT_MM;
+        float32 $dry = groundDrying($air);
+        GroundState $out = GroundState();
+        $out->wetness = settled($this->wetness, $water * GROUND_WET_PER_MM, $dry, $hours);
+        $out->puddles = settled($this->puddles, $water * GROUND_FILL_PER_MM, 0.12f + 0.35f * $dry, $hours);
+        $out->snow = math::clamp($this->snow + $gain * $hours, 0.0f, 1.0f);
+        return $out;
+    }
+}
+
+/**
+ * Share of the ground a millimetre of water wets, fills and covers while all of it is still bare.
+ */
+internal const float32 GROUND_WET_PER_MM = 1.6f;
+internal const float32 GROUND_FILL_PER_MM = 0.28f;
+internal const float32 GROUND_COVER_PER_MM = 0.32f;
+
+/**
+ * Millimetres of water in a full cover of snow.
+ */
+internal const float32 GROUND_MELT_MM = 6.0f;
+
+/**
+ * What is under this counts as dry, or as empty, or as gone.
+ */
+internal const float32 GROUND_NOTHING = 0.004f;
+
+/**
+ * Cover that melts in an hour: with every degree over freezing, faster in the rain.
+ */
+internal function groundMelt(const Conditions& $air) : float32
+{
+    float32 $warm = math::max($air->temperature, 0.0f);
+    return $warm * (0.02f + 0.004f * $air->rain);
+}
+
+/**
+ * How fast the ground dries, per hour: warmth, wind and an open sky. A summer noon dries a road in
+ * an hour, a grey winter day hardly does.
+ */
+internal function groundDrying(const Conditions& $air) : float32
+{
+    float32 $warm = math::clamp(($air->temperature + 2.0f) / 26.0f, 0.05f, 1.5f);
+    float32 $open = 1.0f - 0.75f * math::clamp($air->coverage, 0.0f, 1.0f);
+    float32 $damp = 1.0f / (1.0f + 400.0f * $air->haze);
+    return 1.7f * $warm * $open * (0.7f + 0.3f * $air->wind) * $damp;
+}
+
+/**
+ * Where a level `$from` stands after `$hours`, when it fills by `$fill` of what is empty an hour and
+ * drains by `$drain` of what is full.
+ */
+private function settled(float32 $from, float32 $fill, float32 $drain, float32 $hours) : float32
+{
+    float32 $rate = $fill + $drain;
+    if ($rate <= 0.0f) {
+        return $from;
+    }
+
+    float32 $end = $fill / $rate;
+    float32 $now = $end + ($from - $end) * math::exp(-$rate * $hours);
+    if ($fill <= 0.0f && $now < GROUND_NOTHING) {
+        return 0.0f;
+    }
+
+    return math::clamp($now, 0.0f, 1.0f);
+}

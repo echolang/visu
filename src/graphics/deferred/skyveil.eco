@@ -1,0 +1,130 @@
+/**
+ * What a covered sky does to the light under it. A broken one needs nothing: each cloud throws its
+ * own shadow. Once the layer closes (`Clouds.heap` towards 0, `coverage` towards 1) no sun comes
+ * through, and the light of the sky is no longer blue air but the cloud itself, grey and brightest
+ * overhead. The renderer solves it once a frame from the clouds and hands it on: the sun and the moon
+ * are dimmed before anything reads them, and the tables and cubes that hold the sky's light are filled
+ * with the deck's (`AtmosphereTable`, `VeiledSky`), so no shader that lights anything knows of it.
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::math::{Vec3, Vec4, normalize};
+
+public struct SkyVeil
+{
+    /**
+     * How far the sky is closed, 0 to 1.
+     */
+    public float32 $closed = 0.0f;
+
+    /**
+     * Share of the sun and the moon left on the land.
+     */
+    public float32 $direct = 1.0f;
+
+    /**
+     * Mean radiance the clouds' undersides send down.
+     */
+    public Vec3 $deck = Vec3(0.0f, 0.0f, 0.0f);
+
+    public const function active() : bool
+    {
+        return $this->closed > 0.0f;
+    }
+
+    /**
+     * For the fills at slot 3: the deck in rgb, how far it is closed in w.
+     */
+    internal const function uniforms() : Vec4
+    {
+        return Vec4($this->deck->x, $this->deck->y, $this->deck->z, $this->closed);
+    }
+}
+
+/**
+ * Share of the sun a full sky of high ice clouds takes.
+ */
+internal const float32 HIGH_CLOUD_SHADE = 0.22f;
+
+/**
+ * Light through a thin deck, and the metres of cloud that halve it.
+ */
+internal const float32 DECK_PASS = 0.75f;
+internal const float32 DECK_HALVES = 1800.0f;
+
+/**
+ * Colour of light that went through a cloud, at a luminance of 1.
+ */
+internal const Vec3 DECK_TINT = Vec3(0.965f, 1.0f, 1.075f);
+
+/**
+ * How much of the layer is one sheet with no sky between, 0 to 1.
+ */
+public function cloudSheet(const Clouds& $clouds) : float32
+{
+    return cloudRamp($clouds->coverage, 0.7f, 1.0f) * cloudRamp(1.0f - $clouds->heap, 0.0f, 0.6f);
+}
+
+/**
+ * How far `$clouds` close the sky, and the direct light they leave. `deck` waits for `deckLight`.
+ */
+public function skyVeil(const Clouds& $clouds) : SkyVeil
+{
+    SkyVeil $veil = SkyVeil();
+    if (!$clouds->enabled) {
+        return $veil;
+    }
+
+    $veil->closed = cloudRamp(cloudSheet($clouds), 0.12f, 0.7f);
+    $veil->direct = (1.0f - $veil->closed) * (1.0f - HIGH_CLOUD_SHADE * math::clamp($clouds->high, 0.0f, 1.0f));
+    return $veil;
+}
+
+/**
+ * The radiance under the deck of `$clouds`: all the light that falls on its top, from the sun, the moon
+ * and the open dome `$dome`, less what is lost on the way through, sent down from everywhere.
+ */
+public function deckLight(const Clouds& $clouds, Vec3 $dome, const DirectionalLight& $sun, const Moon& $moon) : Vec3
+{
+    float32 $top = math::PI_F32 * luminance($dome) + fallsOnTop($sun);
+    if ($moon->enabled) {
+        $top = $top + fallsOnTop($moon->light);
+    }
+
+    float32 $through = DECK_PASS / (1.0f + math::max($clouds->thickness * $clouds->density, 0.0f) / DECK_HALVES);
+    return DECK_TINT * ($top * $through / math::PI_F32);
+}
+
+/**
+ * `$light` with the share a veil leaves of it. The last hundredth is none, so nothing is drawn for a
+ * shadow nobody sees.
+ */
+internal function veiled(DirectionalLight $light, const SkyVeil& $veil) : DirectionalLight
+{
+    if ($veil->direct >= 1.0f) {
+        return $light;
+    }
+
+    if ($veil->direct < 0.01f) {
+        $light->intensity = 0.0f;
+        return $light;
+    }
+
+    $light->intensity = $light->intensity * $veil->direct;
+    return $light;
+}
+
+private function fallsOnTop(const DirectionalLight& $light) : float32
+{
+    // a grazing sun still lights the sides of the heaps on top
+    float32 $up = math::max(-normalize($light->direction)->y, 0.0f) + 0.04f;
+    return luminance($light->color) * math::max($light->intensity, 0.0f) * $up;
+}
+
+internal function cloudRamp(float32 $x, float32 $from, float32 $to) : float32
+{
+    float32 $t = math::clamp(($x - $from) / ($to - $from), 0.0f, 1.0f);
+    return $t * $t * (3.0f - 2.0f * $t);
+}

@@ -1,0 +1,107 @@
+/**
+ * A depth target copied into one layer of a depth array within the frame: how a resting shadow map lands.
+ */
+
+use visu::graphics::{
+    CallbackPass, ClearPass, ClearPassOptions, DepthTarget, Device, Frame, GpuPass, IoSink, Mesh, Pipeline,
+    PipelineError, Raster, RenderContext, RenderEncoder, RenderPassDesc, Sampler, SamplerDesc, ShaderCollection,
+    TEXTURE_RENDER_TARGET, TEXTURE_SAMPLED, TEXTURE_TRANSFER_DST, TEXTURE_TRANSFER_SRC, TargetRef, Texture,
+    TextureDesc, VertexLayout
+};
+use visu::math::Vec4;
+
+public function checkLayerCopy(GpuContext $gpu) : void
+{
+    assert(copiedInto($gpu, 1) > 180, 'the copy is in its layer');
+    assert(copiedInto($gpu, 0) < 80, 'and in no other');
+}
+
+/**
+ * Two layers at 0.25, a copy of 0.75 into `$layer`: what layer 1 shows then.
+ */
+private function copiedInto(GpuContext $gpu, int32 $layer) : uint8
+{
+    ShaderCollection $shaders = ShaderCollection($gpu->device, shaderDir());
+    guard $shaders->scan() else ($e) {
+        die($e->message());
+    }
+
+    $ref = guard $shaders->shader('arraylayer') else ($e) {
+        die($e->message());
+    }
+    guard $ref->load() else ($e) {
+        die($e->message());
+    }
+
+    TextureDesc $one = TextureDesc($format: .depth32f, $width: 16, $height: 16);
+    $one->usage = TEXTURE_RENDER_TARGET | TEXTURE_TRANSFER_SRC;
+    Texture $side = Texture($gpu->device, 'layercopy.side', $one);
+    TextureDesc $many = TextureDesc($format: .depth32f, $width: 16, $height: 16);
+    $many->kind = .array2D;
+    $many->arrayLength = 2;
+    $many->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET | TEXTURE_TRANSFER_DST;
+    Texture $layers = Texture($gpu->device, 'layercopy.layers', $many);
+    SamplerDesc $near = SamplerDesc();
+    $near->min = .nearest;
+    $near->mag = .nearest;
+    Sampler $samp = $gpu->device->createSampler($near);
+
+    $gpu->runFrame(function(Pipeline $p) : void {
+        TargetRef $t = offscreen64($p, 'layercopy');
+        $p->add(ClearPass($t, ClearPassOptions(color: Vec4(0.0f, 0.0f, 0.0f, 1.0f))));
+        $p->add(CallbackPass(
+            'layercopy-draw',
+            setup: function(Pipeline $pipe, Frame $frame, IoSink $io) : void {
+                $io->writes($t);
+            },
+            execute: function(RenderContext $ctx) : status<PipelineError> {
+                Device $device = $ctx->device;
+                clearDepth($device, DepthTarget($layers, face: 0), 0.25f);
+                clearDepth($device, DepthTarget($layers, face: 1), 0.25f);
+                clearDepth($device, DepthTarget($side), 0.75f);
+                $device->copyTextureLayer($side, $layers, $layer);
+                $device->transitionTexture($layers, .shaderRead);
+                Mesh $mesh = $ctx->pool->cache<Mesh>('quad', function() : Mesh {
+                    return .quad($device);
+                });
+                RenderEncoder $enc = guard $ctx->beginRender($t) else ($e) {
+                    return .error($e);
+                }
+                GpuPass $pass = GpuPass($ref->program(), VertexLayout::pos3uv2(), Raster::none());
+                $pass->bind($enc);
+                $enc->bindTexture(0, $layers, $samp);
+                $mesh->draw($enc);
+                $enc->endRender();
+                return .ok;
+            }
+        ));
+    });
+
+    array<uint8> $pixels = $gpu->readOffscreen('layercopy');
+    $shaders->destroy();
+    $side->destroy();
+    $layers->destroy();
+    return $pixels[0];
+}
+
+private function clearDepth(Device $device, DepthTarget $target, float32 $to) : void
+{
+    DepthTarget $depth = $target;
+    $depth->load = .clear;
+    $depth->store = .store;
+    $depth->clearDepth = $to;
+    RenderPassDesc $desc = RenderPassDesc();
+    $desc->depth = $depth;
+    RenderEncoder $enc = $device->beginRender($desc);
+    $enc->endRender();
+}
+
+#[if: os != darwin]
+#[group: "glfw"]
+test gpu_layer_copy
+{
+    GpuContext $gpu = gpuHidden('layercopy');
+    checkLayerCopy($gpu);
+    $gpu->end();
+}
+#[end]

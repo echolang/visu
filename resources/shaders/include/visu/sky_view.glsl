@@ -107,6 +107,9 @@ vec3 sky_radiance_lut(vec3 dir, sampler2DArray lut)
     vec3 color = sky_scatter_color(dir, sun_r.rgb, sun_m.rgb, moon_r.rgb, moon_m.rgb);
 
     if (!ground) {
+#ifdef VISU_SKY_VEIL
+        color += textureLod(lut, vec3(uv, 4.0), 0.0).rgb;
+#endif
         return sky_lights(dir, transmittance, color) * u_sky_ground.w;
     }
 

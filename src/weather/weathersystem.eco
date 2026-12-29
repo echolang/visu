@@ -1,0 +1,76 @@
+/**
+ * Steps a `Weather` once an update by the app's own clock and has every part show it. Bind it after
+ * the clock and the sky, before whatever asks. `$hours` answers how many hours of the app's calendar
+ * have gone by; one that stands still is weather that stands still, though blending goes on.
+ */
+
+namespace visu::weather;
+
+use visu::ecs::{Entities, Schedule, System};
+use visu::graphics::RenderContext;
+
+public class WeatherSystem : System
+{
+    public Weather $weather;
+    private function<float64()> $hours;
+    private array<WeatherPart> $parts;
+    private float64 $seconds = -1.0;
+
+    public constructor(Weather $weather, function<float64()> $hours)
+    {
+        $this->weather = $weather;
+        $this->hours = $hours;
+        $this->parts = array<WeatherPart>();
+    }
+
+    /**
+     * Parts are applied in the order they came.
+     */
+    public function add(WeatherPart $part) : void
+    {
+        $this->parts->push($part);
+    }
+
+    public function schedule(Schedule& $schedule) : void
+    {
+        $schedule->render = false;
+    }
+
+    /**
+     * The first frame already stands in its weather.
+     */
+    public function register(Entities $world) : void
+    {
+        $this->update($world);
+    }
+
+    public function unregister(Entities $world) : void
+    {
+        foreach ($this->parts as $part) {
+            $part->release();
+        }
+    }
+
+    public function update(Entities $world) : void
+    {
+        visu::profile::begin('weather');
+        float64 $now = visu::runtime::seconds();
+        float64 $since = 0.0;
+        if ($this->seconds >= 0.0 && $now > $this->seconds) {
+            $since = $now - $this->seconds;
+        }
+
+        $this->seconds = $now;
+        function<float64()> $hours = $this->hours;
+        $this->weather->step($hours(), $since as float32);
+        foreach ($this->parts as $part) {
+            $part->apply($this->weather);
+        }
+
+        visu::profile::end();
+    }
+
+    public function render(Entities $world, RenderContext $ctx) : void
+    {
+    }
+}
