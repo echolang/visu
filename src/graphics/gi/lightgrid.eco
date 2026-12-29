@@ -1,0 +1,193 @@
+/**
+ * The lamps round the eye by place, for light asked for away from the screen: a grid of cells in the
+ * world, each with the strongest lamps that reach it (`gi_grid.comp`). `LightCull` only knows what
+ * the camera sees. Filled anew when a lamp changed or the eye left its cell, and not otherwise.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4};
+
+internal const float32 LIGHT_GRID_METRES = 8.0f;
+internal const int32 LIGHT_GRID_ACROSS = 40;
+internal const int32 LIGHT_GRID_HIGH = 12;
+
+/**
+ * Words a cell takes: how many lamps, then their slots. `GI_CELL_WORDS` in `visu/gi_world.glsl`.
+ */
+internal const int32 LIGHT_GRID_WORDS = 16;
+
+/**
+ * Most lamps near the eye the grid is filled from.
+ */
+internal const int32 LIGHT_GRID_NEAR = 1024;
+
+/**
+ * `gi_grid.comp`'s uniform (std140).
+ */
+internal struct LightGridParams
+{
+    public Vec4 $corner;
+    public uint32 $across;
+    public uint32 $high;
+    public uint32 $deep;
+    public uint32 $lamps;
+}
+
+internal class LightGrid
+{
+    private Device $device;
+    private Buffer? $cells;
+    private array<uint32> $near;
+
+    /**
+     * The table as the cells hold it, and where they stand.
+     */
+    private int64 $version;
+    private Vec3 $corner;
+
+    /**
+     * Lamps the cells were filled from.
+     */
+    public int32 $lamps;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->cells = null;
+        $this->near = arr::room<uint32>(LIGHT_GRID_NEAR as usize);
+        $this->version = -1;
+        $this->corner = Vec3(0.0f);
+        $this->lamps = 0;
+    }
+
+    /**
+     * Bring the cells round `$eye` up to `$table`, null for a frame without one. Opens a compute
+     * encoder when there is something to do.
+     */
+    public function update(RenderContext $ctx, LightTable? $table, Vec3 $eye) : void
+    {
+        LightTable $lights = guard $table else {
+            $this->lamps = 0;
+            $this->version = -1;
+            return;
+        }
+        if (!$lights->ready()) {
+            $this->lamps = 0;
+            return;
+        }
+
+        Vec3 $corner = gridCorner($eye);
+        if ($this->cells != null && $lights->version == $this->version && $corner == $this->corner) {
+            return;
+        }
+
+        $this->version = $lights->version;
+        $this->corner = $corner;
+        $this->gather($lights);
+        Buffer $cells = $this->ensureCells();
+        if ($this->lamps == 0) {
+            return;
+        }
+
+        uint64 $bytes = ($this->near->count() as uint64) * 4;
+        TransientSlice $slice = $this->device->allocTransient($bytes, $this->device->limits->storageAlign);
+        $slice->write<uint32>(ptr<const uint32>(&$this->near[0]), $this->near->count());
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'gi_grid'));
+        $enc->upload(LightGridParams(
+            Vec4($corner, LIGHT_GRID_METRES),
+            LIGHT_GRID_ACROSS as uint32,
+            LIGHT_GRID_HIGH as uint32,
+            LIGHT_GRID_ACROSS as uint32,
+            $this->lamps as uint32
+        ), slot: 0);
+        $enc->bindStorage(0, $lights->buffer());
+        $enc->bindStorage(1, $cells);
+        $enc->bindStorage(2, transient: $slice);
+        $enc->dispatch((LIGHT_GRID_ACROSS * LIGHT_GRID_ACROSS * LIGHT_GRID_HIGH) as uint32);
+        $enc->endCompute();
+    }
+
+    /**
+     * The slots of the lit lamps whose light reaches into the grid.
+     */
+    private function gather(LightTable $lights) : void
+    {
+        $this->near->clear();
+        Vec3 $half = Vec3(LIGHT_GRID_ACROSS as float32, LIGHT_GRID_HIGH as float32, LIGHT_GRID_ACROSS as float32) * (LIGHT_GRID_METRES * 0.5f);
+        Vec3 $middle = $this->corner + $half;
+        int32 $count = $lights->rows();
+        for (int32 $i = 0; $i < $count && $this->near->count() < (LIGHT_GRID_NEAR as usize); $i++) {
+            Vec4 $at = $lights->row($i)->positionRadius;
+            if ($at->w <= 0.0f
+                || std::math::abs($at->x - $middle->x) > $half->x + $at->w
+                || std::math::abs($at->y - $middle->y) > $half->y + $at->w
+                || std::math::abs($at->z - $middle->z) > $half->z + $at->w
+            ) {
+                continue;
+            }
+
+            $this->near[] = $i as uint32;
+        }
+
+        $this->lamps = $this->near->count() as int32;
+    }
+
+    /**
+     * The grid's low corner and metres a cell, then its cells and the lamps in it, as `GiFrame`
+     * holds them.
+     */
+    public const function place() : Vec4
+    {
+        return Vec4($this->corner, LIGHT_GRID_METRES);
+    }
+
+    public const function size() : Vec4
+    {
+        return Vec4(LIGHT_GRID_ACROSS as float32, LIGHT_GRID_HIGH as float32, LIGHT_GRID_ACROSS as float32, $this->lamps as float32);
+    }
+
+    public function ensureCells() : Buffer
+    {
+        Buffer $have = guard $this->cells else {
+            uint64 $bytes = (LIGHT_GRID_ACROSS * LIGHT_GRID_ACROSS * LIGHT_GRID_HIGH * LIGHT_GRID_WORDS * 4) as uint64;
+            Buffer $fresh = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $bytes, 'gi.lamps'));
+            $this->cells = $fresh;
+            return $fresh;
+        }
+        return $have;
+    }
+
+    public function destroy() : void
+    {
+        $this->cells = dropBuffer($this->cells);
+        $this->version = -1;
+        $this->lamps = 0;
+    }
+}
+
+/**
+ * The low corner of the grid that has `$eye` in its middle cell.
+ */
+internal function gridCorner(Vec3 $eye) : Vec3
+{
+    return Vec3(
+        gridLine($eye->x, LIGHT_GRID_ACROSS),
+        gridLine($eye->y, LIGHT_GRID_HIGH),
+        gridLine($eye->z, LIGHT_GRID_ACROSS)
+    );
+}
+
+private function gridLine(float32 $at, int32 $cells) : float32
+{
+    return (std::math::floor($at / LIGHT_GRID_METRES) - (($cells / 2) as float32)) * LIGHT_GRID_METRES;
+}
+
+test the_grid_stands_still_while_the_eye_is_in_its_cell
+{
+    Vec3 $a = gridCorner(Vec3(1.0f, 2.0f, -3.0f));
+    assert($a->x == -160.0f && $a->y == -48.0f && $a->z == -168.0f);
+    assert(gridCorner(Vec3(7.9f, 7.9f, -0.1f)) == $a);
+    assert(gridCorner(Vec3(8.1f, 2.0f, -3.0f))->x == -152.0f);
+}

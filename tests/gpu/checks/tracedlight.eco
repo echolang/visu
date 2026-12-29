@@ -1,0 +1,201 @@
+/**
+ * Traced light in a box of slabs under a sky whose six faces have a colour each: shut, the inside
+ * is as dark as one of black slabs, which shows the sky's reflection alone (that is not traced),
+ * whichever slab one looks at, and with the lid off it is lit. On open ground what is
+ * traced is what the sky's own map gives. Skipped where the device has no ray queries.
+ */
+
+use visu::asset::Assets;
+use visu::components::StaticModel;
+use visu::ecs::{Entities, Entity};
+use visu::geo::{AABB, Pose, Transform};
+use visu::graphics::{
+    Camera, DeferredRenderer, DirectionalLight, Material, Model, ModelBank, Pipeline, Projection, RenderContext,
+    TargetRef, TracedLightMode, buildModel
+};
+use visu::math::{Quat, Vec2, Vec3, length, radians};
+use visu::system::ModelSystem;
+
+internal class SlabRoom
+{
+    public GpuContext $gpu;
+    public Entities $world;
+    public Assets $assets;
+    public DeferredRenderer $renderer;
+    public ModelBank $bank;
+    public ModelSystem $models;
+    public Camera $camera;
+    public Pose $eye;
+    private float32 $tone;
+
+    public constructor(GpuContext $gpu, float32 $tone)
+    {
+        $this->tone = $tone;
+        $this->gpu = $gpu;
+        $this->world = Entities();
+        $this->assets = Assets($gpu->device);
+        $this->renderer = DeferredRenderer($gpu->device);
+        $this->bank = ModelBank($gpu->device, $this->assets);
+        $this->camera = Camera(Projection::perspective);
+        $this->eye = Pose(Vec3(0.0f), Quat(), Vec3(1.0f));
+        guard $this->renderer->load() else ($e) {
+            die($e->message());
+        }
+        // no sun: only the sky gives light
+        $this->renderer->sun = DirectionalLight(Vec3(0.0f, -1.0f, 0.0f), Vec3(1.0f), 0.0f);
+        $this->renderer->renderSkybox = false;
+        $this->renderer->setEnvironment(solidCube($gpu->device, 'slabs.sky'));
+        $this->models = ModelSystem($this->bank, $this->renderer, AABB(Vec3(-20.0f), Vec3(20.0f)));
+        $this->renderer->attach($this->models);
+        $this->stock('floor', Vec3(-2.2f, -1.7f, -2.2f), Vec3(2.2f, -1.5f, 2.2f));
+        $this->stock('lid', Vec3(-2.2f, 1.5f, -2.2f), Vec3(2.2f, 1.7f, 2.2f));
+        $this->stock('left', Vec3(-2.2f, -1.5f, -2.2f), Vec3(-2.0f, 1.5f, 2.2f));
+        $this->stock('right', Vec3(2.0f, -1.5f, -2.2f), Vec3(2.2f, 1.5f, 2.2f));
+        $this->stock('front', Vec3(-2.0f, -1.5f, -2.2f), Vec3(2.0f, 1.5f, -2.0f));
+        $this->stock('back', Vec3(-2.0f, -1.5f, 2.0f), Vec3(2.0f, 1.5f, 2.2f));
+        $this->stock('ground', Vec3(-19.0f, -1.7f, -19.0f), Vec3(19.0f, -1.5f, 19.0f));
+        $this->models->register($this->world);
+    }
+
+    private function stock(string $id, Vec3 $lo, Vec3 $hi) : void
+    {
+        Model $model = buildModel($this->assets, $id, boxModel('all', $lo, $hi));
+        Material $m = Material(id: $id);
+        $m->diffuseColor = Vec3($this->tone);
+        $m->roughnessFactor = 1.0f;
+        $model->materials[0] = $m;
+        $this->bank->adopt($model);
+    }
+
+    public function stand(string $id) : Entity
+    {
+        Entity $e = $this->world->create();
+        $this->world->attach($e, Transform());
+        $this->world->attach($e, StaticModel($id));
+        return $e;
+    }
+
+    /**
+     * What one sees after `$frames` more of them.
+     */
+    public function after(int32 $frames) : array<uint8>
+    {
+        for (int32 $i = 0; $i < $frames; $i++) {
+            drawSlabs($this);
+            $this->world->roll();
+        }
+
+        return $this->gpu->readOffscreen('slabs');
+    }
+
+    /**
+     * The mean of the picture from the middle, looking `$degrees` round and `$tilt` up.
+     */
+    public function seen(float32 $degrees, float32 $tilt, int32 $frames) : Vec3
+    {
+        Quat $turn = Quat(angleAxis: radians($degrees), Vec3(0.0f, 1.0f, 0.0f)) * Quat(angleAxis: radians($tilt), Vec3(1.0f, 0.0f, 0.0f));
+        $this->eye = Pose(Vec3(0.1f, 0.0f, 0.1f), $turn, Vec3(1.0f));
+        array<uint8> $pixels = $this->after($frames);
+        Vec3 $sum = Vec3(0.0f);
+        for (usize $i = 0; $i < 4096; $i++) {
+            $sum = $sum + Vec3($pixels[$i * 4] as float32, $pixels[$i * 4 + 1] as float32, $pixels[$i * 4 + 2] as float32);
+        }
+
+        return $sum / 4096.0f;
+    }
+
+    /**
+     * Shut it, with the sky up and the light traced, and answer the lid.
+     */
+    public function shut() : Entity
+    {
+        foreach (['floor', 'left', 'right', 'front', 'back'] as const &$id) {
+            $this->stand($id);
+        }
+
+        Entity $lid = $this->stand('lid');
+        int32 $frames = 0;
+        while ($frames < 3 || !$this->renderer->iblReady()) {
+            $this->after(1);
+            $frames++;
+            assert($frames < 300, 'traced light: the sky settles');
+        }
+
+        return $lid;
+    }
+
+    public function destroy() : void
+    {
+        $this->models->unregister($this->world);
+        $this->bank->destroy();
+        $this->renderer->destroy();
+    }
+}
+
+private function drawSlabs(SlabRoom $room) : void
+{
+    $room->gpu->runFrame(function(Pipeline $p, RenderContext $ctx) : void {
+        TargetRef $out = offscreen64($p, 'slabs');
+        $ctx->frame->set($room->camera->data($room->eye, 64, 64, 1.0f, 1.0f, 0.0f));
+        $room->renderer->render($ctx, $out);
+    });
+}
+
+public function checkTracedLight(GpuContext $gpu) : void
+{
+    if (!$gpu->device->limits()->rayQuery) {
+        echo 'traced light: skipped, this device has no ray queries';
+        return;
+    }
+
+    SlabRoom $room = SlabRoom($gpu, 0.7f);
+    SlabRoom $black = SlabRoom($gpu, 0.0f);
+    Entity $lid = $room->shut();
+    $black->shut();
+    Vec3 $maps = $room->seen(0.0f, 0.0f, 1);
+    $room->renderer->tracedLight->force(TracedLightMode::on);
+    $black->renderer->tracedLight->force(TracedLightMode::on);
+    $room->after(120);
+    $black->after(10);
+    array<Vec2> $ways = [Vec2(0.0f, 0.0f), Vec2(90.0f, 0.0f), Vec2(180.0f, 0.0f), Vec2(270.0f, 0.0f), Vec2(0.0f, 89.0f), Vec2(0.0f, -89.0f)];
+    foreach ($ways as $way) {
+        Vec3 $slab = $room->seen($way->x, $way->y, 2);
+        Vec3 $gloss = $black->seen($way->x, $way->y, 2);
+        float32 $more = length($slab - $gloss);
+        echo "traced light: shut, {$way->x:.0f} round {$way->y:.0f} up: {$slab->x:.2f} {$slab->y:.2f} {$slab->z:.2f}, {$more:.2f} over black";
+        assert($more < 1.0f, 'traced light: no light in a shut room');
+    }
+
+    assert(length($maps) > 30.0f, 'traced light: the maps alone know of no room');
+
+    // the lid off: the sky comes in
+    $room->world->destroy($lid);
+    Vec3 $open = $room->seen(0.0f, 0.0f, 150);
+    assert(length($open) > 30.0f, 'traced light: without a lid the wall is lit');
+
+    // open ground: what is traced is what the map says
+    array<Entity> $slabs = array<Entity>();
+    foreach ($room->world->view<StaticModel>() as $id => const &$model) {
+        $slabs[] = $id;
+    }
+
+    foreach ($slabs as $slab) {
+        $room->world->destroy($slab);
+    }
+
+    $room->stand('ground');
+    // from the start: probes that settled take hundreds of frames to forget the room
+    $room->renderer->tracedLight->force(TracedLightMode::off);
+    $room->after(3);
+    $room->renderer->tracedLight->force(TracedLightMode::on);
+    Vec3 $traced = $room->seen(0.0f, -89.0f, 200);
+    $room->renderer->tracedLight->force(TracedLightMode::off);
+    Vec3 $mapped = $room->seen(0.0f, -89.0f, 3);
+    Vec3 $off = $traced - $mapped;
+    echo "traced light: open {$open->x:.1f} {$open->y:.1f} {$open->z:.1f}, ground {$traced->x:.1f} {$traced->y:.1f} {$traced->z:.1f} against {$mapped->x:.1f} {$mapped->y:.1f} {$mapped->z:.1f}";
+    assert(std::math::abs($off->x) + std::math::abs($off->y) + std::math::abs($off->z) < 0.03f * ($mapped->x + $mapped->y + $mapped->z), 'traced light: open ground gets the sky');
+
+    $gpu->device->waitIdle();
+    $room->destroy();
+    $black->destroy();
+}

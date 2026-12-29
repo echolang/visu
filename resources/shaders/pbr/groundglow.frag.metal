@@ -23,6 +23,7 @@ struct GroundGlowUniforms
 {
     float4 u_map;
     float4 u_light;
+    float4 u_reach;
 };
 
 struct fs_out
@@ -98,6 +99,10 @@ fragment fs_out fs(fs_in in [[stage_in]], constant GroundGlowUniforms& _91 [[buf
     if ((((id == 6u) || (id == 7u)) || (id == 8u)) || (id == 9u))
     {
         arrives *= _91.u_light.w;
+    }
+    if (_91.u_reach.x > 0.0)
+    {
+        arrives *= smoothstep(_91.u_reach.x - _91.u_reach.y, _91.u_reach.x, length(position.xyz));
     }
     out.fragment_color = float4(((albedo * arrives) * _91.u_light.xyz) * open, 1.0);
     return out;

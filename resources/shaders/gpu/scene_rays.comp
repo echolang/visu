@@ -26,7 +26,8 @@ layout(std140, set = 0, binding = 0) uniform SceneRayParams {
     uvec4 u_window;
     // x the grid's rows, y active rows, z mode (0 count, 1 write), w the row layout
     uvec4 u_counts;
-    // x most rows, y the mask every row carries, zw unused
+    // x most rows, y the mask of a row that is solid throughout, z what one with leaves writes: 1
+    // itself, 2 its stand-in, w unused
     uvec4 u_rows;
     // scene_lod_next's step and, in x, the frame the level words are stepped in
     vec4 u_lod;
@@ -53,7 +54,7 @@ layout(std430, set = 2, binding = 4) readonly buffer Poses {
     ScenePose poses[];
 };
 
-// RayBottomGpu: x, y the handle, z first geometry, w geometries
+// RayBottomGpu: x, y the handle, z first geometry, w geometries | RAY_BOTTOM_CUTOUT
 layout(std430, set = 2, binding = 5) readonly buffer Bottoms {
     uvec4 bottoms[];
 };
@@ -85,41 +86,56 @@ layout(std430, set = 2, binding = 9) readonly buffer Levels {
 shared uint s_scan[64];
 shared uint s_total;
 
-// whether `row` becomes a row here: its bottom row in `bottomRow`
-bool ray_member(uint row, bool fromActive, out uint bottomRow)
+// how many rows `row` writes here: the bottom row of itself in `bottomRow` and of its stand-in in
+// `solidRow`, 0xFFFFFFFF where it writes none
+uint ray_member(uint row, bool fromActive, out uint bottomRow, out uint solidRow)
 {
-    bottomRow = 0u;
+    bottomRow = RAY_NO_BOTTOM;
+    solidRow = RAY_NO_BOTTOM;
     SceneInstance inst = instances[row];
     uint flags = inst.meta.y;
     uint need = SCENE_INSTANCE_LIVE | SCENE_INSTANCE_CASTS;
     if ((flags & need) != need || (flags & SCENE_INSTANCE_SKINNED) != 0u) {
-        return false;
+        return 0u;
     }
 
     bool listed = (flags & SCENE_INSTANCE_ACTIVE) != 0u;
     if (listed != fromActive) {
-        return false;
+        return 0u;
     }
 
     vec3 near = clamp(u_reach.xyz, inst.lo.xyz, inst.hi.xyz) - u_reach.xyz;
     if (dot(near, near) > u_reach.w * u_reach.w) {
-        return false;
+        return 0u;
     }
 
     SceneModel m = models[inst.meta.x];
     if (m.head.w == RAY_NO_BOTTOM) {
-        return false;
+        return 0u;
     }
 
     float dist = scene_box_distance(u_eye.xyz, inst.lo.xyz, inst.hi.xyz);
     uint level = scene_lod_settled(scene_lod_next(levels[row], m, dist, inst.lo.w, u_eye.w, u_lod, u_fade.x));
     if (level >= m.head.x) {
-        return false;
+        return 0u;
     }
 
-    bottomRow = m.head.w + level;
-    uvec4 b = bottoms[bottomRow];
-    return b.x != 0u || b.y != 0u;
+    uvec4 b = bottoms[m.head.w + level];
+    uint wrote = 0u;
+    bool there = b.x != 0u || b.y != 0u;
+    if (there && ((b.w & RAY_BOTTOM_CUTOUT) == 0u || (u_rows.z & 1u) != 0u)) {
+        bottomRow = m.head.w + level;
+        wrote++;
+    }
+    // past its levels lies the stand-in; a level without a mask is its own
+    if ((u_rows.z & 2u) != 0u && (b.w & RAY_BOTTOM_CUTOUT) != 0u) {
+        uvec4 s = bottoms[m.head.w + m.head.x];
+        if (s.x != 0u || s.y != 0u) {
+            solidRow = m.head.w + m.head.x;
+            wrote++;
+        }
+    }
+    return wrote;
 }
 
 void main()
@@ -163,14 +179,14 @@ void main()
     for (uint i0 = 0u; i0 < count; i0 += 64u) {
         uint i = i0 + t;
         uint bottomRow = 0u;
+        uint solidRow = 0u;
         uint row = 0u;
-        bool keep = false;
+        uint mine = 0u;
         if (i < count) {
             row = lists[first + i];
-            keep = ray_member(row, fromActive, bottomRow);
+            mine = ray_member(row, fromActive, bottomRow, solidRow);
         }
 
-        uint mine = keep ? 1u : 0u;
         s_scan[t] = mine;
         barrier();
         for (uint o = 1u; o < 64u; o <<= 1u) {
@@ -180,16 +196,24 @@ void main()
             barrier();
         }
 
-        if (writing && keep) {
-            uint slot = base + s_total + s_scan[t] - 1u;
-            if (slot < u_rows.x) {
-                SceneInstance inst = instances[row];
-                ScenePose p = poses[inst.meta.z];
-                p = scene_lean(p, scene_lean_of(p, inst.meta.y, scene_box_distance(u_eye.xyz, inst.lo.xyz, inst.hi.xyz)));
-                uvec4 b = bottoms[bottomRow];
-                ray_row_write(slot, u_counts.w, p.r0, p.r1, p.r2, b.xy, bottomRow, u_rows.y, 0u);
-            } else {
-                atomicAdd(rayCount[1], 1u);
+        if (writing && mine > 0u) {
+            uint slot = base + s_total + s_scan[t] - mine;
+            SceneInstance inst = instances[row];
+            ScenePose p = poses[inst.meta.z];
+            p = scene_lean(p, scene_lean_of(p, inst.meta.y, scene_box_distance(u_eye.xyz, inst.lo.xyz, inst.hi.xyz)));
+            for (uint k = 0u; k < 2u; k++) {
+                uint bottom = k == 0u ? bottomRow : solidRow;
+                if (bottom == RAY_NO_BOTTOM) {
+                    continue;
+                }
+                if (slot < u_rows.x) {
+                    uvec4 b = bottoms[bottom];
+                    uint mask = k == 1u ? RAY_MASK_SOLID : ((b.w & RAY_BOTTOM_CUTOUT) != 0u ? RAY_MASK_CUTOUT : u_rows.y);
+                    ray_row_write(slot, u_counts.w, p.r0, p.r1, p.r2, b.xy, bottom, mask, 0u);
+                } else {
+                    atomicAdd(rayCount[1], 1u);
+                }
+                slot++;
             }
         }
         barrier();

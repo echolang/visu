@@ -13,6 +13,9 @@ layout(std140, set = 0, binding = 0) uniform GroundGlowUniforms {
     vec4 u_map;
     // rgb what the key light puts on flat ground over pi, times the strength; a the share of that a person takes
     vec4 u_light;
+    // x metres round the eye whose light is traced, y metres over which that fades out: no glow is
+    // added there
+    vec4 u_reach;
 };
 
 layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
@@ -65,6 +68,9 @@ void main()
     }
     if (id == GBUFFER_ID_SKIN || id == GBUFFER_ID_HAIR || id == GBUFFER_ID_EYE || id == GBUFFER_ID_CLOTH) {
         arrives *= u_light.a;
+    }
+    if (u_reach.x > 0.0) {
+        arrives *= smoothstep(u_reach.x - u_reach.y, u_reach.x, length(position.xyz));
     }
     // additive blending weighs by alpha
     fragment_color = vec4(albedo * arrives * u_light.rgb * open, 1.0);

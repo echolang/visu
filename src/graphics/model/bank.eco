@@ -189,6 +189,11 @@ public class ModelBank
     private TextureTable? $table;
     private map<string, int32> $tableSlots;
     private array<ModelMaterialGpu> $materialRows;
+
+    /**
+     * What the ray scene knows of each material, by the same index.
+     */
+    private MaterialTones $tones;
     private Buffer? $materialBuffer;
 
     /**
@@ -229,6 +234,7 @@ public class ModelBank
         $this->table = null;
         $this->tableSlots = map<string, int32>();
         $this->materialRows = array<ModelMaterialGpu>();
+        $this->tones = MaterialTones();
         $this->materialBuffer = null;
         $this->classes = arr::room<SceneClass>(SCENE_CLASSES_MAX as usize);
         $this->classesWarned = false;
@@ -448,7 +454,7 @@ public class ModelBank
         }
 
         assert($this->device->limits()->rayQuery, 'bank: enableRays on a device without ray queries');
-        RayBank $bank = RayBank($this->device);
+        RayBank $bank = RayBank($this->device, $this->tones);
         $this->rays = $bank;
         visu::profile::begin('ray/enable');
         foreach ($this->models as $id => $model) {
@@ -927,6 +933,12 @@ public class ModelBank
         if ($gpu->material->people != PeopleSurface::none) {
             $row = $this->peopleRow($row, $gpu->material);
         }
+        Vec3 $tone = $gpu->material->diffuseColor;
+        if ($gpu->material->albedo != null) {
+            $tone = $gpu->albedo->mean;
+        }
+
+        $this->tones->set($gpu->index, $tone, 1.0f, bothSides: $gpu->doubleSided, leaf: $gpu->material->leaf, card: $gpu->material->impostor > 0);
         assert(($gpu->index as usize) <= $this->materialRows->count(), 'bank: material rows follow the dense index');
         if (($gpu->index as usize) == $this->materialRows->count()) {
             $this->materialRows[] = $row;

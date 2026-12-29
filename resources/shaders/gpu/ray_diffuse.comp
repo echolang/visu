@@ -1,0 +1,88 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#pragma visu variant solid RAY_SOLID=1
+
+// visu::graphics::RayDiffusePass: one cosine-weighted ray a 2 x 2 block of pixels, from one of the
+// four, through the terrain's heightfield and the frame's top level. Writes how far it got:
+// darker is nearer, sky blue where it met nothing. The solid variant leaves out every cut-out
+// geometry and the grass, so no alpha test runs
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/bindless.glsl"
+#include "visu/material_table.glsl"
+#include "visu/ray.glsl"
+#include "visu/noise.glsl"
+
+layout(std140, set = 0, binding = 0) uniform RayDiffuseParams {
+    // xyz the eye, w this frame's first noise offset (0..1)
+    vec4 u_eye;
+    // xy the image size, w this frame's second noise offset
+    vec4 u_size;
+    // x metres a ray reaches, y the normal offset in metres, z that added per metre from the eye,
+    // w the ray's cone width per metre
+    vec4 u_range;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+
+layout(set = 2, binding = 16, rgba8) uniform writeonly image2D u_out;
+
+float diffuse_hit(vec3 origin, vec3 dir, float far)
+{
+#ifdef RAY_SOLID
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, u_rayScene, gl_RayFlagsCullNoOpaqueEXT, RAY_MASK_OPAQUE | RAY_MASK_SOLID, origin, 0.001, dir, far);
+    while (rayQueryProceedEXT(q)) {
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return rayQueryGetIntersectionTEXT(q, true);
+    }
+    return -1.0;
+#else
+    return ray_hit_distance(origin, dir, 0.001, far, RAY_MASK_OPAQUE | RAY_MASK_CUTOUT, u_range.w);
+#endif
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(u_size.x) || p.y >= int(u_size.y)) {
+        return;
+    }
+
+    float u1 = fract(interleaved_gradient_noise(vec2(p)) + u_eye.w);
+    float u2 = fract(interleaved_gradient_noise(vec2(p.yx) + vec2(17.0, 59.0)) + u_size.w);
+    ivec2 full = p * 2 + ivec2(u_eye.w * 2.0, u_size.w * 2.0);
+    vec4 position = texelFetch(gbuffer_position, full, 0);
+    float dist = length(position.xyz);
+    if (position.a < 0.5 || dist > u_range.x) {
+        imageStore(u_out, p, vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 n = normalize(texelFetch(gbuffer_normal, full, 0).xyz);
+    // the side that is seen
+    if (dot(n, position.xyz) > 0.0) {
+        n = -n;
+    }
+
+    float r = sqrt(u1);
+    float phi = 6.2831853 * u2;
+    vec3 side = abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t = normalize(cross(side, n));
+    vec3 b = cross(n, t);
+    vec3 dir = normalize(t * (cos(phi) * r) + b * (sin(phi) * r) + n * sqrt(max(1.0 - u1, 1e-4)));
+
+    vec3 origin = position.xyz + u_eye.xyz + n * (u_range.y + dist * u_range.z);
+    // most of these rays end within metres, so the terrain is marched only as far as that
+    float hit = diffuse_hit(origin, dir, u_range.x);
+    float ground = ray_height_hit(origin, dir, 1.5 * ray_height_cell(), hit >= 0.0 ? hit : u_range.x);
+    if (ground >= 0.0) {
+        hit = ground;
+    }
+
+    vec3 c = hit >= 0.0 ? vec3(1.0, 0.86, 0.62) * clamp(hit / 20.0, 0.05, 1.0) : vec3(0.16, 0.26, 0.9);
+    imageStore(u_out, p, vec4(c, 1.0));
+}

@@ -145,6 +145,11 @@ public class DeferredRenderer
     public RayTracing $rays;
 
     /**
+     * Light that bounces, traced (`light.gi`, `gi`).
+     */
+    public TracedLight $tracedLight;
+
+    /**
      * The key light's ray-traced shadow over the cascades (`RenderQuality.rayShadows`).
      */
     public RayShadows $rayShadows;
@@ -361,10 +366,13 @@ public class DeferredRenderer
         $this->splitGeometry = $settings->splitGeometry;
         $this->scene = GpuScene($device, $settings->scene);
         $this->rays = RayTracing($device, $this->scene, pinned: $settings->rayScene);
-        $this->rays->debugHits = $settings->rayDebug;
+        if ($settings->rayDebug) {
+            $this->rays->debug = .hits;
+        }
         $this->personShadows = PersonShadows($device);
         $this->rayShadows = RayShadows($device, $this->rays, pinned: $settings->rayShadows);
-        $this->rays->request($this->rayShadows->enabled);
+        $this->rays->request(.shadows, $this->rayShadows->enabled);
+        $this->tracedLight = TracedLight($device, $this->rays, pinned: $settings->tracedLight);
         $this->enclosures = Enclosures($device, $settings->enclosures, $settings->bounce, rooms: $settings->roomReflections);
         $this->screenReflections = ScreenReflections($device, $settings->screenReflections);
         $this->skyShade = SkyShade($device);
@@ -424,6 +432,7 @@ public class DeferredRenderer
     {
         $this->applySsao($q);
         $this->rayShadows->apply($q);
+        $this->tracedLight->choose($q->tracedLight);
         $this->shadows = appliedCascades($q, $this->rayShadows->enabled, $this->shadowLayout, $this->shadows);
         GodRays $rays = $this->godRays;
         $rays->enabled = $q->godRays;
@@ -680,7 +689,7 @@ public class DeferredRenderer
             // a room that is due is one more view of the cull
             $this->enclosures->look($this->scene);
             $this->seekShelter($ctx);
-            $this->addDepthViews($ctx, $key, $keyed);
+            $this->addDepthViews($ctx, $key, $keyed, $env);
             $this->outline->reset();
             $ctx->frame->set($this->outline);
             WaterFrame? $water = $ctx->frame->find<WaterFrame>();
@@ -734,6 +743,8 @@ public class DeferredRenderer
             $this->rayShadows->idle();
         }
 
+        $this->rays->addSurfaceDebug($ctx, $gpu->point);
+
         // only a frame with something highlighted pays for the mask and the composite
         bool $outlining = $scene && $this->outline->active();
         if ($outlining) {
@@ -748,7 +759,7 @@ public class DeferredRenderer
         }
 
         if ($scene && $this->skyShade->active()) {
-            $pipeline->add(SkyShadePass($gpu, $this->skyShade));
+            $pipeline->add(SkyShadePass($gpu, $this->skyShade, $this->tracedLight->reach()));
         }
 
         // after the occlusion, which it hands on with the enclosures' light beside it
@@ -756,7 +767,7 @@ public class DeferredRenderer
             $this->enclosures->light($key, $ctx->frame->find<LightClusterData>()?->table, $ctx->frame->find<CameraData>());
             $this->enclosures->solve($pipeline);
             $this->screenReflections->begin($aa->width, $aa->height);
-            $this->enclosures->shade($pipeline, $gpu, $ctx->frame->get<CameraData>(), metered: $this->exposure->auto && $this->exposure->room > 0.0f, $this->screenReflections, temporal: $aa->temporal);
+            $this->enclosures->shade($pipeline, $gpu, $ctx->frame->get<CameraData>(), metered: $this->exposure->auto && $this->exposure->room > 0.0f, $this->screenReflections, temporal: $aa->temporal, reach: $this->tracedLight->reach());
         }
 
         if ($env != null) {
@@ -778,9 +789,14 @@ public class DeferredRenderer
             $clouds->begin($ctx, $this->clouds, $key, share: keySettled($sun, $moon));
         }
 
+        // after the sky's maps, whose light a ray that meets nothing brings, and the clouds' shadow
+        if ($this->tracedLight->live) {
+            $this->tracedLight->add($ctx, $gpu, $key, $moon, $this->sky, $this->groundGlow);
+        }
+
         // the clouds' shade is known by now, and nothing has read the emissive yet
         if ($key->intensity > 0.0f && $this->groundGlow->active()) {
-            $pipeline->add(GroundGlowPass($gpu, $this->groundGlow, $key));
+            $pipeline->add(GroundGlowPass($gpu, $this->groundGlow, $key, $this->tracedLight->reach()));
         }
 
         // after the clouds: it takes its share of the light they leave
@@ -955,7 +971,7 @@ public class DeferredRenderer
      * this frame, and the cascades of the key light `$key`, which the cull reads and which run
      * first. `$keyed` says the frame has a key light and shadows for it.
      */
-    private function addDepthViews(RenderContext $ctx, const DirectionalLight& $key, bool $keyed) : void
+    private function addDepthViews(RenderContext $ctx, const DirectionalLight& $key, bool $keyed, Environment? $env) : void
     {
         if ($this->scene->active()) {
             if ($keyed || $this->scene->mainViews || $this->shelter->due) {
@@ -963,8 +979,10 @@ public class DeferredRenderer
             }
 
             // after the cull's scatter and resolve and before anything traces
-            $this->rays->addPasses($ctx, wanted: $keyed && $this->rayShadows->enabled);
+            $this->rays->addPasses($ctx, wanted: ($keyed && $this->rayShadows->enabled) || $this->tracedLight->wants($env));
         }
+
+        $this->tracedLight->begin($ctx->frame, $env);
 
         if ($keyed) {
             ShadowQuality $quality = guard $this->shadows;
@@ -1063,7 +1081,7 @@ public class DeferredRenderer
         }
 
         TargetRef $resolved = $aa->target($ctx, $this->antiAliasing, $output);
-        $this->post->addToneMap($ctx, $gpu, $this->toneMap, $this->exposure, $this->bloom, $this->grade, $sun, $moon, $this->sky, $resolved, $present, $this->enclosures);
+        $this->post->addToneMap($ctx, $gpu, $this->tracedLight->toned($this->toneMap), $this->tracedLight->exposed($this->exposure), $this->bloom, $this->grade, $sun, $moon, $this->sky, $resolved, $present, $this->enclosures);
         $aa->finish($ctx, $this->antiAliasing, $output);
     }
 
@@ -1239,6 +1257,8 @@ public class DeferredRenderer
         $this->personShadows->destroy();
         $this->enclosures->destroy();
         $this->screenReflections->destroy();
+        $this->tracedLight->destroy();
+        $this->tracedLight->land->clear();
         $this->rays->destroy();
         $this->scene->destroy();
         $this->wind->destroy();

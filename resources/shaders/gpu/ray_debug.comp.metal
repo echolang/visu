@@ -69,11 +69,13 @@ struct RayWords
 struct RayGeometry
 {
     uint4 meta;
+    uint4 tone;
 };
 
 struct RayGeometry_1
 {
     uint4 meta;
+    uint4 tone;
 };
 
 struct RayGeometries
@@ -190,8 +192,10 @@ bool ray_candidate_blocks(thread const raytracing::intersection_query<raytracing
     uint bottom = uint(_879);
     int _882 = q.get_candidate_geometry_id();
     uint geometry = uint(_882);
+    uint _901 = ((device uint*)&_896.rayBottoms[bottom].meta)[2u] + geometry;
     RayGeometry _905;
-    _905.meta = _891.rayGeometries[((device uint*)&_896.rayBottoms[bottom].meta)[2u] + geometry].meta;
+    _905.meta = _891.rayGeometries[_901].meta;
+    _905.tone = _891.rayGeometries[_901].tone;
     RayGeometry g = _905;
     uint flags = g.meta.w;
     if ((flags & 131072u) != 0u)

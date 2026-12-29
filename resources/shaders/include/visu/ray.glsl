@@ -30,9 +30,11 @@ struct RayBottom {
     uvec4 meta;
 };
 
-// RayGeometryGpu: x material, y first index, z the model's first arena word, w stride | flags
+// RayGeometryGpu: x material, y first index, z the model's first arena word, w stride | flags;
+// then x its mean colour and how much of it is there, y RAY_LOOK_* (visu/ray_surface.glsl)
 struct RayGeometry {
     uvec4 meta;
+    uvec4 tone;
 };
 
 layout(std430, set = 2, binding = 4) readonly buffer RayBottoms {
@@ -122,6 +124,22 @@ float ray_hit_distance(vec3 origin, vec3 dir, float tmin, float tmax, uint mask,
     }
 
     return -1.0;
+}
+
+// whether anything the mask names stands between; the first thing met ends the trace. `cull` is
+// gl_RayFlagsCullNoOpaqueEXT for solid geometry alone, 0 to run the alpha tests
+bool ray_blocked(vec3 origin, vec3 dir, float tmin, float tmax, uint mask, uint cull, float spread)
+{
+    g_raySpread = spread;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, u_rayScene, gl_RayFlagsTerminateOnFirstHitEXT | cull, mask, origin, tmin, dir, tmax);
+    while (rayQueryProceedEXT(q)) {
+        if (cull == 0u && rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT && ray_candidate_blocks(q)) {
+            rayQueryConfirmIntersectionEXT(q);
+        }
+    }
+
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT;
 }
 
 #endif

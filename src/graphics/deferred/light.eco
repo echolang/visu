@@ -29,10 +29,15 @@ internal function lightingOf(Environment? $env) : Lighting
 
 /**
  * The light-pass program for `$mode`, with the spot cone when the light table holds a lit spot
- * and the traced key light shadow when the frame has one (`RayShadowData`).
+ * and the traced key light shadow when the frame has one (`RayShadowData`). `$around`: the frame
+ * has traced light (`GiAmbientData`), which only `Lighting::ibl` reads.
  */
-internal function lightProgram(DeferredGpu $gpu, Lighting $mode, bool $spots, bool $traced = false, bool $people = false) : result<ShaderProgram, ShaderError>
+internal function lightProgram(DeferredGpu $gpu, Lighting $mode, bool $spots, bool $traced = false, bool $people = false, bool $around = false) : result<ShaderProgram, ShaderError>
 {
+    if ($around) {
+        return tracedProgram($gpu, $spots, $traced, $people);
+    }
+
     if ($people) {
         return peopleProgram($gpu, $spots);
     }
@@ -75,6 +80,34 @@ private function peopleProgram(DeferredGpu $gpu, bool $spots) : result<ShaderPro
     }
 
     return $gpu->shaders->program('lightpass+people_ibl');
+}
+
+/**
+ * The light-pass programs that take the light of the surroundings from `GiAmbientData`.
+ */
+private function tracedProgram(DeferredGpu $gpu, bool $spots, bool $shadow, bool $people) : result<ShaderProgram, ShaderError>
+{
+    if ($people && $spots) {
+        return $gpu->shaders->program('lightpass+people_ibl_spot_rtgi');
+    }
+
+    if ($people) {
+        return $gpu->shaders->program('lightpass+people_ibl_rtgi');
+    }
+
+    if ($shadow && $spots) {
+        return $gpu->shaders->program('lightpass+ibl_spot_rtshadow_rtgi');
+    }
+
+    if ($shadow) {
+        return $gpu->shaders->program('lightpass+ibl_rtshadow_rtgi');
+    }
+
+    if ($spots) {
+        return $gpu->shaders->program('lightpass+ibl_spot_rtgi');
+    }
+
+    return $gpu->shaders->program('lightpass+ibl_rtgi');
 }
 
 /**
@@ -255,6 +288,11 @@ public struct LightUniforms
      */
     public CloudShadeUniforms $clouds;
 
+    /**
+     * How much of the occlusion counts on traced light in x (`TracedLight.creases`).
+     */
+    public Vec4 $traced;
+
     public constructor(Vec4 $sunDirection, Vec4 $sunColor, Vec4 $ibl)
     {
         $this->sunDirection = $sunDirection;
@@ -273,6 +311,7 @@ public struct LightUniforms
         $this->moonDirection = Vec4(0.0f, -1.0f, 0.0f, 0.0f);
         $this->moonColor = Vec4(0.0f);
         $this->nightAmbient = Vec4(0.0f);
+        $this->traced = Vec4(0.0f);
         $this->clusterHead = Vec4(0.0f);
         $this->clusterZ = Vec4(1.0f);
         $this->vsm = Vec4(0.0f);

@@ -1,0 +1,114 @@
+/**
+ * Solid stand-ins for what is cut out of a mask. An alpha test in the middle of a trace costs a ray
+ * more than all else it does in a wood, and light that comes from everywhere does not see the shape
+ * of a leaf. So a model with leaves gets one more bottom level: its coarsest level that is no
+ * picture, each triangle drawn in to the share its mask leaves of it (`ray_standin.comp`), all of it
+ * opaque. A hit reads back through the rows of the level it was made of.
+ *
+ * Its memory is taken when the model loads. The masks are read on the GPU, so it is built in the
+ * next frames that trace, `STAND_INS_A_FRAME` at a time, and traced once no frame in flight reads
+ * the row it is named in.
+ */
+
+namespace visu::graphics;
+
+/**
+ * Stand-ins built in one frame at most.
+ */
+internal const int32 STAND_INS_A_FRAME = 24;
+
+/**
+ * `ray_standin.comp`'s uniform (std140).
+ */
+internal struct RayStandInParams
+{
+    public uint32 $firstIndex;
+    public uint32 $firstWord;
+    public uint32 $stride;
+    public uint32 $triangles;
+    public uint32 $material;
+    public uint32 $into;
+    public uint32 $what;
+    public uint32 $pad = 0;
+}
+
+/**
+ * One model's, until it is traced.
+ */
+internal class RayStandIn
+{
+    public const AccelStructure $accel;
+    public BlasDesc $desc;
+    public const uint64 $scratch;
+
+    /**
+     * One a stretch of the level, in the order of its geometry rows.
+     */
+    public array<RayStandInParams> $stretches;
+
+    /**
+     * Bottom rows that name it: its model's, then those of models that borrowed it.
+     */
+    public array<int32> $rows;
+    public Buffer? $corners;
+    public Buffer? $order;
+
+    /**
+     * What those rows say of it once it is traced.
+     */
+    public RayBottomGpu $row = RayBottomGpu(0, 0, 0, 0);
+    public bool $traced = false;
+
+    /**
+     * The frame it was built in, 0 before.
+     */
+    public uint64 $built = 0;
+
+    /**
+     * Its model went before it was traced.
+     */
+    public bool $gone = false;
+
+    public constructor(AccelStructure $accel, BlasDesc $desc, uint64 $scratch, Buffer $corners, Buffer $order, array<RayStandInParams> $stretches)
+    {
+        $this->accel = $accel;
+        $this->desc = $desc;
+        $this->scratch = $scratch;
+        $this->corners = $corners;
+        $this->order = $order;
+        $this->stretches = $stretches;
+        $this->rows = array<int32>();
+    }
+
+    /**
+     * What it was built from is not needed again.
+     */
+    public function drop() : void
+    {
+        $this->desc->clear();
+        $this->corners = dropBuffer($this->corners);
+        $this->order = dropBuffer($this->order);
+    }
+}
+
+/**
+ * The level of `$levels` a stand-in is made of: the coarsest without a picture of the whole on a
+ * card, or -1. `$cards` says which have one.
+ */
+internal function standInLevel(const array<bool>& $cards) : int32
+{
+    for (int32 $l = ($cards->count() as int32) - 1; $l >= 0; $l--) {
+        if (!$cards[$l as usize]) {
+            return $l;
+        }
+    }
+
+    return -1;
+}
+
+test a_stand_in_is_made_of_the_coarsest_level_that_is_no_picture
+{
+    assert(standInLevel([false, false, true]) == 1);
+    assert(standInLevel([false]) == 0);
+    assert(standInLevel([true]) == -1);
+}

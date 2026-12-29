@@ -1,0 +1,318 @@
+/**
+ * The light no lamp sends straight, traced: what the sky, the sun and the lamps put on everything
+ * round a place comes from there to it, indoors and out. Within `range` metres of the eye it stands
+ * in for the sky's irradiance maps, the enclosures' share of them and their bounced light, the
+ * ground's glow and the shade under crowns, and fades into those at its edge. Diffuse light only:
+ * reflections stay what they were. Models (no people, no grass) and the terrain stand in the way.
+ *
+ * Off (`mode`, no ray queries, no baked sky yet) adds no pass and frees what it held, and the light
+ * pass runs its old programs.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4, normalize};
+
+public class TracedLight
+{
+    /**
+     * What a settings screen chose. A flag (`light.gi`) holds it whatever that says.
+     */
+    public TracedLightMode $mode;
+    public GiShow $show;
+
+    /**
+     * Metres from the eye light is traced, and the share of them over which it goes over into the
+     * light of the maps.
+     */
+    public float32 $range;
+    public float32 $fade;
+
+    /**
+     * How much of the screen's occlusion counts on traced light: rays know what stands near, not the
+     * creases a mesh left out.
+     */
+    public float32 $creases = 0.5f;
+    public GiReference $reference;
+
+    /**
+     * What the camera makes of it, over what it makes of the maps' light, which an app may have lifted:
+     * `rooms` times as far it opens in a dim room (`Exposure.room`), and `shade` times the contrast
+     * under the middle is left (`ToneMap.contrastLow`).
+     */
+    public float32 $rooms = 1.0f;
+    public float32 $shade = 1.0f;
+
+    /**
+     * What colour the ground is where a ray meets it.
+     */
+    public LandTones $land;
+
+    /**
+     * Light is traced in the frame being built.
+     */
+    internal bool $live;
+    private bool $pinned;
+    private Device $device;
+    private RayTracing $rays;
+    private LightGrid $grid;
+    internal ProbeCascades $probes;
+    private LightCache $cache;
+    private LightHurry $hurry;
+    internal GiGather $gather;
+    private int64 $frames;
+
+    /**
+     * Traced through `$rays`, held at `$pinned` for good unless that is off.
+     */
+    public constructor(Device $device, RayTracing $rays, pinned: TracedLightMode $pinned = .off)
+    {
+        $this->device = $device;
+        $this->rays = $rays;
+        $this->mode = .off;
+        $this->show = .light;
+        $this->range = 150.0f;
+        $this->fade = 0.2f;
+        $this->reference = GiReference($device);
+        $this->land = LandTones($device);
+        $this->live = false;
+        $this->grid = LightGrid($device);
+        $this->probes = ProbeCascades($device);
+        $this->cache = LightCache($device);
+        $this->hurry = LightHurry();
+        $this->gather = GiGather($device);
+        $this->frames = 0;
+        $this->pinned = false;
+        $this->choose($pinned);
+        $this->pinned = $pinned != TracedLightMode::off;
+    }
+
+    /**
+     * Take `$mode` from a settings screen, and switch the ray tracing under it. What it held is
+     * freed with the next frame.
+     */
+    public function choose(TracedLightMode $mode) : void
+    {
+        if ($this->pinned || ($mode == $this->mode)) {
+            return;
+        }
+
+        $this->force($mode);
+    }
+
+    /**
+     * Take `$mode` whatever a flag said (`gi on`).
+     */
+    public function force(TracedLightMode $mode) : void
+    {
+        $this->mode = $mode;
+        if (!$this->rays->supported()) {
+            $this->mode = .off;
+        }
+
+        if ($this->mode != TracedLightMode::off) {
+            $this->range = 150.0f;
+            $this->probes->budget = 768;
+            if ($this->mode == TracedLightMode::ultra) {
+                $this->range = 300.0f;
+                $this->probes->budget = 1536;
+            }
+        }
+
+        $this->rays->request(.light, $this->mode != TracedLightMode::off);
+    }
+
+    /**
+     * Probes traced a frame.
+     */
+    public const function probeBudget() : int32
+    {
+        return $this->probes->budget;
+    }
+
+    public function probeBudget(int32 $most) : void
+    {
+        $this->probes->budget = std::math::max(16, std::math::min($most, PROBE_LIST_MOST));
+    }
+
+    public const function on() : bool
+    {
+        return $this->mode != TracedLightMode::off && $this->rays->on();
+    }
+
+    /**
+     * Whether the frame lit by `$env` wants the ray scene built for it.
+     */
+    internal const function wants(Environment? $env) : bool
+    {
+        return $this->on() && lightingOf($env) == Lighting::ibl;
+    }
+
+    /**
+     * After the ray scene's pass was added or left out: whether this frame traces light.
+     */
+    internal function begin(Frame $frame, Environment? $env) : void
+    {
+        $this->live = $this->wants($env) && $frame->find<RaySceneData>() != null;
+        $this->rays->masks = $this->live && $this->show == GiShow::reference;
+        if (!$this->live) {
+            $this->idle();
+        }
+    }
+
+    /**
+     * `$exposure` as this frame's light wants it.
+     */
+    internal const function exposed(Exposure $exposure) : Exposure
+    {
+        if ($this->live) {
+            $exposure->room = std::math::min($exposure->room * $this->rooms, 1.0f);
+        }
+
+        return $exposure;
+    }
+
+    /**
+     * `$map` as this frame's light wants it.
+     */
+    internal const function toned(ToneMap $map) : ToneMap
+    {
+        if ($this->live) {
+            $map->contrastLow = $map->contrastLow * $this->shade;
+        }
+
+        return $map;
+    }
+
+    /**
+     * How much of the maps' light is left at a distance: metres traced in x and metres over which
+     * that fades out in y, both 0 in a frame that traces none.
+     */
+    internal const function reach() : Vec4
+    {
+        if (!$this->live) {
+            return Vec4(0.0f);
+        }
+
+        return Vec4($this->range, $this->range * $this->fade, 0.0f, 0.0f);
+    }
+
+    /**
+     * Add this frame's passes, after the G-buffer, the sky's maps and the clouds and before the
+     * light pass. `$key` is the light that throws the shadows.
+     */
+    internal function add(RenderContext $ctx, DeferredGpu $gpu, const DirectionalLight& $key, const Moon& $moon, const Sky& $sky, GroundGlow $ground) : void
+    {
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        $this->rays->reach(Vec4($camera->position, $this->range));
+        LightTable? $lamps = $ctx->frame->find<LightClusterData>()?->table;
+        GiWorldData $world = GiWorldData($gpu, $ctx->frame->get<IblData>(), $this->land->texture() ?? $ground->texture() ?? $gpu->white, $ctx->frame->find<CloudData>(), $this->grid, $lamps, $this->probes);
+        $this->hurry->see(-$key->direction, $key->color * $key->intensity, $lamps?->version ?? 0);
+        $world->frame = $this->frame($ctx, $camera, $key, $moon, $sky, $ground);
+        $ctx->frame->set($world);
+        $this->frames++;
+        $ctx->pipeline->add(GiWorldPass($this->grid, $lamps));
+        if ($this->show == GiShow::reference) {
+            $ctx->pipeline->add(GiReferencePass($gpu, $this->reference));
+        } else {
+            $this->reference->destroy();
+            $this->probes->ensure();
+            $this->probes->follow($camera->position, $this->hurry->now > 0.3f);
+            $this->cache->ensure();
+            bool $gathers = $this->show == GiShow::light;
+            GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+            $this->gather->fit($gbuffer->target->width, $gbuffer->target->height);
+            $ctx->pipeline->add(GiProbePass($gpu, $this->probes, $this->cache, $this->gather, $gathers));
+            if ($gathers) {
+                $ctx->pipeline->add(GiGatherPass($gpu, $this->gather, $this->cache));
+            } else {
+                $this->gather->restart();
+                $ctx->pipeline->add(GiProbeLightPass($gpu));
+            }
+        }
+
+        $ctx->pipeline->add(GiComposePass($gpu, $this->range, $this->range * $this->fade, $this->creases));
+    }
+
+    private const function frame(RenderContext $ctx, CameraData $camera, const DirectionalLight& $key, const Moon& $moon, const Sky& $sky, GroundGlow $ground) : GiFrame
+    {
+        GiFrame $f = GiFrame();
+        $f->eye = Vec4($camera->position, $ctx->frame->find<LightClusterData>()?->seconds ?? 0.0f);
+        if ($key->intensity > 0.0f) {
+            $f->key = Vec4(normalize(-$key->direction), 1.0f);
+            $f->keyLight = Vec4($key->color * $key->intensity, 0.0f);
+        }
+
+        $f->night = nightAmbient($moon, $sky);
+        $f->sky = Vec4($ctx->frame->get<IblData>()->blend, 1.0f, $this->range, $this->range * $this->fade);
+        $f->ground = $ground->place();
+        if ($this->land->texture() != null) {
+            $f->ground = $this->land->place();
+        }
+
+        CloudData? $clouds = $ctx->frame->find<CloudData>();
+        if ($clouds != null) {
+            CloudData $held = guard $clouds;
+            $f->cloudPlace = $held->shade->place;
+            $f->cloudLight = $held->shade->light;
+        }
+
+        Vec4 $jitter = rayShadowJitter($this->frames);
+        $f->noise = Vec4(($this->frames % 65536) as float32, $jitter->x, $jitter->y, $this->hurry->now);
+        return $f;
+    }
+
+    /**
+     * A frame without the passes: what they kept is stale, and freed once the light is off.
+     */
+    private function idle() : void
+    {
+        $this->reference->restart();
+        $this->probes->restart();
+        $this->cache->restart();
+        $this->hurry->now = 1.0f;
+        $this->gather->restart();
+        if ($this->mode == TracedLightMode::off) {
+            $this->destroy();
+        }
+    }
+
+    public function destroy() : void
+    {
+        $this->reference->destroy();
+        $this->probes->destroy();
+        $this->cache->destroy();
+        $this->gather->destroy();
+        $this->grid->destroy();
+    }
+}
+
+/**
+ * Brings the lamps' grid up to date before anything asks it.
+ */
+internal class GiWorldPass : Pass
+{
+    private LightGrid $grid;
+    private LightTable? $lamps;
+
+    public constructor(LightGrid $grid, LightTable? $lamps)
+    {
+        $this->grid = $grid;
+        $this->lamps = $lamps;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.gi.lamps';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        $this->grid->update($ctx, $this->lamps, $ctx->frame->get<CameraData>()->position);
+        return .ok;
+    }
+}

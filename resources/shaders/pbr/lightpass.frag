@@ -21,6 +21,15 @@
 #pragma visu variant people_ibl VISU_PEOPLE=1 USE_IBL=1
 #pragma visu variant people_ibl_spot VISU_PEOPLE=1 USE_IBL=1 VISU_SPOTS=1
 
+// a frame whose diffuse surroundings are traced (visu::graphics::TracedLight): one texture holds all
+// of them, the maps' light of what lies past the traced range included
+#pragma visu variant ibl_rtgi USE_IBL=1 VISU_RTGI=1
+#pragma visu variant ibl_spot_rtgi USE_IBL=1 VISU_SPOTS=1 VISU_RTGI=1
+#pragma visu variant ibl_rtshadow_rtgi USE_IBL=1 VISU_RTSHADOW=1 VISU_RTGI=1
+#pragma visu variant ibl_spot_rtshadow_rtgi USE_IBL=1 VISU_SPOTS=1 VISU_RTSHADOW=1 VISU_RTGI=1
+#pragma visu variant people_ibl_rtgi VISU_PEOPLE=1 USE_IBL=1 VISU_RTGI=1
+#pragma visu variant people_ibl_spot_rtgi VISU_PEOPLE=1 USE_IBL=1 VISU_SPOTS=1 VISU_RTGI=1
+
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 fragment_color;
 #ifdef VISU_PEOPLE
@@ -73,6 +82,13 @@ layout(std140, set = 0, binding = 2) uniform LightUniforms {
     // the view and the gloss, z how much light leaves let through (0: the plain wrap), w the metres
     // toward the light past which a shadow is no longer the leaf's own crown's
     vec4 u_shade;
+#ifdef VISU_RTGI
+    // where the clouds' shadow is read, which this pass finds in the G-buffer
+    vec4 u_cloud_place;
+    vec4 u_cloud_light;
+    // x how much of the occlusion counts on light that was traced
+    vec4 u_traced;
+#endif
 };
 
 #include "visu/lights.glsl"
@@ -83,10 +99,15 @@ layout(set = 1, binding = 6) uniform samplerCube environment_cubemap;
 #endif
 
 #ifdef USE_IBL
+#ifdef VISU_RTGI
+// rgb the light that arrives from all round, irradiance over pi, a the share of it that was traced
+layout(set = 1, binding = 6) uniform sampler2D traced_light;
+#else
 layout(set = 1, binding = 6) uniform samplerCube ibl_irradiance_map;
+layout(set = 1, binding = 9) uniform samplerCube ibl_irradiance_map_b;
+#endif
 layout(set = 1, binding = 7) uniform samplerCube ibl_prefilter_map;
 layout(set = 1, binding = 8) uniform sampler2D ibl_brdf_lut;
-layout(set = 1, binding = 9) uniform samplerCube ibl_irradiance_map_b;
 layout(set = 1, binding = 10) uniform samplerCube ibl_prefilter_map_b;
 #endif
 
@@ -334,7 +355,14 @@ void main()
         vec3 kD = (vec3(1.0) - F) * (1.0 - s.metallic);
 
         vec3 diffuseIBL = vec3(0.0);
-#ifdef USE_IBL
+        // the share of the pixel's surroundings that rays know: what stands in for them is left out
+        float known = 0.0;
+#ifdef VISU_RTGI
+        vec4 traced_here = texture(traced_light, v_uv);
+        known = traced_here.a;
+        vec3 irradiance = traced_here.rgb * PI;
+        diffuseIBL = traced_here.rgb * s.albedo;
+#elif defined(USE_IBL)
         // lod 0: screen-space derivatives of N across a sphere are
         // meaningless, and a 1-mip cube reads black on iOS at high lod
         vec3 irradiance = mix(
@@ -367,16 +395,20 @@ void main()
 
         // the moonlit and starlit sky the night probes were baked without
         vec3 night = u_night_ambient.rgb * mix(u_night_ambient.w, 1.0, s.N.y * 0.5 + 0.5);
+#ifdef VISU_RTGI
+        // the traced light has the night in it
+        night = vec3(0.0);
+#endif
         diffuseIBL += night * s.albedo;
 
         // the sky is not all a shaded leaf sees: the lit leaves round it pass their light on, which
         // is green and warm where the sky is blue, and they hide most of what it would mirror
         if (gbuffer_id_soft_ao(gbuffer.id)) {
             float day = max(-u_sun_direction.y, 0.0) * u_sun_direction.w;
-            float glow = day * gbuffer.sunlit;
+            float glow = day * gbuffer.sunlit * (1.0 - known);
             if (crown) {
                 glow *= leaf_fill(s.N, -normalize(u_sun_direction.xyz), leaf.y, keyVis);
-                diffuseIBL *= leaf_sky(s.N, leaf.y);
+                diffuseIBL *= mix(leaf_sky(s.N, leaf.y), 1.0, known);
                 specIBL *= leaf.y;
             }
             diffuseIBL += s.albedo * u_sun_color.rgb * LEAF_GLOW * glow;
@@ -385,6 +417,7 @@ void main()
 
         // inside a building only what comes through its openings is left of the outdoor light
         vec2 openness = mix(vec2(1.0), gbuffer.openness, u_ibl.w);
+        openness.x = mix(openness.x, 1.0, known);
         // and it met the walls on its way in: the farther, the less is left of the sky's blue and of the
         // yellow of the ground, which a ceiling would wear pure
         diffuseIBL = mix(
@@ -424,6 +457,11 @@ void main()
             float hidden = pow(NdotV + s.ao, exp2(-16.0 * s.roughness - 1.0)) - 1.0 + s.ao;
             specIBL *= clamp(hidden, 0.0, 1.0) / max(s.ao, 1e-3);
         }
+#ifdef VISU_RTGI
+        // rays know what is near already; the creases they miss are the occlusion's. Everything
+        // ambient is multiplied by all of it below
+        diffuse *= mix(1.0, mix(1.0, s.ao, u_traced.x) / max(s.ao, 1e-3), known);
+#endif
         ambient = diffuse + specIBL;
 #ifdef USE_IBL
         if (s.sheen > 0.0) {

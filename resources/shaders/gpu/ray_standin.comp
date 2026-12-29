@@ -1,0 +1,96 @@
+#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+
+// visu::graphics::RayStandIns: the triangles of one stretch of a model with leaves, each drawn in to
+// what its mask leaves of it, so rays for diffuse light can take them for solid: a card half full of
+// holes becomes one half as large, where its leaves are. A stretch without a mask stays as it is
+layout(local_size_x = 64) in;
+
+#include "visu/bindless.glsl"
+#include "visu/material_table.glsl"
+#include "visu/scene.glsl"
+
+layout(std140, set = 0, binding = 0) uniform StandInParams {
+    // x the stretch's first index, y the model's first word, z words a vertex, w triangles
+    uvec4 u_mesh;
+    // x material, y first corner to write, z 1 has a mask, 2 nothing stops light here
+    uvec4 u_what;
+};
+
+layout(std430, set = 2, binding = 0) readonly buffer Words {
+    uint u_words[];
+};
+
+layout(std430, set = 2, binding = 1) readonly buffer Indices {
+    uint u_indices[];
+};
+
+// three floats a corner
+layout(std430, set = 2, binding = 2) writeonly buffer Corners {
+    float u_corners[];
+};
+
+// points a side of the triangle's grid
+#define SIDE 9
+// a leaf sheet's holes are still holes there
+#define LOD 2.0
+
+vec3 at(uint word)
+{
+    return vec3(uintBitsToFloat(u_words[word]), uintBitsToFloat(u_words[word + 1u]), uintBitsToFloat(u_words[word + 2u]));
+}
+
+vec2 uv_at(uint word)
+{
+    return vec2(uintBitsToFloat(u_words[word + SCENE_WORD_UV]), uintBitsToFloat(u_words[word + SCENE_WORD_UV + 1u]));
+}
+
+void main()
+{
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= u_mesh.w) {
+        return;
+    }
+
+    uint word[3];
+    vec3 p[3];
+    vec2 uv[3];
+    for (uint k = 0u; k < 3u; k++) {
+        word[k] = u_mesh.y + u_indices[u_mesh.x + t * 3u + k] * u_mesh.z;
+        p[k] = at(word[k]);
+        uv[k] = uv_at(word[k]);
+    }
+
+    vec3 middle = (p[0] + p[1] + p[2]) / 3.0;
+    float size = 1.0;
+    if (u_what.z == 2u) {
+        size = 0.0;
+    } else if (u_what.z == 1u) {
+        vec3 sum = vec3(0.0);
+        float there = 0.0;
+        float all = 0.0;
+        for (int i = 0; i < SIDE; i++) {
+            for (int j = 0; j < SIDE - i; j++) {
+                vec2 b = (vec2(i, j) + 1.0 / 3.0) / float(SIDE);
+                vec3 w = vec3(1.0 - b.x - b.y, b);
+                all += 1.0;
+                if (!table_alpha_cutout_lod(materials[u_what.x], uv[0] * w.x + uv[1] * w.y + uv[2] * w.z, LOD)) {
+                    there += 1.0;
+                    sum += p[0] * w.x + p[1] * w.y + p[2] * w.z;
+                }
+            }
+        }
+        if (there > 0.0) {
+            middle = sum / there;
+        }
+        size = sqrt(there / all);
+    }
+
+    uint to = u_what.y + t * 9u;
+    for (uint k = 0u; k < 3u; k++) {
+        vec3 q = mix(middle, p[k], size);
+        u_corners[to + k * 3u] = q.x;
+        u_corners[to + k * 3u + 1u] = q.y;
+        u_corners[to + k * 3u + 2u] = q.z;
+    }
+}

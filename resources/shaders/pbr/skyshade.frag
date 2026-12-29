@@ -12,6 +12,9 @@ layout(std140, set = 0, binding = 0) uniform SkyShadeUniforms {
     vec4 u_map;
     // x how strongly it dims, y what is left under the thickest cover
     vec4 u_look;
+    // x metres round the eye whose light is traced, y metres over which that fades out: nothing is
+    // dimmed there
+    vec4 u_reach;
 };
 
 layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
@@ -35,5 +38,9 @@ void main()
     vec4 shade = textureLod(shade_map, uv, 0.0);
     float up = clamp((world.y - u_map.w - shade.g) / max(shade.b - shade.g, 0.1), 0.0, 1.0);
     float seen = pow(mix(shade.r, 1.0, up * up * (3.0 - 2.0 * up)), u_look.x);
-    fragment_color.b = mix(u_look.y, 1.0, seen);
+    float dims = mix(u_look.y, 1.0, seen);
+    if (u_reach.x > 0.0) {
+        dims = mix(1.0, dims, smoothstep(u_reach.x - u_reach.y, u_reach.x, length(position.xyz)));
+    }
+    fragment_color.b = dims;
 }

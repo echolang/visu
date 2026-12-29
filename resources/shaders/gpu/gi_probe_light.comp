@@ -1,0 +1,38 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// visu::graphics::GiProbeLightPass: the light on every pixel from the probes alone (`gi show probes`)
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define GI_PROBES
+#include "visu/gi_world.glsl"
+
+layout(std140, set = 0, binding = 0) uniform LightParams {
+    // xy the image
+    uvec4 u_size;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_out;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(u_size.x) || p.y >= int(u_size.y)) {
+        return;
+    }
+
+    vec4 position = texelFetch(gbuffer_position, p, 0);
+    float dist = length(position.xyz);
+    if (position.a < 0.5 || dist >= gi_sky_look.z) {
+        imageStore(u_out, p, vec4(0.0));
+        return;
+    }
+
+    vec3 n = texelFetch(gbuffer_normal, p, 0).xyz;
+    n = dot(n, n) > 1e-6 ? normalize(n) : vec3(0.0, 1.0, 0.0);
+    imageStore(u_out, p, gi_probe_light(position.xyz + gi_eye.xyz, n, -position.xyz / max(dist, 1e-3), false));
+}

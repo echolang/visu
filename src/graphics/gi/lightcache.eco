@@ -1,0 +1,131 @@
+/**
+ * The light that leaves the surfaces rays met, in cells of the world (`visu/gi_cache.glsl`): 25 cm
+ * near the eye and larger with the distance. All rays of a frame, those of probes and of pixels,
+ * share them, so a surface is lit once however many rays meet it, and a frame lights no more than a
+ * fixed number of cells. The table lives on the GPU; the CPU only says which part of it is swept.
+ */
+
+namespace visu::graphics;
+
+/**
+ * `GI_CELLS_KEPT`, `GI_LIT_MOST` and the words before the keys in `visu/gi_cache.glsl`.
+ */
+private const uint32 CELLS_KEPT = 262144;
+private const uint32 CELLS_LIT_MOST = 32768;
+private const uint32 CELL_HEAD_WORDS = 16;
+
+/**
+ * Cells looked at a frame for one to give up: the table in 256 frames.
+ */
+private const uint32 CELLS_SWEPT = 1024;
+
+internal class LightCache
+{
+    private Device $device;
+    private Buffer? $words;
+    private Buffer? $light;
+    private bool $blank;
+    private uint32 $at;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->words = null;
+        $this->light = null;
+        $this->blank = true;
+        $this->at = 0;
+    }
+
+    /**
+     * Take the memory, once: 6 MB.
+     */
+    public function ensure() : void
+    {
+        if ($this->words != null) {
+            return;
+        }
+
+        uint32 $count = CELL_HEAD_WORDS + CELLS_KEPT * 2 + CELLS_LIT_MOST;
+        $this->words = Buffer($this->device, BufferDesc(BUFFER_STORAGE | BUFFER_INDIRECT, ($count * 4) as uint64, 'gi.cells'));
+        $this->light = Buffer($this->device, BufferDesc(BUFFER_STORAGE, (CELLS_KEPT * 16) as uint64, 'gi.cells.light'));
+        $this->blank = true;
+    }
+
+    /**
+     * Know nothing from the next frame on.
+     */
+    public function restart() : void
+    {
+        $this->blank = true;
+    }
+
+    /**
+     * Outside an encoder, before `begin`: an empty table where it has to be one.
+     */
+    public function clear() : void
+    {
+        if (!$this->blank) {
+            return;
+        }
+
+        Buffer $words = $this->wordBuffer();
+        uint64 $keys = (CELL_HEAD_WORDS + CELLS_KEPT) as uint64 * 4;
+        $this->device->fillBuffer($words, 0 as uint64, $keys, 0 as uint32);
+        $this->device->fillBuffer($words, $keys, CELLS_KEPT as uint64 * 4, 0xFFFFFFFF as uint32);
+        $this->device->fillBuffer($this->lightBuffer(), 0 as uint64, CELLS_KEPT as uint64 * 16, 0 as uint32);
+        $this->blank = false;
+    }
+
+    /**
+     * Give up old cells and set the head for frame `$frame`, ahead of its rays.
+     */
+    public function begin(ComputeEncoder $enc, float32 $frame) : void
+    {
+        $enc->setKernel(rayKernel($this->device, 'gi_cell_sweep'));
+        uint32[4] $sweep;
+        $sweep[0] = 1023 - (($frame as uint32) % 1024);
+        $sweep[1] = $this->at;
+        $sweep[2] = CELLS_SWEPT;
+        $sweep[3] = 0;
+        $this->at = ($this->at + CELLS_SWEPT) % CELLS_KEPT;
+        $enc->upload($sweep, slot: 0);
+        $this->bind($enc);
+        $enc->dispatch(CELLS_SWEPT);
+        $enc->barrier();
+    }
+
+    /**
+     * How many cells this frame's rays want lit becomes a dispatch.
+     */
+    public function count(ComputeEncoder $enc) : void
+    {
+        $enc->setKernel(rayKernel($this->device, 'gi_cell_args'));
+        $enc->bindStorage(2, $this->wordBuffer());
+        $enc->dispatch(1);
+    }
+
+    public function bind(ComputeEncoder $enc) : void
+    {
+        $enc->bindStorage(2, $this->wordBuffer());
+        $enc->bindStorage(3, $this->lightBuffer());
+    }
+
+    public const function wordBuffer() : Buffer
+    {
+        $buffer = guard $this->words;
+        return $buffer;
+    }
+
+    public const function lightBuffer() : Buffer
+    {
+        $buffer = guard $this->light;
+        return $buffer;
+    }
+
+    public function destroy() : void
+    {
+        $this->words = dropBuffer($this->words);
+        $this->light = dropBuffer($this->light);
+        $this->blank = true;
+    }
+}

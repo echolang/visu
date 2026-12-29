@@ -1,0 +1,64 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// visu::graphics::GiGatherPass, to full size: every pixel from the four rays round it on its own
+// surface, turned to its own normal by the way the light came. Where none of the four lies on its
+// surface the probes answer
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define GI_PROBES
+#include "visu/gi_world.glsl"
+#include "visu/gi_gather.glsl"
+
+layout(set = 1, binding = 2) uniform sampler2D u_light;
+layout(set = 1, binding = 3) uniform sampler2D u_way;
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_out;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(u_size.z) || p.y >= int(u_size.w)) {
+        return;
+    }
+
+    GatherPixel g = gather_read(p);
+    if (!g.lit) {
+        imageStore(u_out, p, vec4(0.0));
+        return;
+    }
+
+    ivec2 low = p / 2;
+    vec2 f = vec2(p & 1) * 0.5;
+    vec3 sum = vec3(0.0);
+    float weights = 0.0;
+    float plane = 1.0 / (0.004 * g.dist + 0.004);
+    for (int i = 0; i < 4; i++) {
+        ivec2 o = ivec2(i & 1, i >> 1);
+        ivec2 q = min(low + o, ivec2(u_size.xy) - 1);
+        vec4 light = texelFetch(u_light, q, 0);
+        if (light.a <= 0.0) {
+            continue;
+        }
+        float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+        if (w <= 0.0) {
+            continue;
+        }
+        GatherPixel from = gather_read(gather_full(q));
+        w *= exp(-abs(dot(from.at - g.at, g.n)) * plane);
+        w *= pow(max(dot(g.n, from.n), 0.0), 4.0) + 1e-3;
+        // of light spread as cosines, what leans across the surface tells how it falls on another
+        vec3 way = texelFetch(u_way, q, 0).xyz;
+        way -= from.n * dot(way, from.n);
+        float mean = max(dot(light.rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-5);
+        float turned = clamp(1.0 + 2.667 * dot(way, g.n) / mean, 0.3, 2.0);
+        sum += light.rgb * (turned * w);
+        weights += w;
+    }
+    vec3 light = sum / max(weights, 1e-6);
+    if (weights < 1e-3) {
+        light = gi_probe_light(g.at, g.n, normalize(gi_eye.xyz - g.at), false).rgb;
+    }
+    imageStore(u_out, p, vec4(light, 1.0));
+}

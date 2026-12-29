@@ -31,7 +31,7 @@ internal struct SceneRayParams
     public uint32 $layout;
     public uint32 $capacity;
     public uint32 $mask;
-    public uint32 $pad0 = 0;
+    public uint32 $leaves;
     public uint32 $pad1 = 0;
     public SceneLodStep $lod;
     public uint32 $lodFrame;
@@ -44,6 +44,12 @@ internal class SceneRays : RaySource
 {
     private GpuScene $scene;
     private Device $device;
+
+    /**
+     * What a model with leaves writes a row for: itself, alpha tested, and its solid stand-in.
+     */
+    public bool $masked = true;
+    public bool $solid = false;
 
     /**
      * The per-workgroup counts `scene_rays` scans, grown with the window it walks.
@@ -101,6 +107,15 @@ internal class SceneRays : RaySource
         Buffer $counts = $this->ensureCounts($groups + 1);
         GpuScan $scan = $this->scene->ensureScan($groups + 1);
         ComputeProgram $kernel = sceneKernel($this->device, $this->device->gpuShaders, 'scene_rays');
+        uint32 $leaves = 0;
+        if ($this->masked) {
+            $leaves = 1;
+        }
+
+        if ($this->solid) {
+            $leaves = $leaves | 2;
+        }
+
         SceneRayParams $params = SceneRayParams(
             $eye: Vec4($write->eye, $this->scene->lodBias),
             $reach: $reach,
@@ -115,6 +130,7 @@ internal class SceneRays : RaySource
             $layout: $write->layout,
             $capacity: $write->capacity,
             $mask: RAY_MASK_OPAQUE,
+            $leaves: $leaves,
             $lod: $this->scene->lodStep,
             $lodFrame: $this->scene->lodFrame
         );

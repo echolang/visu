@@ -3,13 +3,14 @@
  * On, the GPU scene's bank builds a bottom level per model and LOD level and the scene's casters
  * become every frame's rows, beside whatever the app added: a source (`add`, a grass field), its
  * own meshes (`addMesh`), the terrain (`heightfield`). Off frees the GPU side of all of it, and no
- * pass runs; what the app added is kept and comes back when it is switched on. A feature that traces (ray-traced sun shadows, a debug view) asks
- * `on()` and reads `RaySceneData`. Only where the device has ray queries.
+ * pass runs; what the app added is kept and comes back when it is switched on. A feature that
+ * traces (ray-traced sun shadows) requests it by its `RayUse`, says how far it looks (`reach`)
+ * and reads `RaySceneData`. Only where the device has ray queries.
  */
 
 namespace visu::graphics;
 
-use visu::math::{Vec3, Vec4};
+use visu::math::{Vec3, Vec4, length};
 
 public class RayTracing
 {
@@ -31,6 +32,17 @@ public class RayTracing
     private bool $pinned;
 
     /**
+     * Those that asked for it, a `RayUse` bit each.
+     */
+    private uint32 $uses;
+
+    /**
+     * This frame's light is traced against the leaves' own masks (the reference), not their
+     * stand-ins alone.
+     */
+    internal bool $masks = false;
+
+    /**
      * The app's meshes; each is built while the bank holds bottom levels.
      */
     private array<RayMesh> $meshes;
@@ -45,9 +57,9 @@ public class RayTracing
     private Buffer? $noHeight;
 
     /**
-     * The half-size camera-ray view (`RayDebugPass`), off unless asked for.
+     * What the debug view paints, off unless asked for.
      */
-    public bool $debugHits;
+    public RayDebug $debug;
 
     /**
      * Metres round the eye whose casters become rows when no feature sets the reach.
@@ -55,7 +67,8 @@ public class RayTracing
     public float32 $range;
 
     /**
-     * The frame a feature last set the reach in; any other frame takes the eye ball of `range`.
+     * The frame a feature last set the reach in; in another the first to ask starts it afresh, and
+     * without one it is the eye ball of `range`.
      */
     private uint64 $reachFrame;
 
@@ -69,12 +82,13 @@ public class RayTracing
         $this->live = false;
         $this->ending = false;
         $this->pinned = $pinned;
+        $this->uses = 0;
         $this->meshes = array<RayMesh>();
         $this->nextMesh = 1;
         $this->terrain = null;
         $this->height = null;
         $this->noHeight = null;
-        $this->debugHits = false;
+        $this->debug = .off;
         $this->range = 150.0f;
         $this->reachFrame = 0xFFFFFFFFFFFFFFFF;
     }
@@ -90,21 +104,26 @@ public class RayTracing
     }
 
     /**
-     * What the features that trace need, together: on while they want it or it is pinned.
+     * Whether `$who` traces from now on. On while anybody does or it is pinned.
      */
-    public function request(bool $on) : void
+    public function request(RayUse $who, bool $on) : void
     {
-        $this->enable($on || $this->pinned);
+        uint32 $bit = $who->bit();
+        $this->uses = $this->uses & ~$bit;
+        if ($on) {
+            $this->uses = $this->uses | $bit;
+        }
+
+        $this->enable($this->uses != 0 || $this->pinned);
     }
 
     /**
-     * Hold ray tracing on (`ray on`), or let it go and switch it off until a feature requests it
-     * again.
+     * Hold ray tracing on (`ray on`), or let it go: it stays while a feature still traces.
      */
     public function pin(bool $on) : void
     {
         $this->pinned = $on;
-        $this->enable($on);
+        $this->enable($this->uses != 0 || $on);
     }
 
     /**
@@ -322,13 +341,20 @@ public class RayTracing
     }
 
     /**
-     * The ball casters must touch this frame to become rows (centre, radius): a feature that
-     * traces sets it from its eye, its light and its reach before the scene pass runs.
+     * A ball casters must touch this frame to become rows (centre, radius): a feature that traces
+     * asks for it from its eye, its light and its reach before the scene pass runs. Several are
+     * joined into the smallest ball round them.
      */
     public function reach(Vec4 $ball) : void
     {
+        uint64 $frame = $this->device->frameIndex();
+        if ($this->reachFrame == $frame) {
+            $this->rays->reach = ballRound($this->rays->reach, $ball);
+            return;
+        }
+
         $this->rays->reach = $ball;
-        $this->reachFrame = $this->device->frameIndex();
+        $this->reachFrame = $frame;
     }
 
     /**
@@ -338,7 +364,8 @@ public class RayTracing
      */
     public function addPasses(RenderContext $ctx, wanted: bool $wanted) : void
     {
-        if (!$this->live || !($wanted || $this->pinned || $this->debugHits)) {
+        bool $debugging = $this->debug != RayDebug::off;
+        if (!$this->live || !($wanted || $this->pinned || $debugging)) {
             return;
         }
 
@@ -350,9 +377,24 @@ public class RayTracing
         }
 
         $ctx->pipeline->add(RayScenePass($this, $models));
-        if ($this->debugHits) {
+        if ($this->debug == RayDebug::hits) {
             $ctx->pipeline->add(RayDebugPass());
         }
+    }
+
+    /**
+     * The debug view of rays from the surfaces of the G-buffer, when asked for. After the
+     * geometry.
+     */
+    internal function addSurfaceDebug(RenderContext $ctx, Sampler $point) : void
+    {
+        if (!$this->debug->fromSurfaces() || $ctx->frame->find<RaySceneData>() == null) {
+            return;
+        }
+
+        Vec3 $eye = $ctx->frame->get<CameraData>()->position;
+        $this->reach(Vec4($eye, $this->range));
+        $ctx->pipeline->add(RayDiffusePass($point, $this->range, solid: $this->debug == RayDebug::solid));
     }
 
     /**
@@ -379,6 +421,10 @@ public class RayTracing
             visu::profile::end();
         }
 
+        $bank->buildStandIns($ctx, $models);
+        // leaves by their masks only where a shadow or a picture of the rays asks for them
+        $this->casters->masked = $this->masks || ($this->uses & RayUse::shadows->bit()) != 0 || $this->pinned || $this->debug != RayDebug::off;
+        $this->casters->solid = ($this->uses & RayUse::light->bit()) != 0 || $this->debug == RayDebug::solid;
         return $this->rays->build($ctx, $bank, $camera->cullPosition);
     }
 
@@ -446,4 +492,46 @@ public class RayTracing
         $this->casters->destroy();
         $this->live = false;
     }
+}
+
+/**
+ * The smallest ball (centre, radius) that holds both.
+ */
+internal function ballRound(Vec4 $a, Vec4 $b) : Vec4
+{
+    Vec3 $from = Vec3($a->x, $a->y, $a->z);
+    Vec3 $between = Vec3($b->x, $b->y, $b->z) - $from;
+    float32 $apart = length($between);
+    if ($apart + $b->w <= $a->w) {
+        return $a;
+    }
+
+    if ($apart + $a->w <= $b->w) {
+        return $b;
+    }
+
+    float32 $radius = ($apart + $a->w + $b->w) * 0.5f;
+    return Vec4($from + $between * (($radius - $a->w) / $apart), $radius);
+}
+
+test balls_are_joined_by_the_smallest_round_both
+{
+    Vec4 $small = Vec4(1.0f, 0.0f, 0.0f, 2.0f);
+    Vec4 $large = Vec4(0.0f, 0.0f, 0.0f, 10.0f);
+    assert(ballRound($small, $large)->w == 10.0f);
+    assert(ballRound($large, $small)->w == 10.0f);
+
+    Vec4 $far = Vec4(20.0f, 0.0f, 0.0f, 4.0f);
+    Vec4 $both = ballRound($large, $far);
+    assert($both->w == 17.0f);
+    assert($both->x == 7.0f);
+    assert($both->y == 0.0f && $both->z == 0.0f);
+}
+
+test balls_in_one_place_keep_the_larger
+{
+    Vec4 $a = Vec4(3.0f, 4.0f, 5.0f, 1.0f);
+    Vec4 $b = Vec4(3.0f, 4.0f, 5.0f, 6.0f);
+    assert(ballRound($a, $b)->w == 6.0f);
+    assert(ballRound($a, $a)->w == 1.0f);
 }

@@ -1,0 +1,43 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// visu::graphics::GiProbePass, the rays of the pixels: what each met, as the number of a cell that is
+// lit after it, and how far it was
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/gi_world.glsl"
+#define GI_CACHE_WRITE
+#include "visu/gi_cache.glsl"
+#include "visu/gi_gather.glsl"
+
+layout(std430, set = 2, binding = 10) writeonly buffer Met {
+    // x the cell, -1 the sky, -2 nothing one could know, -3 the inside of something: no light; y metres
+    vec2 u_met[];
+};
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(u_size.x) || p.y >= int(u_size.y)) {
+        return;
+    }
+
+    uint ray = uint(p.y) * u_size.x + uint(p.x);
+    GatherPixel g = gather_read(gather_full(p));
+    vec2 met = vec2(-2.0, 0.0);
+    if (g.lit) {
+        vec3 way = gather_way(p, g.n);
+        RaySurface s = gi_trace(gather_from(p, g, way), way, 1000.0);
+        met.y = s.t;
+        if (s.t < 0.0) {
+            met = vec2(-1.0, 1000.0);
+        } else if (s.inside) {
+            met.x = -3.0;
+        } else {
+            uint cell = gi_cell(s, ray, gi_random(uvec3(p, uint(gi_noise.x) + 9u)).xy);
+            met.x = cell == GI_NO_CELL ? -2.0 : float(cell);
+        }
+    }
+    u_met[ray] = met;
+}
