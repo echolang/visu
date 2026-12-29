@@ -451,15 +451,6 @@ kernel void cs(constant VsmParams& _209 [[buffer(2)]], device LightTableBuffer& 
         _995 = 0.0;
     }
     _235.words[(k * 40u) + 39u] = as_type<uint>(_995);
-    float _1010;
-    if (wide)
-    {
-        _1010 = (2009.0 / texels) * 0.5;
-    }
-    else
-    {
-        _1010 = 0.0;
-    }
-    _235.words[(k * 40u) + 28u] = as_type<uint>(_1010);
+    _235.words[(k * 40u) + 28u] = as_type<uint>((2009.0 / texels) * 0.5);
 }
 

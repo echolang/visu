@@ -17,6 +17,9 @@
 #define SCENE_MESHLET_SKINNED 1u
 // of a leaf material: its vertices flutter (visu/leaf_flutter.glsl)
 #define SCENE_MESHLET_LEAF 2u
+// a skin's meshlet that names its joints: `cone` holds up to sixteen, a byte each, the first again
+// where they end
+#define SCENE_MESHLET_JOINTED 4u
 #define SCENE_BUCKET_NONE 0xFFFFFFFFu
 
 // arena vertex words: position 0, uv 3, normal 5, tangent 8, joints 12, weights 13,
@@ -81,7 +84,7 @@
 struct SceneMeshlet {
     // model-space centre, radius
     vec4 sphere;
-    // normal cone axis, w sine cutoff (1 never culls)
+    // normal cone axis, w sine cutoff (1 never culls); of a skin the joints that move it
     vec4 cone;
     // x first vertex-list entry, y first triangle word (both in the detail buffer), z
     // triangles, w flags

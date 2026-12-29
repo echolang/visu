@@ -243,6 +243,11 @@ public class DeferredRenderer
     private AntiAliasStage? $aa;
 
     /**
+     * The pipelines of what first runs in mid-play are built (`warmPipelines`).
+     */
+    private bool $warmed = false;
+
+    /**
      * What drawers blend over the lit scene, built at `load` and refilled every frame.
      */
     private TransparentPass? $transparent;
@@ -556,6 +561,13 @@ public class DeferredRenderer
     {
         assert($this->gpu != null, 'DeferredRenderer.render before load');
         DeferredGpu $gpu = guard $this->gpu;
+        if (!$this->warmed && $this->view->isScene()) {
+            $this->warmed = true;
+            guard warmPipelines($ctx, $gpu) else ($e) {
+                die($e->message());
+            }
+        }
+
         Environment? $env = $this->environment;
         Environment $held = guard $env else {
             $this->addScene($ctx, $output, $gpu, null);
@@ -660,7 +672,7 @@ public class DeferredRenderer
 
         // after the occlusion, which it hands on with the enclosures' light beside it
         if ($scene) {
-            $this->enclosures->light($key, $ctx->frame->find<LightClusterData>()?->table);
+            $this->enclosures->light($key, $ctx->frame->find<LightClusterData>()?->table, $ctx->frame->find<CameraData>());
             $this->enclosures->solve($pipeline);
             $this->screenReflections->begin($aa->width, $aa->height);
             $this->enclosures->shade($pipeline, $gpu, $ctx->frame->get<CameraData>(), metered: $this->exposure->auto && $this->exposure->room > 0.0f, $this->screenReflections, temporal: $aa->temporal);
