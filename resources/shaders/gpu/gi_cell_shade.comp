@@ -1,0 +1,67 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// visu::graphics::GiProbePass, the cells: the ray that speaks for a cell once more, and the light on
+// what it met: the key light and one lamp by a shadow ray each, all else by one ray on, to the light of
+// another cell. So light goes on from cell to cell, a step a frame
+layout(local_size_x = 64) in;
+
+#define GI_PROBES
+#include "visu/gi_world.glsl"
+#define GI_CACHE_LIGHT
+#define GI_CACHE_WRITE
+#include "visu/gi_cache.glsl"
+#include "visu/gi_gather.glsl"
+#include "visu/gi_probe_list.glsl"
+
+layout(std430, set = 2, binding = 10) readonly buffer Rays {
+    vec4 u_rays[];
+};
+
+// the least a new look at a cell counts
+#define SHARE 0.08
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= min(gi_cell_words[GI_HEAD_LIST], GI_LIT_MOST)) {
+        return;
+    }
+
+    uint cell = gi_cell_words[GI_LIST + i];
+    uint ray = gi_cell_words[GI_WHO + cell] & ((1u << GI_RAY_BITS) - 1u);
+    RaySurface s;
+    vec3 dir;
+    if (ray >= GI_RAY_PROBES) {
+        uint slot = (ray - GI_RAY_PROBES) / GI_PROBE_RAYS;
+        uint entry = probe_entry(slot);
+        int row = int(entry & 0xFFFFu);
+        vec4 box = gi_cascades[row / GI_CELLS_ALL];
+        vec3 from = (vec3(gi_probe_cell(row, box)) + 0.5) * box.w + u_rays[slot * GI_PROBE_STRIDE + GI_PROBE_RAYS].xyz;
+        dir = probe_way((ray - GI_RAY_PROBES) % GI_PROBE_RAYS, uint(row));
+        s = gi_trace_near(from, dir, 1000.0);
+    } else {
+        ivec2 p = ivec2(ray % u_size.x, ray / u_size.x);
+        GatherPixel g = gather_read(gather_full(p));
+        dir = gather_way(p, g.n);
+        s = gi_trace(gather_from(p, g, dir), dir, 1000.0);
+    }
+    if (s.t < 0.0) {
+        return;
+    }
+
+    vec3 light = gi_direct(s, gi_random(uvec3(cell, uint(gi_noise.x), 3u)).x);
+    vec3 u = gi_random(uvec3(cell, uint(gi_noise.x), 4u));
+    vec3 on = gi_scatter(s.normal, u.xy);
+    RaySurface next = gi_trace(gi_off(s), on, 1000.0);
+    if (next.t < 0.0) {
+        light += gi_sky(on);
+    } else if (!next.inside) {
+        vec4 known = gi_cell_look(next, vec2(0.5));
+        light += known.a > 0.5 ? known.rgb : next.albedo * (gi_direct(next, u.z) + gi_probe_light(next.at, next.normal, -on, true).rgb);
+    }
+    vec4 was = gi_cell_light[cell];
+    float n = was.a + 1.0;
+    gi_cell_light[cell] = vec4(mix(was.rgb, s.albedo * light, max(1.0 / n, mix(SHARE, 0.35, gi_noise.w))), min(n, 64.0));
+}

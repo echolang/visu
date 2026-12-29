@@ -1,0 +1,105 @@
+/**
+ * The light pixels gather by rays of their own, one for every 2 x 2 of them (`GiProbePass` sends
+ * them, `GiGatherPass` makes a picture of what they found): what each met, and the light of the frames
+ * before with the way it came from.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec3};
+
+internal class GiGather
+{
+    /**
+     * Most frames a place's light is the mean of.
+     */
+    public int32 $frames = 32;
+
+    /**
+     * How many of them what the probes say of a new place counts for.
+     */
+    public int32 $seed = 4;
+
+    /**
+     * The brightest a single ray may be.
+     */
+    public float32 $brightest = 8.0f;
+
+    /**
+     * Steps of the filter over neighbours, and how far it reaches at most and at least, in rays.
+     */
+    public int32 $steps = 4;
+    public float32 $widest = 14.0f;
+    public float32 $narrowest = 2.0f;
+    public int32 $width = 0;
+    public int32 $height = 0;
+    private Device $device;
+    private Buffer? $met;
+    private TemporalHistory? $lights;
+    private TemporalHistory? $ways;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->met = null;
+        $this->lights = null;
+        $this->ways = null;
+    }
+
+    /**
+     * Take the memory for a picture of `$wide` by `$high` pixels, anew when that changed.
+     */
+    public function fit(int32 $wide, int32 $high) : void
+    {
+        int32 $w = ($wide + 1) / 2;
+        int32 $h = ($high + 1) / 2;
+        if ($this->met != null && $w == $this->width && $h == $this->height) {
+            return;
+        }
+
+        $this->destroy();
+        $this->width = $w;
+        $this->height = $h;
+        $this->met = Buffer($this->device, BufferDesc(BUFFER_STORAGE, ($w * $h * 8) as uint64, 'gi.gather.met'));
+        $this->lights = TemporalHistory($this->device, 'gi.gather.light', TEXTURE_STORAGE, $w, $h);
+        $this->ways = TemporalHistory($this->device, 'gi.gather.way', TEXTURE_STORAGE, $w, $h);
+    }
+
+    public const function metBuffer() : Buffer
+    {
+        $buffer = guard $this->met;
+        return $buffer;
+    }
+
+    public const function lightHistory() : TemporalHistory
+    {
+        $history = guard $this->lights;
+        return $history;
+    }
+
+    public const function wayHistory() : TemporalHistory
+    {
+        $history = guard $this->ways;
+        return $history;
+    }
+
+    /**
+     * A frame that gathers nothing: what is kept is not of the frame before the next.
+     */
+    public function restart() : void
+    {
+        $this->lights?->forget();
+        $this->ways?->forget();
+    }
+
+    public function destroy() : void
+    {
+        $this->met = dropBuffer($this->met);
+        $this->lights?->destroy();
+        $this->ways?->destroy();
+        $this->lights = null;
+        $this->ways = null;
+        $this->width = 0;
+        $this->height = 0;
+    }
+}

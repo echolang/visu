@@ -1,0 +1,68 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// visu::graphics::GiProbePass, the rays: a workgroup a probe, a thread a ray. Each brings home the
+// light of the sky, or the number of the cell it met, which is lit after it, and how far that was.
+// Below 0 for the back of something closed: such a probe stands in a wall
+layout(local_size_x = 64) in;
+
+#define GI_PROBES
+#include "visu/gi_world.glsl"
+#include "visu/gi_probe_list.glsl"
+#define GI_CACHE_WRITE
+#include "visu/gi_cache.glsl"
+
+layout(std430, set = 2, binding = 10) writeonly buffer Rays {
+    vec4 u_rays[];
+};
+
+void main()
+{
+    uint slot = gl_WorkGroupID.x;
+    if (slot >= u_probes.x) {
+        return;
+    }
+
+    uint entry = probe_entry(slot);
+    int row = int(entry & 0xFFFFu);
+    vec4 box = gi_cascades[row / GI_CELLS_ALL];
+    vec3 middle = (vec3(gi_probe_cell(row, box)) + 0.5) * box.w;
+    bool fresh = (entry & GI_ENTRY_FRESH) != 0u;
+    vec3 off = fresh ? vec3(0.0) : gi_probe_rows[row].xyz;
+    // out of the ground, unless it lies too deep under it
+    bool buried = false;
+    if (rayHeight.dims.z > 0u) {
+        vec3 at = middle + off;
+        float least = ray_height_sample(ivec2(round(ray_height_space(at.xz)))) + min(0.2 * box.w, 1.0);
+        if (at.y < least) {
+            off.y += least - at.y;
+            buried = off.y > box.w;
+        }
+    }
+
+    uint ray = gl_LocalInvocationID.x;
+    uint word = slot * GI_PROBE_STRIDE;
+    if (ray == 0u) {
+        u_rays[word + GI_PROBE_RAYS] = vec4(off, buried ? 0.0 : 1.0);
+    }
+    if (buried) {
+        u_rays[word + ray] = vec4(0.0);
+        return;
+    }
+
+    vec3 dir = probe_way(ray, entry & 0xFFFFu);
+    vec3 from = middle + off;
+    RaySurface s = gi_trace_near(from, dir, 1000.0);
+    vec4 found;
+    if (s.t < 0.0) {
+        found = vec4(gi_sky(dir), 1000.0);
+    } else if (s.inside) {
+        found = vec4(0.0, 0.0, 0.0, -s.t);
+    } else {
+        uint cell = gi_cell(s, GI_RAY_PROBES + slot * GI_PROBE_RAYS + ray, gi_random(uvec3(entry & 0xFFFFu, ray, uint(gi_noise.x))).xy);
+        // in a crowd: a ray that says nothing
+        found = vec4(cell == GI_NO_CELL ? -1.0 : float(cell), GI_RAY_CELL, 0.0, s.t);
+    }
+    u_rays[word + ray] = found;
+}

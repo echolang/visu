@@ -1,0 +1,145 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// visu::graphics::GiGatherPass, over time: what this frame's ray found joins what the place was lit by
+// before. A place nobody saw before begins with what the probes say of it, or it would sparkle
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/screen.glsl"
+#define GI_PROBES
+#include "visu/gi_world.glsl"
+#include "visu/gi_cache.glsl"
+#include "visu/gi_gather.glsl"
+
+layout(std140, set = 0, binding = 2) uniform TemporalParams {
+    mat4 u_prev_projection_view;
+    // xyz last frame's eye, w 1 when its history may be read
+    vec4 u_prev_eye;
+    // x most frames a history holds, y how many the probes count for, z the brightest a ray may
+    // be, w 1 with a velocity attachment
+    vec4 u_keep;
+};
+
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_velocity;
+// rgb the light, a metres from the eye it was seen from
+layout(set = 1, binding = 3) uniform sampler2D u_light_before;
+// xyz the way it came from times its brightness, w frames, their fraction how far the rays went
+layout(set = 1, binding = 4) uniform sampler2D u_way_before;
+
+layout(std430, set = 2, binding = 10) readonly buffer Met {
+    vec2 u_met[];
+};
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_light;
+layout(set = 2, binding = 17, rgba16f) uniform writeonly image2D u_way;
+
+// metres past which a ray's way counts as open
+#define OPEN 2.0
+
+float bright(vec3 c)
+{
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(u_size.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+
+    ivec2 full = gather_full(p);
+    GatherPixel g = gather_read(full);
+    if (!g.lit) {
+        imageStore(u_light, p, vec4(0.0));
+        imageStore(u_way, p, vec4(0.0));
+        return;
+    }
+
+    vec3 light = vec3(0.0);
+    vec3 way = vec3(0.0);
+    float frames = 0.0;
+    float open = 0.0;
+    if (u_prev_eye.w > 0.5) {
+        bool moved = false;
+        vec4 clip = u_prev_projection_view * vec4(g.at, 1.0);
+        vec2 uv = uv_from_ndc(clip.xy / clip.w);
+        if (u_keep.w > 0.5) {
+            // what moved itself is not where last frame's eye measured it: its motion is trusted
+            vec2 object = texelFetch(gbuffer_velocity, full, 0).rg;
+            moved = dot(object, object) > 0.0;
+            uv -= object;
+        }
+        // where that is among last frame's rays, each off the first pixel of its four
+        vec2 at = uv * vec2(u_size.zw) * 0.5 - 0.25;
+        ivec2 low = ivec2(floor(at));
+        vec2 f = at - vec2(low);
+        float expect = distance(g.at, u_prev_eye.xyz);
+        float sum = 0.0;
+        for (int i = 0; clip.w > 0.0 && i < 4; i++) {
+            ivec2 o = ivec2(i & 1, i >> 1);
+            ivec2 q = low + o;
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+                continue;
+            }
+            vec4 l = texelFetch(u_light_before, q, 0);
+            // more slack where the surface is seen at a slant, whose neighbours lie farther off
+            float slant = max(abs(dot(g.n, g.at - gi_eye.xyz)) / g.dist, 0.1);
+            if (l.a <= 0.0 || !moved && abs(l.a - expect) > (0.01 + 0.004 / slant) * expect + 0.01) {
+                continue;
+            }
+            vec4 w = texelFetch(u_way_before, q, 0);
+            float share = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) + 1e-3;
+            light += l.rgb * share;
+            way += w.xyz * share;
+            frames += floor(w.w) * share;
+            open += fract(w.w) * share;
+            sum += share;
+        }
+        if (sum > 0.01) {
+            light /= sum;
+            way /= sum;
+            frames /= sum;
+            open /= sum;
+        } else {
+            frames = 0.0;
+        }
+    }
+
+    vec4 probes = vec4(0.0);
+    bool fresh = frames < 0.5;
+    vec2 met = u_met[uint(p.y) * u_size.x + uint(p.x)];
+    vec3 dir = gather_way(p, g.n);
+    vec3 found = vec3(0.0);
+    bool known = met.x > -1.5 || met.x < -2.5;
+    if (met.x >= 0.0) {
+        vec4 cell = gi_cell_light[uint(met.x)];
+        known = cell.a > 0.5;
+        found = cell.rgb;
+    } else if (met.x > -1.5) {
+        found = gi_sky(dir);
+    }
+    if (fresh || !known) {
+        probes = gi_probe_light(g.at, g.n, normalize(gi_eye.xyz - g.at), false);
+    }
+    if (fresh) {
+        light = probes.rgb;
+        way = g.n * (bright(light) * 0.667);
+        frames = probes.a > 0.0 ? u_keep.y : 0.0;
+        open = 0.5;
+    }
+    // in a hurry the frames before count for less
+    float most = mix(u_keep.x, 6.0, sqrt(gi_noise.w));
+    if (known) {
+        found = min(found, vec3(u_keep.z));
+        float share = 1.0 / (min(frames, most - 1.0) + 1.0);
+        light = mix(light, found, share);
+        way = mix(way, dir * bright(found), share);
+        open = mix(open, clamp(met.y / OPEN, 0.0, 1.0) * 0.97, share);
+        frames = min(frames + 1.0, most);
+    }
+    imageStore(u_light, p, vec4(light, g.dist));
+    imageStore(u_way, p, vec4(way, floor(frames + 0.01) + clamp(open, 0.0, 0.97)));
+}

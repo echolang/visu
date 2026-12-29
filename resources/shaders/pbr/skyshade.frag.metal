@@ -21,6 +21,7 @@ struct SkyShadeUniforms
 {
     float4 u_map;
     float4 u_look;
+    float4 u_reach;
 };
 
 struct fs_out
@@ -61,7 +62,12 @@ fragment fs_out fs(fs_in in [[stage_in]], constant SkyShadeUniforms& _57 [[buffe
     float4 shade = shade_map.sample(shade_mapSmplr, uv, level(0.0));
     float up = fast::clamp(((world.y - _57.u_map.w) - shade.y) / fast::max(shade.z - shade.y, 0.100000001490116119384765625), 0.0, 1.0);
     float seen = powr(mix(shade.x, 1.0, (up * up) * (3.0 - (2.0 * up))), _57.u_look.x);
-    out.fragment_color.z = mix(_57.u_look.y, 1.0, seen);
+    float dims = mix(_57.u_look.y, 1.0, seen);
+    if (_57.u_reach.x > 0.0)
+    {
+        dims = mix(1.0, dims, smoothstep(_57.u_reach.x - _57.u_reach.y, _57.u_reach.x, length(position.xyz)));
+    }
+    out.fragment_color.z = dims;
     return out;
 }
 

@@ -1,0 +1,112 @@
+/**
+ * How much of a hurry traced light is in (0 to 1): after a jump of the light, such as a lamp that is
+ * switched, a night that is slept through or an hour that is set, what probes, cells and pixels
+ * remember is wrong, and they take new light in faster for a while, at the price of some grain. A sun
+ * that only wanders on asks for nothing.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, dot, length, normalize};
+
+/**
+ * What is left of it from one frame to the next: a tenth after 75 of them.
+ */
+private const float32 HURRY_KEEPS = 0.97f;
+
+/**
+ * Degrees the key light turns in a frame that are a jump. The estate at its fastest makes 0.02, a
+ * night that is slept through 1.
+ */
+private const float32 HURRY_TURN = 1.0f;
+
+internal class LightHurry
+{
+    public float32 $now = 1.0f;
+    private Vec3 $toKey;
+    private Vec3 $key;
+    private int64 $lamps = 0;
+    private bool $lampsMoved = false;
+
+    public constructor()
+    {
+        $this->toKey = Vec3(0.0f, 1.0f, 0.0f);
+        $this->key = Vec3(0.0f);
+    }
+
+    /**
+     * This frame's light: the way to the key light, what it gives (0 for none), and the lamps'
+     * version. Lamps that change frame after frame are carried about, not switched.
+     */
+    public function see(Vec3 $toKey, Vec3 $key, int64 $lamps) : void
+    {
+        float32 $jump = 0.0f;
+        float32 $most = std::math::max(length($key), length($this->key));
+        if ($most > 0.0f) {
+            float32 $other = length($key - $this->key) / $most;
+            // clouds and weather change it by little at a time
+            $jump = std::math::max(0.0f, $other * 4.0f - 0.1f);
+            float32 $turn = length(normalize($toKey) - normalize($this->toKey)) * 57.3f;
+            $jump = std::math::max($jump, $turn / HURRY_TURN - 0.1f);
+        }
+
+        bool $moved = $lamps != $this->lamps;
+        if ($moved && !$this->lampsMoved) {
+            $jump = std::math::max($jump, 0.7f);
+        }
+
+        $this->lampsMoved = $moved;
+        $this->lamps = $lamps;
+        $this->toKey = $toKey;
+        $this->key = $key;
+        $this->now = std::math::min(1.0f, std::math::max($this->now * HURRY_KEEPS, $jump));
+        if ($this->now < 0.02f) {
+            $this->now = 0.0f;
+        }
+    }
+
+    /**
+     * `$calm` when there is none, `$fast` at its height.
+     */
+    public const function between(float32 $calm, float32 $fast) : float32
+    {
+        return $calm + ($fast - $calm) * $this->now;
+    }
+}
+
+test light_hurries_after_a_jump_only
+{
+    LightHurry $h = LightHurry();
+    Vec3 $up = Vec3(0.0f, 1.0f, 0.0f);
+    Vec3 $sun = Vec3(10.0f, 9.0f, 8.0f);
+    for (int32 $i = 0; $i < 200; $i++) {
+        $h->see($up, $sun, 1);
+    }
+
+    assert($h->now == 0.0f);
+
+    // the sun at four times the speed
+    for (int32 $i = 1; $i < 100; $i++) {
+        $h->see(Vec3(std::math::sin(($i as float32) * 0.0004f), 1.0f, 0.0f), $sun, 1);
+    }
+
+    assert($h->now == 0.0f);
+    $h->see(Vec3(1.0f, 0.2f, 0.0f), $sun * 0.5f, 1);
+    assert($h->now == 1.0f);
+}
+
+test a_lamp_that_is_switched_hurries_and_one_that_is_carried_does_not
+{
+    LightHurry $h = LightHurry();
+    for (int32 $i = 0; $i < 200; $i++) {
+        $h->see(Vec3(0.0f, 1.0f, 0.0f), Vec3(0.0f), 1);
+    }
+
+    $h->see(Vec3(0.0f, 1.0f, 0.0f), Vec3(0.0f), 2);
+    assert($h->now == 0.7f);
+    for (int32 $i = 3; $i < 300; $i++) {
+        $h->see(Vec3(0.0f, 1.0f, 0.0f), Vec3(0.0f), $i as int64);
+    }
+
+    assert($h->now == 0.0f);
+}

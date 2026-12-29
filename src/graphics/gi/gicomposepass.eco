@@ -1,0 +1,136 @@
+/**
+ * Puts the traced light and the light of the maps into the one picture the light pass's `+rtgi`
+ * programs read (`gi_compose.comp`). dcapture: `pool:gi.light.attachment.color_output`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * What was traced for every pixel, of whatever made it, before it is composed.
+ */
+internal class GiLightData
+{
+    public const TextureRef $light;
+
+    public constructor(TextureRef $light)
+    {
+        $this->light = $light;
+    }
+}
+
+/**
+ * The light on every pixel (rgb) and the share of it that was traced (a): `LightPass` runs its
+ * `+rtgi` programs in a frame that has it.
+ */
+public class GiAmbientData
+{
+    public const TextureRef $light;
+
+    /**
+     * `TracedLight.creases`.
+     */
+    public const float32 $creases;
+
+    public constructor(TextureRef $light, float32 $creases)
+    {
+        $this->light = $light;
+        $this->creases = $creases;
+    }
+}
+
+/**
+ * `gi_compose.comp`'s uniform (std140).
+ */
+internal struct GiComposeParams
+{
+    public Vec4 $size;
+    public Vec4 $night;
+    public Vec4 $maps;
+}
+
+internal class GiComposePass : Pass
+{
+    private DeferredGpu $gpu;
+    private float32 $range;
+    private float32 $fade;
+    private float32 $creases;
+    private TargetRef? $target;
+
+    public constructor(DeferredGpu $gpu, float32 $range, float32 $fade, float32 $creases)
+    {
+        $this->gpu = $gpu;
+        $this->range = $range;
+        $this->fade = $fade;
+        $this->creases = $creases;
+        $this->target = null;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.gi.compose';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        IblData $maps = $frame->get<IblData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $io->reads($maps->irradiance);
+        $io->reads($maps->irradianceB);
+        $io->reads($frame->get<GiLightData>()->light);
+        TargetRef $target = $pipeline->createTarget('gi.light', $gbuffer->target->width, $gbuffer->target->height);
+        TextureOptions $options = TextureOptions($format: .rgba16f);
+        $options->storage = true;
+        $frame->set(GiAmbientData($pipeline->createColor($target, 'output', $options), $this->creases));
+        $io->writes($target);
+        $this->target = $target;
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        TargetRef $ref = guard $this->target else {
+            return .ok;
+        }
+        RenderTarget $target = guard $ctx->pool->getTarget($ref) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $to = $target->colors[0];
+        $ctx->device->transitionTexture($to, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($ctx->device, 'gi_compose'));
+        // before the top level is built nothing was traced
+        float32 $range = 0.0f;
+        if ($ctx->frame->get<RaySceneData>()->ready()) {
+            $range = $this->range;
+        }
+
+        $enc->upload(GiComposeParams(
+            Vec4($to->desc->width as float32, $to->desc->height as float32, $range, $this->fade),
+            $ctx->frame->get<GiWorldData>()->frame->night,
+            Vec4($ctx->frame->get<IblData>()->blend, 0.0f, 0.0f, 0.0f)
+        ), slot: 0);
+        status<PipelineError> $bound = $this->bind($ctx, $enc);
+        if (!$bound->failed()) {
+            $enc->bindStorageTexture(0, $to);
+            $enc->dispatch($to->desc->width as uint32, $to->desc->height as uint32);
+        }
+
+        $enc->endCompute();
+        $ctx->device->transitionTexture($to, .shaderRead);
+        return $bound;
+    }
+
+    private function bind(RenderContext $ctx, ComputeEncoder $enc) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        IblData $maps = $ctx->frame->get<IblData>();
+        try computePooled($ctx, $enc, 0, $gbuffer->position, $this->gpu->point);
+        try computePooled($ctx, $enc, 1, $gbuffer->normal, $this->gpu->point);
+        try computePooled($ctx, $enc, 2, $ctx->frame->get<GiLightData>()->light, $this->gpu->point);
+        try computePooled($ctx, $enc, 3, $maps->irradiance, $this->gpu->linear);
+        return computePooled($ctx, $enc, 4, $maps->irradianceB, $this->gpu->linear);
+    }
+}

@@ -28,6 +28,10 @@ layout(std140, set = 0, binding = VISU_ENCLOSURE_VIEWS_SLOT) uniform EnclosureVi
     EnclosureView u_volumes[8];
     // x how many, yz a voxel's width and height in metres
     vec4 u_count;
+#ifdef VISU_ENCLOSURE_REACH
+    // x metres round the eye whose diffuse light is traced, y metres over which that fades out
+    vec4 u_reach;
+#endif
 };
 
 layout(std430, set = 2, binding = VISU_ENCLOSURE_BLOCKS_SLOT) readonly buffer EnclosureBlocks {

@@ -126,6 +126,12 @@ public class LightPass : Pass
             $io->reads($found->map);
         }
 
+        GiAmbientData? $around = $frame->find<GiAmbientData>();
+        if ($around != null) {
+            GiAmbientData $found = guard $around;
+            $io->reads($found->light);
+        }
+
         RayShadowData? $traced = $frame->find<RayShadowData>();
         if ($traced != null) {
             RayShadowData $found = guard $traced;
@@ -169,8 +175,12 @@ public class LightPass : Pass
         if (!$mirror && !$people) {
             $rayShadow = $ctx->frame->find<RayShadowData>();
         }
+        GiAmbientData? $around = null;
+        if (!$mirror && $mode == Lighting::ibl) {
+            $around = $ctx->frame->find<GiAmbientData>();
+        }
         bool $spots = frameSpots($ctx->frame->find<LightClusterData>());
-        ShaderProgram $program = guard lightProgram($this->gpu, $mode, $spots, $rayShadow != null, $people) else ($e) {
+        ShaderProgram $program = guard lightProgram($this->gpu, $mode, $spots, $rayShadow != null, $people, $around != null) else ($e) {
             return .error(.shader($e));
         }
 
@@ -185,7 +195,7 @@ public class LightPass : Pass
         Mesh $mesh = $this->gpu->quad;
         // bound for its pipeline alone, while the scene is new
         if ($this->gpu->firstLight($program)) {
-            ShaderProgram $twin = guard lightProgram($this->gpu, $mode, !$spots, $rayShadow != null, $people) else ($e) {
+            ShaderProgram $twin = guard lightProgram($this->gpu, $mode, !$spots, $rayShadow != null, $people, $around != null) else ($e) {
                 $enc->endRender();
                 return .error(.shader($e));
             }
@@ -212,6 +222,7 @@ public class LightPass : Pass
 
         $lights->shade->z = $this->leafThrough;
         $lights->shade->w = $this->leafCrown;
+        $lights->traced = Vec4($around?->creases ?? 0.0f, 0.0f, 0.0f, 0.0f);
         if ($this->occludeSpecular && !$mirror) {
             $lights->shade->y = 1.0f;
         }
@@ -252,7 +263,7 @@ public class LightPass : Pass
         } else {
             $enc->bindTexture(LIGHT_SSAO_SLOT, $this->gpu->white, $point);
         }
-        guard $this->bindEnvironment($ctx, $enc, $mode) else ($e) {
+        guard $this->bindEnvironment($ctx, $enc, $mode, $around) else ($e) {
             $enc->endRender();
             return .error($e);
         }
@@ -296,24 +307,33 @@ public class LightPass : Pass
 
     /**
      * Binds slots 6..10. IBL: irradiance, prefiltered specular, BRDF LUT, then the second state's
-     * irradiance and prefiltered specular. Environment cube at slot 6.
+     * irradiance and prefiltered specular. Environment cube at slot 6. With traced light `$around`
+     * that is at slot 6, and no irradiance is bound.
      */
-    private function bindEnvironment(RenderContext $ctx, RenderEncoder $enc, Lighting $mode) : status<PipelineError>
+    private function bindEnvironment(RenderContext $ctx, RenderEncoder $enc, Lighting $mode, GiAmbientData? $around) : status<PipelineError>
     {
         if ($mode == Lighting::sun) {
             return .ok;
         }
 
         if ($mode == Lighting::ibl) {
-            return $this->bindIbl($ctx, $enc);
+            return $this->bindIbl($ctx, $enc, $around);
         }
 
         return $this->bindCube($ctx, $enc);
     }
 
-    private function bindIbl(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    private function bindIbl(RenderContext $ctx, RenderEncoder $enc, GiAmbientData? $around) : status<PipelineError>
     {
         IblData $maps = $ctx->frame->get<IblData>();
+        if ($around != null) {
+            GiAmbientData $traced = guard $around;
+            try bindPooled($ctx, $enc, 6, $traced->light, $this->gpu->point);
+            try bindPooled($ctx, $enc, 7, $maps->prefilter, $this->gpu->cube);
+            try bindPooled($ctx, $enc, 8, $maps->brdfLut, $this->gpu->linear);
+            return bindPooled($ctx, $enc, 10, $maps->prefilterB, $this->gpu->cube);
+        }
+
         // irradiance is a single mip; a mip-linear cube sampler reads
         // garbage on iOS when lod > 0
         guard bindPooled($ctx, $enc, 6, $maps->irradiance, $this->gpu->linear) else ($e) {

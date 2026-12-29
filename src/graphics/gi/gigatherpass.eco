@@ -1,0 +1,265 @@
+/**
+ * Makes the light on every pixel of what the pixels' rays found: over time (`gi_temporal.comp`), over
+ * the neighbours (`gi_spatial.comp`), to full size (`gi_upscale.comp`). dcapture:
+ * `pool:gi.gather.light`, `pool:gi.gather.way`, `pool:gi.gathered.attachment.color_output`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec3, Vec4};
+
+/**
+ * `gi_temporal.comp`'s uniform (std140).
+ */
+private struct GiTemporalParams
+{
+    public Mat4 $before;
+    public Vec4 $eye;
+    public Vec4 $keep;
+}
+
+/**
+ * `gi_spatial.comp`'s uniform (std140).
+ */
+private struct GiSpatialParams
+{
+    public uint32[4] $size;
+    public Vec4 $step;
+}
+
+internal class GiGatherPass : Pass
+{
+    private DeferredGpu $gpu;
+    private GiGather $gather;
+    private LightCache $cache;
+    private GiTemporalParams $params;
+    private TextureRef? $light;
+    private TextureRef? $way;
+    private TextureRef? $lightBefore;
+    private TextureRef? $wayBefore;
+    private TargetRef? $ping;
+    private TargetRef? $pong;
+    private TargetRef? $target;
+
+    public constructor(DeferredGpu $gpu, GiGather $gather, LightCache $cache)
+    {
+        $this->gpu = $gpu;
+        $this->gather = $gather;
+        $this->cache = $cache;
+        $this->params = GiTemporalParams(Mat4(), Vec4(0.0f), Vec4(0.0f));
+        $this->light = null;
+        $this->way = null;
+        $this->lightBefore = null;
+        $this->wayBefore = null;
+        $this->ping = null;
+        $this->pong = null;
+        $this->target = null;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.gi.gather';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        CameraData $camera = $frame->get<CameraData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $io->reads($gbuffer->id);
+        float32 $moves = 0.0f;
+        if ($gbuffer->velocity != null) {
+            TextureRef $velocity = guard $gbuffer->velocity;
+            $io->reads($velocity);
+            $moves = 1.0f;
+        }
+
+        $frame->get<GiWorldData>()->reads($io);
+        $frame->get<GiProbeData>()->reads($io);
+
+        TemporalHistory $lights = $this->gather->lightHistory();
+        TemporalHistory $ways = $this->gather->wayHistory();
+        float32 $kept = 0.0f;
+        if ($lights->kept($camera)) {
+            $kept = 1.0f;
+        }
+
+        $this->params = GiTemporalParams(
+            $lights->prevProjectionView,
+            Vec4($lights->prevEye, $kept),
+            Vec4($this->gather->frames as float32, $this->gather->seed as float32, $this->gather->brightest, $moves)
+        );
+        $lights->advance($camera);
+        $ways->advance($camera);
+        TextureRef $light = $pipeline->importTexture('gi.gather.light', $lights->written());
+        TextureRef $way = $pipeline->importTexture('gi.gather.way', $ways->written());
+        TextureRef $lightBefore = $pipeline->importTexture('gi.gather.light.before', $lights->read());
+        TextureRef $wayBefore = $pipeline->importTexture('gi.gather.way.before', $ways->read());
+        $io->writes($light);
+        $io->writes($way);
+        $io->reads($lightBefore);
+        $io->reads($wayBefore);
+        $this->light = $light;
+        $this->way = $way;
+        $this->lightBefore = $lightBefore;
+        $this->wayBefore = $wayBefore;
+
+        TextureOptions $options = TextureOptions($format: .rgba16f);
+        $options->storage = true;
+        $this->ping = $this->pair($pipeline, $io, 'gi.filter.a', $options);
+        $this->pong = $this->pair($pipeline, $io, 'gi.filter.b', $options);
+        TargetRef $target = $pipeline->createTarget('gi.gathered', $gbuffer->target->width, $gbuffer->target->height);
+        $frame->set(GiLightData($pipeline->createColor($target, 'output', $options)));
+        $io->writes($target);
+        $this->target = $target;
+    }
+
+    private const function pair(Pipeline $pipeline, IoSink $io, string $name, const TextureOptions& $options) : TargetRef
+    {
+        TargetRef $pair = $pipeline->createTarget($name, $this->gather->width, $this->gather->height);
+        $pipeline->createColor($pair, 'light', $options);
+        $pipeline->createColor($pair, 'way', $options);
+        $io->writes($pair);
+        return $pair;
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        TargetRef $pingRef = guard $this->ping;
+        TargetRef $pongRef = guard $this->pong;
+        TargetRef $toRef = guard $this->target;
+        RenderTarget $ping = guard $ctx->pool->getTarget($pingRef) else ($e) {
+            return .error(.pool($e));
+        }
+        RenderTarget $pong = guard $ctx->pool->getTarget($pongRef) else ($e) {
+            return .error(.pool($e));
+        }
+        RenderTarget $to = guard $ctx->pool->getTarget($toRef) else ($e) {
+            return .error(.pool($e));
+        }
+
+        if (!$ctx->frame->get<RaySceneData>()->ready()) {
+            $this->gather->restart();
+            return .ok;
+        }
+
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        Device $device = $ctx->device;
+        Sampler $point = $this->gpu->point;
+        uint32 $w = $this->gather->width as uint32;
+        uint32 $h = $this->gather->height as uint32;
+        uint32[4] $size = giGatherSize($this->gather, $to->width, $to->height);
+        Texture $light = $this->gather->lightHistory()->written();
+        Texture $way = $this->gather->wayHistory()->written();
+
+        visu::profile::begin('temporal');
+        $device->transitionTexture($light, .storage);
+        $device->transitionTexture($way, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($device, 'gi_temporal'));
+        status<PipelineError> $bound = $this->bindAll($ctx, $enc, $gbuffer);
+        $enc->upload($size, slot: 0);
+        $enc->upload($this->params, slot: 2);
+        $enc->bindStorage(3, $this->cache->lightBuffer());
+        $enc->bindStorage(10, $this->gather->metBuffer());
+        $enc->bindTexture(3, $this->gather->lightHistory()->read(), $point);
+        $enc->bindTexture(4, $this->gather->wayHistory()->read(), $point);
+        $enc->bindStorageTexture(0, $light);
+        $enc->bindStorageTexture(1, $way);
+        if (!$bound->failed()) {
+            $enc->dispatch($w, $h);
+        }
+
+        $enc->endCompute();
+        $device->transitionTexture($light, .shaderRead);
+        $device->transitionTexture($way, .shaderRead);
+        visu::profile::end();
+        if ($bound->failed()) {
+            return $bound;
+        }
+
+        visu::profile::begin('spatial');
+        for (int32 $i = 0; $i < $this->gather->steps; $i++) {
+            RenderTarget $next = $ping;
+            if ($i % 2 == 1) {
+                $next = $pong;
+            }
+
+            // the wide steps first: what they leave of a pattern the narrow ones smooth
+            float32 $apart = (1 << ($this->gather->steps - 1 - $i)) as float32;
+            $device->transitionTexture($next->colors[0], .storage);
+            $device->transitionTexture($next->colors[1], .storage);
+            $enc = $ctx->beginCompute();
+            $enc->setKernel(rayKernel($device, 'gi_spatial'));
+            $enc->upload(GiSpatialParams($size, Vec4($apart, $this->gather->widest, $this->gather->narrowest, 0.0f)), slot: 0);
+            $bound = computePooled($ctx, $enc, 0, $gbuffer->position, $point);
+            if (!$bound->failed()) {
+                $bound = computePooled($ctx, $enc, 1, $gbuffer->normal, $point);
+            }
+
+            $enc->bindTexture(2, $light, $point);
+            $enc->bindTexture(3, $way, $point);
+            $enc->bindStorageTexture(0, $next->colors[0]);
+            $enc->bindStorageTexture(1, $next->colors[1]);
+            if (!$bound->failed()) {
+                $enc->dispatch($w, $h);
+            }
+
+            $enc->endCompute();
+            $device->transitionTexture($next->colors[0], .shaderRead);
+            $device->transitionTexture($next->colors[1], .shaderRead);
+            $light = $next->colors[0];
+            $way = $next->colors[1];
+        }
+
+        visu::profile::end();
+        if ($bound->failed()) {
+            return $bound;
+        }
+
+        visu::profile::begin('upscale');
+        $device->transitionTexture($to->colors[0], .storage);
+        $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($device, 'gi_upscale'));
+        $bound = $this->bindAll($ctx, $enc, $gbuffer);
+        $enc->upload($size, slot: 0);
+        $enc->bindTexture(2, $light, $point);
+        $enc->bindTexture(3, $way, $point);
+        $enc->bindStorageTexture(0, $to->colors[0]);
+        if (!$bound->failed()) {
+            $enc->dispatch($size[2], $size[3]);
+        }
+
+        $enc->endCompute();
+        $device->transitionTexture($to->colors[0], .shaderRead);
+        visu::profile::end();
+        return $bound;
+    }
+
+    private function bindAll(RenderContext $ctx, ComputeEncoder $enc, GBufferData $gbuffer) : status<PipelineError>
+    {
+        try $ctx->frame->get<GiWorldData>()->bind($ctx, $enc);
+        try computePooled($ctx, $enc, 0, $gbuffer->position, $this->gpu->point);
+        try computePooled($ctx, $enc, 1, $gbuffer->normal, $this->gpu->point);
+        try computePooled($ctx, $enc, 5, $gbuffer->id, $this->gpu->point);
+        TextureRef $velocity = guard $gbuffer->velocity else {
+            $enc->bindTexture(2, $this->gpu->white, $this->gpu->point);
+            return .ok;
+        }
+        return computePooled($ctx, $enc, 2, $velocity, $this->gpu->point);
+    }
+}
+
+/**
+ * `GatherParams` in `visu/gi_gather.glsl`: the rays' picture and the whole one.
+ */
+internal function giGatherSize(GiGather $gather, int32 $wide, int32 $high) : uint32[4]
+{
+    uint32[4] $size;
+    $size[0] = $gather->width as uint32;
+    $size[1] = $gather->height as uint32;
+    $size[2] = $wide as uint32;
+    $size[3] = $high as uint32;
+    return $size;
+}

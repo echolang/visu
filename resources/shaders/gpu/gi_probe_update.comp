@@ -1,0 +1,166 @@
+#version 450
+
+// visu::graphics::GiProbePass, the update: a workgroup a probe folds its rays into its light and its
+// distances, the borders of its squares included, and moves it out of a wall it stands in
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define GI_PROBES_WRITE
+layout(std140, set = 0, binding = 0) uniform UpdateParams {
+    vec4 gi_cascades[6];
+};
+#include "visu/gi_probe.glsl"
+#include "visu/gi_probe_list.glsl"
+#include "visu/gi_cache.glsl"
+
+layout(std430, set = 2, binding = 10) readonly buffer Rays {
+    vec4 u_rays[];
+};
+
+layout(set = 2, binding = 16, rgba16f) uniform image2D u_light;
+layout(set = 2, binding = 17, rg16f) uniform image2D u_depth;
+
+// more of its rays than this on the backs of things, and it stands in something
+#define IN_WALL 0.25
+// a new probe looks for its place for so many updates: clear of what is near, or one between two
+// beams would say of a whole ceiling that it is as dark as there
+#define FINDS 4.0
+
+// the texel inside the square of `side` that a texel of its border repeats
+ivec2 inner(ivec2 t, int side)
+{
+    t -= 1;
+    if (t.x < 0 || t.x >= side) {
+        t = ivec2(clamp(t.x, 0, side - 1), side - 1 - t.y);
+    }
+    if (t.y < 0 || t.y >= side) {
+        t = ivec2(side - 1 - t.x, clamp(t.y, 0, side - 1));
+    }
+    return t;
+}
+
+vec3 way_of(ivec2 t, int side)
+{
+    return gi_unoct((vec2(inner(t, side)) + 0.5) / float(side) * 2.0 - 1.0);
+}
+
+void light(ivec2 t, int row, uint word, float keep)
+{
+    vec3 d = way_of(t, GI_LIGHT_SIDE);
+    vec4 sum = vec4(0.0);
+    for (uint i = 0u; i < GI_PROBE_RAYS; i++) {
+        vec4 ray = u_rays[word + i];
+        float w = max(dot(d, probe_way(i, uint(row))), 0.0);
+        if (ray.a <= 0.0) {
+            continue;
+        }
+        if (ray.g < 0.0) {
+            vec4 cell = ray.r < 0.0 ? vec4(0.0) : gi_cell_light[uint(ray.r)];
+            // no room for it, or past what a frame lights: known in the next
+            if (cell.a < 0.5) {
+                continue;
+            }
+            ray.rgb = cell.rgb;
+        }
+        sum += vec4(min(ray.rgb, vec3(u_settle.y)), 1.0) * w;
+    }
+    ivec2 p = gi_probe_texel(row, GI_LIGHT_SIDE + 2) + t;
+    vec3 was = imageLoad(u_light, p).rgb;
+    vec3 now = sum.a > 1e-4 ? sum.rgb / sum.a : was * (1.0 - keep);
+    imageStore(u_light, p, vec4(mix(now, was, keep), 1.0));
+}
+
+void depth(ivec2 t, int row, uint word, float keep, float most)
+{
+    vec3 d = way_of(t, GI_DEPTH_SIDE);
+    vec3 sum = vec3(0.0);
+    for (uint i = 0u; i < GI_PROBE_RAYS; i++) {
+        float c = max(dot(d, probe_way(i, uint(row))), 0.0);
+        // a narrow cone, or a wall beside a door would say the door is shut
+        float w = pow(c, 50.0);
+        if (w < 1e-6) {
+            continue;
+        }
+        float a = u_rays[word + i].a;
+        // the back of something: what lies past it is shut off from here
+        float far = min(a < 0.0 ? -0.2 * a : a, most);
+        sum += vec3(far, far * far, 1.0) * w;
+    }
+    ivec2 p = gi_probe_texel(row, GI_DEPTH_SIDE + 2) + t;
+    vec2 was = imageLoad(u_depth, p).rg;
+    vec2 now = sum.z > 1e-6 ? sum.xy / sum.z : (keep > 0.0 ? was : vec2(most, most * most));
+    imageStore(u_depth, p, vec4(mix(now, was, keep), 0.0, 0.0));
+}
+
+void main()
+{
+    uint slot = min(gl_WorkGroupID.x, uint(GI_PROBE_LIST) * 4u - 1u);
+    uint entry = probe_entry(slot);
+    int row = int(entry & 0xFFFFu);
+    float before = gi_probe_rows[row].w;
+    // one thread writes what all have to read first
+    barrier();
+    if (slot >= u_probes.x) {
+        return;
+    }
+
+    float apart = gi_cascades[row / GI_CELLS_ALL].w;
+    uint word = slot * GI_PROBE_STRIDE;
+    vec4 stands = u_rays[word + GI_PROBE_RAYS];
+    ivec2 t = ivec2(gl_LocalInvocationID.xy);
+    bool first = t == ivec2(0);
+    if (stands.w < 0.5) {
+        if (first) {
+            gi_probe_rows[row] = vec4(0.0, 0.0, 0.0, -1.0);
+        }
+        return;
+    }
+
+    // every thread works out the same: where the probe stands and how old it is
+    float backs = 0.0;
+    float back = 1e9;
+    vec3 out_ = vec3(0.0);
+    float clear = min(0.4 * apart, 1.0);
+    vec4 push = vec4(0.0);
+    float nearest = clear;
+    for (uint i = 0u; i < GI_PROBE_RAYS; i++) {
+        float a = u_rays[word + i].a;
+        if (a < 0.0) {
+            backs += 1.0;
+            if (-a < back) {
+                back = -a;
+                out_ = probe_way(i, uint(row));
+            }
+        } else if (a < clear) {
+            float w = 1.0 - a / clear;
+            push += vec4(probe_way(i, uint(row)), 1.0) * w;
+            nearest = min(nearest, a);
+        }
+    }
+    bool walled = backs > IN_WALL * float(GI_PROBE_RAYS);
+    float had = (entry & GI_ENTRY_FRESH) != 0u ? 0.0 : max(before, 0.0);
+    // the first rounds lean on wide probes that may stand in another room: forgotten faster than a
+    // plain mean would
+    float keep = had > FINDS ? 1.0 - max(2.0 / (had - FINDS + 2.0), u_settle.x) : 0.0;
+
+    if (walled) {
+        // to the far side of the nearest wall it sees the back of, within its own cell
+        vec3 to = stands.xyz + out_ * (back + 0.1 * apart);
+        bool fits = all(lessThan(abs(to), vec3(0.45 * apart)));
+        if (first) {
+            gi_probe_rows[row] = vec4(fits ? to : vec3(0.0), -1.0);
+        }
+        return;
+    }
+
+    light(t, row, word, keep);
+    for (int i = 0; i < 4; i++) {
+        depth(t + ivec2(i & 1, i >> 1) * 8, row, word, keep, 1.5 * apart);
+    }
+    if (first) {
+        vec3 to = stands.xyz;
+        if (had < FINDS && push.w > 0.0) {
+            to = clamp(to - push.xyz / push.w * (clear - nearest), vec3(-0.45 * apart), vec3(0.45 * apart));
+        }
+        gi_probe_rows[row] = vec4(to, min(had + 1.0, 64.0));
+    }
+}

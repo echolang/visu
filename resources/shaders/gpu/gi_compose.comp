@@ -1,0 +1,49 @@
+#version 460
+#extension GL_EXT_nonuniform_qualifier : require
+
+// visu::graphics::GiComposePass: the light on every pixel as the light pass takes it (`lightpass`
+// +rtgi): what was traced near the eye, and past that the light of the maps, one fading into the
+// other. rgb that light, a the share of it that was traced
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std140, set = 0, binding = 0) uniform ComposeParams {
+    // xy the image, z metres traced round the eye, w metres over which that fades out
+    vec4 u_size;
+    // rgb the night sky from above, w the share of it from below
+    vec4 u_night;
+    // x blend toward the second state of the maps
+    vec4 u_maps;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+layout(set = 1, binding = 2) uniform sampler2D u_traced;
+layout(set = 1, binding = 3) uniform samplerCube u_irradiance;
+layout(set = 1, binding = 4) uniform samplerCube u_irradiance_b;
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_out;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(u_size.x) || p.y >= int(u_size.y)) {
+        return;
+    }
+
+    vec4 position = texelFetch(gbuffer_position, p, 0);
+    if (position.a < 0.5) {
+        imageStore(u_out, p, vec4(0.0));
+        return;
+    }
+
+    float dist = length(position.xyz);
+    float share = 1.0 - smoothstep(u_size.z - u_size.w, u_size.z, dist);
+    vec3 light = share > 0.0 ? texelFetch(u_traced, p, 0).rgb : vec3(0.0);
+    if (share < 1.0) {
+        vec3 n = normalize(texelFetch(gbuffer_normal, p, 0).xyz);
+        vec3 far = mix(textureLod(u_irradiance, n, 0.0).rgb, textureLod(u_irradiance_b, n, 0.0).rgb, u_maps.x) / 3.14159265;
+        far += u_night.rgb * mix(u_night.w, 1.0, n.y * 0.5 + 0.5);
+        light = mix(far, light, share);
+    }
+    imageStore(u_out, p, vec4(light, share));
+}

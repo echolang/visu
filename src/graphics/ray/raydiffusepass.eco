@@ -1,0 +1,112 @@
+/**
+ * The debug view of diffuse rays (`ray debug diffuse|solid`): one cosine-weighted ray a 2 x 2
+ * block of pixels, from the surface the G-buffer holds, against the frame's top level and the
+ * terrain's heightfield. Its profile row is what gathering light costs before anything is shaded.
+ * Darker is nearer, sky blue where the ray meets nothing. dcapture:
+ * `pool:ray.diffuse.attachment.color`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * `ray_diffuse.comp`'s uniform (std140).
+ */
+internal struct RayDiffuseParams
+{
+    public Vec4 $eye;
+    public Vec4 $size;
+    public Vec4 $range;
+}
+
+public class RayDiffusePass : Pass
+{
+    private Sampler $point;
+    private float32 $range;
+    private bool $solid;
+    private TargetRef? $target;
+
+    /**
+     * Rays `$range` metres long; `$solid` leaves out what is cut out of a mask.
+     */
+    public constructor(Sampler $point, float32 $range, solid: bool $solid)
+    {
+        $this->point = $point;
+        $this->range = $range;
+        $this->solid = $solid;
+        $this->target = null;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.ray.diffuse';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        int32 $w = std::math::max($gbuffer->target->width / 2, 1);
+        int32 $h = std::math::max($gbuffer->target->height / 2, 1);
+        TargetRef $target = $pipeline->createTarget('ray.diffuse', $w, $h);
+        TextureOptions $opt = TextureOptions($format: .rgba8);
+        $opt->storage = true;
+        $pipeline->createColor($target, 'color', $opt);
+        $io->writes($target);
+        $this->target = $target;
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        RaySceneData $data = $ctx->frame->get<RaySceneData>();
+        if (!$data->ready()) {
+            return .ok;
+        }
+
+        TargetRef $ref = guard $this->target else {
+            return .ok;
+        }
+        RenderTarget $target = guard $ctx->pool->getTarget($ref) else ($e) {
+            return .error(.pool($e));
+        }
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        Texture $position = guard $ctx->pool->getTexture($gbuffer->position) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $normal = guard $ctx->pool->getTexture($gbuffer->normal) else ($e) {
+            return .error(.pool($e));
+        }
+
+        Texture $out = $target->colors[0];
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        Vec4 $jitter = rayShadowJitter($ctx->device->frameIndex() as int64);
+        string $name = 'ray_diffuse';
+        if ($this->solid) {
+            $name = 'ray_diffuse+solid';
+        }
+
+        $ctx->device->transitionTexture($out, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($ctx->device, $name));
+        $enc->upload(RayDiffuseParams(
+            Vec4($camera->position, $jitter->x),
+            Vec4($target->width as float32, $target->height as float32, 0.0f, $jitter->y),
+            Vec4($this->range, 0.02f, 0.0015f, RAY_DIFFUSE_SPREAD)
+        ), slot: 0);
+        $data->bind($enc);
+        $enc->bindTexture(0, $position, $this->point);
+        $enc->bindTexture(1, $normal, $this->point);
+        $enc->bindStorageTexture(0, $out);
+        $enc->dispatch($target->width as uint32, $target->height as uint32);
+        $enc->endCompute();
+        $ctx->device->transitionTexture($out, .shaderRead);
+        return .ok;
+    }
+}
+
+/**
+ * A diffuse ray stands for a wide cone, so its alpha tests read a coarse mip.
+ */
+internal const float32 RAY_DIFFUSE_SPREAD = 0.05f;

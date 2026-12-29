@@ -40,6 +40,7 @@ layout(std140, set = 0, binding = 2) uniform MirrorParams {
 };
 #endif
 
+#define VISU_ENCLOSURE_REACH
 #define VISU_ENCLOSURE_VIEWS_SLOT 0
 #define VISU_ENCLOSURE_BLOCKS_SLOT 0
 #define VISU_ENCLOSURE_SHOWN_SLOT 1
@@ -76,7 +77,7 @@ vec4 screen_found(vec3 at, vec3 N)
 
 // what the surface gives back of the bounced light: diffuse from its normal, and a broad
 // highlight from the reflection, which is all a probe a pace apart can tell of a room
-vec3 bounce(vec3 N, vec3 V, float ao)
+vec3 bounce(vec3 N, vec3 V, float ao, float dist)
 {
     uint id = gbuffer_id_decode(texture(gbuffer_id, v_uv).r);
     if (id == GBUFFER_ID_UNLIT) {
@@ -104,6 +105,9 @@ vec3 bounce(vec3 N, vec3 V, float ao)
     float cap = max(diffuse.r, max(diffuse.g, diffuse.b));
     float capped = (1.0 - material.g) * roughness * (1.0 - finish_decode(material.a, id).x);
     specular *= mix(1.0, min(1.0, cap / max(peak, 1e-5)), capped);
+    if (u_reach.x > 0.0) {
+        diffuse *= smoothstep(u_reach.x - u_reach.y, u_reach.x, dist);
+    }
     return (diffuse + specular) * ao * material.b * u_count.w;
 }
 #endif
@@ -136,6 +140,6 @@ void main()
     }
 #endif
 #ifdef VISU_GLOW
-    bounce_color.rgb = bounce(N, -normalize(position.xyz), ao);
+    bounce_color.rgb = bounce(N, -normalize(position.xyz), ao, length(position.xyz));
 #endif
 }
