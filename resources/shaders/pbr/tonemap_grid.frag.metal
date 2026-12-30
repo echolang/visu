@@ -6,6 +6,14 @@
 
 using namespace metal;
 
+// Implementation of signed integer mod accurate to SPIR-V specification
+template<typename Tx, typename Ty>
+inline Tx spvSMod(Tx x, Ty y)
+{
+    Tx remainder = x - y * (x / y);
+    return select(Tx(remainder + y), remainder, remainder == 0 || (x >= 0) == (y >= 0));
+}
+
 struct ToneMapUniforms
 {
     float4 u_tm_exposure;
@@ -55,7 +63,7 @@ fragment fs_out fs(constant ToneMapUniforms& _34 [[buffer(2)]], texture2d<float>
     fs_out out = {};
     int2 p = int2(gl_FragCoord.xy);
     float slice = float(p.x / 64);
-    int2 cell = int2(p.x % 64, p.y);
+    int2 cell = int2(spvSMod(p.x, 64), p.y);
     int2 luma = tonemap_luma_size(_34);
     int2 param = cell;
     int2 param_1 = luma;

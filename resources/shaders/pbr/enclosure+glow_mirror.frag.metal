@@ -820,19 +820,50 @@ float3 bounce(thread const float3& N, thread const float3& V, thread const float
     float4 material = gbuffer_material.sample(gbuffer_materialSmplr, v_uv);
     float roughness = fast::clamp(material.x, 0.039999999105930328369140625, 1.0);
     float NdotV = fast::max(dot(N, V), 0.0);
+    float _1974;
+    if ((id == 6u) || (id == 8u))
+    {
+        _1974 = material.y;
+    }
+    else
+    {
+        _1974 = 0.0;
+    }
+    float hidden = _1974;
+    material.y -= hidden;
+    float _1988;
+    if (id == 8u)
+    {
+        _1988 = 1.0;
+    }
+    else
+    {
+        _1988 = material.z;
+    }
+    material.z = _1988;
     float3 F0 = mix(float3(0.039999999105930328369140625), albedo, float3(material.y));
     float3 param_1 = F0;
     float param_2 = NdotV;
     float param_3 = roughness;
     float3 F = fresnel_schlick_roughness(param_1, param_2, param_3);
-    float3 diffuse = (((float3(1.0) - F) * (1.0 - material.y)) * albedo) * g_glow[0];
+    float3 diffuse = ((((float3(1.0) - F) * (1.0 - material.y)) * (1.0 - hidden)) * albedo) * g_glow[0];
     float4 r = (float4(-1.0, -0.0274999998509883880615234375, -0.572000026702880859375, 0.02199999988079071044921875) * roughness) + float4(1.0, 0.0425000004470348358154296875, 1.03999996185302734375, -0.039999999105930328369140625);
     float a = (fast::min(r.x * r.x, exp2((-9.27999973297119140625) * NdotV)) * r.x) + r.y;
     float2 ab = (float2(-1.03999996185302734375, 1.03999996185302734375) * a) + r.zw;
     float3 mirrored = g_glow[1];
     mirrored = mix(mirrored, g_room.xyz, float3(g_room_share * (1.0 - smoothstep(0.550000011920928955078125, 0.800000011920928955078125, roughness))));
     mirrored = mix(mirrored, g_found.xyz, float3(g_found.w));
-    float3 specular = mirrored * ((F0 * ab.x) + float3(ab.y));
+    float _2088;
+    if (id == 8u)
+    {
+        _2088 = sqrt(1.0 - hidden);
+    }
+    else
+    {
+        _2088 = 1.0 - hidden;
+    }
+    float in_sight = _2088;
+    float3 specular = (mirrored * ((F0 * ab.x) + float3(ab.y))) * in_sight;
     float peak = fast::max(specular.x, fast::max(specular.y, specular.z));
     float cap = fast::max(diffuse.x, fast::max(diffuse.y, diffuse.z));
     float param_4 = material.w;
@@ -847,7 +878,7 @@ float3 bounce(thread const float3& N, thread const float3& V, thread const float
     return (((diffuse * ao) + (specular * seen)) * material.z) * _807.u_count.w;
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], const device EnclosureBlocks& _212 [[buffer(6)]], constant EnclosureViews& _807 [[buffer(2)]], const device EnclosureShown& _1061 [[buffer(7)]], constant CameraUniforms& _2186 [[buffer(3)]], const device EnclosureGlow& _497 [[buffer(8)]], constant MirrorParams& _1769 [[buffer(4)]], const device Rooms& _651 [[buffer(9)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d<float> gbuffer_normal [[texture(1)]], texture2d<float> ssao [[texture(2)]], texture2d<float> gbuffer_albedo [[texture(3)]], texture2d<float> gbuffer_material [[texture(4)]], texture2d<float> gbuffer_id [[texture(5)]], texture2d<float> u_screen [[texture(6)]], texture2d<float> u_room_atlas [[texture(7)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler gbuffer_normalSmplr [[sampler(1)]], sampler ssaoSmplr [[sampler(2)]], sampler gbuffer_albedoSmplr [[sampler(3)]], sampler gbuffer_materialSmplr [[sampler(4)]], sampler gbuffer_idSmplr [[sampler(5)]], sampler u_screenSmplr [[sampler(6)]], sampler u_room_atlasSmplr [[sampler(7)]])
+fragment fs_out fs(fs_in in [[stage_in]], const device EnclosureBlocks& _212 [[buffer(6)]], constant EnclosureViews& _807 [[buffer(2)]], const device EnclosureShown& _1061 [[buffer(7)]], constant CameraUniforms& _2232 [[buffer(3)]], const device EnclosureGlow& _497 [[buffer(8)]], constant MirrorParams& _1769 [[buffer(4)]], const device Rooms& _651 [[buffer(9)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d<float> gbuffer_normal [[texture(1)]], texture2d<float> ssao [[texture(2)]], texture2d<float> gbuffer_albedo [[texture(3)]], texture2d<float> gbuffer_material [[texture(4)]], texture2d<float> gbuffer_id [[texture(5)]], texture2d<float> u_screen [[texture(6)]], texture2d<float> u_room_atlas [[texture(7)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler gbuffer_normalSmplr [[sampler(1)]], sampler ssaoSmplr [[sampler(2)]], sampler gbuffer_albedoSmplr [[sampler(3)]], sampler gbuffer_materialSmplr [[sampler(4)]], sampler gbuffer_idSmplr [[sampler(5)]], sampler u_screenSmplr [[sampler(6)]], sampler u_room_atlasSmplr [[sampler(7)]])
 {
     fs_out out = {};
     spvUnsafeArray<float3, 2> g_glow = spvUnsafeArray<float3, 2>({ float3(0.0), float3(0.0) });
@@ -865,14 +896,14 @@ fragment fs_out fs(fs_in in [[stage_in]], const device EnclosureBlocks& _212 [[b
     }
     float3 N = fast::normalize(gbuffer_normal.sample(gbuffer_normalSmplr, in.v_uv).xyz);
     float3 R = reflect(fast::normalize(position.xyz), N);
-    float3 world = position.xyz + _2186.u_camera_position.xyz;
+    float3 world = position.xyz + _2232.u_camera_position.xyz;
     g_gloss = gbuffer_material.sample(gbuffer_materialSmplr, in.v_uv).x;
     float3 param = world;
     float3 param_1 = N;
     float3 param_2 = R;
-    float2 _2202 = enclosure_light(param, param_1, param_2, g_glow, g_gloss, g_room, g_room_share, _212, _497, _651, u_room_atlas, u_room_atlasSmplr, _807, _1061);
-    out.fragment_color.y = _2202.x;
-    out.fragment_color.z = _2202.y;
+    float2 _2248 = enclosure_light(param, param_1, param_2, g_glow, g_gloss, g_room, g_room_share, _212, _497, _651, u_room_atlas, u_room_atlasSmplr, _807, _1061);
+    out.fragment_color.y = _2248.x;
+    out.fragment_color.z = _2248.y;
     out.fragment_color.z = mix(out.fragment_color.z, g_room.w, g_room_share * (1.0 - smoothstep(0.550000011920928955078125, 0.800000011920928955078125, g_gloss)));
     if ((_1769.u_mirror.x > 0.5) && (g_gloss < 0.60000002384185791015625))
     {
@@ -885,10 +916,10 @@ fragment fs_out fs(fs_in in [[stage_in]], const device EnclosureBlocks& _212 [[b
     float3 param_6 = -fast::normalize(position.xyz);
     float param_7 = ao;
     float param_8 = length(position.xyz);
-    float3 _2254 = bounce(param_5, param_6, param_7, param_8, g_glow, g_room, g_room_share, g_found, _807, in.v_uv, _1769, gbuffer_id, gbuffer_idSmplr, gbuffer_albedo, gbuffer_albedoSmplr, gbuffer_material, gbuffer_materialSmplr);
-    out.bounce_color.x = _2254.x;
-    out.bounce_color.y = _2254.y;
-    out.bounce_color.z = _2254.z;
+    float3 _2300 = bounce(param_5, param_6, param_7, param_8, g_glow, g_room, g_room_share, g_found, _807, in.v_uv, _1769, gbuffer_id, gbuffer_idSmplr, gbuffer_albedo, gbuffer_albedoSmplr, gbuffer_material, gbuffer_materialSmplr);
+    out.bounce_color.x = _2300.x;
+    out.bounce_color.y = _2300.y;
+    out.bounce_color.z = _2300.z;
     return out;
 }
 

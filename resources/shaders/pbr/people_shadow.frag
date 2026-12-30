@@ -6,7 +6,7 @@
 // them (trees, walls, hills) comes from the cascades or the traced shadow, what they wear and who
 // stands beside them from their own maps, and what those are too coarse for from the screen.
 layout(location = 0) in vec2 v_uv;
-// r on this side, g on the far side of thin skin
+// r on this side, g on the far side of thin skin, b how thin it is there: 1 nothing, 0 too thick
 layout(location = 0) out vec4 fragment_color;
 
 #include "visu/camera.glsl"
@@ -112,6 +112,7 @@ void main()
 #endif
 
     float through = open;
+    float thin = 0.0;
     if (open > 0.0) {
         float facing = dot(normal, L);
         // hair takes light on every side, a surface turned away takes none whatever stands before it
@@ -126,10 +127,14 @@ void main()
             // its own body stands before it, or an edge shows where the asking begins
             open = 0.0;
         }
-        if (id == GBUFFER_ID_SKIN && people_through(texture(gbuffer_material, v_uv).a) > 0.3) {
-            through *= person_open(relative, L, 0.018, SOFT, g_dither);
+        if (id == GBUFFER_ID_SKIN && facing < 0.1) {
+            float flesh = person_flesh(relative, g_dither);
+            if (flesh > 0.0 && flesh < SKIN_SLAB_MOST) {
+                thin = 1.0 - sqrt(flesh / SKIN_SLAB_MOST);
+                through *= person_open(relative, L, SKIN_SLAB_MOST * 1.2, SOFT, g_dither);
+            }
         }
     }
 
-    fragment_color = vec4(open, through, 0.0, 1.0);
+    fragment_color = vec4(open, through, thin, 1.0);
 }

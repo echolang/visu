@@ -91,9 +91,14 @@ vec3 bounce(vec3 N, vec3 V, float ao, float dist)
     vec4 material = texture(gbuffer_material, v_uv);
     float roughness = clamp(material.r, 0.04, 1.0);
     float NdotV = max(dot(N, V), 0.0);
+    // skin says there what it hides from itself, which holds for what the walls throw back too
+    float hidden = id == GBUFFER_ID_SKIN || id == GBUFFER_ID_EYE ? material.g : 0.0;
+    material.g -= hidden;
+    // and an eye which way its iris faces (visu/eye.glsl)
+    material.b = id == GBUFFER_ID_EYE ? 1.0 : material.b;
     vec3 F0 = mix(vec3(0.04), albedo, material.g);
     vec3 F = fresnel_schlick_roughness(F0, NdotV, roughness);
-    vec3 diffuse = (vec3(1.0) - F) * (1.0 - material.g) * albedo * g_glow[0];
+    vec3 diffuse = (vec3(1.0) - F) * (1.0 - material.g) * (1.0 - hidden) * albedo * g_glow[0];
     // the split sum's scale and bias without its table (Karis' fit)
     vec4 r = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
     float a = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
@@ -103,7 +108,9 @@ vec3 bounce(vec3 N, vec3 V, float ao, float dist)
     mirrored = mix(mirrored, g_room.rgb, g_room_share * (1.0 - smoothstep(0.55, ROOM_ROUGHEST, roughness)));
     mirrored = mix(mirrored, g_found.rgb, g_found.a);
 #endif
-    vec3 specular = mirrored * (F0 * ab.x + ab.y);
+    // an eye is a mirror: it sees one way, and most of what the head hides lies elsewhere
+    float in_sight = id == GBUFFER_ID_EYE ? sqrt(1.0 - hidden) : 1.0 - hidden;
+    vec3 specular = mirrored * (F0 * ab.x + ab.y) * in_sight;
     // the cap every ambient highlight of a rough dielectric has (pbr_dielectric_spec_limit)
     float peak = max(specular.r, max(specular.g, specular.b));
     float cap = max(diffuse.r, max(diffuse.g, diffuse.b));

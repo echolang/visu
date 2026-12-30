@@ -64,7 +64,10 @@ test white_balance_turns_the_picked_colour_white
 
 test tone_look_is_a_round_trip_without_balance
 {
-    ToneLook $look = ToneLook(ToneMap());
+    // the filmic curve alone leaves the frame's own colours
+    ToneMap $map = ToneMap();
+    $map->curve = .filmic;
+    ToneLook $look = ToneLook($map);
     Vec4 $r0 = $look->into[0];
     // grey stays grey through the tone-map gamut, both D65
     float32 $sum = $r0->x + $r0->y + $r0->z;
@@ -264,4 +267,29 @@ test tone_stages_read_what_the_stages_before_left
     assert($coarse->name == 'coarse', 'coarse');
     assert($base->name == 'base.y', 'the last write wins');
     assert($data->grid == null && $data->stats == null, 'other images untouched');
+}
+
+test white_balance_whitens_the_light_it_names_under_every_curve
+{
+    // light of 3000 K: its colour next to that of 6500 K
+    Vec3 $bulb = Vec3(1.6945f, 0.8594f, 0.2634f);
+    array<ToneCurve> $curves = [ToneCurve::aces, ToneCurve::neutral, ToneCurve::reinhard, ToneCurve::filmic];
+    foreach ($curves as $curve) {
+        ToneMap $map = ToneMap();
+        $map->curve = $curve;
+        Vec3 $plain = toneCurveApply($map, ToneLook($map), $bulb * 0.2f);
+        $map->kelvin = 3000.0f;
+        Vec3 $white = toneCurveApply($map, ToneLook($map), $bulb * 0.2f);
+        assert($plain->x - $plain->z > 0.15f, 'orange as it comes');
+        assert(near($white->x as float64, $white->z as float64, 0.06) && near($white->x as float64, $white->y as float64, 0.06), 'and white where that is what it is to be');
+    }
+}
+
+test daylight_leaves_the_frame_alone
+{
+    ToneMap $map = ToneMap();
+    ToneLook $look = ToneLook($map);
+    assert($look->into[0]->x == 1.0f && $look->into[0]->y == 0.0f && $look->into[0]->z == 0.0f);
+    assert($look->into[1]->x == 0.0f && $look->into[1]->y == 1.0f && $look->into[1]->z == 0.0f);
+    assert($look->into[2]->x == 0.0f && $look->into[2]->y == 0.0f && $look->into[2]->z == 1.0f);
 }

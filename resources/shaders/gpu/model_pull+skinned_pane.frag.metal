@@ -859,7 +859,8 @@ float4 pane_shade(thread const float3& P, thread const float3& N, thread const f
     float2 open = enclosure_light(param_3, param_4, param_5, _724, _1016, _1267);
     float3 param_6 = R;
     float param_7 = roughness;
-    float3 light = pane_sky(param_6, param_7, _1746, u_prefilter, u_prefilterSmplr, u_prefilter_b, u_prefilter_bSmplr) * (open.y * mirror);
+    float3 light = pane_sky(param_6, param_7, _1746, u_prefilter, u_prefilterSmplr, u_prefilter_b, u_prefilter_bSmplr);
+    light *= (open.y * mirror);
     float3 param_8 = N;
     float param_9 = 1.0;
     light += (((film.xyz * film.w) * (pane_sky(param_8, param_9, _1746, u_prefilter, u_prefilterSmplr, u_prefilter_b, u_prefilter_bSmplr) * open.x)) + (emissive * film.w));
@@ -883,17 +884,17 @@ float4 pane_shade(thread const float3& P, thread const float3& N, thread const f
     float3 param_25 = film.xyz * film.w;
     light += pane_sun(param_18, param_19, param_20, param_21, param_22, param_23, param_24, param_25, _1746, _1827, shadowmap, shadowmapSmplr, u_cloud_shadow, u_cloud_shadowSmplr);
     float through = (1.0 - film.w) * (1.0 - mirror);
-    bool _2150 = roughness <= 0.20000000298023223876953125;
-    bool _2157;
-    if (!_2150)
+    bool _2151 = roughness <= 0.20000000298023223876953125;
+    bool _2158;
+    if (!_2151)
     {
-        _2157 = _1746.u_glazing.z < 0.5;
+        _2158 = _1746.u_glazing.z < 0.5;
     }
     else
     {
-        _2157 = _2150;
+        _2158 = _2151;
     }
-    if (_2157)
+    if (_2158)
     {
         return float4(light, 1.0 - through);
     }
@@ -901,19 +902,19 @@ float4 pane_shade(thread const float3& P, thread const float3& N, thread const f
     return float4(light + (pane_behind(param_26, _1746, _1827, gl_FragCoord, u_behind, u_behindSmplr) * through), 1.0);
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant EnclosureViews& _1016 [[buffer(2)]], constant CameraUniforms& _1827 [[buffer(3)]], constant GlazingUniforms& _1746 [[buffer(5)]], const device EnclosureBlocks& _724 [[buffer(12)]], const device EnclosureShown& _1267 [[buffer(13)]], const device MaterialTable& _2188 [[buffer(14)]], texture2d<float> u_behind [[texture(0)]], texture2d<float> u_cloud_shadow [[texture(1)]], texturecube<float> u_prefilter [[texture(7)]], texturecube<float> u_prefilter_b [[texture(10)]], texture2d_array<float> shadowmap [[texture(11)]], sampler u_behindSmplr [[sampler(0)]], sampler u_cloud_shadowSmplr [[sampler(1)]], sampler u_prefilterSmplr [[sampler(7)]], sampler u_prefilter_bSmplr [[sampler(10)]], sampler shadowmapSmplr [[sampler(11)]], float4 gl_FragCoord [[position]], bool gl_FrontFacing [[front_facing]])
+fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant EnclosureViews& _1016 [[buffer(2)]], constant CameraUniforms& _1827 [[buffer(3)]], constant GlazingUniforms& _1746 [[buffer(5)]], const device EnclosureBlocks& _724 [[buffer(12)]], const device EnclosureShown& _1267 [[buffer(13)]], const device MaterialTable& _2189 [[buffer(14)]], texture2d<float> u_behind [[texture(0)]], texture2d<float> u_cloud_shadow [[texture(1)]], texturecube<float> u_prefilter [[texture(7)]], texturecube<float> u_prefilter_b [[texture(10)]], texture2d_array<float> shadowmap [[texture(11)]], sampler u_behindSmplr [[sampler(0)]], sampler u_cloud_shadowSmplr [[sampler(1)]], sampler u_prefilterSmplr [[sampler(7)]], sampler u_prefilter_bSmplr [[sampler(10)]], sampler shadowmapSmplr [[sampler(11)]], float4 gl_FragCoord [[position]], bool gl_FrontFacing [[front_facing]])
 {
     fs_out out = {};
-    ModelMaterial _2195;
-    _2195.base_color = _2188.materials[in.v_material].base_color;
-    _2195.factors = _2188.materials[in.v_material].factors;
-    _2195.uv_scale = _2188.materials[in.v_material].uv_scale;
-    _2195.emissive = _2188.materials[in.v_material].emissive;
-    _2195.surface = _2188.materials[in.v_material].surface;
-    _2195.detail = _2188.materials[in.v_material].detail;
-    _2195.maps0 = _2188.materials[in.v_material].maps0;
-    _2195.maps1 = _2188.materials[in.v_material].maps1;
-    ModelMaterial mat = _2195;
+    ModelMaterial _2196;
+    _2196.base_color = _2189.materials[in.v_material].base_color;
+    _2196.factors = _2189.materials[in.v_material].factors;
+    _2196.uv_scale = _2189.materials[in.v_material].uv_scale;
+    _2196.emissive = _2189.materials[in.v_material].emissive;
+    _2196.surface = _2189.materials[in.v_material].surface;
+    _2196.detail = _2189.materials[in.v_material].detail;
+    _2196.maps0 = _2189.materials[in.v_material].maps0;
+    _2196.maps1 = _2189.materials[in.v_material].maps1;
+    ModelMaterial mat = _2196;
     float2 uv = in.v_uv * mat.uv_scale.xy;
     int flags = int(mat.factors.z + 0.5);
     float4 film = float4(mat.base_color.xyz, 1.0);
@@ -931,11 +932,11 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float2 param_5 = uv;
         film.w = table_sample(param_3, param_4, param_5, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
     }
-    float4 _2247 = film;
-    float3 _2249 = _2247.xyz * in.v_tint.xyz;
-    film.x = _2249.x;
-    film.y = _2249.y;
-    film.z = _2249.z;
+    float4 _2248 = film;
+    float3 _2250 = _2248.xyz * in.v_tint.xyz;
+    film.x = _2250.x;
+    film.y = _2250.y;
+    film.z = _2250.z;
     film.w *= mat.emissive.w;
     float roughness = mat.factors.x;
     if ((flags & 4) != 0)
@@ -950,16 +951,16 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     {
         N = -N;
     }
-    float _2296;
+    float _2297;
     if ((flags & 128) != 0)
     {
-        _2296 = _1746.u_sun_color.w;
+        _2297 = _1746.u_sun_color.w;
     }
     else
     {
-        _2296 = 1.0;
+        _2297 = 1.0;
     }
-    float glow = _2296;
+    float glow = _2297;
     float3 param_9 = in.v_position;
     float3 param_10 = N;
     float4 param_11 = film;

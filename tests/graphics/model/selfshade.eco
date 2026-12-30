@@ -1,0 +1,103 @@
+/**
+ * What a body hides from itself (visu::graphics::SelfShade), on shapes one can work out by hand.
+ */
+
+use std::math;
+use visu::graphics::SelfShade;
+use visu::math::{Vec3, dot};
+
+private const int32 SHADE_STRIDE = 16;
+
+private function shadeWords(int32 $n) : array<uint32>
+{
+    array<uint32> $out = arr::room<uint32>(($n * SHADE_STRIDE) as usize);
+    for (int32 $i = 0; $i < $n * SHADE_STRIDE; $i++) {
+        $out[] = 0;
+    }
+    return $out;
+}
+
+private function shadeSigned(uint32 $word, uint32 $down, float32 $most) : float32
+{
+    int32 $x = (($word >> $down) & 1023) as int32;
+    if ($x > 511) {
+        $x = $x - 1024;
+    }
+    return ($x as float32) / 511.0f * $most;
+}
+
+/**
+ * The share of an even sky vertex `$v` of skin takes with its normal along `$n`.
+ */
+private function skyShare(const array<uint32>& $w, int32 $v, Vec3 $n) : float32
+{
+    usize $at = ($v * SHADE_STRIDE + SHADE_STRIDE - 2) as usize;
+    Vec3 $way = Vec3(shadeSigned($w[$at], 0, 1.0f), shadeSigned($w[$at], 10, 1.0f), shadeSigned($w[$at], 20, 1.0f));
+    return ($w[$at + 1] & 0xFFFF) as float32 / 65535.0f + dot($way, $n) * 2.0f / 3.0f;
+}
+
+private function shadePlate(SelfShade $shade, float32 $y, float32 $half) : void
+{
+    $shade->solid(Vec3(-$half, $y, -$half), Vec3($half, $y, -$half), Vec3($half, $y, $half));
+    $shade->solid(Vec3(-$half, $y, -$half), Vec3($half, $y, $half), Vec3(-$half, $y, $half));
+}
+
+private function shadeFinish(SelfShade $shade) : void
+{
+    while (!$shade->step()) {
+    }
+}
+
+test open_skin_takes_the_whole_sky {
+    SelfShade $shade = SelfShade(Vec3(0.0f), 0.25f);
+    $shade->place(0, Vec3(0.0f), Vec3(0.0f, 1.0f, 0.0f), strand: false);
+    $shade->place(1, Vec3(0.0f), Vec3(0.0f, 0.6f, 0.8f), strand: false);
+    shadeFinish($shade);
+    array<uint32> $w = shadeWords(2);
+    $shade->write($w, SHADE_STRIDE, 0.2f, 0.25f);
+    assert(math::abs(skyShare($w, 0, Vec3(0.0f, 1.0f, 0.0f)) - 1.0f) < 0.05f, 'as worked out by hand');
+    assert(math::abs(skyShare($w, 1, Vec3(0.0f, 0.6f, 0.8f)) - 1.0f) < 0.05f, 'as worked out by hand');
+}
+
+test the_ground_it_lies_on_does_not_shade_it {
+    SelfShade $shade = SelfShade(Vec3(0.0f), 0.25f);
+    shadePlate($shade, 0.0f, 0.2f);
+    $shade->place(0, Vec3(0.01f, 0.0f, 0.02f), Vec3(0.0f, 1.0f, 0.0f), strand: false);
+    shadeFinish($shade);
+    array<uint32> $w = shadeWords(1);
+    $shade->write($w, SHADE_STRIDE, 0.2f, 0.25f);
+    assert(skyShare($w, 0, Vec3(0.0f, 1.0f, 0.0f)) > 0.95f, 'as worked out by hand');
+}
+
+test a_brim_takes_the_sky_and_leaves_the_side {
+    SelfShade $shade = SelfShade(Vec3(0.0f), 0.25f);
+    shadePlate($shade, 0.05f, 0.15f);
+    $shade->place(0, Vec3(0.0f), Vec3(0.0f, 1.0f, 0.0f), strand: false);
+    $shade->place(1, Vec3(0.0f), Vec3(0.0f, 0.0f, 1.0f), strand: false);
+    shadeFinish($shade);
+    array<uint32> $w = shadeWords(2);
+    $shade->write($w, SHADE_STRIDE, 0.2f, 0.25f);
+    assert(skyShare($w, 0, Vec3(0.0f, 1.0f, 0.0f)) < 0.25f, 'as worked out by hand');
+    float32 $side = skyShare($w, 1, Vec3(0.0f, 0.0f, 1.0f));
+    assert($side > 0.45f && $side < 0.75f, 'as worked out by hand');
+    // what is left comes from below
+    assert(shadeSigned($w[(SHADE_STRIDE * 2 - 2) as usize], 10, 1.0f) < -0.1f, 'as worked out by hand');
+}
+
+test strands_count_what_lies_over_them {
+    SelfShade $shade = SelfShade(Vec3(0.0f), 0.25f);
+    for (int32 $i = 0; $i < 3; $i++) {
+        float32 $y = 0.05f + ($i as float32) * 0.03f;
+        $shade->strand(Vec3(-0.14f, $y, -0.14f), Vec3(0.14f, $y, -0.14f), Vec3(0.14f, $y, 0.14f), 1.0f);
+        $shade->strand(Vec3(-0.14f, $y, -0.14f), Vec3(0.14f, $y, 0.14f), Vec3(-0.14f, $y, 0.14f), 1.0f);
+    }
+    $shade->place(0, Vec3(0.0f), Vec3(0.0f, 1.0f, 0.0f), strand: true);
+    shadeFinish($shade);
+    array<uint32> $w = shadeWords(1);
+    $shade->write($w, SHADE_STRIDE, 0.2f, 0.25f);
+    float32 $mean = ($w[(SHADE_STRIDE - 1) as usize] & 0xFFFF) as float32 / 65535.0f * 16.0f;
+    float32 $up = shadeSigned($w[(SHADE_STRIDE - 2) as usize], 10, 12.0f);
+    assert(($w[(SHADE_STRIDE - 2) as usize] >> 30) == 3, 'as worked out by hand');
+    assert($mean + $up > 2.0f, 'as worked out by hand');
+    assert($mean - $up < 0.6f, 'as worked out by hand');
+}

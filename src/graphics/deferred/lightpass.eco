@@ -48,6 +48,11 @@ public class LightPass : Pass
     internal float32 $leafThrough = 0.0f;
     internal float32 $leafCrown = 0.0f;
 
+    /**
+     * `PeopleLight.word`, for the people programs.
+     */
+    internal float32 $skin = 0.0f;
+
     public constructor(
         DeferredGpu $gpu,
         Environment? $environment,
@@ -183,6 +188,14 @@ public class LightPass : Pass
         if (!$mirror && $mode == Lighting::ibl) {
             $lamps = $ctx->frame->find<LampShareData>();
         }
+        // the traced shares know nobody's hat: near ones take their shadows from the pages
+        LightClusterData? $lit = $ctx->frame->find<LightClusterData>();
+        if ($people && $lit != null) {
+            LightClusterData $found = guard $lit;
+            if ($found->atlas->forPeople()) {
+                $lamps = null;
+            }
+        }
         bool $spots = frameSpots($ctx->frame->find<LightClusterData>());
         ShaderProgram $program = guard lightProgram($this->gpu, $mode, $spots, $rayShadow != null, $people, $around != null, $lamps != null) else ($e) {
             return .error(.shader($e));
@@ -238,6 +251,11 @@ public class LightPass : Pass
                 $lights->shadow->z,
                 1.0f
             );
+        }
+
+        if ($people) {
+            // nobody else reads it in these programs
+            $lights->sunColor->w = $this->skin;
         }
 
         bindClusters($enc, $this->gpu, $ctx->frame->find<LightClusterData>(), $cull, $lights);

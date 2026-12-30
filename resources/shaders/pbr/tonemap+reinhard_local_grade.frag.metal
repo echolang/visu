@@ -27,24 +27,24 @@ struct fs_out
 };
 
 static inline __attribute__((always_inline))
-float tonemap_ev(texture2d<float> exposure, sampler exposureSmplr, constant ToneMapUniforms& _79)
+float tonemap_ev(texture2d<float> exposure, sampler exposureSmplr, constant ToneMapUniforms& _87)
 {
-    if (_79.u_tm_exposure.y > 0.5)
+    if (_87.u_tm_exposure.y > 0.5)
     {
         return exposure.read(uint2(int2(0)), 0).x;
     }
-    return _79.u_tm_exposure.x;
+    return _87.u_tm_exposure.x;
 }
 
 static inline __attribute__((always_inline))
-float grid_base(thread const float2& uv, thread const float& level0, constant ToneMapUniforms& _79, texture2d<float> u_grid, sampler u_gridSmplr)
+float grid_base(thread const float2& uv, thread const float& level0, constant ToneMapUniforms& _87, texture2d<float> u_grid, sampler u_gridSmplr)
 {
-    float last = _79.u_tm_grid.w - 1.0;
-    float z = fast::clamp(((level0 - _79.u_tm_grid.y) / _79.u_tm_grid.z) * last, 0.0, last);
+    float last = _87.u_tm_grid.w - 1.0;
+    float z = fast::clamp(((level0 - _87.u_tm_grid.y) / _87.u_tm_grid.z) * last, 0.0, last);
     float z0 = floor(z);
     float z1 = fast::min(z0 + 1.0, last);
     float2 cell = fast::clamp(uv * float2(64.0, 32.0), float2(0.5), float2(63.5, 31.5));
-    float width = 64.0 * _79.u_tm_grid.w;
+    float width = 64.0 * _87.u_tm_grid.w;
     float2 a = u_grid.sample(u_gridSmplr, float2(((z0 * 64.0) + cell.x) / width, cell.y / 32.0)).xy;
     float2 b = u_grid.sample(u_gridSmplr, float2(((z1 * 64.0) + cell.x) / width, cell.y / 32.0)).xy;
     float2 s = mix(a, b, float2(z - z0));
@@ -53,6 +53,12 @@ float grid_base(thread const float2& uv, thread const float& level0, constant To
         return level0;
     }
     return s.x / s.y;
+}
+
+static inline __attribute__((always_inline))
+float3 tm_row(thread const float4& r0, thread const float4& r1, thread const float4& r2, thread const float3& c)
+{
+    return float3(dot(r0.xyz, c), dot(r1.xyz, c), dot(r2.xyz, c));
 }
 
 static inline __attribute__((always_inline))
@@ -100,49 +106,54 @@ float grade_dither(thread const float2& pixel)
     return (interleaved_gradient_noise(param) - 0.5) / 255.0;
 }
 
-fragment fs_out fs(constant ToneMapUniforms& _79 [[buffer(2)]], texture2d<float> u_scene [[texture(0)]], texture2d<float> u_exposure [[texture(1)]], texture2d<float> u_grid [[texture(2)]], texture2d<float> u_base [[texture(3)]], texture2d<float> u_bloom [[texture(4)]], texture2d<float> u_grade [[texture(5)]], sampler u_sceneSmplr [[sampler(0)]], sampler u_exposureSmplr [[sampler(1)]], sampler u_gridSmplr [[sampler(2)]], sampler u_baseSmplr [[sampler(3)]], sampler u_bloomSmplr [[sampler(4)]], sampler u_gradeSmplr [[sampler(5)]], float4 gl_FragCoord [[position]])
+fragment fs_out fs(constant ToneMapUniforms& _87 [[buffer(2)]], texture2d<float> u_scene [[texture(0)]], texture2d<float> u_exposure [[texture(1)]], texture2d<float> u_grid [[texture(2)]], texture2d<float> u_base [[texture(3)]], texture2d<float> u_bloom [[texture(4)]], texture2d<float> u_grade [[texture(5)]], sampler u_sceneSmplr [[sampler(0)]], sampler u_exposureSmplr [[sampler(1)]], sampler u_gridSmplr [[sampler(2)]], sampler u_baseSmplr [[sampler(3)]], sampler u_bloomSmplr [[sampler(4)]], sampler u_gradeSmplr [[sampler(5)]], float4 gl_FragCoord [[position]])
 {
     fs_out out = {};
     float4 hdr = u_scene.read(uint2(int2(gl_FragCoord.xy)), 0);
-    float ev = tonemap_ev(u_exposure, u_exposureSmplr, _79);
+    float ev = tonemap_ev(u_exposure, u_exposureSmplr, _87);
     float3 color = hdr.xyz;
-    if (_79.u_tm_pass.x > 0.0)
+    if (_87.u_tm_pass.x > 0.0)
     {
-        color = mix(color, u_bloom.sample(u_bloomSmplr, (gl_FragCoord.xy / _79.u_tm_size.zw), level(0.0)).xyz, float3(_79.u_tm_pass.x));
+        color = mix(color, u_bloom.sample(u_bloomSmplr, (gl_FragCoord.xy / _87.u_tm_size.zw), level(0.0)).xyz, float3(_87.u_tm_pass.x));
     }
     color *= exp2(ev);
-    if (_79.u_tm_pass.y > 0.0)
+    if (_87.u_tm_pass.y > 0.0)
     {
-        float2 half_size = _79.u_tm_size.zw * 0.5;
+        float2 half_size = _87.u_tm_size.zw * 0.5;
         float out_there = length(gl_FragCoord.xy - half_size) / length(half_size);
-        color *= (1.0 - (_79.u_tm_pass.y * smoothstep(_79.u_tm_pass.z, _79.u_tm_pass.w, out_there)));
+        color *= (1.0 - (_87.u_tm_pass.y * smoothstep(_87.u_tm_pass.z, _87.u_tm_pass.w, out_there)));
     }
     float level0 = log2(fast::max(dot(fast::max(color, float3(0.0)), float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)), 9.9999999747524270787835121154785e-07));
-    float2 uv = gl_FragCoord.xy / _79.u_tm_size.zw;
+    float2 uv = gl_FragCoord.xy / _87.u_tm_size.zw;
     float gaussian = u_base.sample(u_baseSmplr, uv).x + ev;
     float2 param = uv;
     float param_1 = level0;
-    float base = mix(gaussian, grid_base(param, param_1, _79, u_grid, u_gridSmplr), _79.u_tm_grid.x);
-    float mid = _79.u_tm_local.x;
-    float _398;
+    float base = mix(gaussian, grid_base(param, param_1, _87, u_grid, u_gridSmplr), _87.u_tm_grid.x);
+    float mid = _87.u_tm_local.x;
+    float _420;
     if (base > mid)
     {
-        _398 = _79.u_tm_local.y;
+        _420 = _87.u_tm_local.y;
     }
     else
     {
-        _398 = _79.u_tm_local.z;
+        _420 = _87.u_tm_local.z;
     }
-    float contrast = _398;
-    float target = ((contrast * (base - mid)) + (_79.u_tm_local.w * (level0 - base))) + mid;
+    float contrast = _420;
+    float target = ((contrast * (base - mid)) + (_87.u_tm_local.w * (level0 - base))) + mid;
     color *= exp2(target - level0);
-    color *= _79.u_tm_exposure.w;
-    float3 param_2 = color;
-    color = apply_tonemap(param_2);
-    float3 param_3 = color;
-    float3 param_4 = gamma_correct(param_3);
-    float2 param_5 = gl_FragCoord.xy;
-    color = grade_lookup(u_grade, u_gradeSmplr, param_4) + float3(grade_dither(param_5));
+    color *= _87.u_tm_exposure.w;
+    float4 param_2 = _87.u_tm_in[0];
+    float4 param_3 = _87.u_tm_in[1];
+    float4 param_4 = _87.u_tm_in[2];
+    float3 param_5 = color;
+    color = fast::max(tm_row(param_2, param_3, param_4, param_5), float3(0.0));
+    float3 param_6 = color;
+    color = apply_tonemap(param_6);
+    float3 param_7 = color;
+    float3 param_8 = gamma_correct(param_7);
+    float2 param_9 = gl_FragCoord.xy;
+    color = grade_lookup(u_grade, u_gradeSmplr, param_8) + float3(grade_dither(param_9));
     out.fragment_color = float4(color, hdr.w);
     return out;
 }

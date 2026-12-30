@@ -84,9 +84,9 @@ struct vs_out
 };
 
 static inline __attribute__((always_inline))
-float3 word3(thread const uint& at, const device Words& _339)
+float3 word3(thread const uint& at, const device Words& _347)
 {
-    return float3(as_type<float>(_339.words[at]), as_type<float>(_339.words[at + 1u]), as_type<float>(_339.words[at + 2u]));
+    return float3(as_type<float>(_347.words[at]), as_type<float>(_347.words[at + 1u]), as_type<float>(_347.words[at + 2u]));
 }
 
 static inline __attribute__((always_inline))
@@ -107,49 +107,49 @@ float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, t
 }
 
 static inline __attribute__((always_inline))
-float3 layer_lift(thread const float3& world, thread const float3& normal, thread const float& along, constant CameraUniforms& _233)
+float3 layer_lift(thread const float3& world, thread const float3& normal, thread const float& along, constant CameraUniforms& _226)
 {
     float layers = abs(along) - 1.0;
+    float3 to_eye = _226.u_camera_position.xyz - world;
+    float away = length(to_eye);
     if (layers <= 0.0)
     {
-        return world;
+        return world + (to_eye * ((layers * 0.00200000009499490261077880859375) / fast::max(away, 9.9999997473787516355514526367188e-05)));
     }
-    float3 to_eye = _233.u_camera_position.xyz - world;
-    float away = length(to_eye);
     float3 way = to_eye / float3(fast::max(away, 9.9999997473787516355514526367188e-05));
     float open = smoothstep(-0.25, 0.0500000007450580596923828125, dot(normal, way));
     float step_ = fast::min(0.00200000009499490261077880859375 + (0.00120000005699694156646728515625 * fast::max(away - 1.0, 0.0)), 0.01400000043213367462158203125);
     return world + (way * fast::min((layers * step_) * open, away * 0.100000001490116119384765625));
 }
 
-vertex vs_out vs(const device Words& _339 [[buffer(6)]], constant CameraUniforms& _233 [[buffer(3)]], const device Detail& _382 [[buffer(7)]], const device Poses& _437 [[buffer(10)]], const device DrawItems& _370 [[buffer(11)]], const device SkinPalette& _56 [[buffer(15)]], uint gl_VertexIndex [[vertex_id]])
+vertex vs_out vs(const device Words& _347 [[buffer(6)]], constant CameraUniforms& _226 [[buffer(3)]], const device Detail& _390 [[buffer(7)]], const device Poses& _445 [[buffer(10)]], const device DrawItems& _378 [[buffer(11)]], const device SkinPalette& _56 [[buffer(15)]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint index = uint(int(gl_VertexIndex));
-    uint _373 = index >> 6u;
-    SceneDrawItem _377;
-    _377.head = _370.drawItems[_373].head;
-    _377.extra = _370.drawItems[_373].extra;
-    _377.wind = _370.drawItems[_373].wind;
-    SceneDrawItem item = _377;
-    uint at = _382.detail[item.head.x + (index & 63u)];
+    uint _381 = index >> 6u;
+    SceneDrawItem _385;
+    _385.head = _378.drawItems[_381].head;
+    _385.extra = _378.drawItems[_381].extra;
+    _385.wind = _378.drawItems[_381].wind;
+    SceneDrawItem item = _385;
+    uint at = _390.detail[item.head.x + (index & 63u)];
     uint param = at;
-    float3 position = word3(param, _339);
-    float2 uv = float2(as_type<float>(_339.words[at + 3u]), as_type<float>(_339.words[(at + 3u) + 1u]));
+    float3 position = word3(param, _347);
+    float2 uv = float2(as_type<float>(_347.words[at + 3u]), as_type<float>(_347.words[(at + 3u) + 1u]));
     uint param_1 = at + 5u;
-    float3 normal = word3(param_1, _339);
+    float3 normal = word3(param_1, _347);
     uint param_2 = at + 8u;
-    float4 tangent = float4(word3(param_2, _339), as_type<float>(_339.words[(at + 8u) + 3u]));
-    ScenePose _443;
-    _443.r0 = _437.poses[item.head.y].r0;
-    _443.r1 = _437.poses[item.head.y].r1;
-    _443.r2 = _437.poses[item.head.y].r2;
-    ScenePose pose = _443;
+    float4 tangent = float4(word3(param_2, _347), as_type<float>(_347.words[(at + 8u) + 3u]));
+    ScenePose _451;
+    _451.r0 = _445.poses[item.head.y].r0;
+    _451.r1 = _445.poses[item.head.y].r1;
+    _451.r2 = _445.poses[item.head.y].r2;
+    ScenePose pose = _451;
     ScenePose param_3 = pose;
     float4x4 model = scene_world(param_3);
-    uint j = _339.words[at + 12u];
+    uint j = _347.words[at + 12u];
     uint4 joints = uint4(j & 255u, (j >> 8u) & 255u, (j >> 16u) & 255u, j >> 24u);
-    float4 weights = unpack_unorm4x8_to_float(_339.words[at + 13u]);
+    float4 weights = unpack_unorm4x8_to_float(_347.words[at + 13u]);
     uint4 param_4 = joints;
     float4 param_5 = weights;
     float param_6 = as_type<float>(item.head.w);
@@ -165,11 +165,11 @@ vertex vs_out vs(const device Words& _339 [[buffer(6)]], constant CameraUniforms
     float3 param_7 = world.xyz;
     float3 param_8 = out.v_normal;
     float param_9 = tangent.w;
-    float3 _556 = layer_lift(param_7, param_8, param_9, _233);
-    world.x = _556.x;
-    world.y = _556.y;
-    world.z = _556.z;
-    out.gl_Position = _233.u_projection_view * world;
+    float3 _564 = layer_lift(param_7, param_8, param_9, _226);
+    world.x = _564.x;
+    world.y = _564.y;
+    world.z = _564.z;
+    out.gl_Position = _226.u_projection_view * world;
     float fresh = float(((item.head.z >> 16u) >> 8u) & 1u);
     out.gl_Position.z -= ((out.gl_Position.z * fresh) * 2.3999999143597960937768220901489e-07);
     return out;

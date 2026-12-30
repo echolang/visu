@@ -22,6 +22,7 @@ struct CameraUniforms
 struct Scatter
 {
     float4 u_spread;
+    float4 u_tones[3];
 };
 
 struct fs_out
@@ -33,6 +34,28 @@ struct fs_in
 {
     float2 v_uv [[user(locn0)]];
 };
+
+static inline __attribute__((always_inline))
+float3 tone_spread(thread const float3& albedo, constant Scatter& _154)
+{
+    float bright = dot(albedo, float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875));
+    float3 d = mix(_154.u_tones[2].xyz, _154.u_tones[1].xyz, float3(smoothstep(0.0500000007450580596923828125, 0.20000000298023223876953125, bright)));
+    return mix(d, _154.u_tones[0].xyz, float3(smoothstep(0.20000000298023223876953125, 0.4000000059604644775390625, bright)));
+}
+
+static inline __attribute__((always_inline))
+float2 ndc_from_uv(thread const float2& uv)
+{
+    return float2((uv.x * 2.0) - 1.0, 1.0 - (uv.y * 2.0));
+}
+
+static inline __attribute__((always_inline))
+float3 place(thread const float2& uv, constant CameraUniforms& _112, texture2d<float> gbuffer_depth, sampler gbuffer_depthSmplr)
+{
+    float2 param = uv;
+    float4 there = _112.u_inverse_projection * float4(ndc_from_uv(param), gbuffer_depth.sample(gbuffer_depthSmplr, uv, level(0.0)).x, 1.0);
+    return there.xyz / float3(there.w);
+}
 
 static inline __attribute__((always_inline))
 float burley_radius(thread float& u)
@@ -50,7 +73,7 @@ float3 burley(thread const float& r, thread const float3& d)
     return (exp(float3(-r) / d) + exp(float3(-r) / (d * 3.0))) / d;
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant Scatter& _174 [[buffer(2)]], constant CameraUniforms& _130 [[buffer(3)]], texture2d<float> people_rest [[texture(0)]], texture2d<float> people_skin [[texture(1)]], texture2d<float> gbuffer_position [[texture(2)]], texture2d<float> gbuffer_albedo [[texture(3)]], sampler people_restSmplr [[sampler(0)]], sampler people_skinSmplr [[sampler(1)]], sampler gbuffer_positionSmplr [[sampler(2)]], sampler gbuffer_albedoSmplr [[sampler(3)]], float4 gl_FragCoord [[position]])
+fragment fs_out fs(fs_in in [[stage_in]], constant Scatter& _154 [[buffer(2)]], constant CameraUniforms& _112 [[buffer(3)]], texture2d<float> people_rest [[texture(0)]], texture2d<float> people_skin [[texture(1)]], texture2d<float> gbuffer_position [[texture(2)]], texture2d<float> gbuffer_albedo [[texture(3)]], texture2d<float> gbuffer_depth [[texture(4)]], sampler people_restSmplr [[sampler(0)]], sampler people_skinSmplr [[sampler(1)]], sampler gbuffer_positionSmplr [[sampler(2)]], sampler gbuffer_albedoSmplr [[sampler(3)]], sampler gbuffer_depthSmplr [[sampler(4)]], float4 gl_FragCoord [[position]])
 {
     fs_out out = {};
     float4 rest = people_rest.sample(people_restSmplr, in.v_uv);
@@ -64,36 +87,96 @@ fragment fs_out fs(fs_in in [[stage_in]], constant Scatter& _174 [[buffer(2)]], 
         out.fragment_color = float4(rest.xyz, 1.0);
         return out;
     }
-    float3 at = gbuffer_position.sample(gbuffer_positionSmplr, in.v_uv).xyz;
-    float depth = fast::max(-(float3x3(_130.u_view[0].xyz, _130.u_view[1].xyz, _130.u_view[2].xyz) * at).z, 0.0500000007450580596923828125);
-    float2 metre = (float2(_130.u_projection[0].x, abs(_130.u_projection[1].y)) * 0.5) / float2(depth);
+    float3 albedo = fast::max(gbuffer_albedo.sample(gbuffer_albedoSmplr, in.v_uv).xyz, float3(0.0));
+    bool fresh = _154.u_tones[0].w > 0.5;
+    float3 _232;
+    if (fresh)
+    {
+        float3 param = albedo;
+        _232 = tone_spread(param, _154);
+    }
+    else
+    {
+        _232 = _154.u_spread.xyz;
+    }
+    float3 d = _232;
+    float3 _245;
+    if (fresh)
+    {
+        float2 param_1 = in.v_uv;
+        _245 = place(param_1, _112, gbuffer_depth, gbuffer_depthSmplr);
+    }
+    else
+    {
+        _245 = gbuffer_position.sample(gbuffer_positionSmplr, in.v_uv).xyz;
+    }
+    float3 at = _245;
+    float3 _260;
+    if (fresh)
+    {
+        _260 = at;
+    }
+    else
+    {
+        _260 = float3x3(_112.u_view[0].xyz, _112.u_view[1].xyz, _112.u_view[2].xyz) * at;
+    }
+    float depth = fast::max(-_260.z, 0.0500000007450580596923828125);
+    float2 metre = (float2(_112.u_projection[0].x, abs(_112.u_projection[1].y)) * 0.5) / float2(depth);
     float3 sum = here.xyz;
     float3 weight = float3(1.0);
-    if ((((_174.u_spread.x * 8.0) * metre.y) * _130.u_resolution.y) > 1.0)
+    if ((((d.x * 8.0) * metre.y) * _112.u_resolution.y) > 1.0)
     {
-        float turn = _174.u_spread.w + (6.283185482025146484375 * fract(52.98291778564453125 * fract(dot(gl_FragCoord.xy, float2(0.067110560834407806396484375, 0.005837149918079376220703125)))));
+        float turn = _154.u_spread.w + (6.283185482025146484375 * fract(52.98291778564453125 * fract(dot(gl_FragCoord.xy, float2(0.067110560834407806396484375, 0.005837149918079376220703125)))));
         sum = here.xyz * 0.0199999995529651641845703125;
         weight = float3(0.0199999995529651641845703125);
+        float3 _381;
         for (int i = 0; i < 20; i++)
         {
-            float param = (float(i) + 0.5) / 20.0;
-            float _229 = burley_radius(param);
-            float r = _229 * _174.u_spread.x;
+            float param_2 = (float(i) + 0.5) / 20.0;
+            float _352 = burley_radius(param_2);
+            float r = _352 * d.x;
             float a = (float(i) * 2.3999631404876708984375) + turn;
             float2 uv = in.v_uv + ((float2(cos(a), sin(a)) * r) * metre);
             float4 light = people_skin.sample(people_skinSmplr, uv, level(0.0));
-            float3 to = gbuffer_position.sample(gbuffer_positionSmplr, uv, level(0.0)).xyz - at;
-            float param_1 = fast::max(length(to), r);
-            float3 param_2 = _174.u_spread.xyz;
-            float param_3 = r;
-            float3 param_4 = _174.u_spread.xxx;
-            float3 w = ((burley(param_1, param_2) / burley(param_3, param_4)) * light.w) + float3(1.0000000116860974230803549289703e-07);
+            if (fresh)
+            {
+                float2 param_3 = uv;
+                _381 = place(param_3, _112, gbuffer_depth, gbuffer_depthSmplr);
+            }
+            else
+            {
+                _381 = gbuffer_position.sample(gbuffer_positionSmplr, uv, level(0.0)).xyz;
+            }
+            float3 to = _381 - at;
+            float param_4 = fast::max(length(to), r);
+            float3 param_5 = d;
+            float param_6 = r;
+            float3 param_7 = d.xxx;
+            float3 w = ((burley(param_4, param_5) / burley(param_6, param_7)) * light.w) + float3(1.0000000116860974230803549289703e-07);
             sum += (light.xyz * w);
             weight += w;
         }
     }
-    float3 root = sqrt(fast::max(gbuffer_albedo.sample(gbuffer_albedoSmplr, in.v_uv).xyz, float3(0.0)));
-    out.fragment_color = float4(rest.xyz + ((sum / weight) * root), 1.0);
+    float3 _432;
+    if (_154.u_tones[1].w > 0.5)
+    {
+        _432 = float3(0.4000000059604644775390625);
+    }
+    else
+    {
+        float3 _438;
+        if (fresh)
+        {
+            _438 = albedo;
+        }
+        else
+        {
+            _438 = sqrt(albedo);
+        }
+        _432 = _438;
+    }
+    float3 dye = _432;
+    out.fragment_color = float4(rest.xyz + ((sum / weight) * dye), 1.0);
     return out;
 }
 

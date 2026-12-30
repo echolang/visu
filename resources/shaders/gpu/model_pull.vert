@@ -53,6 +53,8 @@ layout(location = 9) out vec4 v_push;
 // the same place from the eye: far from the middle of the map a place in the world comes in steps as
 // wide as a fifth of a pixel, and nobody can tell from that how much cloth is pushed together
 layout(location = 10) out vec3 v_from_eye;
+// what the person themselves hides of the light all round (visu/self_shade.glsl)
+layout(location = 7) out vec4 v_shade;
 #endif
 
 #include "visu/camera.glsl"
@@ -62,6 +64,7 @@ layout(location = 10) out vec3 v_from_eye;
 #endif
 #ifdef SKINNED
 #include "visu/skin.glsl"
+#include "visu/self_shade.glsl"
 #include "visu/layer.glsl"
 #endif
 #include "visu/scene_lod.glsl"
@@ -145,7 +148,7 @@ void main()
 #if defined(SKINNED) && !defined(PREPASS) && !defined(PANE)
     uvec2 change = uvec2(words[at + SCENE_WORD_CHANGE], words[at + SCENE_WORD_CHANGE + 1u]);
     v_push = vec4(0.0);
-    if ((change.x | change.y) != 0u) {
+    if ((change.x & SHADE_MARK) == 0u && (change.x | change.y) != 0u) {
         // blended joints shrink everything in a bend, its outside as well, where cloth is tight. So
         // the step itself keeps its length, and only what the shares do to it tells in from out
         mat3 placed = mat3(scene_world(pose));
@@ -158,6 +161,9 @@ void main()
 #endif
     // mat3(model), not the inverse transpose: models are placed with uniform scale
     v_normal = normalize(rotation * normal);
+#if defined(SKINNED) && !defined(PREPASS) && !defined(PANE)
+    v_shade = self_shade_unpack(change, rotation, v_normal);
+#endif
     // a leaf's tangent says in its length how open it lies in its crown (LeafDepth), beside its sign
     v_tangent = vec4(normalize(rotation * tangent.xyz), sign(tangent.w));
     v_uv = uv;

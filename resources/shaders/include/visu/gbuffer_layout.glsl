@@ -3,7 +3,8 @@
  *
  *   0 rgba16f  xyz camera-relative position, a coverage
  *   1 rgba16f  xyz world normal
- *   2 rgba8    rgb albedo, a how large a crown it is a picture of (1 = it is none)
+ *   2 rgba8    rgb albedo, a how large a crown it is a picture of (1 = it is none); of skin, where
+ *              the light it sees comes from (visu/self_shade.glsl)
  *   3 rgba8    r roughness, g metallic, b AO, a finish (visu/finish.glsl, 1 = plain)
  *   4 rgba16f  rgb emissive
  *   5 r8       GBufferId code / 255
@@ -68,6 +69,12 @@ void gbuffer_motion(vec3 position, vec3 previous)
 void gbuffer_finish(float finish)
 {
     gbuffer_out_material.a = finish;
+}
+
+// after `gbuffer_write`: how far up or down the light comes from that this skin sees, packed
+void gbuffer_lean(float packed_lean)
+{
+    gbuffer_out_albedo.a = packed_lean;
 }
 
 // after `gbuffer_write`: this is a picture of a plant that fills a ball of `metres`. A plain solid

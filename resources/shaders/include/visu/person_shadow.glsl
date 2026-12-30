@@ -103,6 +103,33 @@ float person_open(vec3 relative, vec3 normal, float least, float soft, float noi
 }
 
 /**
+ * Metres of flesh between `relative` and where the key light went in, the mean of what lies there; -1
+ * on nobody with a map, or where the light meets this very side.
+ */
+float person_flesh(vec3 relative, float noise)
+{
+    int count = int(u_person_head.x);
+    for (int i = 0; i < count; i++) {
+        vec3 at = relative - u_person[i].centre.xyz;
+        float sum = 0.0;
+        float hits = 0.0;
+        for (int k = 0; k < 6; k++) {
+            float a = (float(k) + noise) * 2.39996323;
+            // light spreads in there, so an edge of what it went in by is never seen sharp
+            float gap = person_gap(i, at, vec2(cos(a), sin(a)) * sqrt((float(k) + noise) / 6.0) * 0.0022);
+            if (gap > 0.0004) {
+                sum += gap;
+                hits += 1.0;
+            }
+        }
+        if (hits > 0.0) {
+            return sum / hits;
+        }
+    }
+    return -1.0;
+}
+
+/**
  * One ray from `relative` to the point `disk` (in radii) of the light's disk: metres to the nearest
  * person in its way, -1 when there is none.
  */

@@ -1,0 +1,514 @@
+/**
+ * How much of what is all round it each vertex of a body sees past that body itself: a face under the
+ * brim of a hat, skin and hair under hair. Looked at from many sides with a small depth map each, and
+ * kept as four numbers a vertex, a mean and a way (the first two bands of spherical harmonics), so a
+ * shader can ask for any direction (`visu/self_shade.glsl`).
+ *
+ * Skin keeps the share it sees; hair keeps how many strands lie over it, as light goes on through them
+ * and how much is left is the hair's colour to say.
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::math::{Vec3, cross, dot, normalize};
+
+/**
+ * Sides a body is looked at from.
+ */
+public const int32 SELF_SHADE_SIDES = 48;
+
+/**
+ * Texels along a side of the depth map, and cells along one and in depth of what counts strands.
+ */
+private const int32 SHADE_MAP = 160;
+private const int32 SHADE_CELLS = 40;
+private const int32 SHADE_DEEP = 20;
+
+/**
+ * Metres a place is lifted off its surface and may lie behind what the map saw, so no surface shades
+ * itself.
+ */
+private const float32 SHADE_LIFT = 0.003f;
+private const float32 SHADE_BIAS = 0.003f;
+
+/**
+ * How much farther in, in cells, skin looks for the strands over it. Short hair lies a few millimetres
+ * off, in the same cell as the skin, and only a sliver of it would count.
+ */
+private const float32 SHADE_UNDER = 0.5f;
+
+/**
+ * How much of the light that meets a strand it keeps from the skin behind it. The rest goes on, most of
+ * it nearly straight ahead: as opaque threads hair turns every ear under it black.
+ */
+private const float32 SHADE_STOPS = 0.6f;
+
+/**
+ * How many strands something solid counts for.
+ */
+private const float32 SHADE_SOLID = 6.0f;
+
+/**
+ * Triangles and places one `step` looks at.
+ */
+private const int32 SHADE_BITE_TRIANGLES = 2500;
+private const int32 SHADE_BITE_PLACES = 12000;
+
+/**
+ * The longest edge a piece of a hair card has when it is counted, metres.
+ */
+private const float32 SHADE_PIECE = 0.014f;
+
+/**
+ * The most the way of a skin's and of a strand's four numbers holds along an axis (self_shade.glsl).
+ */
+private const float32 SHADE_WAY_SKIN = 1.0f;
+private const float32 SHADE_WAY_HAIR = 12.0f;
+private const float32 SHADE_MEAN_HAIR = 16.0f;
+
+public class SelfShade
+{
+    /**
+     * The middle of the ball that is looked at and its radius, metres. What stands outside shades nobody.
+     */
+    public const Vec3 $middle;
+    public const float32 $reach;
+    private int32 $sides;
+
+    /**
+     * Three corners, nine floats, a solid triangle, against `middle`.
+     */
+    private array<float32> $solids;
+
+    /**
+     * The middle of a piece of hair and its normal times the area its strands cover: six floats.
+     */
+    private array<float32> $pieces;
+
+    /**
+     * Place and normal of each vertex to work out, six floats, and which it is.
+     */
+    private array<float32> $places;
+    private array<int32> $vertices;
+    private array<bool> $strands;
+
+    /**
+     * Mean and way so far, four floats a place.
+     */
+    private array<float32> $sums;
+    private array<float32> $depth;
+    private array<float32> $count;
+
+    private int32 $side = 0;
+    private ShadeStage $stage = .clear;
+    private int32 $at = 0;
+    private Vec3 $right;
+    private Vec3 $up;
+    private Vec3 $toward;
+
+    public constructor(Vec3 $middle, float32 $reach, int32 $sides = SELF_SHADE_SIDES)
+    {
+        $this->middle = $middle;
+        $this->reach = $reach;
+        $this->sides = $sides;
+        $this->solids = array<float32>();
+        $this->pieces = array<float32>();
+        $this->places = array<float32>();
+        $this->vertices = array<int32>();
+        $this->strands = array<bool>();
+        $this->sums = array<float32>();
+        $this->depth = array<float32>();
+        $this->count = array<float32>();
+        $this->right = Vec3(1.0f, 0.0f, 0.0f);
+        $this->up = Vec3(0.0f, 1.0f, 0.0f);
+        $this->toward = Vec3(0.0f, 0.0f, 1.0f);
+    }
+
+    /**
+     * Something no light comes through. Left out when none of it lies in reach.
+     */
+    public function solid(Vec3 $a, Vec3 $b, Vec3 $c) : void
+    {
+        if (!$this->near($a) && !$this->near($b) && !$this->near($c)) {
+            return;
+        }
+        $this->push($this->solids, $a - $this->middle);
+        $this->push($this->solids, $b - $this->middle);
+        $this->push($this->solids, $c - $this->middle);
+    }
+
+    /**
+     * A piece of a hair card whose strands cover `$cover` of it.
+     */
+    public function strand(Vec3 $a, Vec3 $b, Vec3 $c, float32 $cover) : void
+    {
+        if (!$this->near($a) && !$this->near($b) && !$this->near($c)) {
+            return;
+        }
+        $this->cut($a - $this->middle, $b - $this->middle, $c - $this->middle, $cover, 0);
+    }
+
+    /**
+     * Work out `$vertex`, which stands at `$at` and faces `$normal`.
+     */
+    public function place(int32 $vertex, Vec3 $at, Vec3 $normal, strand: bool $strand) : void
+    {
+        $this->push($this->places, $at - $this->middle + $normal * SHADE_LIFT);
+        $this->push($this->places, $normal);
+        $this->vertices[] = $vertex;
+        $this->strands[] = $strand;
+        for (int32 $i = 0; $i < 4; $i++) {
+            $this->sums[] = 0.0f;
+        }
+    }
+
+    public const function near(Vec3 $at) : bool
+    {
+        Vec3 $d = $at - $this->middle;
+        return dot($d, $d) < $this->reach * $this->reach;
+    }
+
+    /**
+     * One bite. True once every side was looked at.
+     */
+    public function step() : bool
+    {
+        if ($this->side >= $this->sides || $this->vertices->empty()) {
+            return true;
+        }
+
+        match ($this->stage) {
+            ShadeStage::clear => {
+                $this->turn();
+                $this->next(.solids);
+            },
+            ShadeStage::solids => {
+                $this->drawSolids();
+            },
+            ShadeStage::strands => {
+                $this->countStrands();
+            },
+            ShadeStage::places => {
+                $this->look();
+            },
+        };
+        return $this->side >= $this->sides;
+    }
+
+    /**
+     * What was found, into the two last words of each vertex of `$words`, `$stride` words a vertex.
+     * Between `$from` and `$to` metres from the middle it goes over into skin that nothing shades.
+     */
+    public const function write(array<uint32>& $words, int32 $stride, float32 $from, float32 $to) : void
+    {
+        usize $n = $this->vertices->count();
+        for (usize $i = 0; $i < $n; $i++) {
+            usize $p = $i * 6;
+            usize $s = $i * 4;
+            float32 $each = 1.0f / ($this->sides as float32);
+            float32 $mean = $this->sums[$s + 3] * $each;
+            Vec3 $way = Vec3($this->sums[$s], $this->sums[$s + 1], $this->sums[$s + 2]) * ($each * 3.0f);
+            Vec3 $at = Vec3($this->places[$p], $this->places[$p + 1], $this->places[$p + 2]);
+            float32 $left = 1.0f - math::clamp((math::sqrt(dot($at, $at)) - $from) / math::max($to - $from, 0.0001f), 0.0f, 1.0f);
+            $left = $left * $left * (3.0f - 2.0f * $left);
+            uint32 $kind = 0;
+            float32 $most = SHADE_WAY_SKIN;
+            if ($this->strands[$i]) {
+                $kind = 1;
+                $most = SHADE_WAY_HAIR;
+                $mean = $mean * $left / SHADE_MEAN_HAIR;
+                $way = $way * $left;
+            } else {
+                Vec3 $normal = Vec3($this->places[$p + 3], $this->places[$p + 4], $this->places[$p + 5]);
+                $mean = 0.5f + ($mean - 0.5f) * $left;
+                $way = $normal * (0.75f * (1.0f - $left)) + $way * $left;
+            }
+            usize $to_ = ($this->vertices[$i] * $stride + $stride - 2) as usize;
+            $words[$to_] = (1 << 31) | ($kind << 30) | shadeBits($way->x / $most) | (shadeBits($way->y / $most) << 10) | (shadeBits($way->z / $most) << 20);
+            $words[$to_ + 1] = (math::clamp($mean, 0.0f, 1.0f) * 65535.0f + 0.5f) as uint32;
+        }
+    }
+
+    private function push(array<float32>& $to, Vec3 $v) : void
+    {
+        $to[] = $v->x;
+        $to[] = $v->y;
+        $to[] = $v->z;
+    }
+
+    /**
+     * Halve a card's piece across its longest edge until it is small enough to lie in one cell.
+     */
+    private function cut(Vec3 $a, Vec3 $b, Vec3 $c, float32 $cover, int32 $deep) : void
+    {
+        Vec3 $ab = $b - $a;
+        Vec3 $bc = $c - $b;
+        Vec3 $ca = $a - $c;
+        float32 $one = dot($ab, $ab);
+        float32 $two = dot($bc, $bc);
+        float32 $three = dot($ca, $ca);
+        if ($deep >= 10 || math::max($one, math::max($two, $three)) < SHADE_PIECE * SHADE_PIECE) {
+            $this->push($this->pieces, ($a + $b + $c) * (1.0f / 3.0f));
+            $this->push($this->pieces, cross($ab, $c - $a) * (0.5f * $cover));
+            return;
+        }
+
+        if ($one >= $two && $one >= $three) {
+            Vec3 $m = ($a + $b) * 0.5f;
+            $this->cut($a, $m, $c, $cover, $deep + 1);
+            $this->cut($m, $b, $c, $cover, $deep + 1);
+        } else if ($two >= $three) {
+            Vec3 $m = ($b + $c) * 0.5f;
+            $this->cut($a, $b, $m, $cover, $deep + 1);
+            $this->cut($a, $m, $c, $cover, $deep + 1);
+        } else {
+            Vec3 $m = ($c + $a) * 0.5f;
+            $this->cut($a, $b, $m, $cover, $deep + 1);
+            $this->cut($m, $b, $c, $cover, $deep + 1);
+        }
+    }
+
+    private function next(ShadeStage $stage) : void
+    {
+        $this->stage = $stage;
+        $this->at = 0;
+    }
+
+    /**
+     * Stand on the next side, with nothing seen yet. The sides lie on a sphere as evenly as they can.
+     */
+    private function turn() : void
+    {
+        float32 $y = 1.0f - (2.0f * ($this->side as float32) + 1.0f) / ($this->sides as float32);
+        float32 $round = math::sqrt(math::max(1.0f - $y * $y, 0.0f));
+        float32 $a = 2.39996323f * ($this->side as float32);
+        $this->toward = Vec3(math::cos($a) * $round, $y, math::sin($a) * $round);
+        Vec3 $over = Vec3(0.0f, 1.0f, 0.0f);
+        if (math::abs($y) > 0.9f) {
+            $over = Vec3(1.0f, 0.0f, 0.0f);
+        }
+        $this->right = normalize(cross($over, $this->toward));
+        $this->up = cross($this->toward, $this->right);
+
+        usize $texels = (SHADE_MAP * SHADE_MAP) as usize;
+        usize $cells = (SHADE_CELLS * SHADE_CELLS * (SHADE_DEEP + 1)) as usize;
+        $this->depth->reserve($texels);
+        $this->count->reserve($cells);
+        $this->depth->clear();
+        $this->count->clear();
+        for (usize $i = 0; $i < $texels; $i++) {
+            $this->depth[] = -1000.0f;
+        }
+        for (usize $i = 0; $i < $cells; $i++) {
+            $this->count[] = 0.0f;
+        }
+    }
+
+    /**
+     * The nearest to this side of what is solid, for each texel whose middle a triangle covers.
+     */
+    private function drawSolids() : void
+    {
+        int32 $n = ($this->solids->count() / 9) as int32;
+        int32 $end = math::min($this->at + SHADE_BITE_TRIANGLES, $n);
+        float32 $scale = (SHADE_MAP as float32) * 0.5f / $this->reach;
+        float32 $half = (SHADE_MAP as float32) * 0.5f - 0.5f;
+        for (int32 $t = $this->at; $t < $end; $t++) {
+            usize $k = ($t * 9) as usize;
+            Vec3 $a = Vec3($this->solids[$k], $this->solids[$k + 1], $this->solids[$k + 2]);
+            Vec3 $b = Vec3($this->solids[$k + 3], $this->solids[$k + 4], $this->solids[$k + 5]);
+            Vec3 $c = Vec3($this->solids[$k + 6], $this->solids[$k + 7], $this->solids[$k + 8]);
+            float32 $ax = dot($a, $this->right) * $scale + $half;
+            float32 $ay = dot($a, $this->up) * $scale + $half;
+            float32 $bx = dot($b, $this->right) * $scale + $half;
+            float32 $by = dot($b, $this->up) * $scale + $half;
+            float32 $cx = dot($c, $this->right) * $scale + $half;
+            float32 $cy = dot($c, $this->up) * $scale + $half;
+            float32 $area = ($bx - $ax) * ($cy - $ay) - ($by - $ay) * ($cx - $ax);
+            if (math::abs($area) < 0.000001f) {
+                continue;
+            }
+
+            float32 $az = dot($a, $this->toward);
+            float32 $bz = dot($b, $this->toward);
+            float32 $cz = dot($c, $this->toward);
+            float32 $by_ = 1.0f / $area;
+            int32 $x0 = math::max(math::ceil(math::min($ax, math::min($bx, $cx))) as int32, 0);
+            int32 $x1 = math::min(math::floor(math::max($ax, math::max($bx, $cx))) as int32, SHADE_MAP - 1);
+            int32 $y0 = math::max(math::ceil(math::min($ay, math::min($by, $cy))) as int32, 0);
+            int32 $y1 = math::min(math::floor(math::max($ay, math::max($by, $cy))) as int32, SHADE_MAP - 1);
+            for (int32 $y = $y0; $y <= $y1; $y++) {
+                float32 $py = $y as float32;
+                for (int32 $x = $x0; $x <= $x1; $x++) {
+                    float32 $px = $x as float32;
+                    float32 $u = (($cx - $bx) * ($py - $by) - ($cy - $by) * ($px - $bx)) * $by_;
+                    float32 $v = (($ax - $cx) * ($py - $cy) - ($ay - $cy) * ($px - $cx)) * $by_;
+                    float32 $w = 1.0f - $u - $v;
+                    if ($u < 0.0f || $v < 0.0f || $w < 0.0f) {
+                        continue;
+                    }
+                    float32 $z = $az * $u + $bz * $v + $cz * $w;
+                    usize $to = ($y * SHADE_MAP + $x) as usize;
+                    if ($z > $this->depth[$to]) {
+                        $this->depth[$to] = $z;
+                    }
+                }
+            }
+        }
+        $this->at = $end;
+        if ($end >= $n) {
+            $this->next(.strands);
+        }
+    }
+
+    /**
+     * How many strands a line toward this side crosses: the area they cover as seen from it, over a
+     * cell's. After the last piece the cells hold what lies before them.
+     */
+    private function countStrands() : void
+    {
+        int32 $n = ($this->pieces->count() / 6) as int32;
+        int32 $end = math::min($this->at + SHADE_BITE_TRIANGLES * 2, $n);
+        float32 $scale = (SHADE_CELLS as float32) * 0.5f / $this->reach;
+        float32 $deep = (SHADE_DEEP as float32) * 0.5f / $this->reach;
+        float32 $each = $scale * $scale;
+        for (int32 $i = $this->at; $i < $end; $i++) {
+            usize $k = ($i * 6) as usize;
+            Vec3 $p = Vec3($this->pieces[$k], $this->pieces[$k + 1], $this->pieces[$k + 2]);
+            Vec3 $area = Vec3($this->pieces[$k + 3], $this->pieces[$k + 4], $this->pieces[$k + 5]);
+            int32 $x = math::floor(dot($p, $this->right) * $scale + (SHADE_CELLS as float32) * 0.5f) as int32;
+            int32 $y = math::floor(dot($p, $this->up) * $scale + (SHADE_CELLS as float32) * 0.5f) as int32;
+            // the first cell is the nearest to this side
+            int32 $z = math::floor((SHADE_DEEP as float32) * 0.5f - dot($p, $this->toward) * $deep) as int32;
+            if ($x < 0 || $y < 0 || $z < 0 || $x >= SHADE_CELLS || $y >= SHADE_CELLS || $z >= SHADE_DEEP) {
+                continue;
+            }
+            // a strand is round: a card seen from its edge still has some of them in the way
+            float32 $seen = math::max(math::abs(dot($area, $this->toward)), 0.3f * math::sqrt(dot($area, $area)));
+            usize $to = (($y * SHADE_CELLS + $x) * (SHADE_DEEP + 1) + $z + 1) as usize;
+            $this->count[$to] = $this->count[$to] + $seen * $each;
+        }
+        $this->at = $end;
+        if ($end < $n) {
+            return;
+        }
+
+        if ($n > 0) {
+            for (int32 $c = 0; $c < SHADE_CELLS * SHADE_CELLS; $c++) {
+                usize $k = ($c * (SHADE_DEEP + 1)) as usize;
+                for (usize $z = 1; $z <= (SHADE_DEEP as usize); $z++) {
+                    $this->count[$k + $z] = $this->count[$k + $z] + $this->count[$k + $z - 1];
+                }
+            }
+        }
+        $this->next(.places);
+    }
+
+    /**
+     * What each place sees of this side.
+     */
+    private function look() : void
+    {
+        int32 $n = $this->vertices->count() as int32;
+        int32 $end = math::min($this->at + SHADE_BITE_PLACES, $n);
+        for (int32 $i = $this->at; $i < $end; $i++) {
+            usize $k = ($i * 6) as usize;
+            Vec3 $p = Vec3($this->places[$k], $this->places[$k + 1], $this->places[$k + 2]);
+            bool $strand = $this->strands[$i as usize];
+            if (!$strand) {
+                Vec3 $normal = Vec3($this->places[$k + 3], $this->places[$k + 4], $this->places[$k + 5]);
+                if (dot($normal, $this->toward) <= 0.0f) {
+                    continue;
+                }
+            }
+
+            float32 $x = dot($p, $this->right);
+            float32 $y = dot($p, $this->up);
+            float32 $z = dot($p, $this->toward);
+            float32 $found = 0.0f;
+            if ($strand) {
+                $found = $this->before($x, $y, $z, 0.0f) + (1.0f - $this->open($x, $y, $z)) * SHADE_SOLID;
+            } else {
+                $found = $this->open($x, $y, $z);
+                if ($found > 0.0f) {
+                    $found = $found * math::exp(-$this->before($x, $y, $z, SHADE_UNDER) * SHADE_STOPS);
+                }
+            }
+            usize $to = ($i * 4) as usize;
+            $this->sums[$to] = $this->sums[$to] + $this->toward->x * $found;
+            $this->sums[$to + 1] = $this->sums[$to + 1] + $this->toward->y * $found;
+            $this->sums[$to + 2] = $this->sums[$to + 2] + $this->toward->z * $found;
+            $this->sums[$to + 3] = $this->sums[$to + 3] + $found;
+        }
+        $this->at = $end;
+        if ($end >= $n) {
+            $this->side = $this->side + 1;
+            $this->next(.clear);
+        }
+    }
+
+    /**
+     * The share of the four texels round a place that nothing solid covers before it.
+     */
+    private const function open(float32 $x, float32 $y, float32 $z) : float32
+    {
+        float32 $scale = (SHADE_MAP as float32) * 0.5f / $this->reach;
+        float32 $half = (SHADE_MAP as float32) * 0.5f - 0.5f;
+        float32 $u = $x * $scale + $half;
+        float32 $v = $y * $scale + $half;
+        int32 $i = math::floor($u) as int32;
+        int32 $j = math::floor($v) as int32;
+        if ($i < 0 || $j < 0 || $i >= SHADE_MAP - 1 || $j >= SHADE_MAP - 1) {
+            return 1.0f;
+        }
+        float32 $fu = $u - ($i as float32);
+        float32 $fv = $v - ($j as float32);
+        float32 $most = $z + SHADE_BIAS;
+        usize $at = ($j * SHADE_MAP + $i) as usize;
+        usize $row = SHADE_MAP as usize;
+        float32 $sum = 0.0f;
+        if ($this->depth[$at] <= $most) {
+            $sum = $sum + (1.0f - $fu) * (1.0f - $fv);
+        }
+        if ($this->depth[$at + 1] <= $most) {
+            $sum = $sum + $fu * (1.0f - $fv);
+        }
+        if ($this->depth[$at + $row] <= $most) {
+            $sum = $sum + (1.0f - $fu) * $fv;
+        }
+        if ($this->depth[$at + $row + 1] <= $most) {
+            $sum = $sum + $fu * $fv;
+        }
+        return $sum;
+    }
+
+    /**
+     * How many strands lie before a place, `$in` cells farther from this side than it is.
+     */
+    private const function before(float32 $x, float32 $y, float32 $z, float32 $in) : float32
+    {
+        if ($this->pieces->empty()) {
+            return 0.0f;
+        }
+        float32 $scale = (SHADE_CELLS as float32) * 0.5f / $this->reach;
+        int32 $i = math::floor($x * $scale + (SHADE_CELLS as float32) * 0.5f) as int32;
+        int32 $j = math::floor($y * $scale + (SHADE_CELLS as float32) * 0.5f) as int32;
+        float32 $w = math::clamp((SHADE_DEEP as float32) * (0.5f - $z * 0.5f / $this->reach) + $in, 0.0f, (SHADE_DEEP as float32) - 0.001f);
+        if ($i < 0 || $j < 0 || $i >= SHADE_CELLS || $j >= SHADE_CELLS) {
+            return 0.0f;
+        }
+        int32 $k = math::floor($w) as int32;
+        float32 $f = $w - ($k as float32);
+        usize $at = (($j * SHADE_CELLS + $i) * (SHADE_DEEP + 1) + $k) as usize;
+        return $this->count[$at] + ($this->count[$at + 1] - $this->count[$at]) * $f;
+    }
+}
+
+/**
+ * -1 to 1 as ten bits with a sign.
+ */
+private function shadeBits(float32 $x) : uint32
+{
+    return ((math::round(math::clamp($x, -1.0f, 1.0f) * 511.0f) as int32) as uint32) & 1023;
+}

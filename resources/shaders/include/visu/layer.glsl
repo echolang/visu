@@ -3,7 +3,8 @@
  * what they lie on. A skin says in the length of a vertex' tangent how many layers over the bare
  * skin it lies (1 is none), and is drawn that much nearer to the eye, along the line of sight: only
  * its depth moves, so neither its outline nor its light does. What faces away from the eye (a
- * lining, the far side of a cuff) stays where it is.
+ * lining, the far side of a cuff) stays where it is. Under 1 it is drawn farther from the eye instead:
+ * an eyeball, whose lids then cover it however a face, a look or a blink brings the two together.
  */
 #ifndef VISU_LAYER_GLSL
 #define VISU_LAYER_GLSL
@@ -16,11 +17,11 @@
 vec3 layer_lift(vec3 world, vec3 normal, float along)
 {
     float layers = abs(along) - 1.0;
-    if (layers <= 0.0) {
-        return world;
-    }
     vec3 to_eye = u_camera_position.xyz - world;
     float away = length(to_eye);
+    if (layers <= 0.0) {
+        return world + to_eye * (layers * LAYER_NEAR / max(away, 1e-4));
+    }
     vec3 way = to_eye / max(away, 1e-4);
     float open = smoothstep(-0.25, 0.05, dot(normal, way));
     float step_ = min(LAYER_NEAR + LAYER_FAR * max(away - 1.0, 0.0), LAYER_MOST);

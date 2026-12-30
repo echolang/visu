@@ -87,6 +87,12 @@ struct Generations
 constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(8u, 8u, 1u);
 
 static inline __attribute__((always_inline))
+uint gbuffer_id_decode(thread const float& t)
+{
+    return uint((t * 255.0) + 0.5);
+}
+
+static inline __attribute__((always_inline))
 uint light_zslice(thread const float& viewDepth, thread const float4& clusterZ)
 {
     float z = fast::max(viewDepth, clusterZ.x);
@@ -95,7 +101,7 @@ uint light_zslice(thread const float& viewDepth, thread const float4& clusterZ)
 }
 
 static inline __attribute__((always_inline))
-uint2 light_range(thread const float& viewDepth, thread const float4& clusterHead, thread const float4& clusterZ, device LightZBins& _405)
+uint2 light_range(thread const float& viewDepth, thread const float4& clusterHead, thread const float4& clusterZ, device LightZBins& _409)
 {
     if (clusterHead.x < 0.5)
     {
@@ -103,7 +109,7 @@ uint2 light_range(thread const float& viewDepth, thread const float4& clusterHea
     }
     float param = viewDepth;
     float4 param_1 = clusterZ;
-    uint2 bin = _405.u_light_zbins[light_zslice(param, param_1)];
+    uint2 bin = _409.u_light_zbins[light_zslice(param, param_1)];
     return uint2(bin.x, ~bin.y);
 }
 
@@ -124,9 +130,9 @@ float vsm_footprint(thread const float& viewDepth, thread const float& projectio
 }
 
 static inline __attribute__((always_inline))
-uint light_word(thread const uint& base, thread const uint& w, thread const uint2& range, device LightTiles& _463)
+uint light_word(thread const uint& base, thread const uint& w, thread const uint2& range, device LightTiles& _467)
 {
-    uint m = _463.u_light_tiles[base + w];
+    uint m = _467.u_light_tiles[base + w];
     uint first = w * 32u;
     if (range.x > first)
     {
@@ -140,25 +146,25 @@ uint light_word(thread const uint& base, thread const uint& w, thread const uint
 }
 
 static inline __attribute__((always_inline))
-uint light_slot(thread const uint& index, device LightKeys& _510)
+uint light_slot(thread const uint& index, device LightKeys& _514)
 {
-    return _510.u_light_keys[index] & 8191u;
+    return _514.u_light_keys[index] & 8191u;
 }
 
 static inline __attribute__((always_inline))
 bool light_casts(thread const LightGpu& l, thread const float3& eye, thread const float& limit)
 {
-    bool _356 = l.source.y < 0.5;
-    bool _368;
-    if (!_356)
+    bool _360 = l.source.y < 0.5;
+    bool _372;
+    if (!_360)
     {
-        _368 = distance(l.position_radius.xyz, eye) > limit;
+        _372 = distance(l.position_radius.xyz, eye) > limit;
     }
     else
     {
-        _368 = _356;
+        _372 = _360;
     }
-    return !_368;
+    return !_372;
 }
 
 static inline __attribute__((always_inline))
@@ -172,17 +178,17 @@ static inline __attribute__((always_inline))
 uint vsm_face(thread const float3& d)
 {
     float3 a = abs(d);
-    bool _197 = a.x >= a.y;
-    bool _205;
-    if (_197)
+    bool _201 = a.x >= a.y;
+    bool _209;
+    if (_201)
     {
-        _205 = a.x >= a.z;
+        _209 = a.x >= a.z;
     }
     else
     {
-        _205 = _197;
+        _209 = _201;
     }
-    if (_205)
+    if (_209)
     {
         return (d.x >= 0.0) ? 0u : 1u;
     }
@@ -320,31 +326,31 @@ uint vsm_page_index(thread const uint& face, thread const uint& mip, thread cons
 }
 
 static inline __attribute__((always_inline))
-void request(thread const uint& slot, thread const uint& page, device Requests& _532)
+void request(thread const uint& slot, thread const uint& page, device Requests& _543)
 {
     uint bit = ((slot * 64u) * 32u) + page;
     uint mask = 1u << (bit & 31u);
-    if ((_532.requests[bit >> 5u] & mask) == 0u)
+    if ((_543.requests[bit >> 5u] & mask) == 0u)
     {
-        uint _546 = atomic_fetch_or_explicit((device atomic_uint*)&_532.requests[bit >> 5u], mask, memory_order_relaxed);
+        uint _557 = atomic_fetch_or_explicit((device atomic_uint*)&_543.requests[bit >> 5u], mask, memory_order_relaxed);
     }
 }
 
-kernel void cs(constant VsmParams& _552 [[buffer(2)]], device LightTableBuffer& _744 [[buffer(6)]], device LightKeys& _510 [[buffer(7)]], device LightZBins& _405 [[buffer(8)]], device LightTiles& _463 [[buffer(9)]], device Requests& _532 [[buffer(10)]], device State& _687 [[buffer(11)]], device LightCounters& _642 [[buffer(12)]], device Generations& _822 [[buffer(13)]], texture2d<float> gbuffer_position [[texture(0)]], sampler gbuffer_positionSmplr [[sampler(0)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(constant VsmParams& _563 [[buffer(2)]], device LightTableBuffer& _785 [[buffer(6)]], device LightKeys& _514 [[buffer(7)]], device LightZBins& _409 [[buffer(8)]], device LightTiles& _467 [[buffer(9)]], device Requests& _543 [[buffer(10)]], device State& _728 [[buffer(11)]], device LightCounters& _683 [[buffer(12)]], device Generations& _862 [[buffer(13)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d<float> gbuffer_id [[texture(1)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler gbuffer_idSmplr [[sampler(1)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
-    uint _step = uint(_552.u_vsm_screen.w + 0.5);
+    uint _step = uint(_563.u_vsm_screen.w + 0.5);
     uint2 pixel = (gl_GlobalInvocationID.xy * uint2(_step)) + uint2(_step / 2u);
-    bool _576 = pixel.x >= uint(_552.u_vsm_screen.x);
-    bool _586;
-    if (!_576)
+    bool _587 = pixel.x >= uint(_563.u_vsm_screen.x);
+    bool _597;
+    if (!_587)
     {
-        _586 = pixel.y >= uint(_552.u_vsm_screen.y);
+        _597 = pixel.y >= uint(_563.u_vsm_screen.y);
     }
     else
     {
-        _586 = _576;
+        _597 = _587;
     }
-    if (_586)
+    if (_597)
     {
         return;
     }
@@ -353,13 +359,22 @@ kernel void cs(constant VsmParams& _552 [[buffer(2)]], device LightTableBuffer& 
     {
         return;
     }
-    float3 world = position.xyz + _552.u_vsm_eye.xyz;
-    float viewDepth = -(_552.u_vsm_view * float4(world, 1.0)).z;
-    float param = viewDepth;
-    float4 param_1 = _552.u_vsm_cluster_head;
-    float4 param_2 = _552.u_vsm_cluster_z;
-    uint2 range = light_range(param, param_1, param_2, _405);
-    uint shadowed = _642.lightCounters[2];
+    if (_563.u_vsm_shadow.w > 0.5)
+    {
+        float param = gbuffer_id.read(uint2(int2(pixel)), 0).x;
+        uint id = gbuffer_id_decode(param);
+        if (((id != 6u) && (id != 7u)) && (id != 8u))
+        {
+            return;
+        }
+    }
+    float3 world = position.xyz + _563.u_vsm_eye.xyz;
+    float viewDepth = -(_563.u_vsm_view * float4(world, 1.0)).z;
+    float param_1 = viewDepth;
+    float4 param_2 = _563.u_vsm_cluster_head;
+    float4 param_3 = _563.u_vsm_cluster_z;
+    uint2 range = light_range(param_1, param_2, param_3, _409);
+    uint shadowed = _683.lightCounters[2];
     if (shadowed == 0u)
     {
         return;
@@ -369,38 +384,38 @@ kernel void cs(constant VsmParams& _552 [[buffer(2)]], device LightTableBuffer& 
     {
         return;
     }
-    uint2 param_3 = pixel;
-    float4 param_4 = _552.u_vsm_cluster_head;
-    uint base = light_tile_base(param_3, param_4);
-    float param_5 = viewDepth;
-    float param_6 = _552.u_vsm_eye.w;
-    float param_7 = _552.u_vsm_screen.y;
-    float footprint = vsm_footprint(param_5, param_6, param_7);
-    float bias0 = _552.u_vsm_screen.z + (float(_687.state[14]) / 256.0);
-    uint _698 = range.x >> 5u;
-    for (uint w = _698; w <= (range.y >> 5u); w++)
+    uint2 param_4 = pixel;
+    float4 param_5 = _563.u_vsm_cluster_head;
+    uint base = light_tile_base(param_4, param_5);
+    float param_6 = viewDepth;
+    float param_7 = _563.u_vsm_eye.w;
+    float param_8 = _563.u_vsm_screen.y;
+    float footprint = vsm_footprint(param_6, param_7, param_8);
+    float bias0 = _563.u_vsm_screen.z + (float(_728.state[14]) / 256.0);
+    uint _739 = range.x >> 5u;
+    for (uint w = _739; w <= (range.y >> 5u); w++)
     {
-        uint param_8 = base;
-        uint param_9 = w;
-        uint2 param_10 = range;
-        uint bits = light_word(param_8, param_9, param_10, _463);
+        uint param_9 = base;
+        uint param_10 = w;
+        uint2 param_11 = range;
+        uint bits = light_word(param_9, param_10, param_11, _467);
         while (bits != 0u)
         {
             uint b = uint(int(spvFindLSB(bits)));
             bits &= (bits - 1u);
-            uint param_11 = (w * 32u) + b;
-            uint slot = light_slot(param_11, _510);
-            LightGpu _749;
-            _749.position_radius = _744.u_lights[slot].position_radius;
-            _749.color_intensity = _744.u_lights[slot].color_intensity;
-            _749.source = _744.u_lights[slot].source;
-            _749.flicker = _744.u_lights[slot].flicker;
-            _749.spot = _744.u_lights[slot].spot;
-            LightGpu l = _749;
-            LightGpu param_12 = l;
-            float3 param_13 = _552.u_vsm_eye.xyz;
-            float param_14 = _552.u_vsm_shadow.x;
-            if (!light_casts(param_12, param_13, param_14))
+            uint param_12 = (w * 32u) + b;
+            uint slot = light_slot(param_12, _514);
+            LightGpu _790;
+            _790.position_radius = _785.u_lights[slot].position_radius;
+            _790.color_intensity = _785.u_lights[slot].color_intensity;
+            _790.source = _785.u_lights[slot].source;
+            _790.flicker = _785.u_lights[slot].flicker;
+            _790.spot = _785.u_lights[slot].spot;
+            LightGpu l = _790;
+            LightGpu param_13 = l;
+            float3 param_14 = _563.u_vsm_eye.xyz;
+            float param_15 = _563.u_vsm_shadow.x;
+            if (!light_casts(param_13, param_14, param_15))
             {
                 continue;
             }
@@ -410,37 +425,37 @@ kernel void cs(constant VsmParams& _552 [[buffer(2)]], device LightTableBuffer& 
             {
                 continue;
             }
-            LightGpu param_15 = l;
-            float3 param_16 = d * rsqrt(fast::max(dd, 9.9999999392252902907785028219223e-09));
-            if (light_cone(param_15, param_16) <= 0.0)
+            LightGpu param_16 = l;
+            float3 param_17 = d * rsqrt(fast::max(dd, 9.9999999392252902907785028219223e-09));
+            if (light_cone(param_16, param_17) <= 0.0)
             {
                 continue;
             }
-            float3 param_17 = d;
-            uint face = vsm_face(param_17);
-            uint param_18 = face;
-            float3 param_19 = d;
-            float3 v = vsm_view(param_18, param_19);
+            float3 param_18 = d;
+            uint face = vsm_face(param_18);
+            uint param_19 = face;
+            float3 param_20 = d;
+            float3 v = vsm_view(param_19, param_20);
             float2 f = v.xy / float2(fast::max(v.z, 9.9999999747524270787835121154785e-07));
             float lightBias = bias0;
-            uint param_20 = _822.gens[slot];
-            uint param_21 = _552.u_vsm_counts.y;
-            if (vsm_moved_now(param_20, param_21))
+            uint param_21 = _862.gens[slot];
+            uint param_22 = _563.u_vsm_counts.y;
+            if (vsm_moved_now(param_21, param_22))
             {
-                lightBias += _552.u_vsm_shadow.z;
+                lightBias += _563.u_vsm_shadow.z;
             }
-            float param_22 = footprint;
-            float param_23 = v.z;
-            float param_24 = lightBias;
-            uint mip = vsm_mip(param_22, param_23, param_24);
-            float2 param_25 = f;
-            uint param_26 = mip;
-            uint param_27 = face;
-            uint param_28 = mip;
-            uint2 param_29 = vsm_page_xy(param_25, param_26);
-            uint param_30 = slot;
-            uint param_31 = vsm_page_index(param_27, param_28, param_29);
-            request(param_30, param_31, _532);
+            float param_23 = footprint;
+            float param_24 = v.z;
+            float param_25 = lightBias;
+            uint mip = vsm_mip(param_23, param_24, param_25);
+            float2 param_26 = f;
+            uint param_27 = mip;
+            uint param_28 = face;
+            uint param_29 = mip;
+            uint2 param_30 = vsm_page_xy(param_26, param_27);
+            uint param_31 = slot;
+            uint param_32 = vsm_page_index(param_28, param_29, param_30);
+            request(param_31, param_32, _543);
         }
     }
 }

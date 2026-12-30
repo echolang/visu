@@ -33,6 +33,7 @@ struct EnclosureViews
 {
     EnclosureView_1 u_volumes[8];
     float4 u_count;
+    float4 u_reach;
 };
 
 struct EnclosureShown

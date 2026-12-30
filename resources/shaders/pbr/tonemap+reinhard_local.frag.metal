@@ -27,24 +27,24 @@ struct fs_out
 };
 
 static inline __attribute__((always_inline))
-float tonemap_ev(texture2d<float> exposure, sampler exposureSmplr, constant ToneMapUniforms& _67)
+float tonemap_ev(texture2d<float> exposure, sampler exposureSmplr, constant ToneMapUniforms& _75)
 {
-    if (_67.u_tm_exposure.y > 0.5)
+    if (_75.u_tm_exposure.y > 0.5)
     {
         return exposure.read(uint2(int2(0)), 0).x;
     }
-    return _67.u_tm_exposure.x;
+    return _75.u_tm_exposure.x;
 }
 
 static inline __attribute__((always_inline))
-float grid_base(thread const float2& uv, thread const float& level0, constant ToneMapUniforms& _67, texture2d<float> u_grid, sampler u_gridSmplr)
+float grid_base(thread const float2& uv, thread const float& level0, constant ToneMapUniforms& _75, texture2d<float> u_grid, sampler u_gridSmplr)
 {
-    float last = _67.u_tm_grid.w - 1.0;
-    float z = fast::clamp(((level0 - _67.u_tm_grid.y) / _67.u_tm_grid.z) * last, 0.0, last);
+    float last = _75.u_tm_grid.w - 1.0;
+    float z = fast::clamp(((level0 - _75.u_tm_grid.y) / _75.u_tm_grid.z) * last, 0.0, last);
     float z0 = floor(z);
     float z1 = fast::min(z0 + 1.0, last);
     float2 cell = fast::clamp(uv * float2(64.0, 32.0), float2(0.5), float2(63.5, 31.5));
-    float width = 64.0 * _67.u_tm_grid.w;
+    float width = 64.0 * _75.u_tm_grid.w;
     float2 a = u_grid.sample(u_gridSmplr, float2(((z0 * 64.0) + cell.x) / width, cell.y / 32.0)).xy;
     float2 b = u_grid.sample(u_gridSmplr, float2(((z1 * 64.0) + cell.x) / width, cell.y / 32.0)).xy;
     float2 s = mix(a, b, float2(z - z0));
@@ -53,6 +53,12 @@ float grid_base(thread const float2& uv, thread const float& level0, constant To
         return level0;
     }
     return s.x / s.y;
+}
+
+static inline __attribute__((always_inline))
+float3 tm_row(thread const float4& r0, thread const float4& r1, thread const float4& r2, thread const float3& c)
+{
+    return float3(dot(r0.xyz, c), dot(r1.xyz, c), dot(r2.xyz, c));
 }
 
 static inline __attribute__((always_inline))
@@ -74,47 +80,52 @@ float3 gamma_correct(thread const float3& color)
     return powr(color, float3(0.4545454680919647216796875));
 }
 
-fragment fs_out fs(constant ToneMapUniforms& _67 [[buffer(2)]], texture2d<float> u_scene [[texture(0)]], texture2d<float> u_exposure [[texture(1)]], texture2d<float> u_grid [[texture(2)]], texture2d<float> u_base [[texture(3)]], texture2d<float> u_bloom [[texture(4)]], sampler u_sceneSmplr [[sampler(0)]], sampler u_exposureSmplr [[sampler(1)]], sampler u_gridSmplr [[sampler(2)]], sampler u_baseSmplr [[sampler(3)]], sampler u_bloomSmplr [[sampler(4)]], float4 gl_FragCoord [[position]])
+fragment fs_out fs(constant ToneMapUniforms& _75 [[buffer(2)]], texture2d<float> u_scene [[texture(0)]], texture2d<float> u_exposure [[texture(1)]], texture2d<float> u_grid [[texture(2)]], texture2d<float> u_base [[texture(3)]], texture2d<float> u_bloom [[texture(4)]], sampler u_sceneSmplr [[sampler(0)]], sampler u_exposureSmplr [[sampler(1)]], sampler u_gridSmplr [[sampler(2)]], sampler u_baseSmplr [[sampler(3)]], sampler u_bloomSmplr [[sampler(4)]], float4 gl_FragCoord [[position]])
 {
     fs_out out = {};
     float4 hdr = u_scene.read(uint2(int2(gl_FragCoord.xy)), 0);
-    float ev = tonemap_ev(u_exposure, u_exposureSmplr, _67);
+    float ev = tonemap_ev(u_exposure, u_exposureSmplr, _75);
     float3 color = hdr.xyz;
-    if (_67.u_tm_pass.x > 0.0)
+    if (_75.u_tm_pass.x > 0.0)
     {
-        color = mix(color, u_bloom.sample(u_bloomSmplr, (gl_FragCoord.xy / _67.u_tm_size.zw), level(0.0)).xyz, float3(_67.u_tm_pass.x));
+        color = mix(color, u_bloom.sample(u_bloomSmplr, (gl_FragCoord.xy / _75.u_tm_size.zw), level(0.0)).xyz, float3(_75.u_tm_pass.x));
     }
     color *= exp2(ev);
-    if (_67.u_tm_pass.y > 0.0)
+    if (_75.u_tm_pass.y > 0.0)
     {
-        float2 half_size = _67.u_tm_size.zw * 0.5;
+        float2 half_size = _75.u_tm_size.zw * 0.5;
         float out_there = length(gl_FragCoord.xy - half_size) / length(half_size);
-        color *= (1.0 - (_67.u_tm_pass.y * smoothstep(_67.u_tm_pass.z, _67.u_tm_pass.w, out_there)));
+        color *= (1.0 - (_75.u_tm_pass.y * smoothstep(_75.u_tm_pass.z, _75.u_tm_pass.w, out_there)));
     }
     float level0 = log2(fast::max(dot(fast::max(color, float3(0.0)), float3(0.2125999927520751953125, 0.715200006961822509765625, 0.072200000286102294921875)), 9.9999999747524270787835121154785e-07));
-    float2 uv = gl_FragCoord.xy / _67.u_tm_size.zw;
+    float2 uv = gl_FragCoord.xy / _75.u_tm_size.zw;
     float gaussian = u_base.sample(u_baseSmplr, uv).x + ev;
     float2 param = uv;
     float param_1 = level0;
-    float base = mix(gaussian, grid_base(param, param_1, _67, u_grid, u_gridSmplr), _67.u_tm_grid.x);
-    float mid = _67.u_tm_local.x;
-    float _307;
+    float base = mix(gaussian, grid_base(param, param_1, _75, u_grid, u_gridSmplr), _75.u_tm_grid.x);
+    float mid = _75.u_tm_local.x;
+    float _329;
     if (base > mid)
     {
-        _307 = _67.u_tm_local.y;
+        _329 = _75.u_tm_local.y;
     }
     else
     {
-        _307 = _67.u_tm_local.z;
+        _329 = _75.u_tm_local.z;
     }
-    float contrast = _307;
-    float target = ((contrast * (base - mid)) + (_67.u_tm_local.w * (level0 - base))) + mid;
+    float contrast = _329;
+    float target = ((contrast * (base - mid)) + (_75.u_tm_local.w * (level0 - base))) + mid;
     color *= exp2(target - level0);
-    color *= _67.u_tm_exposure.w;
-    float3 param_2 = color;
-    color = apply_tonemap(param_2);
-    float3 param_3 = color;
-    out.fragment_color = float4(gamma_correct(param_3), hdr.w);
+    color *= _75.u_tm_exposure.w;
+    float4 param_2 = _75.u_tm_in[0];
+    float4 param_3 = _75.u_tm_in[1];
+    float4 param_4 = _75.u_tm_in[2];
+    float3 param_5 = color;
+    color = fast::max(tm_row(param_2, param_3, param_4, param_5), float3(0.0));
+    float3 param_6 = color;
+    color = apply_tonemap(param_6);
+    float3 param_7 = color;
+    out.fragment_color = float4(gamma_correct(param_7), hdr.w);
     return out;
 }
 
