@@ -91,20 +91,6 @@ struct VsmAtlas
     float u_vsm_atlas[1];
 };
 
-struct FallUniforms
-{
-    float4 u_box;
-    float4 u_velocity;
-    float4 u_look;
-    float4 u_ambient;
-    float4 u_key;
-    float4 u_toward;
-    float4 u_shelter;
-    float4 u_cluster_head;
-    float4 u_cluster_z;
-    float4 u_vsm;
-};
-
 struct CameraUniforms
 {
     float4x4 u_projection;
@@ -132,7 +118,21 @@ struct LightTableBuffer
     LightGpu_1 u_lights[1];
 };
 
-constant spvUnsafeArray<float2, 6> _1418 = spvUnsafeArray<float2, 6>({ float2(-1.0), float2(1.0, -1.0), float2(1.0), float2(-1.0), float2(1.0), float2(-1.0, 1.0) });
+struct FallUniforms
+{
+    float4 u_box;
+    float4 u_velocity;
+    float4 u_look;
+    float4 u_ambient;
+    float4 u_key;
+    float4 u_toward;
+    float4 u_shelter;
+    float4 u_cluster_head;
+    float4 u_cluster_z;
+    float4 u_vsm;
+};
+
+constant spvUnsafeArray<float2, 6> _1447 = spvUnsafeArray<float2, 6>({ float2(-1.0), float2(1.0, -1.0), float2(1.0), float2(-1.0), float2(1.0), float2(-1.0, 1.0) });
 
 struct vs_out
 {
@@ -173,16 +173,16 @@ float3 shelter_uv(thread const float2& xz, thread const float4& place)
     float2 at = (xz - place.xz) * place.w;
     float rim = fast::max(abs(at.x), abs(at.y));
     float2 param = float2(at.x, -at.y);
-    float _1011;
+    float _1211;
     if (place.w > 0.0)
     {
-        _1011 = 1.0 - smoothstep(0.87999999523162841796875, 0.980000019073486328125, rim);
+        _1211 = 1.0 - smoothstep(0.87999999523162841796875, 0.980000019073486328125, rim);
     }
     else
     {
-        _1011 = 0.0;
+        _1211 = 0.0;
     }
-    return float3(uv_from_ndc(param), _1011);
+    return float3(uv_from_ndc(param), _1211);
 }
 
 static inline __attribute__((always_inline))
@@ -192,26 +192,26 @@ float shelter_height(thread const float& depth, thread const float4& place)
 }
 
 static inline __attribute__((always_inline))
-float roof(thread const float2& xz, constant FallUniforms& _1146, texture2d<float> u_shelter_map, sampler u_shelter_mapSmplr)
+float roof(thread const float2& xz, constant FallUniforms& _1346, texture2d<float> u_shelter_map, sampler u_shelter_mapSmplr)
 {
     float2 param = xz;
-    float4 param_1 = _1146.u_shelter;
+    float4 param_1 = _1346.u_shelter;
     float3 uv = shelter_uv(param, param_1);
     if (uv.z <= 0.0)
     {
         return -1000000.0;
     }
     float param_2 = u_shelter_map.sample(u_shelter_mapSmplr, uv.xy, level(0.0)).x;
-    float4 param_3 = _1146.u_shelter;
+    float4 param_3 = _1346.u_shelter;
     return shelter_height(param_2, param_3);
 }
 
 static inline __attribute__((always_inline))
-float3 fall_daylight(thread const float3& dir, constant FallUniforms& _1146)
+float3 fall_daylight(thread const float3& dir, constant FallUniforms& _1346)
 {
-    float ahead = fast::max(dot(dir, _1146.u_toward.xyz), 0.0);
-    float glow = 0.0500000007450580596923828125 + (_1146.u_key.w * powr(ahead, 6.0));
-    return (_1146.u_ambient.xyz * 1.14999997615814208984375) + ((_1146.u_key.xyz * glow) * 0.1599999964237213134765625);
+    float ahead = fast::max(dot(dir, _1346.u_toward.xyz), 0.0);
+    float glow = 0.0500000007450580596923828125 + (_1346.u_key.w * powr(ahead, 6.0));
+    return (_1346.u_ambient.xyz * 1.14999997615814208984375) + ((_1346.u_key.xyz * glow) * 0.1599999964237213134765625);
 }
 
 static inline __attribute__((always_inline))
@@ -223,7 +223,7 @@ uint light_zslice(thread const float& viewDepth, thread const float4& clusterZ)
 }
 
 static inline __attribute__((always_inline))
-uint2 light_range(thread const float& viewDepth, thread const float4& clusterHead, thread const float4& clusterZ, const device LightZBins& _319)
+uint2 light_range(thread const float& viewDepth, thread const float4& clusterHead, thread const float4& clusterZ, const device LightZBins& _330)
 {
     if (clusterHead.x < 0.5)
     {
@@ -231,7 +231,7 @@ uint2 light_range(thread const float& viewDepth, thread const float4& clusterHea
     }
     float param = viewDepth;
     float4 param_1 = clusterZ;
-    uint2 bin = _319.u_light_zbins[light_zslice(param, param_1)];
+    uint2 bin = _330.u_light_zbins[light_zslice(param, param_1)];
     return uint2(bin.x, ~bin.y);
 }
 
@@ -254,9 +254,9 @@ uint light_tile_base(thread const float2& pixel, thread const float4& clusterHea
 }
 
 static inline __attribute__((always_inline))
-uint light_word(thread const uint& base, thread const uint& w, thread const uint2& range, const device LightTiles& _385)
+uint light_word(thread const uint& base, thread const uint& w, thread const uint2& range, const device LightTiles& _396)
 {
-    uint m = _385.u_light_tiles[base + w];
+    uint m = _396.u_light_tiles[base + w];
     uint first = w * 32u;
     if (range.x > first)
     {
@@ -270,9 +270,9 @@ uint light_word(thread const uint& base, thread const uint& w, thread const uint
 }
 
 static inline __attribute__((always_inline))
-uint light_slot(thread const uint& index, const device LightKeys& _432)
+uint light_slot(thread const uint& index, const device LightKeys& _443)
 {
-    return _432.u_light_keys[index] & 8191u;
+    return _443.u_light_keys[index] & 8191u;
 }
 
 static inline __attribute__((always_inline))
@@ -292,46 +292,46 @@ float vsm_fade(thread const float3& L, thread const float3& eye, thread const fl
 static inline __attribute__((always_inline))
 float vsm_light_fade(thread const LightGpu& l, thread const float3& eye, thread const float4& vsm)
 {
-    bool _949 = l.source.y > 0.5;
-    bool _955;
-    if (_949)
+    bool _960 = l.source.y > 0.5;
+    bool _966;
+    if (_960)
     {
-        _955 = vsm.x > 0.5;
+        _966 = vsm.x > 0.5;
     }
     else
     {
-        _955 = _949;
+        _966 = _960;
     }
-    float _956;
-    if (_955)
+    float _967;
+    if (_966)
     {
         float3 param = l.position_radius.xyz;
         float3 param_1 = eye;
         float param_2 = vsm.w;
-        _956 = vsm_fade(param, param_1, param_2);
+        _967 = vsm_fade(param, param_1, param_2);
     }
     else
     {
-        _956 = 0.0;
+        _967 = 0.0;
     }
-    return _956;
+    return _967;
 }
 
 static inline __attribute__((always_inline))
 uint vsm_face(thread const float3& d)
 {
     float3 a = abs(d);
-    bool _511 = a.x >= a.y;
-    bool _519;
-    if (_511)
+    bool _522 = a.x >= a.y;
+    bool _530;
+    if (_522)
     {
-        _519 = a.x >= a.z;
+        _530 = a.x >= a.z;
     }
     else
     {
-        _519 = _511;
+        _530 = _522;
     }
-    if (_519)
+    if (_530)
     {
         return (d.x >= 0.0) ? 0u : 1u;
     }
@@ -488,7 +488,7 @@ float vsm_linear(thread const float& depth, thread const float& radius)
 }
 
 static inline __attribute__((always_inline))
-float vsm_lookup(thread const uint& slot, thread const float3& L, thread const float& radius, thread const float3& P, thread const float& footprint, thread const float& mipBias, const device VsmGenerations& _738, const device VsmPageTable& _775, const device VsmAtlas& _870)
+float vsm_lookup(thread const uint& slot, thread const float3& L, thread const float& radius, thread const float3& P, thread const float& footprint, thread const float& mipBias, const device VsmGenerations& _749, const device VsmPageTable& _786, const device VsmAtlas& _881)
 {
     float3 d = P - L;
     float3 param = d;
@@ -501,14 +501,14 @@ float vsm_lookup(thread const uint& slot, thread const float3& L, thread const f
         return 1.0;
     }
     float2 f = v.xy / float2(v.z);
-    uint gen = _738.u_vsm_gens[slot] & 32767u;
+    uint gen = _749.u_vsm_gens[slot] & 32767u;
     uint base = slot * 2046u;
     float missing = -1.0;
     float param_3 = footprint;
     float param_4 = v.z;
     float param_5 = mipBias;
-    uint _757 = vsm_mip(param_3, param_4, param_5);
-    for (uint m = _757; m < 5u; m++)
+    uint _768 = vsm_mip(param_3, param_4, param_5);
+    for (uint m = _768; m < 5u; m++)
     {
         float2 param_6 = f;
         uint param_7 = m;
@@ -516,7 +516,7 @@ float vsm_lookup(thread const uint& slot, thread const float3& L, thread const f
         uint param_8 = face;
         uint param_9 = m;
         uint2 param_10 = xy;
-        uint entry = _775.u_vsm_table[base + vsm_page_index(param_8, param_9, param_10)];
+        uint entry = _786.u_vsm_table[base + vsm_page_index(param_8, param_9, param_10)];
         if (entry == 4294967295u)
         {
             continue;
@@ -541,7 +541,7 @@ float vsm_lookup(thread const uint& slot, thread const float3& L, thread const f
             for (int y = -1; y <= 1; y++)
             {
                 int2 at = clamp(t + int2(x, y), int2(0), int2(65));
-                float stored = _870.u_vsm_atlas[(cell + (uint(at.y) * 66u)) + uint(at.x)];
+                float stored = _881.u_vsm_atlas[(cell + (uint(at.y) * 66u)) + uint(at.x)];
                 float param_15 = stored;
                 float param_16 = radius;
                 shadow += float(receiver > vsm_linear(param_15, param_16));
@@ -553,7 +553,7 @@ float vsm_lookup(thread const uint& slot, thread const float3& L, thread const f
 }
 
 static inline __attribute__((always_inline))
-float vsm_visibility(thread const uint& slot, thread const float3& L, thread const float& radius, thread const float3& P, thread const float& footprint, thread const float& mipBias, const device VsmGenerations& _738, const device VsmPageTable& _775, const device VsmAtlas& _870)
+float vsm_visibility(thread const uint& slot, thread const float3& L, thread const float& radius, thread const float3& P, thread const float& footprint, thread const float& mipBias, const device VsmGenerations& _749, const device VsmPageTable& _786, const device VsmAtlas& _881)
 {
     uint param = slot;
     float3 param_1 = L;
@@ -561,7 +561,7 @@ float vsm_visibility(thread const uint& slot, thread const float3& L, thread con
     float3 param_3 = P;
     float param_4 = footprint;
     float param_5 = mipBias;
-    float v = vsm_lookup(param, param_1, param_2, param_3, param_4, param_5, _738, _775, _870);
+    float v = vsm_lookup(param, param_1, param_2, param_3, param_4, param_5, _749, _786, _881);
     return (v < (-0.5)) ? 1.0 : v;
 }
 
@@ -595,42 +595,42 @@ float3 light_radiance(thread const LightGpu& l, thread const float& dist, thread
 }
 
 static inline __attribute__((always_inline))
-float3 fall_lamps(thread const float3& rel, thread const float2& pixel, thread const float& depth, const device LightZBins& _319, const device LightTiles& _385, const device LightKeys& _432, const device VsmGenerations& _738, const device VsmPageTable& _775, const device VsmAtlas& _870, constant FallUniforms& _1146, constant CameraUniforms& _1204, const device LightTableBuffer& _1269)
+float3 air_lamps(thread const float3& rel, thread const float2& pixel, thread const float& depth, thread const float4& cluster_head, thread const float4& cluster_z, thread const float4& vsm, thread const float& even, thread const float& onward, const device LightZBins& _330, const device LightTiles& _396, const device LightKeys& _443, const device VsmGenerations& _749, const device VsmPageTable& _786, const device VsmAtlas& _881, constant CameraUniforms& _1006, const device LightTableBuffer& _1072)
 {
     float param = depth;
-    float4 param_1 = _1146.u_cluster_head;
-    float4 param_2 = _1146.u_cluster_z;
-    uint2 range = light_range(param, param_1, param_2, _319);
+    float4 param_1 = cluster_head;
+    float4 param_2 = cluster_z;
+    uint2 range = light_range(param, param_1, param_2, _330);
     if (range.x > range.y)
     {
         return float3(0.0);
     }
-    float3 at = rel + _1204.u_camera_position.xyz;
+    float3 at = rel + _1006.u_camera_position.xyz;
     float3 dir = fast::normalize(rel);
     float2 param_3 = pixel;
-    float4 param_4 = _1146.u_cluster_head;
+    float4 param_4 = cluster_head;
     uint base = light_tile_base(param_3, param_4);
     float3 sum = float3(0.0);
-    uint _1223 = range.x >> 5u;
-    for (uint w = _1223; w <= (range.y >> 5u); w++)
+    uint _1026 = range.x >> 5u;
+    for (uint w = _1026; w <= (range.y >> 5u); w++)
     {
         uint param_5 = base;
         uint param_6 = w;
         uint2 param_7 = range;
-        uint bits = light_word(param_5, param_6, param_7, _385);
+        uint bits = light_word(param_5, param_6, param_7, _396);
         while (bits != 0u)
         {
             uint bit = uint(int(spvFindLSB(bits)));
             bits &= (bits - 1u);
             uint param_8 = (w * 32u) + bit;
-            uint slot = light_slot(param_8, _432);
-            LightGpu _1274;
-            _1274.position_radius = _1269.u_lights[slot].position_radius;
-            _1274.color_intensity = _1269.u_lights[slot].color_intensity;
-            _1274.source = _1269.u_lights[slot].source;
-            _1274.flicker = _1269.u_lights[slot].flicker;
-            _1274.spot = _1269.u_lights[slot].spot;
-            LightGpu l = _1274;
+            uint slot = light_slot(param_8, _443);
+            LightGpu _1077;
+            _1077.position_radius = _1072.u_lights[slot].position_radius;
+            _1077.color_intensity = _1072.u_lights[slot].color_intensity;
+            _1077.source = _1072.u_lights[slot].source;
+            _1077.flicker = _1072.u_lights[slot].flicker;
+            _1077.spot = _1072.u_lights[slot].spot;
+            LightGpu l = _1077;
             float3 from = at - l.position_radius.xyz;
             float far = length(from);
             if (far >= l.position_radius.w)
@@ -646,8 +646,8 @@ float3 fall_lamps(thread const float3& rel, thread const float2& pixel, thread c
                 continue;
             }
             LightGpu param_11 = l;
-            float3 param_12 = _1204.u_camera_position.xyz;
-            float4 param_13 = _1146.u_vsm;
+            float3 param_12 = _1006.u_camera_position.xyz;
+            float4 param_13 = vsm;
             if (vsm_light_fade(param_11, param_12, param_13) > 0.0)
             {
                 uint param_14 = slot;
@@ -656,28 +656,42 @@ float3 fall_lamps(thread const float3& rel, thread const float2& pixel, thread c
                 float3 param_17 = at;
                 float param_18 = 0.5;
                 float param_19 = 0.0;
-                lit *= vsm_visibility(param_14, param_15, param_16, param_17, param_18, param_19, _738, _775, _870);
+                lit *= vsm_visibility(param_14, param_15, param_16, param_17, param_18, param_19, _749, _786, _881);
             }
             float ahead = fast::max(dot(way, -dir), 0.0);
             LightGpu param_20 = l;
             float param_21 = far;
-            float param_22 = _1146.u_cluster_z.w;
-            sum += ((light_radiance(param_20, param_21, param_22) * lit) * (0.02999999932944774627685546875 + (((0.25 * ahead) * ahead) * ahead)));
+            float param_22 = cluster_z.w;
+            sum += ((light_radiance(param_20, param_21, param_22) * lit) * (even + (((onward * ahead) * ahead) * ahead)));
         }
     }
     return sum;
 }
 
-vertex vs_out vs(constant FallUniforms& _1146 [[buffer(2)]], const device LightTableBuffer& _1269 [[buffer(6)]], const device LightKeys& _432 [[buffer(7)]], constant CameraUniforms& _1204 [[buffer(3)]], const device LightZBins& _319 [[buffer(8)]], const device LightTiles& _385 [[buffer(9)]], const device VsmPageTable& _775 [[buffer(10)]], const device VsmGenerations& _738 [[buffer(11)]], const device VsmAtlas& _870 [[buffer(12)]], texture2d<float> u_position [[texture(1)]], texture2d<float> u_shelter_map [[texture(2)]], sampler u_positionSmplr [[sampler(1)]], sampler u_shelter_mapSmplr [[sampler(2)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
+static inline __attribute__((always_inline))
+float3 fall_lamps(thread const float3& rel, thread const float2& pixel, thread const float& depth, const device LightZBins& _330, const device LightTiles& _396, const device LightKeys& _443, const device VsmGenerations& _749, const device VsmPageTable& _786, const device VsmAtlas& _881, constant CameraUniforms& _1006, const device LightTableBuffer& _1072, constant FallUniforms& _1346)
+{
+    float3 param = rel;
+    float2 param_1 = pixel;
+    float param_2 = depth;
+    float4 param_3 = _1346.u_cluster_head;
+    float4 param_4 = _1346.u_cluster_z;
+    float4 param_5 = _1346.u_vsm;
+    float param_6 = 0.02999999932944774627685546875;
+    float param_7 = 0.25;
+    return air_lamps(param, param_1, param_2, param_3, param_4, param_5, param_6, param_7, _330, _396, _443, _749, _786, _881, _1006, _1072);
+}
+
+vertex vs_out vs(const device LightTableBuffer& _1072 [[buffer(6)]], constant FallUniforms& _1346 [[buffer(2)]], const device LightKeys& _443 [[buffer(7)]], constant CameraUniforms& _1006 [[buffer(3)]], const device LightZBins& _330 [[buffer(8)]], const device LightTiles& _396 [[buffer(9)]], const device VsmPageTable& _786 [[buffer(10)]], const device VsmGenerations& _749 [[buffer(11)]], const device VsmAtlas& _881 [[buffer(12)]], texture2d<float> u_position [[texture(1)]], texture2d<float> u_shelter_map [[texture(2)]], sampler u_positionSmplr [[sampler(1)]], sampler u_shelter_mapSmplr [[sampler(2)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])
 {
     vs_out out = {};
     out.gl_Position = float4(0.0, 0.0, -1.0, 0.0);
-    out.v_at = _1418[int(gl_VertexIndex)];
+    out.v_at = _1447[int(gl_VertexIndex)];
     out.v_rel = float3(0.0);
     out.v_light = float4(0.0);
-    int kind = int(_1146.u_look.x + 0.5);
-    float side = _1146.u_box.w;
-    float now = _1146.u_ambient.w;
+    int kind = int(_1346.u_look.x + 0.5);
+    float side = _1346.u_box.w;
+    float now = _1346.u_ambient.w;
     uint param = uint(int(gl_InstanceIndex));
     out.v_seed = fall_hash(param);
     float age = 0.0;
@@ -689,25 +703,25 @@ vertex vs_out vs(constant FallUniforms& _1146 [[buffer(2)]], const device LightT
         uint param_1 = (uint(int(gl_InstanceIndex)) * 7919u) + uint(floor(turn));
         place = fall_hash(param_1).xyz;
     }
-    float3 rel = (fract(place + _1146.u_box.xyz) - float3(0.5)) * side;
+    float3 rel = (fract(place + _1346.u_box.xyz) - float3(0.5)) * side;
     bool snow = (kind == 3) || (kind == 4);
     if (snow)
     {
         float2 sway = (out.v_seed.xy * 6.283100128173828125) + ((float2(0.699999988079071044921875) + (out.v_seed.zw * 0.89999997615814208984375)) * now);
-        float3 _1521 = rel;
-        float2 _1523 = _1521.xz + (float2(sin(sway.x), cos(sway.y)) * 0.2199999988079071044921875);
-        rel.x = _1523.x;
-        rel.z = _1523.y;
+        float3 _1550 = rel;
+        float2 _1552 = _1550.xz + (float2(sin(sway.x), cos(sway.y)) * 0.2199999988079071044921875);
+        rel.x = _1552.x;
+        rel.z = _1552.y;
     }
     if (kind == 2)
     {
-        if (_1146.u_shelter.w <= 0.0)
+        if (_1346.u_shelter.w <= 0.0)
         {
             return out;
         }
         float2 param_2 = rel.xz;
-        rel.y = roof(param_2, _1146, u_shelter_map, u_shelter_mapSmplr);
-        float4 seen = _1204.u_projection_view * float4(rel + _1204.u_camera_position.xyz, 1.0);
+        rel.y = roof(param_2, _1346, u_shelter_map, u_shelter_mapSmplr);
+        float4 seen = _1006.u_projection_view * float4(rel + _1006.u_camera_position.xyz, 1.0);
         if (seen.w <= 0.100000001490116119384765625)
         {
             return out;
@@ -715,17 +729,17 @@ vertex vs_out vs(constant FallUniforms& _1146 [[buffer(2)]], const device LightT
         float2 param_3 = seen.xy / float2(seen.w);
         float2 uv = uv_from_ndc(param_3);
         float4 surface = u_position.sample(u_positionSmplr, uv, level(0.0));
-        bool _1579 = surface.w > 0.5;
-        bool _1592;
-        if (_1579)
+        bool _1608 = surface.w > 0.5;
+        bool _1621;
+        if (_1608)
         {
-            _1592 = distance(surface.xz, rel.xz) < (0.25 + (length(rel) * 0.02999999932944774627685546875));
+            _1621 = distance(surface.xz, rel.xz) < (0.25 + (length(rel) * 0.02999999932944774627685546875));
         }
         else
         {
-            _1592 = _1579;
+            _1621 = _1608;
         }
-        if (_1592)
+        if (_1621)
         {
             float up = surface.y - rel.y;
             rel.y += ((abs(up) < 0.300000011920928955078125) ? up : 0.0);
@@ -737,52 +751,52 @@ vertex vs_out vs(constant FallUniforms& _1146 [[buffer(2)]], const device LightT
     {
         return out;
     }
-    bool _1634 = ((kind != 2) && (kind != 1)) && (kind != 4);
-    bool _1644;
-    if (_1634)
+    bool _1663 = ((kind != 2) && (kind != 1)) && (kind != 4);
+    bool _1673;
+    if (_1663)
     {
         float2 param_4 = rel.xz;
-        _1644 = rel.y < roof(param_4, _1146, u_shelter_map, u_shelter_mapSmplr);
+        _1673 = rel.y < roof(param_4, _1346, u_shelter_map, u_shelter_mapSmplr);
     }
     else
     {
-        _1644 = _1634;
+        _1673 = _1663;
     }
-    if (_1644)
+    if (_1673)
     {
         return out;
     }
-    float4 clip = _1204.u_projection_view * float4(rel + _1204.u_camera_position.xyz, 1.0);
+    float4 clip = _1006.u_projection_view * float4(rel + _1006.u_camera_position.xyz, 1.0);
     float room = side * 0.0500000007450580596923828125;
-    bool _1666 = clip.w < 0.0500000007450580596923828125;
-    bool _1681;
-    if (!_1666)
+    bool _1695 = clip.w < 0.0500000007450580596923828125;
+    bool _1710;
+    if (!_1695)
     {
-        _1681 = any(abs(clip.xy) > float2(clip.w + room));
+        _1710 = any(abs(clip.xy) > float2(clip.w + room));
     }
     else
     {
-        _1681 = _1666;
+        _1710 = _1695;
     }
-    if (_1681)
+    if (_1710)
     {
         return out;
     }
     float3 dir = rel / float3(away);
-    float pixel = (clip.w * 2.0) / (abs(_1204.u_projection[1].y) * _1204.u_resolution.y);
+    float pixel = (clip.w * 2.0) / (abs(_1006.u_projection[1].y) * _1006.u_resolution.y);
     float3 along = float3(0.0, 1.0, 0.0);
     float3 across = fast::normalize(cross(along, dir) + float3(9.9999997473787516355514526367188e-06, 0.0, 0.0));
-    float wide = _1146.u_look.y;
-    float tall = _1146.u_look.y;
+    float wide = _1346.u_look.y;
+    float tall = _1346.u_look.y;
     float alpha = 1.0;
     if (kind == 0)
     {
-        float3 way = _1146.u_velocity.xyz;
+        float3 way = _1346.u_velocity.xyz;
         float speed = fast::max(length(way), 0.100000001490116119384765625);
         along = way / float3(speed);
         across = fast::normalize(cross(along, dir) + float3(9.9999997473787516355514526367188e-06, 0.0, 0.0));
         wide *= (0.699999988079071044921875 + (0.60000002384185791015625 * out.v_seed.w));
-        tall = (speed * _1146.u_velocity.w) * (0.699999988079071044921875 + (0.60000002384185791015625 * out.v_seed.x));
+        tall = (speed * _1346.u_velocity.w) * (0.699999988079071044921875 + (0.60000002384185791015625 * out.v_seed.x));
         alpha = 0.3400000035762786865234375 * smoothstep(0.0500000007450580596923828125, 0.4000000059604644775390625, 1.0 - abs(dot(along, dir)));
         alpha *= (smoothstep(0.3499999940395355224609375, 1.2000000476837158203125, away) * (1.0 - smoothstep(reach * 0.699999988079071044921875, reach, away)));
     }
@@ -790,7 +804,7 @@ vertex vs_out vs(constant FallUniforms& _1146 [[buffer(2)]], const device LightT
     {
         if (kind == 1)
         {
-            float3 way_1 = _1146.u_velocity.xyz;
+            float3 way_1 = _1346.u_velocity.xyz;
             along = fast::normalize(way_1);
             across = fast::normalize(cross(along, dir) + float3(9.9999997473787516355514526367188e-06, 0.0, 0.0));
             wide = 0.89999997615814208984375;
@@ -836,21 +850,21 @@ vertex vs_out vs(constant FallUniforms& _1146 [[buffer(2)]], const device LightT
         return out;
     }
     float2 param_5 = clip.xy / float2(clip.w);
-    float2 screen = uv_from_ndc(param_5) * _1204.u_resolution.xy;
+    float2 screen = uv_from_ndc(param_5) * _1006.u_resolution.xy;
     float3 param_6 = dir;
-    float3 light = fall_daylight(param_6, _1146);
+    float3 light = fall_daylight(param_6, _1346);
     if (kind == 2)
     {
         light *= 0.800000011920928955078125;
     }
     float3 param_7 = rel;
-    float2 param_8 = fast::clamp(screen, float2(0.0), _1204.u_resolution.xy - float2(1.0));
+    float2 param_8 = fast::clamp(screen, float2(0.0), _1006.u_resolution.xy - float2(1.0));
     float param_9 = clip.w;
-    light += fall_lamps(param_7, param_8, param_9, _319, _385, _432, _738, _775, _870, _1146, _1204, _1269);
-    out.v_light = float4(light * (snow ? 1.25 : 1.0), alpha * _1146.u_look.z);
-    out.v_kind = float4(_1146.u_look.x, age, wide, tall);
+    light += fall_lamps(param_7, param_8, param_9, _330, _396, _443, _749, _786, _881, _1006, _1072, _1346);
+    out.v_light = float4(light * (snow ? 1.25 : 1.0), alpha * _1346.u_look.z);
+    out.v_kind = float4(_1346.u_look.x, age, wide, tall);
     out.v_rel = (rel + (across * (out.v_at.x * wide))) + (along * (out.v_at.y * tall));
-    out.gl_Position = _1204.u_projection_view * float4(out.v_rel + _1204.u_camera_position.xyz, 1.0);
+    out.gl_Position = _1006.u_projection_view * float4(out.v_rel + _1006.u_camera_position.xyz, 1.0);
     return out;
 }
 

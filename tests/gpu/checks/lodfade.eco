@@ -1,17 +1,18 @@
 /**
  * A model that changes level dissolves from one to the other: no pixel is left out on the way, a
- * turn runs it backwards, a jump ends it at once, and past its cull distance it fades to nothing.
+ * turn runs it backwards, a jump ends it at once, and past its cull distance it fades to nothing. Through
+ * a long lens it stands as near as `LensView` says.
  */
 
-use visu::asset::{Assets, CookedModel, ModelLodDesc, ModelPrimitive};
+use visu::asset::{Assets, CookedModel, ModelLodDesc, ModelPrimitive, LEVEL_FOCAL, errorAt};
 use visu::components::StaticModel;
 use visu::ecs::{Entities, Entity};
 use visu::geo::{AABB, Pose, Transform};
 use visu::graphics::{
-    Camera, DeferredRenderer, DirectionalLight, Material, Model, ModelBank, Pipeline, Projection, RenderContext,
+    Camera, CameraData, DeferredRenderer, DirectionalLight, LensView, LevelRule, Material, Model, ModelBank, Pipeline, Projection, RenderContext,
     TargetRef, buildModel
 };
-use visu::math::{Quat, Vec3};
+use visu::math::{Quat, Vec3, radians};
 use visu::system::ModelSystem;
 
 /**
@@ -44,10 +45,14 @@ internal class FadeStage
     public ModelBank $bank;
     public ModelSystem $models;
     public Camera $camera;
+    public LevelRule $rule;
+    public bool $lens = false;
+    public int32 $lines = 1440;
 
     public constructor(GpuContext $gpu)
     {
         $this->gpu = $gpu;
+        $this->rule = LevelRule();
         $this->world = Entities();
         $this->assets = Assets($gpu->device);
         $this->renderer = DeferredRenderer($gpu->device);
@@ -78,7 +83,7 @@ internal class FadeStage
         $shape->slots[] = 'far';
         $shape->cullDistance = $cull;
         ModelLodDesc $far = ModelLodDesc();
-        $far->distance = FADE_SWITCH;
+        $far->error = errorAt(FADE_SWITCH);
         $far->bounds = $shape->bounds;
         ModelPrimitive $all = ModelPrimitive(1, 0, 36);
         if ($pictures > 0) {
@@ -141,7 +146,11 @@ private function drawFade(FadeStage $stage, Pose $eye) : void
 {
     $stage->gpu->runFrame(function(Pipeline $p, RenderContext $ctx) : void {
         TargetRef $out = offscreen64($p, 'lodfade');
-        $ctx->frame->set($stage->camera->data($eye, 64, 64, 1.0f, 1.0f, 0.0f));
+        CameraData $data = $stage->camera->data($eye, 64, 64, 1.0f, 1.0f, 0.0f);
+        if ($stage->lens) {
+            $data->lens = LensView($data->position, $data->view, $data->projection, $stage->lines, $stage->rule);
+        }
+        $ctx->frame->set($data);
         $stage->renderer->render($ctx, $out);
     });
 }
@@ -193,6 +202,47 @@ private function fadeWalk(FadeStage $stage, string $id) : void
     $stage->frames(FADE_SWITCH, 2);
 }
 
+/**
+ * The kernels switch where `LensView` says the far level begins.
+ */
+private function fadeThroughLens(FadeStage $stage) : void
+{
+    Entity $e = $stage->world->create();
+    $stage->world->attach($e, Transform());
+    $stage->world->attach($e, StaticModel('solid'));
+    $stage->camera->fov = 10.0f;
+    $seen = $stage->frames(FADE_SWITCH * 2.0f, 4);
+    assert($seen->far == 1.0f, 'by metres it is far');
+    $stage->lens = true;
+    $seen = $stage->frames(FADE_SWITCH * 2.0f, 2);
+    assert($seen->near == 1.0f, 'the lens brings it near');
+    // at the reference, on more lines and on fewer, which leave it to the lens
+    for (int32 $lines = 2160; $lines >= 720; $lines = $lines - 720) {
+        $stage->lines = $lines;
+        float32 $metres = FADE_SWITCH * (std::math::max($lines, 1440) as float32) * 0.5f / std::math::tan(radians(5.0f)) as float32 / LEVEL_FOCAL;
+        $seen = $stage->frames($metres + 0.05f, 2);
+        fadeSays("past the switch of a lens on {$lines} lines", $seen);
+        assert($seen->far == 1.0f, 'past where the lens puts the switch');
+        $seen = $stage->frames($metres - 0.05f, 2);
+        fadeSays("short of the switch of a lens on {$lines} lines", $seen);
+        assert($seen->near == 1.0f, 'and short of it');
+    }
+
+    // a wide lens on few lines: a coarser level does sooner, by as much as it is let
+    $stage->camera->fov = 65.0f;
+    $stage->lines = 720;
+    $stage->rule->coarsest = 1.5f;
+    $seen = $stage->frames(FADE_SWITCH / 1.5f + 0.05f, 2);
+    fadeSays('past the switch of a small picture', $seen);
+    assert($seen->far == 1.0f, 'the coarse level does sooner');
+    $seen = $stage->frames(FADE_SWITCH / 1.5f - 0.05f, 2);
+    assert($seen->near == 1.0f, 'and no sooner than that');
+    $stage->rule->coarsest = 1.0f;
+    $seen = $stage->frames(FADE_SWITCH - 0.05f, 2);
+    assert($seen->near == 1.0f, 'nothing is given up unasked');
+    $stage->world->destroy($e);
+}
+
 public function checkLodFade(GpuContext $gpu) : void
 {
     visu::runtime::pinClock();
@@ -223,5 +273,6 @@ public function checkLodFade(GpuContext $gpu) : void
     assert($seen->far == 1.0f, 'the far level, whole');
     $seen = $stage->frame(FADE_SWITCH - 0.02f);
     assert($seen->near == 1.0f, 'the near level, whole');
+    fadeThroughLens($stage);
     $stage->bank->destroy();
 }

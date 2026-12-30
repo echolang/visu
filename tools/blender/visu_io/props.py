@@ -88,19 +88,10 @@ def register():
         min=0.0,
         max=0.25,
     )
-    bpy.types.Collection.visu_lod_bias = FloatProperty(
-        name="Switch LODs closer",
-        description=(
-            "1 uses the distances you typed. 2 makes the game switch to the simpler mesh "
-            "at half the distance (it looks cheaper sooner). Leave at 1 unless you are tuning."
-        ),
-        default=1.0,
-        min=0.0,
-    )
     bpy.types.Collection.visu_lod_distances = StringProperty(
         name="Switch at metres",
         description=(
-            "When to swap to the simpler meshes, in metres, comma-separated. "
+            "When to swap to the simpler meshes, in metres, comma-separated, as seen at 45 degrees on 1440 lines. "
             "First number is when _L1_ takes over, then _L2_, and so on. "
             "Example: 30, 60, 110, 200. Empty uses engine defaults (20, 50, 100, …)."
         ),
@@ -228,7 +219,6 @@ def unregister():
         "visu_dynamic",
         "visu_cull_distance",
         "visu_sway",
-        "visu_lod_bias",
         "visu_lod_distances",
         "visu_impostor",
     ):

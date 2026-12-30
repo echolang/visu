@@ -22,7 +22,7 @@ struct LightGpu {
     vec4 position_radius;
     // rgb linear colour, w base intensity
     vec4 color_intensity;
-    // x source radius, y 1 when it casts, z normal offset, w slope bias
+    // x source radius (the highlight), y 1 when it casts, z normal offset, w radius of what burns
     vec4 source;
     // x amplitude, y speed in radians a second, z phase, w a spot's cone offset
     vec4 flicker;

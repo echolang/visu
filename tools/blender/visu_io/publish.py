@@ -8,7 +8,7 @@
     triangles   budget of the full-detail mesh
     lods        triangles of `_L1_`, `_L2_`, ..
     apart       true for what is built of boards or stones: each loose part is thinned by itself
-    distances   metres at which each of them takes over
+    errors      how far off each of them looks, in millimetres (levelerror.py); left out, they are measured (levels.py)
     size        texels across albedo, normal and roughness (occlusion and metal take half)
     sizes       atlas -> its own size, for one that needs less: {"flame": 64}
     halves      more roles that may take half: ["rough"]
@@ -27,7 +27,7 @@ from typing import Any
 import bpy
 import numpy as np
 
-from . import bake, check, export, lods, names, vmat
+from . import bake, check, export, levels as measuring, lods, names, vmat
 
 _STEMS = {"albedo": "albedo", "normal": "normal", "rough": "roughness", "metal": "metallic", "ao": "ao"}
 
@@ -180,9 +180,11 @@ def _sidecars(glb_path: Path, base, keys: dict, spec: dict[str, Any], root: Path
     part = {
         "name": base.name,
         "slots": {stem: stem for stem in materials},
-        "lod": spec.get("distances", []),
+        "error": spec.get("errors", []),
         "cullDistance": spec.get("cullDistance", 0),
         "sway": spec.get("sway", 0),
     }
-    assembly = export.assembly_for_parts(glb_path.stem, names.folder_id(glb_path), [part])
-    export.write_asset(glb_path, assembly, materials, {})
+    wanted = {base.name} if spec.get("lods") and "errors" not in spec else set()
+    export.write_asset(glb_path, export.assembly_for_parts(glb_path.stem, names.folder_id(glb_path), [part]), materials, {})
+    if measuring.fill([part], wanted, glb_path):
+        export.write_asset(glb_path, export.assembly_for_parts(glb_path.stem, names.folder_id(glb_path), [part]), materials, {})

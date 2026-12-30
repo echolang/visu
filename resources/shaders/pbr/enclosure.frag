@@ -35,7 +35,7 @@ layout(set = 1, binding = 6) uniform sampler2D u_screen;
 #define VISU_ENCLOSURE_ATLAS_SLOT 7
 #define VISU_ENCLOSURE_ROOMS_SLOT 3
 layout(std140, set = 0, binding = 2) uniform MirrorParams {
-    // x 1 when the screen was traced, zw its size
+    // x 1 when the screen was traced, y 1 when rays went on where it ended (ReflectionRays), zw its size
     vec4 u_mirror;
 };
 #endif
@@ -67,6 +67,10 @@ vec4 screen_found(vec3 at, vec3 N)
         vec2 k = mix(1.0 - f, f, vec2(o));
         float w = k.x * k.y * exp(-abs(dot(there - at, N)) / reach) + 1e-5;
         vec4 found = texelFetch(u_screen, q, 0);
+        if (u_mirror.y > 0.5 && g_gloss < 0.2 && found.a > 0.0) {
+            // a round jar shows another corner of the room at every turn of its glass
+            w *= pow(max(dot(textureLod(gbuffer_normal, (vec2(q) + 0.5) / u_mirror.zw, 0.0).xyz, N), 0.0), 24.0) + 1e-3;
+        }
         // weighed by how sure it is, or a miss would darken the hit beside it
         sum += vec4(found.rgb * found.a, found.a) * w;
         total += w;
@@ -108,7 +112,13 @@ vec3 bounce(vec3 N, vec3 V, float ao, float dist)
     if (u_reach.x > 0.0) {
         diffuse *= smoothstep(u_reach.x - u_reach.y, u_reach.x, dist);
     }
+#ifdef VISU_MIRROR
+    // a ray knows what stands in its way
+    float seen = mix(ao, 1.0, g_found.a * u_mirror.y);
+    return (diffuse * ao + specular * seen) * material.b * u_count.w;
+#else
     return (diffuse + specular) * ao * material.b * u_count.w;
+#endif
 }
 #endif
 

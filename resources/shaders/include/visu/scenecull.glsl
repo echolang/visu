@@ -28,6 +28,7 @@
 #define VISU_SCENECULL_GLSL
 
 #include "visu/scene.glsl"
+#include "visu/lens.glsl"
 #include "visu/scenecull_counters.glsl"
 
 layout(std140, set = 0, binding = 0) uniform SceneCullParams {
@@ -57,7 +58,17 @@ layout(std140, set = 0, binding = 0) uniform SceneCullParams {
     // x, y the class a G-buffer class dissolves in, four bits a class, z a bit per class that can,
     // w the frame the level words are stepped in
     uvec4 u_fade;
+    // the camera's lens (visu/lens.glsl): levels go by the metres it leaves. Every set carries the same
+    vec4 u_lens;
+    vec4 u_lens_rim;
 };
+
+// metres from the play eye to the box as near as the lens brings it: what a row's level is picked by.
+// Every kernel that steps a level word has to ask this, or two views disagree about a row
+float scene_seen_distance(vec3 lo, vec3 hi)
+{
+    return scene_box_distance(u_eye.xyz, lo, hi) * lens_at(u_lens, u_lens_rim, u_eye.xyz, lo, hi, 1.0);
+}
 
 // a G-buffer set's debug views: each meshlet tinted a colour hashed from its id
 #define SCENE_DEBUG_NONE 0u

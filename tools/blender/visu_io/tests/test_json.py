@@ -42,7 +42,7 @@ def test_visible_names_one_family():
 
 def test_vmod_shorthand_roundtrip(tmp_path: Path):
     src = {
-        "lod": [6, 14],
+        "error": [6, 14],
         "cullDistance": 60,
         "sway": 0.03,
         "slots": {"skin": "props/ball/skin"},
@@ -53,14 +53,14 @@ def test_vmod_shorthand_roundtrip(tmp_path: Path):
     assert "ball" in got["parts"]
     assert got["parts"]["ball"]["cullDistance"] == 60
     compact = vmod.compact(got)
-    assert compact["lod"] == [6, 14]
+    assert compact["error"] == [6, 14]
     assert compact["sway"] == 0.03
     assert "parts" not in compact
 
 
 def test_an_export_keeps_the_labels(tmp_path: Path):
     path = tmp_path / "kit.vmod"
-    vmod.dump(path, {"parts": {"a": {"lod": []}, "b": {"lod": []}}, "nodes": [{"name": "a", "part": "a"}, {"name": "b", "part": "b"}]})
+    vmod.dump(path, {"parts": {"a": {"error": []}, "b": {"error": []}}, "nodes": [{"name": "a", "part": "a"}, {"name": "b", "part": "b"}]})
     data = json.loads(path.read_text())
     data = {"type": "tree", "tags": ["oak"], **data}
     data["parts"]["b"]["label"] = "Oak"

@@ -80,6 +80,16 @@ internal class TransparentPass : Pass
         $this->casters->push($caster);
     }
 
+    /**
+     * Where all of it is (`GlassFormPass`), into an encoder with the camera bound.
+     */
+    internal function form(RenderContext $ctx, RenderEncoder $enc) : void
+    {
+        foreach ($this->casters as $caster) {
+            $caster->form($ctx, $enc);
+        }
+    }
+
     public const function empty() : bool
     {
         return $this->casters->count() == 0;
@@ -111,6 +121,13 @@ internal class TransparentPass : Pass
         if ($shadows != null) {
             ShadowMapData $held = guard $shadows;
             $io->reads($held->map);
+        }
+
+        GlassFoundData? $traced = $frame->find<GlassFoundData>();
+        if ($traced != null) {
+            GlassFoundData $held = guard $traced;
+            $io->reads($held->found);
+            $io->reads($frame->get<GlassFormData>()->form);
         }
 
         BehindGlassData? $behind = $frame->find<BehindGlassData>();
@@ -168,10 +185,25 @@ internal class TransparentPass : Pass
         guard $this->scene($ctx, $enc, $glazing) else ($e) {
             return .error($e);
         }
+        guard $this->traced($ctx, $enc) else ($e) {
+            return .error($e);
+        }
         $lights->clouds = bindCloudShade($ctx, $enc, $this->gpu, GLASS_CLOUD_SLOT);
         $enc->upload(GlazingUniforms($lights, $lamps, $glazing), slot: 3);
         $this->enclosures->bind($enc, $this->gpu, views: 0, blocks: 6, shown: 7);
         return bindShadowOrDummy($ctx, $enc, $this->gpu);
+    }
+
+    /**
+     * What rays off the nearest pane found, in a frame that traced them.
+     */
+    private function traced(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    {
+        GlassFoundData $data = guard $ctx->frame->find<GlassFoundData>() else {
+            return .ok;
+        }
+        try bindPooled($ctx, $enc, GLASS_TRACED_SLOT, $data->found, $this->gpu->point);
+        return bindPooled($ctx, $enc, GLASS_FORM_SLOT, $ctx->frame->get<GlassFormData>()->form, $this->gpu->point);
     }
 
     /**
@@ -213,3 +245,5 @@ private const uint32 GLASS_BEHIND_SLOT = 0;
 private const uint32 GLASS_CLOUD_SLOT = 1;
 private const uint32 GLASS_PROBE_SLOT = 7;
 private const uint32 GLASS_PROBE_NEXT_SLOT = 10;
+private const uint32 GLASS_TRACED_SLOT = 12;
+private const uint32 GLASS_FORM_SLOT = 13;

@@ -1,7 +1,7 @@
 /**
  * `.vmod` assembly sidecar: parts, instances, per-part LOD/cull, slot → material ids.
- * Shorthand (lod / slots at the root, no `parts`) is one part named like the glb stem.
- * The cooked blob is pretty JSON (`KIND_ASSEMBLY`); distances also bake into each part's VMDL.
+ * Shorthand (error / slots at the root, no `parts`) is one part named like the glb stem.
+ * The cooked blob is pretty JSON (`KIND_ASSEMBLY`); levels also bake into each part's VMDL.
  */
 
 namespace visu::asset;
@@ -30,14 +30,17 @@ public class AssemblyPart
      * Its mesh is another asset's: `use` in a `.vmod` names the model, and nothing is cooked for it here.
      */
     public bool $foreign = false;
-    public float32 $lodBias = 1.0f;
     public float32 $cullDistance = 0.0f;
 
     /**
      * How far its top leans in a full gust of wind, as a share of its height; 0 stands rigid.
      */
     public float32 $sway = 0.0f;
-    public array<float32> $lod;
+
+    /**
+     * How far off each level after the first looks, in millimetres (`metresAt`).
+     */
+    public array<float32> $error;
     public map<string, string> $slots;
 
     /**
@@ -48,7 +51,7 @@ public class AssemblyPart
     public constructor()
     {
         $this->label = AssetLabel();
-        $this->lod = array<float32>();
+        $this->error = array<float32>();
         $this->slots = map<string, string>();
     }
 }
@@ -460,22 +463,25 @@ internal function parsePart(const string& $id, const string& $name, json::Value 
     $part->dynamic = vmatBool($rec, 'dynamic', false)->or(false);
     $part->skinned = vmatBool($rec, 'skinned', false)->or(false);
     $part->impostor = vmatBool($rec, 'impostor', false)->or(false);
-    $part->lodBias = vmatF32($rec, 'lodBias', 1.0f);
+    if ($rec->get('lod') != null || $rec->get('lodBias') != null) {
+        return .error(.decode($id, "part '{$name}' says lod in metres: turn it into error with visu's tools/levelerror.eco"));
+    }
+
     $part->cullDistance = vmatF32($rec, 'cullDistance', 0.0f);
     $part->sway = vmatF32($rec, 'sway', 0.0f);
-    json::Value? $lod = $rec->get('lod');
-    if ($lod != null) {
-        json::Value $arrVal = guard $lod;
+    json::Value? $error = $rec->get('error');
+    if ($error != null) {
+        json::Value $arrVal = guard $error;
         array<json::Value>? $arr = $arrVal->asArray();
         array<json::Value> $vals = guard $arr else {
-            return .error(.decode($id, 'lod must be an array of numbers'));
+            return .error(.decode($id, 'error must be an array of numbers'));
         }
         foreach ($vals as $item) {
             float64? $f = $item->asFloat();
             float64 $n = guard $f else {
-                return .error(.decode($id, 'lod must be an array of numbers'));
+                return .error(.decode($id, 'error must be an array of numbers'));
             }
-            $part->lod[] = $n as float32;
+            $part->error[] = $n as float32;
         }
     }
 

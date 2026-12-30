@@ -169,155 +169,161 @@ uint scene_lod_pick(thread const SceneModel& m, thread const float& dist, thread
 }
 
 static inline __attribute__((always_inline))
-void demand_ask(thread const SceneModel& m, thread const float3& lo, thread const float3& hi, thread const float& rowScale, thread const float& worldScale, thread const float4& eye, thread const uint& slot, constant DemandParams& _228, device Uses& _293, device Demands& _340)
+void demand_ask(thread const SceneModel& m, thread const float3& lo, thread const float3& hi, thread const float& rowScale, thread const float& worldScale, thread const float4& eye, thread const uint& slot, constant DemandParams& _216, device Uses& _317, device Demands& _364)
 {
     float3 param = eye.xyz;
     float3 param_1 = lo;
     float3 param_2 = hi;
     float dist = fast::max(scene_box_distance(param, param_1, param_2), 0.300000011920928955078125);
-    bool _212 = m.bias0.y > 0.0;
-    bool _219;
-    if (_212)
+    float near = 1.0;
+    if (_216.u_scale.z > 0.0)
     {
-        _219 = dist > m.bias0.y;
+        near = _216.u_scale.z / eye.w;
+        near = ((near > 0.999000012874603271484375) ? 1.0 : near) * _216.u_scale.w;
+    }
+    bool _239 = m.bias0.y > 0.0;
+    bool _248;
+    if (_239)
+    {
+        _248 = (dist * near) > m.bias0.y;
     }
     else
     {
-        _219 = _212;
+        _248 = _239;
     }
-    if (_219)
+    if (_248)
     {
         return;
     }
     SceneModel param_3 = m;
-    float param_4 = dist;
+    float param_4 = dist * near;
     float param_5 = rowScale;
-    float param_6 = _228.u_scale.x;
+    float param_6 = _216.u_scale.x;
     uint level0 = scene_lod_pick(param_3, param_4, param_5, param_6);
     uint slots = uint(m.bias0.w);
     uint first = uint(m.bias0.z) + (level0 * slots);
     float metre = eye.w / dist;
     float wide = length(hi - lo) * metre;
-    uint pixels = uint(fast::clamp((wide * wide) * 0.5, 0.0, _228.u_scale.y) / 256.0) + 1u;
+    uint pixels = uint(fast::clamp((wide * wide) * 0.5, 0.0, _216.u_scale.y) / 256.0) + 1u;
     for (uint s = 0u; s < slots; s++)
     {
-        uint2 use = _293.uses[first + s];
+        uint2 use = _317.uses[first + s];
         float density = as_type<float>(use.y);
-        bool _305 = density <= 0.0;
-        bool _316;
-        if (!_305)
+        bool _329 = density <= 0.0;
+        bool _340;
+        if (!_329)
         {
-            _316 = use.x >= _228.u_range.z;
+            _340 = use.x >= _216.u_range.z;
         }
         else
         {
-            _316 = _305;
+            _340 = _329;
         }
-        if (_316)
+        if (_340)
         {
             continue;
         }
         float want = log2((metre * worldScale) / density) + 8.0;
         uint code = uint(fast::clamp(want, 0.0, 31.0) * 1024.0) + 1u;
-        uint _349 = atomic_fetch_max_explicit((device atomic_uint*)&_340.demands[(use.x * 4u) + slot], code, memory_order_relaxed);
-        uint _358 = atomic_fetch_add_explicit((device atomic_uint*)&_340.demands[((use.x * 4u) + 2u) + slot], pixels, memory_order_relaxed);
+        uint _373 = atomic_fetch_max_explicit((device atomic_uint*)&_364.demands[(use.x * 4u) + slot], code, memory_order_relaxed);
+        uint _382 = atomic_fetch_add_explicit((device atomic_uint*)&_364.demands[((use.x * 4u) + 2u) + slot], pixels, memory_order_relaxed);
     }
 }
 
-kernel void cs(constant DemandParams& _228 [[buffer(2)]], device Uses& _293 [[buffer(6)]], device Demands& _340 [[buffer(7)]], device Instances& _382 [[buffer(8)]], device Poses& _431 [[buffer(9)]], device Models& _404 [[buffer(10)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+kernel void cs(constant DemandParams& _216 [[buffer(2)]], device Uses& _317 [[buffer(6)]], device Demands& _364 [[buffer(7)]], device Instances& _406 [[buffer(8)]], device Poses& _455 [[buffer(9)]], device Models& _428 [[buffer(10)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
 {
     uint i = gl_GlobalInvocationID.x;
-    if (i >= _228.u_range.y)
+    if (i >= _216.u_range.y)
     {
         return;
     }
-    uint _386 = _228.u_range.x + i;
-    SceneInstance _390;
-    _390.lo = _382.instances[_386].lo;
-    _390.hi = _382.instances[_386].hi;
-    _390.meta = _382.instances[_386].meta;
-    _390.extra = _382.instances[_386].extra;
-    SceneInstance row = _390;
+    uint _410 = _216.u_range.x + i;
+    SceneInstance _414;
+    _414.lo = _406.instances[_410].lo;
+    _414.hi = _406.instances[_410].hi;
+    _414.meta = _406.instances[_410].meta;
+    _414.extra = _406.instances[_410].extra;
+    SceneInstance row = _414;
     if ((row.meta.y & 17u) != 17u)
     {
         return;
     }
-    SceneModel _410;
-    _410.head = _404.models[row.meta.x].head;
-    _410.bias0 = _404.models[row.meta.x].bias0;
-    _410.dist0 = _404.models[row.meta.x].dist0;
-    _410.dist1 = _404.models[row.meta.x].dist1;
-    _410.start0 = _404.models[row.meta.x].start0;
-    _410.start1 = _404.models[row.meta.x].start1;
-    SceneModel m = _410;
-    bool _413 = m.head.x == 0u;
-    bool _420;
-    if (!_413)
+    SceneModel _434;
+    _434.head = _428.models[row.meta.x].head;
+    _434.bias0 = _428.models[row.meta.x].bias0;
+    _434.dist0 = _428.models[row.meta.x].dist0;
+    _434.dist1 = _428.models[row.meta.x].dist1;
+    _434.start0 = _428.models[row.meta.x].start0;
+    _434.start1 = _428.models[row.meta.x].start1;
+    SceneModel m = _434;
+    bool _437 = m.head.x == 0u;
+    bool _444;
+    if (!_437)
     {
-        _420 = m.bias0.w <= 0.0;
+        _444 = m.bias0.w <= 0.0;
     }
     else
     {
-        _420 = _413;
+        _444 = _437;
     }
-    if (_420)
+    if (_444)
     {
         return;
     }
-    ScenePose _437;
-    _437.r0 = _431.poses[row.meta.z].r0;
-    _437.r1 = _431.poses[row.meta.z].r1;
-    _437.r2 = _431.poses[row.meta.z].r2;
-    ScenePose p = _437;
+    ScenePose _461;
+    _461.r0 = _455.poses[row.meta.z].r0;
+    _461.r1 = _455.poses[row.meta.z].r1;
+    _461.r2 = _455.poses[row.meta.z].r2;
+    ScenePose p = _461;
     float worldScale = sqrt(fast::max(dot(float3(p.r0.x, p.r1.x, p.r2.x), float3(p.r0.x, p.r1.x, p.r2.x)), fast::max(dot(float3(p.r0.y, p.r1.y, p.r2.y), float3(p.r0.y, p.r1.y, p.r2.y)), dot(float3(p.r0.z, p.r1.z, p.r2.z), float3(p.r0.z, p.r1.z, p.r2.z)))));
     float3 lo = row.lo.xyz;
     float3 hi = row.hi.xyz;
     bool seen = true;
     for (int k = 0; k < 6; k++)
     {
-        bool _521;
+        bool _545;
         if (seen)
         {
-            float4 param = _228.u_planes[k];
+            float4 param = _216.u_planes[k];
             float3 param_1 = lo;
             float3 param_2 = hi;
-            _521 = scene_box_front(param, param_1, param_2);
+            _545 = scene_box_front(param, param_1, param_2);
         }
         else
         {
-            _521 = seen;
+            _545 = seen;
         }
-        seen = _521;
+        seen = _545;
     }
     SceneModel param_3 = m;
     float3 param_4 = lo;
     float3 param_5 = hi;
     float param_6 = row.lo.w;
     float param_7 = worldScale;
-    float4 param_8 = _228.u_eye;
+    float4 param_8 = _216.u_eye;
     uint param_9 = seen ? 0u : 1u;
-    demand_ask(param_3, param_4, param_5, param_6, param_7, param_8, param_9, _228, _293, _340);
-    if (_228.u_ahead.w > 0.0)
+    demand_ask(param_3, param_4, param_5, param_6, param_7, param_8, param_9, _216, _317, _364);
+    if (_216.u_ahead.w > 0.0)
     {
         SceneModel param_10 = m;
         float3 param_11 = lo;
         float3 param_12 = hi;
         float param_13 = row.lo.w;
         float param_14 = worldScale;
-        float4 param_15 = _228.u_ahead;
+        float4 param_15 = _216.u_ahead;
         uint param_16 = 1u;
-        demand_ask(param_10, param_11, param_12, param_13, param_14, param_15, param_16, _228, _293, _340);
+        demand_ask(param_10, param_11, param_12, param_13, param_14, param_15, param_16, _216, _317, _364);
     }
-    if (_228.u_look.w > 0.0)
+    if (_216.u_look.w > 0.0)
     {
         SceneModel param_17 = m;
         float3 param_18 = lo;
         float3 param_19 = hi;
         float param_20 = row.lo.w;
         float param_21 = worldScale;
-        float4 param_22 = _228.u_look;
+        float4 param_22 = _216.u_look;
         uint param_23 = 1u;
-        demand_ask(param_17, param_18, param_19, param_20, param_21, param_22, param_23, _228, _293, _340);
+        demand_ask(param_17, param_18, param_19, param_20, param_21, param_22, param_23, _216, _317, _364);
     }
 }
 

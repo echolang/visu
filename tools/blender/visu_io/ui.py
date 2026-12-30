@@ -137,7 +137,6 @@ class VISU_PT_part(bpy.types.Panel if bpy else object):
             return
         col = layout.column(align=True)
         col.prop(coll, "visu_dynamic")
-        col.prop(coll, "visu_lod_bias")
         col.prop(coll, "visu_cull_distance")
         col.prop(coll, "visu_sway")
         col.prop(coll, "visu_lod_distances")

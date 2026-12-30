@@ -113,6 +113,12 @@ float2 surface_crop(thread const uint& seed)
 }
 
 static inline __attribute__((always_inline))
+float camera_lens(constant CameraUniforms& _248)
+{
+    return 1.0 + _248.u_jitter.w;
+}
+
+static inline __attribute__((always_inline))
 float parallax_fade(thread const float& dist, thread const float& fade)
 {
     return 1.0 - smoothstep(0.75 * fade, fade, dist);
@@ -121,8 +127,8 @@ float parallax_fade(thread const float& dist, thread const float& fade)
 static inline __attribute__((always_inline))
 float2 table_size(thread const uint& tex, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _228 = tex;
-    return float2(int2(u_tableTextures[_228].get_width(), u_tableTextures[_228].get_height()));
+    uint _231 = tex;
+    return float2(int2(u_tableTextures[_231].get_width(), u_tableTextures[_231].get_height()));
 }
 
 static inline __attribute__((always_inline))
@@ -159,9 +165,9 @@ float3 parallax_view(thread const float3& t, thread const float3& b, thread cons
 static inline __attribute__((always_inline))
 float4 table_sample_lod(thread const uint& tex, thread const uint& samp, thread const float2& uv, thread const float& lod, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _214 = tex;
-    uint _218 = samp;
-    return u_tableTextures[_214].sample(u_tableSamplers[_218], uv, level(lod));
+    uint _217 = tex;
+    uint _221 = samp;
+    return u_tableTextures[_217].sample(u_tableSamplers[_221], uv, level(lod));
 }
 
 static inline __attribute__((always_inline))
@@ -237,17 +243,17 @@ ParallaxHit map_march(thread const ParallaxField& f, thread const float3& eye, t
         }
         hit.open = 1.0 - (f.gap_share * smoothstep(0.0, 1.0, over / (f.gap * 2.0)));
     }
-    bool _855 = f.shade > 0.0;
-    bool _862;
-    if (_855)
+    bool _864 = f.shade > 0.0;
+    bool _871;
+    if (_864)
     {
-        _862 = key.z > 0.0199999995529651641845703125;
+        _871 = key.z > 0.0199999995529651641845703125;
     }
     else
     {
-        _862 = _855;
+        _871 = _864;
     }
-    if (_862)
+    if (_871)
     {
         float from = fast::max(ray, f.low) + f.lift;
         float2 run = key.xy / float2(fast::max(key.z, 0.119999997317790985107421875));
@@ -255,26 +261,26 @@ ParallaxHit map_march(thread const ParallaxField& f, thread const float3& eye, t
         int i_3 = 1;
         for (;;)
         {
-            bool _894 = i_3 <= 5;
-            bool _903;
-            if (_894)
-            {
-                _903 = left > (f.lift * 0.300000011920928955078125);
-            }
-            else
-            {
-                _903 = _894;
-            }
-            bool _909;
+            bool _903 = i_3 <= 5;
+            bool _912;
             if (_903)
             {
-                _909 = hit.held < 1.0;
+                _912 = left > (f.lift * 0.300000011920928955078125);
             }
             else
             {
-                _909 = _903;
+                _912 = _903;
             }
-            if (_909)
+            bool _918;
+            if (_912)
+            {
+                _918 = hit.held < 1.0;
+            }
+            else
+            {
+                _918 = _912;
+            }
+            if (_918)
             {
                 float k = float(i_3) / 5.0;
                 float up = (left * k) * k;
@@ -297,9 +303,9 @@ ParallaxHit map_march(thread const ParallaxField& f, thread const float3& eye, t
 static inline __attribute__((always_inline))
 float4 table_sample_grad(thread const uint& tex, thread const uint& samp, thread const float2& uv, thread const float2& dx, thread const float2& dy, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _199 = tex;
-    uint _203 = samp;
-    return u_tableTextures[_199].sample(u_tableSamplers[_203], uv, gradient2d(dx, dy));
+    uint _202 = tex;
+    uint _206 = samp;
+    return u_tableTextures[_202].sample(u_tableSamplers[_206], uv, gradient2d(dx, dy));
 }
 
 static inline __attribute__((always_inline))
@@ -352,9 +358,9 @@ float3 tangent_normal(thread const float2& texel)
 static inline __attribute__((always_inline))
 float4 table_sample(thread const uint& tex, thread const uint& samp, thread const float2& uv, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _178 = tex;
-    uint _188 = samp;
-    return u_tableTextures[_178].sample(u_tableSamplers[_188], uv);
+    uint _181 = tex;
+    uint _191 = samp;
+    return u_tableTextures[_181].sample(u_tableSamplers[_191], uv);
 }
 
 static inline __attribute__((always_inline))
@@ -442,21 +448,21 @@ void surface_wear(thread const uint& wear, thread const bool& brittle, thread co
     float3 param = p;
     float param_1 = fine;
     float param_2;
-    float _1318 = wear_field(param, param_1, param_2);
+    float _1327 = wear_field(param, param_1, param_2);
     float grit = param_2;
-    float field = _1318;
+    float field = _1327;
     float rise = 0.0;
-    bool _1322 = peel > 0.0;
-    bool _1329;
-    if (_1322)
+    bool _1331 = peel > 0.0;
+    bool _1338;
+    if (_1331)
     {
-        _1329 = (flags & 65536) != 0;
+        _1338 = (flags & 65536) != 0;
     }
     else
     {
-        _1329 = _1322;
+        _1338 = _1331;
     }
-    if (_1329)
+    if (_1338)
     {
         float3 param_3 = ((float3x3(float3(0.7427999973297119140625, 0.557099997997283935546875, -0.37139999866485595703125), float3(-0.624700009822845458984375, 0.3772999942302703857421875, -0.683600008487701416015625), float3(-0.2407000064849853515625, 0.739799976348876953125, 0.628300011157989501953125)) * p) * 9.0) + float3(71.0);
         float flake = field + (((surface_noise(param_3) - 0.5) * 0.180000007152557373046875) * fine);
@@ -521,9 +527,9 @@ float gbuffer_id_encode(thread const uint& id)
 }
 
 static inline __attribute__((always_inline))
-void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread const uint& id, thread float4& gbuffer_out_position, constant CameraUniforms& _253, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id, thread float4& gbuffer_out_velocity)
+void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread const uint& id, constant CameraUniforms& _248, thread float4& gbuffer_out_position, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id, thread float4& gbuffer_out_velocity)
 {
-    gbuffer_out_position = float4(position - _253.u_camera_position.xyz, 1.0);
+    gbuffer_out_position = float4(position - _248.u_camera_position.xyz, 1.0);
     gbuffer_out_normal = float4(normal, 0.0);
     gbuffer_out_albedo = float4(albedo, 1.0);
     gbuffer_out_material = float4(roughness, metallic, fast::clamp(ao, 0.0, 1.0), 1.0);
@@ -548,27 +554,27 @@ void gbuffer_finish(thread const float& finish, thread float4& gbuffer_out_mater
 }
 
 static inline __attribute__((always_inline))
-void gbuffer_motion(thread const float3& position, thread const float3& previous, constant CameraUniforms& _253, thread float4& gbuffer_out_velocity)
+void gbuffer_motion(thread const float3& position, thread const float3& previous, constant CameraUniforms& _248, thread float4& gbuffer_out_velocity)
 {
-    float4 now = _253.u_prev_projection_view * float4(position, 1.0);
-    float4 was = _253.u_prev_projection_view * float4(previous, 1.0);
+    float4 now = _248.u_prev_projection_view * float4(position, 1.0);
+    float4 was = _248.u_prev_projection_view * float4(previous, 1.0);
     float2 delta = (now.xy / float2(fast::max(now.w, 9.9999999747524270787835121154785e-07))) - (was.xy / float2(fast::max(was.w, 9.9999999747524270787835121154785e-07)));
     gbuffer_out_velocity = float4(delta * float2(0.5, -0.5), 0.0, 0.0);
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _253 [[buffer(3)]], constant ParallaxUniforms& _1777 [[buffer(5)]], const device MaterialTable& _1687 [[buffer(14)]], bool gl_FrontFacing [[front_facing]])
+fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _248 [[buffer(3)]], constant ParallaxUniforms& _1788 [[buffer(5)]], const device MaterialTable& _1696 [[buffer(14)]], bool gl_FrontFacing [[front_facing]])
 {
     fs_out out = {};
-    ModelMaterial _1694;
-    _1694.base_color = _1687.materials[in.v_material].base_color;
-    _1694.factors = _1687.materials[in.v_material].factors;
-    _1694.uv_scale = _1687.materials[in.v_material].uv_scale;
-    _1694.emissive = _1687.materials[in.v_material].emissive;
-    _1694.surface = _1687.materials[in.v_material].surface;
-    _1694.detail = _1687.materials[in.v_material].detail;
-    _1694.maps0 = _1687.materials[in.v_material].maps0;
-    _1694.maps1 = _1687.materials[in.v_material].maps1;
-    ModelMaterial mat = _1694;
+    ModelMaterial _1703;
+    _1703.base_color = _1696.materials[in.v_material].base_color;
+    _1703.factors = _1696.materials[in.v_material].factors;
+    _1703.uv_scale = _1696.materials[in.v_material].uv_scale;
+    _1703.emissive = _1696.materials[in.v_material].emissive;
+    _1703.surface = _1696.materials[in.v_material].surface;
+    _1703.detail = _1696.materials[in.v_material].detail;
+    _1703.maps0 = _1696.materials[in.v_material].maps0;
+    _1703.maps1 = _1696.materials[in.v_material].maps1;
+    ModelMaterial mat = _1703;
     float2 uv = in.v_uv * mat.uv_scale.xy;
     uint g_height;
     float2 g_uv;
@@ -584,17 +590,17 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     }
     int flags = int(mat.factors.z + 0.5);
     float3 n = fast::normalize(in.v_normal);
-    bool _1727 = !gl_FrontFacing;
-    bool _1734;
-    if (_1727)
+    bool _1736 = !gl_FrontFacing;
+    bool _1743;
+    if (_1736)
     {
-        _1734 = (flags & 2304) == 0;
+        _1743 = (flags & 2304) == 0;
     }
     else
     {
-        _1734 = _1727;
+        _1743 = _1736;
     }
-    if (_1734)
+    if (_1743)
     {
         n = -n;
     }
@@ -602,9 +608,9 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     t = fast::normalize(t - (n * dot(n, t)));
     float3 b = cross(n, t) * in.v_tangent.w;
     g_height = mat.maps1.w;
-    float3 to_eye = _253.u_camera_position.xyz - in.v_position;
-    float param_1 = length(to_eye);
-    float param_2 = mat.uv_scale.w * _1777.u_parallax_reach.x;
+    float3 to_eye = _248.u_camera_position.xyz - in.v_position;
+    float param_1 = length(to_eye) * camera_lens(_248);
+    float param_2 = mat.uv_scale.w * _1788.u_parallax_reach.x;
     float near_by = parallax_fade(param_1, param_2);
     g_dx = dfdx(uv);
     g_dy = dfdy(uv);
@@ -624,7 +630,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float param_8 = g_middle;
         float param_9 = floor(mat.uv_scale.z);
         float param_10 = 0.60000002384185791015625 * near_by;
-        float param_11 = (mat.emissive.w * _1777.u_parallax_key.w) * near_by;
+        float param_11 = (mat.emissive.w * _1788.u_parallax_key.w) * near_by;
         ParallaxField field = parallax_field(param_7, param_8, param_9, param_10, param_11);
         float3 down = -b;
         float3 param_12 = t;
@@ -634,7 +640,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float3 param_16 = t;
         float3 param_17 = down;
         float3 param_18 = n;
-        float3 param_19 = _1777.u_parallax_key.xyz;
+        float3 param_19 = _1788.u_parallax_key.xyz;
         ParallaxField param_20 = field;
         float3 param_21 = parallax_view(param_12, param_13, param_14, param_15);
         float3 param_22 = parallax_view(param_16, param_17, param_18, param_19);
@@ -665,17 +671,17 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float2 param_32 = g_dy;
         alpha = table_sample_grad(param_28, param_29, param_30, param_31, param_32, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
     }
-    bool _1919 = mat.base_color.w > 0.0;
-    bool _1926;
-    if (_1919)
+    bool _1929 = mat.base_color.w > 0.0;
+    bool _1936;
+    if (_1929)
     {
-        _1926 = alpha < mat.base_color.w;
+        _1936 = alpha < mat.base_color.w;
     }
     else
     {
-        _1926 = _1919;
+        _1936 = _1929;
     }
-    if (_1926)
+    if (_1936)
     {
         discard_fragment();
     }
@@ -709,7 +715,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         {
             float3 dx = dfdx(in.v_position);
             float3 dy = dfdy(in.v_position);
-            float near = 1.0 - smoothstep(10.0, 25.0, length(_253.u_camera_position.xyz - in.v_position));
+            float near = 1.0 - smoothstep(10.0, 25.0, length(_248.u_camera_position.xyz - in.v_position) * camera_lens(_248));
             if (near > 0.0)
             {
                 uint param_43 = uint(mat.surface.w + 0.5);
@@ -778,16 +784,16 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     float param_76 = open;
     albedo *= parallax_dim(param_76);
     float3 emissive = float3(0.0);
-    bool _2211;
+    bool _2223;
     if (true)
     {
-        _2211 = dot(mat.emissive.xyz, float3(1.0)) > 0.0;
+        _2223 = dot(mat.emissive.xyz, float3(1.0)) > 0.0;
     }
     else
     {
-        _2211 = true;
+        _2223 = true;
     }
-    if (_2211)
+    if (_2223)
     {
         uint param_77 = mat.maps1.z;
         uint param_78 = 0u;
@@ -805,24 +811,24 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     float3 param_87 = emissive;
     float param_88 = ao;
     uint param_89 = kind;
-    gbuffer_write(param_82, param_83, param_84, param_85, param_86, param_87, param_88, param_89, out.gbuffer_out_position, _253, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
-    float _2256;
+    gbuffer_write(param_82, param_83, param_84, param_85, param_86, param_87, param_88, param_89, _248, out.gbuffer_out_position, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
+    float _2268;
     if (kind == 4u)
     {
         float param_90 = mat.detail.w;
         float param_91 = in.v_tint.w;
-        _2256 = leaf_pack(param_90, param_91);
+        _2268 = leaf_pack(param_90, param_91);
     }
     else
     {
-        _2256 = mat.detail.w;
+        _2268 = mat.detail.w;
     }
-    float param_92 = _2256;
+    float param_92 = _2268;
     gbuffer_finish(param_92, out.gbuffer_out_material);
     out.gbuffer_out_normal.w = held;
     float3 param_93 = in.v_position;
     float3 param_94 = in.v_previous;
-    gbuffer_motion(param_93, param_94, _253, out.gbuffer_out_velocity);
+    gbuffer_motion(param_93, param_94, _248, out.gbuffer_out_velocity);
     return out;
 }
 

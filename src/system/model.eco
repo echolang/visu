@@ -35,12 +35,12 @@ use visu::geo::{AABB, Frustum, Plane, Pose, Transform, decomposePose, poseBounds
 use visu::graphics::{
     SCENE_CHUNK_METRES, SCENE_PASS_CAMERA, SCENE_PASS_MIRROR, SCENE_PASS_OUTLINE,
     CallbackPass, CameraData, DebugLines, DeferredRenderer, DrawCallAssembler, Frame, GBufferData, GeometryFiller, GeometryFillers,
-    GpuPass, GpuScene, IoSink, Model, ModelBank, PeopleSurface, ModelInstanceData, OUTLINE_STYLES, OutlineCaster, OutlineData,
+    GpuPass, GpuScene, IoSink, LensView, Model, ModelBank, PeopleSurface, ModelInstanceData, OUTLINE_STYLES, OutlineCaster, OutlineData,
     SceneRow,
     Pipeline, PipelineError, RenderContext,
     RenderEncoder, SHADOW_CASCADES, SKIN_PALETTE_ROWS, SKIN_PALETTE_SLOT, ShaderProgram,
     KeyLightData, ReflectionCaster, SCENE_VIEW_CASCADES, SCENE_VIEW_GBUFFER, SCENE_VIEW_MIRROR, SCENE_VIEW_OUTLINE,
-    SCENE_VIEW_BEHIND, SCENE_VIEW_TRANSPARENT, SceneDrawer,
+    SCENE_VIEW_BEHIND, SCENE_VIEW_TRANSPARENT, GlassFoundData, SceneDrawList, SceneDrawer,
     SceneViews, ShadowCascade, ShadowCaster, ShadowMapData, SkinInstanceData, TransientSlice, TransparentCaster,
     WaterDraw, WaterFrame, debugLinePass, lodIndex, modelLayout, shadowReach, skinnedLayout,
     waterAbove
@@ -669,15 +669,18 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         $this->ensurePasses();
         $this->drainEvictions();
         $this->moverFrame = $this->moverFrame + 1;
-        $this->scene->frameInputs($this->lodBias, $ctx->compensation);
         Vec3 $eye = Vec3(0.0f);
         float32 $zoom = 1.0f;
+        LensView $lens = LensView();
         CameraData? $view = $ctx->frame->find<CameraData>();
         if ($view != null) {
             CameraData $held = guard $view;
             $eye = $held->cullPosition;
             $zoom = std::math::abs($held->projection->c1->y);
+            $lens = $held->lens;
         }
+        // where there are fewer pixels every level is good enough sooner, all round the eye
+        $this->scene->frameInputs($this->lodBias * $lens->coarse, $ctx->compensation);
 
         visu::profile::begin('acquire');
         $this->acquireArrivals($entities);
@@ -698,7 +701,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         $this->passes->motion = $views->motion;
         $this->passes->parallax = $this->renderer->parallax->enabled;
         $this->packSkins($entities, $ctx);
-        $this->packMovers($ctx, $eye, $zoom);
+        $this->packMovers($ctx, $eye, $zoom, $lens);
         $this->packCarried($entities, $ctx->compensation, $eye);
         if ($this->cpu == null) {
             $this->passes->ensure($this->bank);
@@ -929,7 +932,20 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
      */
     public function blend(RenderContext $ctx, RenderEncoder $enc) : void
     {
-        $this->scene->drawMain($enc, SCENE_PASS_CAMERA, $this->passes, .pane);
+        SceneDrawList $list = .pane;
+        if ($ctx->frame->find<GlassFoundData>() != null) {
+            $list = .paneTraced;
+        }
+
+        $this->scene->drawMain($enc, SCENE_PASS_CAMERA, $this->passes, $list);
+    }
+
+    /**
+     * Where that glass is, for the rays off it.
+     */
+    public function form(RenderContext $ctx, RenderEncoder $enc) : void
+    {
+        $this->scene->drawMain($enc, SCENE_PASS_CAMERA, $this->passes, .paneForm);
     }
 
     /**
@@ -1682,7 +1698,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
     /**
      * This frame's palette in the ring, and each posed skin's row. O(skins).
      */
-    private function packMovers(RenderContext $ctx, Vec3 $eye, float32 $zoom) : void
+    private function packMovers(RenderContext $ctx, Vec3 $eye, float32 $zoom, const LensView& $lens) : void
     {
         visu::profile::begin('movers');
         $this->scene->palette = null;
@@ -1716,7 +1732,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
                         $earlier = ($this->previousOffset + ($skin->previousBase as int32) + 1) as uint32;
                     }
                 }
-                $this->strands->collect($this->bank, $h->model, $skin->bounds, $eye, $zoom, $this->lodBias * $skin->lodBias, $skin->world, $before, $skin->base as uint32, $earlier);
+                $this->strands->collect($this->bank, $h->model, $skin->bounds, $eye, $zoom, $lens, $this->lodBias * $lens->coarse * $skin->lodBias, $skin->world, $before, $skin->base as uint32, $earlier);
             }
             if ($this->passes->motion && $skin->previousBase >= 0.0f) {
                 // last frame's palette rides after this frame's when it fitted; else only the root moved
@@ -1873,7 +1889,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             return;
         }
         visu::profile::begin('palette');
-        Vec3 $eye = $view->cullPosition;
+        LensView $lens = $view->lens;
         float32 $alpha = $ctx->compensation;
         foreach ($this->skins as $id) {
             SkinnedModel& $skin = $entities->get<SkinnedModel>($id);
@@ -1891,7 +1907,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             Transform& $t = $entities->get<Transform>($id);
             Mat4 $world = $t->world($entities, $alpha);
             AABB $bounds = $h->model->posed($pose->palette)->transformed($world);
-            if ($h->model->cullDistance > 0.0f && length($bounds->closest($eye) - $eye) > $h->model->cullDistance) {
+            if ($h->model->cullDistance > 0.0f && $lens->seen($bounds) > $h->model->cullDistance) {
                 continue;
             }
 
@@ -1920,7 +1936,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
 
             // in first person one's own body is not drawn, its shadow is
             if ($h->anyCast) {
-                $this->renderer->personShadows->show($bounds, length($bounds->closest($eye) - $eye));
+                $this->renderer->personShadows->show($bounds, $lens->seen($bounds));
             }
 
             SkinTrail& $trail = $this->skinTrails[$this->records->get($id)->slot as usize];

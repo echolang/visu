@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import export, lod, names, vmat, vmod
+from . import export, levelerror, lod, names, vmat, vmod
 
 try:
     import bpy
@@ -128,11 +128,10 @@ def apply_imported(context, path: Path, assembly: dict, materials: dict[str, dic
             coll.children.link(sub)
         sub.visu_part = True
         sub.visu_dynamic = bool(part.get("dynamic"))
-        sub.visu_lod_bias = float(part.get("lodBias") or 1)
         sub.visu_cull_distance = float(part.get("cullDistance") or 0)
         sub.visu_sway = float(part.get("sway") or 0)
-        lods = part.get("lod") or []
-        sub.visu_lod_distances = ",".join(str(x) for x in lods)
+        lods = part.get("error") or []
+        sub.visu_lod_distances = ",".join(f"{levelerror.metres_at(x):g}" for x in lods)
         sub.visu_impostor = bool(part.get("impostor"))
         part_colls[name] = sub
     for obj in imported:

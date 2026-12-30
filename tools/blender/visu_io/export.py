@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import names, png, vmat as vmat_mod, vmod as vmod_mod
+from . import levelerror, names, png, vmat as vmat_mod, vmod as vmod_mod
 
 LINEAR_ROLES = ("normal", "rough", "metal", "ao", "height", "alpha")
 
@@ -45,8 +45,7 @@ def assembly_for_parts(
         for mat_name, stem in (spec.get("slots") or {}).items():
             slots[mat_name] = names.catalog_id(folder, stem)
         rec: dict[str, Any] = {
-            "lod": list(spec.get("lod") or []),
-            "lodBias": float(spec.get("lodBias") or 1),
+            "error": list(spec.get("error") or []),
             "cullDistance": float(spec.get("cullDistance") or 0),
             "dynamic": bool(spec.get("dynamic") or False),
             "impostor": bool(spec.get("impostor") or False),
@@ -291,8 +290,7 @@ def _parts_from_objects(objects: list, folder: str, glb_stem: str) -> list[dict[
                 name,
                 {
                     "name": name,
-                    "lod": _parse_lods(getattr(coll_part, "visu_lod_distances", "")),
-                    "lodBias": float(getattr(coll_part, "visu_lod_bias", 1) or 1),
+                    "error": [levelerror.error_at(m) for m in _parse_lods(getattr(coll_part, "visu_lod_distances", ""))],
                     "cullDistance": float(getattr(coll_part, "visu_cull_distance", 0) or 0),
                     "sway": round(float(getattr(coll_part, "visu_sway", 0) or 0), 4),
                     "dynamic": bool(getattr(coll_part, "visu_dynamic", False) or _object_animated(obj)),
@@ -306,8 +304,7 @@ def _parts_from_objects(objects: list, folder: str, glb_stem: str) -> list[dict[
                 name,
                 {
                     "name": name,
-                    "lod": [],
-                    "lodBias": 1.0,
+                    "error": [],
                     "cullDistance": 0.0,
                     "dynamic": bool(_object_animated(obj)),
                     "impostor": False,

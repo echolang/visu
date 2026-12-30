@@ -1,0 +1,79 @@
+/**
+ * `particles`: fires, smoke, dust, the renderer's `ParticleField`.
+ */
+
+namespace visu::console;
+
+use visu::graphics::ParticleField;
+use visu::math::{Mat4, Vec3, translate};
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
+use visu::system::ParticleSystem;
+
+public class ParticlesConsole : VerbSource
+{
+    private ParticleField $field;
+    private ParticleSystem $system;
+    private string $sources;
+
+    /**
+     * `$sources` is the folder `reload` reads the effects' own files from.
+     */
+    public constructor(ParticleField $field, ParticleSystem $system, string $sources)
+    {
+        $this->field = $field;
+        $this->system = $system;
+        $this->sources = $sources;
+    }
+
+    public function declare(VerbSet $set) : void
+    {
+        ParticleField $f = $this->field;
+        ParticleSystem $system = $this->system;
+        string $folder = $this->sources;
+        Verb $v = $set->verb('particles', 'Fire, smoke, dust', .render);
+        $v->enabled(() => $f->enabled, function(bool $x) : void {
+            $f->enabled = $x;
+        });
+        $v->number('detail', 'Share of them that are born', Span(0.0f, 1.0f), () => $f->detail, function(float32 $x) : void {
+            $f->detail = $x;
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->number('reach', 'How many times as far as an effect says it is seen', Span(0.0f, 4.0f), () => $f->reach, function(float32 $x) : void {
+            $f->reach = $x;
+        })->atLeast(0.0f);
+        $v->number('soft', 'Size of the picture smoke is drawn in, against the frame', Span(0.1f, 1.0f), () => $f->softScale, function(float32 $x) : void {
+            $f->softScale = $x;
+        })->atLeast(0.1f)->atMost(1.0f);
+        $v->action('burst', 'An effect goes off once', [
+            Arg::live('effect', () => $f->effects()), Arg::number('x'), Arg::number('y'), Arg::number('z'), Arg::number('share')->maybe()->atLeast(0.0f)
+        ], function(Args $a, DebugConsole $console) : void {
+            Mat4 $at = translate(Vec3($a->number('x'), $a->number('y'), $a->number('z')));
+            if (!$system->warm($a->text('effect'))) {
+                $console->writeError("particles: there is no '{$a->text('effect')}'");
+                return;
+            }
+
+            $f->burst($a->text('effect'), $at, $a->number('share', 1.0f));
+        });
+        $v->action('reload', 'Read an effect\'s own file again, all of them without a name', [
+            Arg::live('effect', () => $f->effects())->maybe()
+        ], function(Args $a, DebugConsole $console) : void {
+            array<string> $names = $f->effects();
+            if ($a->has('effect')) {
+                $names = [$a->text('effect')];
+            }
+
+            foreach ($names as const &$name) {
+                string? $wrong = $system->reload($name, $folder);
+                if ($wrong != null) {
+                    $console->writeError("particles: {$wrong ?? ''}");
+                    continue;
+                }
+
+                $console->writeLine("particles: {$name} is as its file says");
+            }
+        });
+        $v->facts(function(DebugConsole $c) : void {
+            $c->writeLine("particles: {$f->facts()}");
+        });
+    }
+}

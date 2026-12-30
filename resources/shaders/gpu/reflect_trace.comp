@@ -1,0 +1,124 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// visu::graphics::ReflectionRays: a ray for each glossy pixel inside a building, off a facet its
+// roughness makes likely. What it meets has the light it had a frame ago where that was on screen,
+// else that of its own maps under the key light, one lamp and the probes. Where the screen was
+// traced (gpu/ssr_trace.comp) its light counts as far as it is sure, only that one sees people, and
+// the ray says how far off that is.
+// Writes the light, and the metres to it, 0 for nothing known.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define RAY_DETAIL
+#define GI_PROBES
+#include "visu/gi_world.glsl"
+#include "visu/noise.glsl"
+#include "visu/reflect_frame.glsl"
+
+struct ScreenVolume {
+    vec4 root;
+    vec4 turn;
+    vec4 corner;
+    vec4 first;
+    vec4 end;
+};
+
+// visu/enclosure_light.glsl's EnclosureViews
+layout(std140, set = 0, binding = 2) uniform ScreenVolumes {
+    ScreenVolume u_volumes[8];
+    vec4 u_count;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_material;
+layout(set = 1, binding = 3) uniform sampler2D u_light;
+layout(set = 1, binding = 4) uniform sampler2D u_screen;
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_to;
+
+#include "visu/reflect_hit.glsl"
+
+bool indoors(vec3 world)
+{
+    for (int i = 0; i < int(u_count.x); i++) {
+        ScreenVolume v = u_volumes[i];
+        vec3 d = world - v.root.xyz;
+        d += 2.0 * cross(v.turn.xyz, cross(v.turn.xyz, d) + v.turn.w * d);
+        vec3 x = (d - v.corner.xyz) / u_count.yzy / 4.0;
+        if (all(greaterThan(x, v.first.xyz)) && all(lessThan(x, v.end.xyz))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// a facet of a surface as rough as `alpha` that `v` (in its frame) sees (Heitz 2018)
+vec3 facet(vec3 v, float alpha, vec2 u)
+{
+    vec3 h = normalize(vec3(alpha * v.xy, v.z));
+    float len = dot(h.xy, h.xy);
+    vec3 a = len > 0.0 ? vec3(-h.y, h.x, 0.0) / sqrt(len) : vec3(1.0, 0.0, 0.0);
+    vec3 b = cross(h, a);
+    float r = sqrt(u.x);
+    float phi = 6.2831853 * u.y;
+    float x = r * cos(phi);
+    float y = r * sin(phi);
+    float s = 0.5 * (1.0 + h.z);
+    y = (1.0 - s) * sqrt(1.0 - x * x) + s * y;
+    vec3 n = x * a + y * b + sqrt(max(1.0 - x * x - y * y, 0.0)) * h;
+    return normalize(vec3(alpha * n.xy, max(n.z, 1e-4)));
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(u_size.xy)))) {
+        return;
+    }
+    vec2 uv = (vec2(p) + 0.5) / u_size.xy;
+    float roughness = textureLod(gbuffer_material, uv, 0.0).r;
+    vec4 position = textureLod(gbuffer_position, uv, 0.0);
+    vec3 world = position.xyz + u_eye.xyz;
+    vec3 n = textureLod(gbuffer_normal, uv, 0.0).xyz;
+    if (roughness > REFLECT_ROUGHEST || position.a < 0.5 || !reflect_faces(n) || !indoors(world)) {
+        imageStore(u_to, p, vec4(0.0));
+        return;
+    }
+
+    vec4 screen = u_ray.y > 0.5 ? texelFetch(u_screen, ivec2(uv * vec2(textureSize(u_screen, 0))), 0) : vec4(0.0);
+    float dist = length(position.xyz);
+    vec3 v = -position.xyz / max(dist, 1e-4);
+    n = normalize(n);
+    vec3 dir = reflect(-v, n);
+    vec2 u = fract(vec2(interleaved_gradient_noise(vec2(p)), interleaved_gradient_noise(vec2(p.yx) + vec2(17.0, 59.0))) + fract(u_ray.x * vec2(0.7548777, 0.5698403)));
+    if (roughness > 0.08) {
+        vec3 side = normalize(cross(abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n));
+        mat3 frame = mat3(side, cross(n, side), n);
+        vec3 h = frame * facet(v * frame, roughness * roughness, vec2(u.x * 0.9, u.y));
+        vec3 one = reflect(-v, h);
+        dir = dot(one, n) > 0.01 ? one : dir;
+    }
+
+    vec3 from = world + n * (0.01 + 0.0015 * dist);
+    RaySurface s = reflect_ray(from, dir, 0.002 + roughness * roughness);
+    vec3 light = vec3(0.0);
+    // the screen's own answer stands where the ray has none
+    float met = screen.a > 0.5 ? 1.0 : 0.0;
+    float share = met;
+    if (s.t < 0.0) {
+        light = gi_sky(dir);
+        met = 200.0;
+        share = screen.a;
+    } else if (!s.inside) {
+        met = max(s.t, 0.001);
+        share = screen.a;
+        float wide = 0.002 * (dist + s.t) + 0.3 * reflect_spread(roughness, s.t);
+        light = hit_light(s, -dir, wide, roughness < 0.2 ? 4 : 1, uvec3(p, uint(u_ray.x)));
+    }
+
+    light = mix(light, screen.rgb, share);
+    float bright = max(light.r, max(light.g, light.b));
+    light *= min(1.0, u_ray.w / max(bright, 1e-4));
+    imageStore(u_to, p, vec4(light, met));
+}

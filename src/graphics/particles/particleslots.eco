@@ -1,0 +1,141 @@
+/**
+ * Who has which blocks of the particle pool. A slice is a run of blocks; the first run that is long enough is
+ * taken, and one that comes back joins what is free beside it. Only on a spawn and a removal.
+ */
+
+namespace visu::graphics;
+
+internal struct ParticleRun
+{
+    public int32 $first;
+    public int32 $count;
+}
+
+internal class ParticleSlots
+{
+    /**
+     * Free runs in order, none touching the next.
+     */
+    private array<ParticleRun> $free;
+
+    /**
+     * Blocks there are.
+     */
+    public int32 $blocks;
+
+    public constructor(int32 $blocks)
+    {
+        $this->blocks = $blocks;
+        $this->free = arr::room<ParticleRun>(256);
+        $this->free[] = ParticleRun(0, $blocks);
+    }
+
+    /**
+     * The first of `$count` blocks in a row. With none left there are twice as many afterwards, and more
+     * if it takes more.
+     */
+    public function take(int32 $count) : int32
+    {
+        assert($count > 0, 'particles: an empty slice');
+        for (usize $i = 0; $i < $this->free->count(); $i++) {
+            ParticleRun $run = $this->free[$i];
+            if ($run->count < $count) {
+                continue;
+            }
+
+            if ($run->count == $count) {
+                $this->free->remove($i);
+            } else {
+                $this->free[$i] = ParticleRun($run->first + $count, $run->count - $count);
+            }
+
+            return $run->first;
+        }
+
+        int32 $had = $this->blocks;
+        int32 $more = std::math::max($had, $count);
+        $this->blocks = $had + $more;
+        $this->give($had, $more);
+        return $this->take($count);
+    }
+
+    public function give(int32 $first, int32 $count) : void
+    {
+        usize $at = 0;
+        while ($at < $this->free->count() && $this->free[$at]->first < $first) {
+            $at++;
+        }
+
+        ParticleRun $run = ParticleRun($first, $count);
+        if ($at < $this->free->count() && $this->free[$at]->first == $first + $count) {
+            $run->count = $run->count + $this->free[$at]->count;
+            $this->free->remove($at);
+        }
+
+        if ($at > 0 && $this->free[$at - 1]->first + $this->free[$at - 1]->count == $first) {
+            $this->free[$at - 1] = ParticleRun($this->free[$at - 1]->first, $this->free[$at - 1]->count + $run->count);
+            return;
+        }
+
+        $this->free[] = $run;
+        for (usize $i = $this->free->count() - 1; $i > $at; $i--) {
+            $this->free[$i] = $this->free[$i - 1];
+        }
+
+        $this->free[$at] = $run;
+    }
+
+    public const function left() : int32
+    {
+        int32 $sum = 0;
+        foreach ($this->free as const &$run) {
+            $sum = $sum + $run->count;
+        }
+
+        return $sum;
+    }
+}
+
+test slices_never_share_a_block
+{
+    ParticleSlots $slots = ParticleSlots(16);
+    array<int32> $owner = array<int32>();
+    for (int32 $i = 0; $i < 4096; $i++) {
+        $owner[] = -1;
+    }
+
+    array<int32> $first = array<int32>();
+    array<int32> $many = array<int32>();
+    for (int32 $i = 0; $i < 300; $i++) {
+        int32 $n = 1 + ($i * 7) % 5;
+        int32 $at = $slots->take($n);
+        $first[] = $at;
+        $many[] = $n;
+        for (int32 $b = $at; $b < $at + $n; $b++) {
+            assert($owner[$b as usize] == -1, 'nobody else has it');
+            $owner[$b as usize] = $i;
+        }
+
+        if ($i % 3 == 2) {
+            // an earlier one goes
+            usize $gone = ($i / 2) as usize;
+            if ($many[$gone] > 0) {
+                for (int32 $b = $first[$gone]; $b < $first[$gone] + $many[$gone]; $b++) {
+                    $owner[$b as usize] = -1;
+                }
+
+                $slots->give($first[$gone], $many[$gone]);
+                $many[$gone] = 0;
+            }
+        }
+    }
+
+    for (usize $i = 0; $i < $first->count(); $i++) {
+        if ($many[$i] > 0) {
+            $slots->give($first[$i], $many[$i]);
+        }
+    }
+
+    assert($slots->left() == $slots->blocks, 'all of it came back');
+    assert($slots->take($slots->blocks) == 0, 'and is one run again');
+}

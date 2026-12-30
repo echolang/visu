@@ -6,6 +6,9 @@
  * The includer includes visu/ray.glsl, defines RAY_GROUND_SLOT (the texture slot of the ground's
  * colours, `GroundGlow`) and hands `ground` its frame: xy the low corner, z one over its side in
  * metres, w 0 without a map.
+ *
+ * With RAY_DETAIL it also says which material was met and where on its maps, for a ray that stands for a
+ * narrow cone (`ray_surface_look`).
  */
 #ifndef VISU_RAY_SURFACE_GLSL
 #define VISU_RAY_SURFACE_GLSL
@@ -29,6 +32,13 @@ struct RaySurface {
     vec3 albedo;
     // light also comes through from behind
     bool leaf;
+#ifdef RAY_DETAIL
+    // the material's row, -1 for the ground
+    int material;
+    vec2 uv;
+    // how much of the maps a metre of the surface takes
+    float density;
+#endif
 };
 
 vec3 ray_tone(uint bytes)
@@ -77,6 +87,11 @@ RaySurface ray_surface(vec3 origin, vec3 dir, float far, float groundFrom, uint 
     s.inside = false;
     s.albedo = vec3(0.0);
     s.leaf = false;
+#ifdef RAY_DETAIL
+    s.material = -1;
+    s.uv = vec2(0.0);
+    s.density = 0.0;
+#endif
 
     g_raySpread = spread;
     rayQueryEXT q;
@@ -129,7 +144,41 @@ RaySurface ray_surface(vec3 origin, vec3 dir, float far, float groundFrom, uint 
     s.inside = behind && (g.tone.y & (RAY_LOOK_BOTH_SIDES | RAY_LOOK_LEAF)) == 0u;
     s.albedo = ray_tone(g.tone.x);
     s.leaf = (g.tone.y & RAY_LOOK_LEAF) != 0u;
+#ifdef RAY_DETAIL
+    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, true);
+    vec2 uv0 = ray_word_uv(w0);
+    vec2 d1 = ray_word_uv(g.meta.z + rayIndices[first + 1u] * stride) - uv0;
+    vec2 d2 = ray_word_uv(g.meta.z + rayIndices[first + 2u] * stride) - uv0;
+    s.material = int(g.meta.x);
+    s.uv = uv0 + d1 * b.x + d2 * b.y;
+    s.density = sqrt(abs(d1.x * d2.y - d1.y * d2.x) / max(size, 1e-12));
+#endif
     return s;
 }
+
+#ifdef RAY_DETAIL
+// the colour of what `s` met from its own maps, `wide` metres of it averaged, and in `glow` the light
+// it gives off itself, `dusk` 1 while the lamps are lit that burn from dusk on
+vec3 ray_surface_look(RaySurface s, float wide, float dusk, out vec3 glow)
+{
+    glow = vec3(0.0);
+    if (s.material < 0) {
+        return s.albedo;
+    }
+    ModelMaterial mat = materials[s.material];
+    vec2 uv = s.uv * mat.uv_scale.xy;
+    float across = wide * s.density * max(mat.uv_scale.x, mat.uv_scale.y);
+    int flags = int(mat.factors.z + 0.5);
+    if (dot(mat.emissive.rgb, vec3(1.0)) * ((flags & MODEL_DUSK_EMISSION) != 0 ? dusk : 1.0) > 0.0) {
+        vec2 size = table_size(mat.maps1.z);
+        glow = mat.emissive.rgb * table_sample_lod(mat.maps1.z, MODEL_TABLE_SAMPLER, uv, log2(max(across * size.x, 1.0))).rgb;
+    }
+    if ((flags & MODEL_MAP_ALBEDO) == 0) {
+        return s.albedo;
+    }
+    vec2 size = table_size(mat.maps0.x);
+    return table_sample_lod(mat.maps0.x, MODEL_TABLE_SAMPLER, uv, log2(max(across * size.x, 1.0))).rgb;
+}
+#endif
 
 #endif

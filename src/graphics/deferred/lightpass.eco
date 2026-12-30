@@ -179,8 +179,12 @@ public class LightPass : Pass
         if (!$mirror && $mode == Lighting::ibl) {
             $around = $ctx->frame->find<GiAmbientData>();
         }
+        LampShareData? $lamps = null;
+        if (!$mirror && $mode == Lighting::ibl) {
+            $lamps = $ctx->frame->find<LampShareData>();
+        }
         bool $spots = frameSpots($ctx->frame->find<LightClusterData>());
-        ShaderProgram $program = guard lightProgram($this->gpu, $mode, $spots, $rayShadow != null, $people, $around != null) else ($e) {
+        ShaderProgram $program = guard lightProgram($this->gpu, $mode, $spots, $rayShadow != null, $people, $around != null, $lamps != null) else ($e) {
             return .error(.shader($e));
         }
 
@@ -195,7 +199,7 @@ public class LightPass : Pass
         Mesh $mesh = $this->gpu->quad;
         // bound for its pipeline alone, while the scene is new
         if ($this->gpu->firstLight($program)) {
-            ShaderProgram $twin = guard lightProgram($this->gpu, $mode, !$spots, $rayShadow != null, $people, $around != null) else ($e) {
+            ShaderProgram $twin = guard lightProgram($this->gpu, $mode, !$spots, $rayShadow != null, $people, $around != null, $lamps != null) else ($e) {
                 $enc->endRender();
                 return .error(.shader($e));
             }
@@ -237,6 +241,11 @@ public class LightPass : Pass
         }
 
         bindClusters($enc, $this->gpu, $ctx->frame->find<LightClusterData>(), $cull, $lights);
+        if ($lamps != null) {
+            LampShareData $share = guard $lamps;
+            // these programs look no shadow page up, and take the share in the slot of the page table
+            $enc->bindStorage(4, $share->words);
+        }
 
         $enc->upload($lights, slot: 2);
         FogUniforms $fogUniforms = fogUniforms($fog, $camera->position, $fogLighting);

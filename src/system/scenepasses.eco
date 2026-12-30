@@ -25,6 +25,8 @@ internal class ScenePasses : ScenePassTable
      * The see-through classes, blended over the lit scene; they have no G-buffer pipeline.
      */
     private array<GpuPass?> $pane;
+    private array<GpuPass?> $paneTraced;
+    private array<GpuPass?> $paneForm;
 
     /**
      * A bit per class in that list.
@@ -65,6 +67,8 @@ internal class ScenePasses : ScenePassTable
         $this->device = $device;
         $this->camera = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
         $this->pane = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->paneTraced = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->paneForm = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
         $this->mirror = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
         $this->outline = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
         $this->cameraDepth = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
@@ -85,6 +89,8 @@ internal class ScenePasses : ScenePassTable
         $this->wireframe = $wireframe;
         $this->camera->clear();
         $this->pane->clear();
+        $this->paneTraced->clear();
+        $this->paneForm->clear();
         $this->glassClasses = 0;
         $this->mirror->clear();
         $this->outline->clear();
@@ -99,6 +105,8 @@ internal class ScenePasses : ScenePassTable
         while ($i < SCENE_CLASSES_MAX) {
             $this->camera[] = $none;
             $this->pane[] = $none;
+            $this->paneTraced[] = $none;
+            $this->paneForm[] = $none;
             $this->mirror[] = $none;
             $this->outline[] = $none;
             $this->cameraDepth[] = $none;
@@ -124,7 +132,12 @@ internal class ScenePasses : ScenePassTable
                 SceneClass $c = $bank->gclass($k);
                 $this->outline[$k as usize] = $this->build($c, 2, false);
                 if ($c->glass) {
-                    $this->pane[$k as usize] = $this->paneOf($c);
+                    $this->pane[$k as usize] = $this->paneOf($c, 'pane');
+                    if ($this->device->limits()->rayQuery) {
+                        $this->paneTraced[$k as usize] = $this->paneOf($c, 'pane_traced');
+                        $this->paneForm[$k as usize] = $this->paneOf($c, 'paneform');
+                    }
+
                     $this->glassClasses = $this->glassClasses | ((1 as uint32) << ($k as uint32));
                 } else {
                     $this->camera[$k as usize] = $this->build($c, 0, false);
@@ -154,6 +167,8 @@ internal class ScenePasses : ScenePassTable
             SceneDrawList::cameraDepth => $this->cameraDepth($class),
             SceneDrawList::camera => $this->camera($class),
             SceneDrawList::pane => $this->pane[$class as usize],
+            SceneDrawList::paneTraced => $this->paneTraced[$class as usize],
+            SceneDrawList::paneForm => $this->paneForm[$class as usize],
             SceneDrawList::mirror => $this->mirror($class),
             SceneDrawList::outline => $this->outline($class),
         };
@@ -212,16 +227,21 @@ internal class ScenePasses : ScenePassTable
     }
 
     /**
-     * Glass class `$c` in the camera: blended, tested against the opaque depth, writing none.
+     * Glass class `$c` in the camera with program `$variant`: blended, tested against the opaque depth,
+     * writing none, or its form, the nearest of a pixel against a depth of its own.
      */
-    private function paneOf(const SceneClass& $c) : GpuPass
+    private function paneOf(const SceneClass& $c, const string& $variant) : GpuPass
     {
-        string $name = 'model_pull+pane';
+        string $name = "model_pull+{$variant}";
         if ($c->skinned) {
-            $name = 'model_pull+skinned_pane';
+            $name = "model_pull+skinned_{$variant}";
         }
 
         Raster $raster = $this->raster($c, 0);
+        if ($variant == 'paneform') {
+            return GpuPass($this->program($name), VertexLayout::none(), $raster);
+        }
+
         $raster->blend = .premultiplied;
         $raster->depthWrite = false;
         return GpuPass($this->program($name), VertexLayout::none(), $raster);

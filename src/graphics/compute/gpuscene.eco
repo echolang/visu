@@ -20,6 +20,7 @@
 
 namespace visu::graphics;
 
+use visu::asset::metresAt;
 use visu::components::SurfaceFrame;
 use visu::geo::{AABB, Frustum, Plane, Pose, poseMatrix};
 use visu::math::{Mat4, Vec3, Vec4};
@@ -454,6 +455,11 @@ internal struct SceneCullParams
     public uint32 $fadeHigh = 0;
     public uint32 $fades = 0;
     public uint32 $lodFrame = 1;
+
+    /**
+     * The camera's lens, the same for every set of a frame.
+     */
+    public LensGpu $lens = LensGpu();
 }
 
 /**
@@ -668,6 +674,11 @@ public class GpuScene
     public bool $showFades = false;
 
     /**
+     * Whether a model that stands larger keeps its finer levels as much longer (`--flag lod.scale`).
+     */
+    private bool $bySize;
+
+    /**
      * Draw the dirt and damage on rows (`SurfaceWear`, `--flag wear`). For rows written from then on.
      */
     public bool $showWear = true;
@@ -697,6 +708,11 @@ public class GpuScene
     internal SceneLodStep $lodStep = SceneLodStep();
     internal uint32 $lodFrame = 0;
     private Vec3 $lodEye = Vec3(0.0f);
+
+    /**
+     * The lens levels are picked through this frame.
+     */
+    internal LensView $lens = LensView();
     private float64 $lodSeconds = 0.0;
 
     /**
@@ -727,6 +743,11 @@ public class GpuScene
     private array<int32> $freeRows;
     private int32 $rowCount;
     private array<int32> $poseOf;
+
+    /**
+     * How large each row stands against its model (`rowSize`).
+     */
+    private array<float32> $sizeOf;
     private array<int32> $poseRows;
     private array<int32> $movingAt;
     private array<int32> $movingIds;
@@ -823,6 +844,7 @@ public class GpuScene
         $this->minPixels = $settings->minPixels;
         $this->showMeshlets = $settings->showMeshlets;
         $this->lodFade = $settings->lodFade;
+        $this->bySize = $settings->bySize;
         $this->showWear = $settings->wear;
         $this->interpolation = 1.0f;
         $this->chunks = SceneChunks($device);
@@ -834,6 +856,7 @@ public class GpuScene
         $this->freeRows = array<int32>();
         $this->rowCount = 0;
         $this->poseOf = array<int32>();
+        $this->sizeOf = array<float32>();
         $this->poseRows = array<int32>();
         $this->movingAt = array<int32>();
         $this->movingIds = array<int32>();
@@ -870,6 +893,7 @@ public class GpuScene
         $this->minPixels = $settings->minPixels;
         $this->showMeshlets = $settings->showMeshlets;
         $this->lodFade = $settings->lodFade;
+        $this->bySize = $settings->bySize;
         $this->showWear = $settings->wear;
         $this->occlusion->enabled = $settings->occlusion;
         $this->receivers->enabled = $settings->receivers;
@@ -983,7 +1007,6 @@ public class GpuScene
                 $row->flags = SCENE_INSTANCE_SKINNED;
             }
 
-            $row->lodBias = $model->lodBias;
             $row->cullDistance = $model->cullDistance;
             if (!$model->densities->empty()) {
                 $row->firstUse = $model->firstUse as float32;
@@ -991,7 +1014,7 @@ public class GpuScene
             }
             int32 $i = 0;
             while ($i < $levels) {
-                $row->distance[$i] = $model->lods[$i as usize]->distance;
+                $row->distance[$i] = metresAt($model->lods[$i as usize]->error);
                 $row->start[$i] = $arena->lodRun[$i as usize] as uint32;
                 $i = $i + 1;
             }
@@ -1049,6 +1072,7 @@ public class GpuScene
         $this->movingTable->reserve($movers);
         $this->freeRows->reserve($rows as usize);
         $this->poseOf->reserve($rows as usize);
+        $this->sizeOf->reserve($rows as usize);
         $this->poseRows->reserve($rows as usize);
         $this->movingAt->reserve($rows as usize);
         $this->movingIds->reserve($movers as usize);
@@ -1082,6 +1106,7 @@ public class GpuScene
         int32 $id = $this->rowCount;
         $this->rowCount = $this->rowCount + 1;
         $this->poseOf[] = -1;
+        $this->sizeOf[] = 1.0f;
         $this->poseRows[] = 0;
         $this->movingAt[] = -1;
         $this->homeOf[] = SCENE_HOME_NONE;
@@ -1135,7 +1160,7 @@ public class GpuScene
 
         $this->poses->set($pose, scenePose($world));
         int32 $home = $this->place($id, $this->pinnedTo[$id as usize], $row);
-        $this->instances->set($id, sceneInstance($row, $pose, 0, $home));
+        $this->instances->set($id, sceneInstance($row, $pose, 0, $home, $this->stand($id, rowSize($world))));
     }
 
     /**
@@ -1159,7 +1184,7 @@ public class GpuScene
         $this->poses->set($pose, scenePose($world));
         $this->poses->set($pose + SCENE_POSE_PREVIOUS, scenePose($previous));
         int32 $home = $this->place($id, $this->pinnedTo[$id as usize], $row);
-        $this->instances->set($id, sceneInstance($row, $pose, SCENE_INSTANCE_PREVIOUS, $home));
+        $this->instances->set($id, sceneInstance($row, $pose, SCENE_INSTANCE_PREVIOUS, $home, $this->stand($id, rowSize($world))));
     }
 
     /**
@@ -1185,13 +1210,26 @@ public class GpuScene
         $this->poses->set($pose + 1, scenePose(trs: $was));
         $this->poses->set($pose + 2, scenePose(trs: $now));
         int32 $home = $this->place($id, true, $row);
-        $this->instances->set($id, sceneInstance($row, $pose, SCENE_INSTANCE_MOVING, $home));
+        $this->instances->set($id, sceneInstance($row, $pose, SCENE_INSTANCE_MOVING, $home, $this->stand($id, rowSize($now->scale))));
         if ($this->movingAt[$id as usize] < 0) {
             int32 $slot = $this->movingIds->count() as int32;
             $this->movingIds[] = $id;
             $this->movingAt[$id as usize] = $slot;
             $this->movingTable->set($slot, $pose as uint32);
         }
+    }
+
+    /**
+     * Row `$id` stands `$size` times as large as its model from now on. Answers what its levels go by.
+     */
+    private function stand(int32 $id, float32 $size) : float32
+    {
+        if (!$this->bySize) {
+            return 1.0f;
+        }
+
+        $this->sizeOf[$id as usize] = $size;
+        return $size;
     }
 
     /**
@@ -1215,7 +1253,7 @@ public class GpuScene
             $this->rest($id, $home, $row);
         }
 
-        $this->instances->set($id, sceneInstance($row, $pose, $flags, $home));
+        $this->instances->set($id, sceneInstance($row, $pose, $flags, $home, $this->sizeOf[$id as usize]));
     }
 
     /**
@@ -1299,6 +1337,7 @@ public class GpuScene
         $this->freeRows->clear();
         $this->rowCount = 0;
         $this->poseOf->clear();
+        $this->sizeOf->clear();
         $this->poseRows->clear();
         $this->movingAt->clear();
         $this->movingIds->clear();
@@ -1412,9 +1451,17 @@ public class GpuScene
         if ($this->lodFade > 0.0f) {
             // never 0, which would switch hard
             $this->lodStep->time = std::math::clamp($passed / $this->lodFade, 0.0001f, 1.0f);
-            $this->lodStep->eye = visu::math::length($eye - $this->lodEye) / SCENE_LOD_REACH;
+            $this->lodStep->eye = visu::math::length($eye - $this->lodEye) * $camera->lens->factor / SCENE_LOD_REACH;
+            // a zoom, or another size of the picture, takes a thing as much nearer as a walk to it would
+            float32 $counts = $camera->lens->factor * $camera->lens->coarse;
+            float32 $zoomed = std::math::abs(std::math::log($counts / ($this->lens->factor * $this->lens->coarse))) / SCENE_LOD_REACH;
+            $this->lodStep->time = std::math::clamp(std::math::max($this->lodStep->time, $zoomed), 0.0001f, 1.0f);
+            if ($camera->cut) {
+                $this->lodStep->time = 1.0f;
+            }
         }
         $this->lodEye = $eye;
+        $this->lens = $camera->lens;
     }
 
     /**
@@ -1546,7 +1593,7 @@ public class GpuScene
         $v->eye = Vec4($camera->cullPosition, sceneScreenFactor($camera->projection, $camera->renderHeight, OCCLUDER_PIXELS));
         $this->views->clear();
         $this->views[] = $v;
-        SceneCullParams $params = SceneCullParams($eye: Vec4($camera->cullPosition, $this->lodBias), $lod: $this->lodStep, $lodFrame: $this->lodFrame);
+        SceneCullParams $params = SceneCullParams($eye: Vec4($camera->cullPosition, $this->lodBias), $lod: $this->lodStep, $lodFrame: $this->lodFrame, $lens: $this->lens->gpu());
         visu::profile::begin('find');
         $this->occluders->find($ctx, $this, $bank, transientRows<SceneViewGpu>($this->device, $this->views, 1), $params);
         visu::profile::end();
@@ -2075,7 +2122,8 @@ public class GpuScene
             $grid: Vec4($this->chunks->origin()->x, $this->chunks->origin()->z, $this->chunks->metres, $this->chunks->overhang),
             $localSide: $side as uint32,
             $cols: $this->chunks->cols as uint32,
-            $rows: $this->chunks->rows as uint32
+            $rows: $this->chunks->rows as uint32,
+            $lens: $this->lens->gpu()
         );
         if ($set->gbuffer && $this->showMeshlets) {
             $params->debug = SCENE_DEBUG_MESHLETS;
@@ -2839,8 +2887,41 @@ internal function sceneFlags(const SceneRow& $row) : uint32
     return $flags;
 }
 
-internal function sceneInstance(const SceneRow& $row, int32 $pose, uint32 $extra, int32 $home) : SceneInstanceGpu
+/**
+ * How large something at `$world` stands against its model: the longest of its axes, exactly 1 within a
+ * thousandth, so what only turns stays what it was. Never under 1: something set down smaller keeps the levels
+ * of its model, or small trees turn to blobs too soon.
+ */
+internal function rowSize(const Mat4& $world) : float32
 {
+    return rowSize(Vec3(
+        visu::math::length(Vec3($world->c0->x, $world->c0->y, $world->c0->z)),
+        visu::math::length(Vec3($world->c1->x, $world->c1->y, $world->c1->z)),
+        visu::math::length(Vec3($world->c2->x, $world->c2->y, $world->c2->z))
+    ));
+}
+
+internal function rowSize(Vec3 $scale) : float32
+{
+    float32 $size = std::math::max(std::math::max(std::math::abs($scale->x), std::math::abs($scale->y)), std::math::abs($scale->z));
+    if ($size < 1.001f) {
+        return 1.0f;
+    }
+
+    return $size;
+}
+
+/**
+ * The instance row of `$row`. `$size` is how large it stands against its model: twice as large, a level is
+ * twice as far off, so it has to be twice as far away. A pinned level (`lodPin`) stays.
+ */
+internal function sceneInstance(const SceneRow& $row, int32 $pose, uint32 $extra, int32 $home, float32 $size = 1.0f) : SceneInstanceGpu
+{
+    float32 $bias = $row->lodBias;
+    if ($bias > 0.0f) {
+        $bias = $bias / $size;
+    }
+
     uint32 $flags = $extra | sceneFlags($row);
     uint32 $chunk = SCENE_CHUNK_NONE;
     if ($home == SCENE_HOME_ACTIVE) {
@@ -2857,7 +2938,7 @@ internal function sceneInstance(const SceneRow& $row, int32 $pose, uint32 $extra
     }
 
     return SceneInstanceGpu(
-        $lo: Vec4($row->bounds->min, $row->lodBias),
+        $lo: Vec4($row->bounds->min, $bias),
         $hi: Vec4($row->bounds->max, $row->palette),
         $model: $row->model as uint32,
         $flags: $flags,

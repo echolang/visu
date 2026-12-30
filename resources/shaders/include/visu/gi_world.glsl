@@ -33,6 +33,8 @@
 // how wide a diffuse ray's cone is a metre along it, for the alpha tests
 #define GI_SPREAD 0.05
 #define GI_PI 3.14159265
+// metres before a lamp's ball at which a ray to it ends (visu::graphics::LampRays.clear)
+#define GI_LAMP_CLEAR 0.03
 
 layout(std140, set = 0, binding = 1) uniform GiFrame {
     // xyz the eye, w seconds for the flicker
@@ -132,6 +134,42 @@ vec3 gi_lamp_on(RaySurface s, LightGpu l, out vec3 toward, out float dist)
     return light_radiance(l, dist, gi_eye.w) * (light_cone(l, -toward) * gi_facing(s, toward) / GI_PI);
 }
 
+// three words into three random numbers (Jarzynski and Olano, pcg3d)
+uvec3 gi_hash(uvec3 v)
+{
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    return v;
+}
+
+vec3 gi_random(uvec3 v)
+{
+    return vec3(gi_hash(v) >> 8u) / 16777216.0;
+}
+
+// whether something stands between `from` and a random point of lamp `l`: its ball as it is seen
+// from there, and no farther than its surface, as the rays of gpu/lamp_trace.comp go
+bool gi_lamp_shut(vec3 from, LightGpu l, vec2 u)
+{
+    vec3 toward = l.position_radius.xyz - from;
+    float dist = max(length(toward), 1e-4);
+    toward /= dist;
+    float radius = l.source.w;
+    float r = sqrt(u.x) * radius;
+    float phi = 6.2831853 * u.y;
+    vec3 side = abs(toward.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t = normalize(cross(side, toward));
+    vec3 way = toward * dist + (t * cos(phi) + cross(toward, t) * sin(phi)) * r;
+    float far = length(way);
+    return gi_shut(from, way / far, max(far - sqrt(max(radius * radius - r * r, 0.0)) - GI_LAMP_CLEAR, 0.002));
+}
+
 // one lamp of those that reach `s`, picked by what each would give, for all of them
 vec3 gi_lamps_on(RaySurface s, vec3 from, float pick)
 {
@@ -147,13 +185,13 @@ vec3 gi_lamps_on(RaySurface s, vec3 from, float pick)
     uint count = min(gi_light_cells[word], GI_CELL_WORDS - 1u);
     float total = 0.0;
     vec3 chosen = vec3(0.0);
-    vec3 way = vec3(0.0);
-    float far = 0.0;
+    uint lamp = 0u;
     float weight = 0.0;
     for (uint i = 0u; i < count; i++) {
         vec3 toward;
         float dist;
-        vec3 light = gi_lamp_on(s, gi_lights[gi_light_cells[word + 1u + i]], toward, dist);
+        uint slot = gi_light_cells[word + 1u + i];
+        vec3 light = gi_lamp_on(s, gi_lights[slot], toward, dist);
         float w = dot(light, vec3(0.2126, 0.7152, 0.0722));
         if (w <= 0.0) {
             continue;
@@ -164,14 +202,17 @@ vec3 gi_lamps_on(RaySurface s, vec3 from, float pick)
         if (pick < keep) {
             pick /= keep;
             chosen = light;
-            way = toward;
-            far = dist;
+            lamp = slot;
             weight = w;
         } else {
             pick = (pick - keep) / max(1.0 - keep, 1e-6);
         }
     }
-    if (weight <= 0.0 || gi_shut(from, way, max(far - 0.12, 0.0))) {
+    if (weight <= 0.0) {
+        return vec3(0.0);
+    }
+    vec3 u = gi_random(floatBitsToUint(vec3(pick, s.at.xz)));
+    if (gi_lamp_shut(from, gi_lights[lamp], u.xy)) {
         return vec3(0.0);
     }
     return chosen * (total / weight);
@@ -209,25 +250,6 @@ vec3 gi_scatter(vec3 n, vec2 u)
     vec3 t = normalize(cross(side, n));
     vec3 b = cross(n, t);
     return normalize(t * (cos(phi) * r) + b * (sin(phi) * r) + n * sqrt(max(1.0 - u.x, 1e-4)));
-}
-
-// three words into three random numbers (Jarzynski and Olano, pcg3d)
-uvec3 gi_hash(uvec3 v)
-{
-    v = v * 1664525u + 1013904223u;
-    v.x += v.y * v.z;
-    v.y += v.z * v.x;
-    v.z += v.x * v.y;
-    v ^= v >> 16u;
-    v.x += v.y * v.z;
-    v.y += v.z * v.x;
-    v.z += v.x * v.y;
-    return v;
-}
-
-vec3 gi_random(uvec3 v)
-{
-    return vec3(gi_hash(v) >> 8u) / 16777216.0;
 }
 
 #ifdef GI_PROBES

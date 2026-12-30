@@ -52,6 +52,11 @@ public class TracedLight
      * Light is traced in the frame being built.
      */
     internal bool $live;
+
+    /**
+     * The frame traces what the probes know, for `ReflectionRays` alone: nothing on screen is lit by it.
+     */
+    internal bool $feeds;
     private bool $pinned;
     private Device $device;
     private RayTracing $rays;
@@ -76,6 +81,7 @@ public class TracedLight
         $this->reference = GiReference($device);
         $this->land = LandTones($device);
         $this->live = false;
+        $this->feeds = false;
         $this->grid = LightGrid($device);
         $this->probes = ProbeCascades($device);
         $this->cache = LightCache($device);
@@ -149,13 +155,16 @@ public class TracedLight
     }
 
     /**
-     * After the ray scene's pass was added or left out: whether this frame traces light.
+     * After the ray scene's pass was added or left out: whether this frame traces light. `feed` asks
+     * for the probes in any case, and `holds` to keep what they know over a frame without.
      */
-    internal function begin(Frame $frame, Environment? $env) : void
+    internal function begin(Frame $frame, Environment? $env, feed: bool $feed, holds: bool $holds) : void
     {
-        $this->live = $this->wants($env) && $frame->find<RaySceneData>() != null;
+        bool $traced = $frame->find<RaySceneData>() != null;
+        $this->live = $this->wants($env) && $traced;
+        $this->feeds = $feed && $traced && !$this->live;
         $this->rays->masks = $this->live && $this->show == GiShow::reference;
-        if (!$this->live) {
+        if (!$this->live && !$this->feeds && !$holds) {
             $this->idle();
         }
     }
@@ -212,14 +221,14 @@ public class TracedLight
         $ctx->frame->set($world);
         $this->frames++;
         $ctx->pipeline->add(GiWorldPass($this->grid, $lamps));
-        if ($this->show == GiShow::reference) {
+        if ($this->live && $this->show == GiShow::reference) {
             $ctx->pipeline->add(GiReferencePass($gpu, $this->reference));
         } else {
             $this->reference->destroy();
             $this->probes->ensure();
             $this->probes->follow($camera->position, $this->hurry->now > 0.3f);
             $this->cache->ensure();
-            bool $gathers = $this->show == GiShow::light;
+            bool $gathers = $this->live && $this->show == GiShow::light;
             GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
             $this->gather->fit($gbuffer->target->width, $gbuffer->target->height);
             $ctx->pipeline->add(GiProbePass($gpu, $this->probes, $this->cache, $this->gather, $gathers));
@@ -227,6 +236,10 @@ public class TracedLight
                 $ctx->pipeline->add(GiGatherPass($gpu, $this->gather, $this->cache));
             } else {
                 $this->gather->restart();
+                if (!$this->live) {
+                    return;
+                }
+
                 $ctx->pipeline->add(GiProbeLightPass($gpu));
             }
         }

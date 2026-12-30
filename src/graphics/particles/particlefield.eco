@@ -1,0 +1,801 @@
+/**
+ * Every particle there is (`DeferredRenderer.particles`): one pool on the GPU, in which each layer of each
+ * emitter has blocks of its own. The CPU knows no particle. It counts births, and a frame costs it one short
+ * walk over the emitters: those in reach hand the GPU a row a layer and their blocks, one dispatch
+ * moves all of them (`ParticleStepPass`), one or two draws show those in view (`ParticleSoftPass`,
+ * `ParticlePass`). Out of
+ * reach nothing is moved, out of view nothing is drawn, and with nobody awake there is no pass.
+ *
+ * A layer's slots are a ring: births take the next ones round, and there are so many that whoever was in one is
+ * gone by then. So nobody hands out or sorts slots, and two runs show the same.
+ *
+ *     $field->stock($effect);                      // at load
+ *     int32 $fire = $field->add('effects/campfire', $where, rate: 1.0f, size: 1.0f, on: true);
+ *     $field->burst('effects/dust', $spot, 1.0f);  // once, and forget it
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::math::{Mat4, Vec3, Vec4, length};
+
+/**
+ * Slots a block has, and a workgroup of particle_step.comp steps. PARTICLE_BLOCK in visu/particle.glsl.
+ */
+internal const int32 PARTICLE_BLOCK = 64;
+
+/**
+ * Blocks the pool begins with: 16 384 particles, half a megabyte.
+ */
+internal const int32 PARTICLE_BLOCKS = 256;
+
+/**
+ * Bytes of a `Particle`.
+ */
+internal const uint64 PARTICLE_BYTES = 32;
+
+/**
+ * Share of its reach over which an effect comes in.
+ */
+private const float32 PARTICLE_FADE = 0.15f;
+
+/**
+ * Metres a second past which an emitter was put somewhere else and did not move there.
+ */
+private const float32 PARTICLE_JUMP = 100.0f;
+
+/**
+ * std430 `ParticleSource` in visu/particle.glsl.
+ */
+internal struct ParticleSourceGpu
+{
+    public Vec4 $across;
+    public Vec4 $up;
+    public Vec4 $along;
+    public Vec4 $at;
+    public Vec4 $before;
+    public uint32 $first;
+    public uint32 $slots;
+    public uint32 $head;
+    public uint32 $births;
+    public uint32 $serial;
+    public uint32 $mode;
+    public uint32 $pad0 = 0;
+    public uint32 $pad1 = 0;
+    public Vec4 $late;
+}
+
+/**
+ * PARTICLE_STEP, PARTICLE_WAKE and PARTICLE_CLEAR.
+ */
+internal const uint32 PARTICLE_STEP = 0;
+internal const uint32 PARTICLE_WAKE = 1;
+internal const uint32 PARTICLE_CLEAR = 2;
+
+/**
+ * One block for the step or a draw: the source's row, its first slot.
+ */
+internal struct ParticleBlock
+{
+    public uint32 $source;
+    public uint32 $slot;
+}
+
+/**
+ * One layer of one emitter: its blocks and where its ring stands.
+ */
+internal struct ParticleRing
+{
+    public int32 $first = 0;
+    public int32 $blocks = 0;
+
+    /**
+     * The slot of the next birth, and its number.
+     */
+    public int32 $head = 0;
+    public uint32 $serial = 0;
+
+    /**
+     * Births that are due and not yet whole.
+     */
+    public float32 $due = 0.0f;
+}
+
+internal class ParticleSpot
+{
+    public int32 $effect;
+    public Mat4 $world;
+    public Vec3 $before;
+    public float32 $rate;
+
+    /**
+     * The most it ever gave: its slots are counted for that.
+     */
+    public float32 $most;
+    public float32 $size;
+    public bool $on;
+
+    /**
+     * A one-off that has not gone off yet.
+     */
+    public bool $burst = false;
+
+    /**
+     * Its slices go back once the last particle is gone.
+     */
+    public bool $leaving = false;
+
+    /**
+     * Its slots hold what is in the air; asleep they hold anything.
+     */
+    public bool $awake = false;
+
+    /**
+     * It was in reach a frame ago, so what comes on now is lit and did not burn before.
+     */
+    public bool $near = false;
+
+    /**
+     * Seconds until the last particle is gone, once nothing is born.
+     */
+    public float32 $left = 0.0f;
+    public float32 $away = 0.0f;
+    public array<ParticleRing> $rings;
+
+    public constructor(int32 $effect, const Mat4& $world, float32 $rate, float32 $size, bool $on)
+    {
+        $this->effect = $effect;
+        $this->world = $world;
+        $this->before = $world->c3->xyz();
+        $this->rate = $rate;
+        $this->most = $rate;
+        $this->size = $size;
+        $this->on = $on;
+        $this->rings = array<ParticleRing>();
+    }
+}
+
+/**
+ * An effect that is stocked: its layers' rows begin at `row`.
+ */
+internal struct ParticleStock
+{
+    public ParticleEffect $effect;
+    public int32 $row;
+    public float32 $longest;
+}
+
+public class ParticleField
+{
+    private Device $device;
+    internal Wind $wind;
+
+    /**
+     * Where the sheets are; a `ParticleSystem` gives it.
+     */
+    public ModelBank? $bank = null;
+    public bool $enabled = true;
+
+    /**
+     * Share of the particles that are born, 0 to 1: a quality setting.
+     */
+    public float32 $detail = 1.0f;
+
+    /**
+     * How many times as far as it says an effect is seen.
+     */
+    public float32 $reach = 1.0f;
+
+    /**
+     * Size of the picture the soft ones are drawn in, against the frame.
+     */
+    public float32 $softScale = 0.5f;
+
+    /**
+     * This frame shows some, and day and lamps light some of them.
+     */
+    public bool $seen = false;
+    public bool $lit = false;
+    private array<ParticleStock> $stock;
+    private map<string, int32> $stockOf;
+    internal GpuTable<ParticleLayerGpu> $layers;
+    private int32 $layerRows = 0;
+    private ParticleSlots $slots;
+    private Buffer? $pool = null;
+    private int32 $poolBlocks = 0;
+
+    /**
+     * By handle, null where it is free, and the living ones from the farthest to the nearest as they were a
+     * frame ago.
+     */
+    private array<ParticleSpot?> $spots;
+    private array<int32> $unused;
+    private array<int32> $order;
+    private uint32 $born = 0;
+    private float64 $last = -1.0;
+
+    /**
+     * What the frame's passes take: a row a layer that is awake, all their blocks, and the blocks to be
+     * drawn in the small picture and in the large one.
+     */
+    internal array<ParticleSourceGpu> $rows;
+    internal array<ParticleBlock> $blocks;
+    internal array<ParticleBlock> $soft;
+    internal array<ParticleBlock> $sharp;
+
+    /**
+     * Whether any of those to be drawn shows a sheet.
+     */
+    internal bool $softSheets = false;
+    internal bool $sharpSheets = false;
+    internal TransientSlice? $rowSlice = null;
+    private ParticleStepPass? $stepPass = null;
+    private ParticleDrawer? $drawer = null;
+    private ParticleSoftPass? $softPass = null;
+    private ParticlePass? $drawPass = null;
+
+    public constructor(Device $device, Wind $wind)
+    {
+        $this->device = $device;
+        $this->wind = $wind;
+        $this->stock = array<ParticleStock>();
+        $this->stockOf = map<string, int32>();
+        $this->layers = GpuTable<ParticleLayerGpu>($device, 'particles.layers');
+        $this->slots = ParticleSlots(PARTICLE_BLOCKS);
+        $this->spots = arr::room<ParticleSpot?>(128);
+        $this->unused = arr::room<int32>(128);
+        $this->order = arr::room<int32>(128);
+        $this->rows = arr::room<ParticleSourceGpu>(256);
+        $this->blocks = arr::room<ParticleBlock>(1024);
+        $this->soft = arr::room<ParticleBlock>(1024);
+        $this->sharp = arr::room<ParticleBlock>(1024);
+    }
+
+    /**
+     * Take `$effect` in, sheets and all: a load step. One that is known already is replaced, and whatever
+     * shows it goes on with the new one.
+     */
+    public function stock(ParticleEffect $effect) : void
+    {
+        int32 $layers = $effect->layers->count() as int32;
+        int32 $row = $this->layerRows;
+        int32 $known = $this->find($effect->id);
+        if ($known >= 0 && ($this->stock[$known as usize]->effect->layers->count() as int32) >= $layers) {
+            $row = $this->stock[$known as usize]->row;
+        } else {
+            $this->layerRows = $row + $layers;
+        }
+
+        float32 $longest = 0.0f;
+        for (int32 $i = 0; $i < $layers; $i++) {
+            const ParticleLayer& $layer = $effect->layers[$i as usize];
+            ParticleLayerGpu $gpu = $layer->row;
+            $gpu->sheet->x = $this->sheet($layer->sheet) as float32;
+            $this->layers->set($row + $i, $gpu);
+            $longest = math::max($longest, $layer->life->y);
+        }
+
+        ParticleStock $held = ParticleStock($effect, $row, $longest);
+        if ($known < 0) {
+            $this->stockOf[$effect->id] = $this->stock->count() as int32;
+            $this->stock[] = $held;
+            return;
+        }
+
+        $this->stock[$known as usize] = $held;
+        foreach ($this->order as $handle) {
+            ParticleSpot $spot = $this->at($handle);
+            if ($spot->effect == $known) {
+                $this->giveBack($spot);
+                $this->take($spot);
+            }
+        }
+    }
+
+    private function sheet(const string& $id) : int32
+    {
+        if ($id->empty()) {
+            return -1;
+        }
+
+        ModelBank $bank = guard $this->bank else {
+            return -1;
+        }
+        return $bank->materialIndex($id);
+    }
+
+    public const function knows(const string& $id) : bool
+    {
+        return $this->stockOf->has($id);
+    }
+
+    /**
+     * The effects there are.
+     */
+    public const function effects() : array<string>
+    {
+        array<string> $out = array<string>();
+        foreach ($this->stock as const &$each) {
+            $out[] = $each->effect->id;
+        }
+
+        return $out;
+    }
+
+    private const function find(const string& $id) : int32
+    {
+        if (!$this->stockOf->has($id)) {
+            return -1;
+        }
+
+        return $this->stockOf[$id];
+    }
+
+    /**
+     * Room for `$particles` in all, at load, so that no frame makes the pool larger.
+     */
+    public function reserve(int32 $particles) : void
+    {
+        int32 $want = ($particles + PARTICLE_BLOCK - 1) / PARTICLE_BLOCK;
+        if ($want > $this->slots->blocks) {
+            int32 $had = $this->slots->blocks;
+            $this->slots->blocks = $want;
+            $this->slots->give($had, $want - $had);
+        }
+    }
+
+    /**
+     * Something `$id` comes out of from now on, by its handle; -1 when nobody has stocked that effect. One that
+     * is `on:` when it first comes into reach has burned all along.
+     */
+    public function add(const string& $id, const Mat4& $world, rate: float32 $rate, size: float32 $size, on: bool $on) : int32
+    {
+        int32 $effect = $this->find($id);
+        if ($effect < 0) {
+            return -1;
+        }
+
+        ParticleSpot $spot = ParticleSpot($effect, $world, math::max($rate, 0.0f), $size, $on);
+        $this->take($spot);
+        int32 $handle = $this->spots->count() as int32;
+        if ($this->unused->count() > 0) {
+            $handle = $this->unused[$this->unused->count() - 1];
+            $this->unused->pop();
+            $this->spots[$handle as usize] = $spot;
+        } else {
+            $this->spots[] = $spot;
+        }
+
+        $this->order[] = $handle;
+        return $handle;
+    }
+
+    /**
+     * The `burst` of every layer of `$id` at once, `$share` times as many; nobody has to clean up after it.
+     */
+    public function burst(const string& $id, const Mat4& $world, float32 $share = 1.0f) : void
+    {
+        int32 $handle = $this->add($id, $world, rate: $share, size: 1.0f, on: false);
+        if ($handle < 0) {
+            return;
+        }
+
+        ParticleSpot $spot = $this->at($handle);
+        $spot->burst = true;
+        $spot->leaving = true;
+    }
+
+    /**
+     * It stands there now. What is in the air stays where it is.
+     */
+    public function move(int32 $handle, const Mat4& $world) : void
+    {
+        $this->at($handle)->world = $world;
+    }
+
+    /**
+     * Whether anything is born, how much and how large.
+     */
+    public function change(int32 $handle, on: bool $on, rate: float32 $rate, size: float32 $size) : void
+    {
+        ParticleSpot $spot = $this->at($handle);
+        $spot->on = $on;
+        $spot->size = $size;
+        if ($rate > $spot->most) {
+            // more than its slots were counted for
+            $this->giveBack($spot);
+            $spot->rate = $rate;
+            $spot->most = $rate;
+            $this->take($spot);
+        }
+
+        $spot->rate = math::max($rate, 0.0f);
+    }
+
+    /**
+     * Nothing more comes out of it, and once the last particle is gone it is too. The handle is void. One the field
+     * was cleared of already is no matter.
+     */
+    public function remove(int32 $handle) : void
+    {
+        if ($handle < 0 || ($handle as usize) >= $this->spots->count() || $this->spots[$handle as usize] == null) {
+            return;
+        }
+
+        ParticleSpot $spot = $this->at($handle);
+        $spot->on = false;
+        $spot->leaving = true;
+    }
+
+    private const function at(int32 $handle) : ParticleSpot
+    {
+        ParticleSpot $spot = guard $this->spots[$handle as usize] else {
+            die("particles: nothing goes by {$handle}");
+        }
+        return $spot;
+    }
+
+    /**
+     * Blocks for each of its layers. They hold anything until it wakes.
+     */
+    private function take(ParticleSpot $spot) : void
+    {
+        ParticleEffect $effect = $this->stock[$spot->effect as usize]->effect;
+        $spot->rings->clear();
+        $spot->awake = false;
+        $spot->near = false;
+        foreach ($effect->layers as const &$layer) {
+            int32 $many = math::max($layer->slots($spot->most), math::ceil(($layer->burst as float32) * $spot->most) as int32);
+            int32 $blocks = ($many + PARTICLE_BLOCK - 1) / PARTICLE_BLOCK;
+            $this->born = $this->born + 1;
+            ParticleRing $ring = ParticleRing();
+            $ring->first = $this->slots->take($blocks);
+            $ring->blocks = $blocks;
+            // far from everybody else's numbers, or two fires side by side burn alike
+            $ring->serial = $this->born * (2654435761 as uint32);
+            $spot->rings[] = $ring;
+        }
+    }
+
+    private function giveBack(ParticleSpot $spot) : void
+    {
+        foreach ($spot->rings as const &$ring) {
+            $this->slots->give($ring->first, $ring->blocks);
+        }
+
+        $spot->rings->clear();
+    }
+
+    /**
+     * Everything goes at once, the effects stay.
+     */
+    public function clear() : void
+    {
+        foreach ($this->order as $handle) {
+            $this->giveBack($this->at($handle));
+        }
+
+        $this->order->clear();
+        $this->spots->clear();
+        $this->unused->clear();
+        $this->seen = false;
+        $this->lit = false;
+    }
+
+    /**
+     * Go on to now, and add the step to the frame when somebody is awake.
+     */
+    internal function add(RenderContext $ctx, CameraData $camera) : void
+    {
+        $this->seen = false;
+        $this->lit = false;
+        if ($this->order->empty()) {
+            return;
+        }
+
+        visu::profile::begin('particles');
+        float64 $now = visu::runtime::seconds();
+        float32 $dt = 0.0f;
+        if ($this->last >= 0.0) {
+            $dt = math::clamp(($now - $this->last) as float32, 0.0f, PARTICLE_STEP_MOST);
+        }
+
+        $this->last = $now;
+        $this->advance($dt, $camera);
+        if (!$this->blocks->empty()) {
+            if ($this->stepPass == null) {
+                $this->stepPass = ParticleStepPass($this);
+            }
+
+            ParticleStepPass $pass = guard $this->stepPass;
+            $ctx->pipeline->add($pass);
+        }
+
+        visu::profile::end();
+    }
+
+    /**
+     * `$dt` seconds of births, and who is awake and in view from `$camera`.
+     */
+    internal function advance(float32 $dt, CameraData $camera) : void
+    {
+        $this->rows->clear();
+        $this->blocks->clear();
+        $this->soft->clear();
+        $this->sharp->clear();
+        $this->softSheets = false;
+        $this->sharpSheets = false;
+        $this->sort($camera->cullPosition);
+        usize $kept = 0;
+        for (usize $i = 0; $i < $this->order->count(); $i++) {
+            int32 $handle = $this->order[$i];
+            ParticleSpot $spot = $this->at($handle);
+            if (!$this->live($spot, $dt, $camera)) {
+                $this->giveBack($spot);
+                $this->spots[$handle as usize] = null;
+                $this->unused[] = $handle;
+                continue;
+            }
+
+            $this->order[$kept] = $handle;
+            $kept++;
+        }
+
+        while ($this->order->count() > $kept) {
+            $this->order->pop();
+        }
+
+        $this->seen = !$this->soft->empty() || !$this->sharp->empty();
+        // of all this only what the frame uploads is left to do
+        $this->rowSlice = null;
+    }
+
+    /**
+     * Farthest first. Few change places between two frames, so this is one walk.
+     */
+    private function sort(Vec3 $eye) : void
+    {
+        for (usize $i = 0; $i < $this->order->count(); $i++) {
+            int32 $handle = $this->order[$i];
+            ParticleSpot $spot = $this->at($handle);
+            $spot->away = length($spot->world->c3->xyz() - $eye);
+            usize $to = $i;
+            while ($to > 0 && $this->at($this->order[$to - 1])->away < $spot->away) {
+                $this->order[$to] = $this->order[$to - 1];
+                $to--;
+            }
+
+            $this->order[$to] = $handle;
+        }
+    }
+
+    /**
+     * One emitter's frame; false once it is over.
+     */
+    private function live(ParticleSpot $spot, float32 $dt, CameraData $camera) : bool
+    {
+        const ParticleStock& $stock = $this->stock[$spot->effect as usize];
+        float32 $reach = $stock->effect->reach * $this->reach;
+        if (!$this->enabled || $spot->away >= $reach) {
+            $spot->awake = false;
+            $spot->near = false;
+            $spot->left = 0.0f;
+            $spot->before = $spot->world->c3->xyz();
+            return !$spot->leaving;
+        }
+
+        uint32 $mode = PARTICLE_STEP;
+        bool $born = $spot->on || $spot->burst;
+        if ($born) {
+            if (!$spot->awake) {
+                $mode = PARTICLE_CLEAR;
+                if (!$spot->near && !$spot->burst) {
+                    $mode = PARTICLE_WAKE;
+                }
+
+                $spot->awake = true;
+                $spot->before = $spot->world->c3->xyz();
+            }
+
+            $spot->left = $stock->longest;
+        } else {
+            $spot->left = $spot->left - $dt;
+            if ($spot->left <= 0.0f) {
+                $spot->awake = false;
+            }
+        }
+
+        $spot->near = true;
+        if (!$spot->awake) {
+            return !$spot->leaving;
+        }
+
+        $this->write($spot, $stock, $mode, $dt, $reach, $camera);
+        $spot->burst = false;
+        $spot->before = $spot->world->c3->xyz();
+        return true;
+    }
+
+    /**
+     * The rows and blocks of an emitter that is awake.
+     */
+    private function write(ParticleSpot $spot, const ParticleStock& $stock, uint32 $mode, float32 $dt, float32 $reach, CameraData $camera) : void
+    {
+        const Mat4& $world = $spot->world;
+        Vec3 $at = $world->c3->xyz();
+        Vec3 $before = $spot->before;
+        if (length($at - $before) > PARTICLE_JUMP * $dt) {
+            $before = $at;
+        }
+
+        float32 $scale = length($world->c1->xyz()) * $spot->size;
+        float32 $strength = math::clamp(($reach - $spot->away) / ($reach * PARTICLE_FADE), 0.0f, 1.0f);
+        for (usize $i = 0; $i < $spot->rings->count(); $i++) {
+            ParticleRing& $ring = $spot->rings[$i];
+            const ParticleLayer& $layer = $stock->effect->layers[$i];
+            int32 $slots = $ring->blocks * PARTICLE_BLOCK;
+            float32 $rate = $layer->rate * $spot->rate * math::clamp($this->detail, 0.0f, 1.0f);
+            int32 $births = 0;
+            float32 $between = 0.0f;
+            float32 $late = 0.0f;
+            if ($spot->burst) {
+                $births = math::min(math::ceil(($layer->burst as float32) * $spot->rate * $this->detail) as int32, $slots);
+            } else if ($spot->on && $rate > 0.0f) {
+                $ring->due = $ring->due + $rate * $dt;
+                $births = $ring->due as int32;
+                $ring->due = $ring->due - ($births as float32);
+                $between = 1.0f / $rate;
+                $late = $ring->due * $between;
+            }
+
+            uint32 $does = $mode;
+            if ($does == PARTICLE_WAKE && $rate <= 0.0f) {
+                $does = PARTICLE_CLEAR;
+            }
+
+            uint32 $row = $this->rows->count() as uint32;
+            $this->rows[] = ParticleSourceGpu(
+                $across: Vec4($world->c0->xyz(), ($stock->row + ($i as int32)) as float32),
+                $up: Vec4($world->c1->xyz(), $at->y),
+                $along: Vec4($world->c2->xyz(), $strength),
+                $at: Vec4($at, $dt),
+                $before: Vec4($before, $between),
+                $first: ($ring->first * PARTICLE_BLOCK) as uint32,
+                $slots: $slots as uint32,
+                $head: $ring->head as uint32,
+                $births: $births as uint32,
+                $serial: $ring->serial,
+                $mode: $does,
+                $late: Vec4($late, $scale, 0.0f, 0.0f)
+            );
+            $ring->head = ($ring->head + $births) % $slots;
+            $ring->serial = $ring->serial + ($births as uint32);
+            // it rises and drifts further the larger it is, but is thrown as hard
+            bool $shown = $camera->cullFrustum->contains($at, $layer->room * math::max($scale, 1.0f));
+            if ($shown) {
+                $this->lit = $this->lit || $layer->lit;
+                $this->softSheets = $this->softSheets || ($layer->soft && !$layer->sheet->empty());
+                $this->sharpSheets = $this->sharpSheets || (!$layer->soft && !$layer->sheet->empty());
+            }
+
+            for (int32 $b = 0; $b < $ring->blocks; $b++) {
+                ParticleBlock $block = ParticleBlock($row, (($ring->first + $b) * PARTICLE_BLOCK) as uint32);
+                $this->blocks[] = $block;
+                if (!$shown) {
+                    continue;
+                }
+
+                if ($layer->soft) {
+                    $this->soft[] = $block;
+                } else {
+                    $this->sharp[] = $block;
+                }
+            }
+        }
+    }
+
+    /**
+     * The pool with room for every block, what is in it kept. Outside any encoder.
+     */
+    internal function grow(RenderContext $ctx) : Buffer
+    {
+        int32 $blocks = $this->slots->blocks;
+        if ($this->pool != null && $this->poolBlocks >= $blocks) {
+            Buffer $same = guard $this->pool;
+            return $same;
+        }
+
+        uint64 $block = PARTICLE_BYTES * (PARTICLE_BLOCK as uint64);
+        Buffer $fresh = Buffer($this->device, BufferDesc(BUFFER_STORAGE, ($blocks as uint64) * $block, 'particles'));
+        Buffer? $old = $this->pool;
+        if ($old != null) {
+            Buffer $held = guard $old;
+            $ctx->device->copyBuffer($held, 0 as uint64, $fresh, 0 as uint64, ($this->poolBlocks as uint64) * $block);
+            $held->destroy();
+        }
+
+        $this->pool = $fresh;
+        $this->poolBlocks = $blocks;
+        return $fresh;
+    }
+
+    internal function buffer() : Buffer
+    {
+        Buffer $pool = guard $this->pool;
+        return $pool;
+    }
+
+    /**
+     * Lay what is in view over `$scene`; the picture that comes out.
+     */
+    internal function draw(Pipeline $pipeline, DeferredGpu $gpu, TextureRef $scene, const FogLighting& $light, int32 $width, int32 $height) : TextureRef
+    {
+        ModelBank $bank = guard $this->bank else {
+            return $scene;
+        }
+        if (!$bank->bindless()) {
+            return $scene;
+        }
+
+        if ($this->drawer == null) {
+            ParticleDrawer $fresh = ParticleDrawer($gpu, $this, $bank);
+            $this->drawer = $fresh;
+            $this->softPass = ParticleSoftPass($fresh);
+            $this->drawPass = ParticlePass($gpu, $this, $fresh);
+        }
+
+        ParticleDrawer $drawer = guard $this->drawer;
+        ParticlePass $pass = guard $this->drawPass;
+        $drawer->light = $light;
+        TextureRef? $blurred = null;
+        if (!$this->soft->empty()) {
+            float32 $share = math::clamp($this->softScale, 0.1f, 1.0f);
+            TargetRef $small = $pipeline->createTarget('particles.soft', renderPixels($width, $share), renderPixels($height, $share));
+            $blurred = $pipeline->createColor($small, 'color', TextureOptions($format: .rgba16f));
+            ParticleSoftPass $first = guard $this->softPass;
+            $first->into($small);
+            $pipeline->add($first);
+        }
+
+        TargetRef $target = $pipeline->createTarget('particles', $width, $height);
+        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .rgba16f));
+        $pass->over($scene, $target, $blurred);
+        $pipeline->add($pass);
+        return $output;
+    }
+
+    /**
+     * Emitters there are, those awake counted as layers, and blocks awake and drawn.
+     */
+    public const function count() : int32
+    {
+        return $this->order->count() as int32;
+    }
+
+    public const function facts() : string
+    {
+        int32 $drawn = ($this->soft->count() + $this->sharp->count()) as int32;
+        int32 $awake = $this->blocks->count() as int32;
+        return "{$this->order->count()} emitters, {$this->rows->count()} layers awake in {$awake * PARTICLE_BLOCK} slots, {$drawn * PARTICLE_BLOCK} drawn ({$this->soft->count() as int32 * PARTICLE_BLOCK} soft), the pool has {$this->slots->blocks * PARTICLE_BLOCK} and {$this->slots->left() * PARTICLE_BLOCK} free";
+    }
+
+    public function destroy() : void
+    {
+        $this->clear();
+        $this->layers->clear();
+        $this->stock->clear();
+        $this->stockOf->clear();
+        $this->layerRows = 0;
+        $this->stepPass = null;
+        $this->drawer = null;
+        $this->softPass = null;
+        $this->drawPass = null;
+        $this->bank = null;
+        Buffer $pool = guard $this->pool else {
+            return;
+        }
+        $pool->destroy();
+        $this->pool = null;
+        $this->poolBlocks = 0;
+    }
+}

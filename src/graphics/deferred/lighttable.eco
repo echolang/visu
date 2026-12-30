@@ -16,10 +16,15 @@ public const int32 LIGHT_SLOTS_MAX = 8192;
 public const uint32 LIGHT_SLOT_BITS = 13;
 
 /**
+ * Rows `LightTable.stirred` holds at most: every pixel looks at each of them.
+ */
+internal const int32 LIGHTS_STIRRED_MOST = 16;
+
+/**
  * One light row (std430 `LightGpu` in `visu/light_gpu.glsl`, 80 bytes).
  * `positionRadius` xyz world position, w radius (0 marks a free slot or a dark light);
  * `colorIntensity` rgb linear colour, w base intensity; `source` x source radius, y 1 when it
- * casts, z normal offset, w slope bias; `flicker` x amplitude, y speed in radians a second,
+ * casts, z normal offset, w the radius of what burns; `flicker` x amplitude, y speed in radians a second,
  * z phase, w a spot's cone offset; `spot` xyz a spot's world axis, w its cone scale. The cone is
  * `clamp(dot(axis, d) * scale + offset)` squared, with scale `1 / (cos inner - cos outer)` and
  * offset `-cos outer * scale` (`spotCone`); a light that shines every way has scale 0 and
@@ -75,6 +80,13 @@ public class LightTable
     public array<int32> $changed;
 
     /**
+     * Lit lights that were switched, moved or dimmed since `LampRays` last took them, as they were
+     * and as they are, `LIGHTS_STIRRED_MOST` at most; `flicker.y` holds the slot of one that was lit
+     * before, or -1. Whoever keeps what a lamp's light did forgets it where these reach.
+     */
+    internal array<LightGpu> $stirred;
+
+    /**
      * Rows holding a light.
      */
     public int32 $live;
@@ -116,6 +128,7 @@ public class LightTable
         $this->free = array<int32>();
         $this->mirror = array<LightGpu>();
         $this->changed = array<int32>();
+        $this->stirred = arr::room<LightGpu>(LIGHTS_STIRRED_MOST as usize);
         $this->live = 0;
         $this->spots = 0;
         $this->casting = 0;
@@ -201,6 +214,7 @@ public class LightTable
         $this->free->clear();
         $this->mirror->clear();
         $this->changed->clear();
+        $this->stirred->clear();
         $this->live = 0;
         $this->spots = 0;
         $this->casting = 0;
@@ -223,6 +237,10 @@ public class LightTable
         }
 
         $this->changed[] = $slot;
+        bool $lit = $this->mirror[$slot as usize]->positionRadius->w > 0.0f;
+        LightGpu $was = $this->mirror[$slot as usize];
+        $this->stir($was, $slot, $lit);
+        $this->stir($row, $slot, $lit);
         $this->version++;
         if ($row->spot->w <= 0.0f && $this->mirror[$slot as usize]->spot->w <= 0.0f) {
             $this->steady++;
@@ -244,6 +262,21 @@ public class LightTable
         }
         $this->mirror[$slot as usize] = $row;
         $this->rows->set($slot, $row);
+    }
+
+    private function stir(const LightGpu& $row, int32 $slot, bool $wasLit) : void
+    {
+        if ($row->positionRadius->w <= 0.0f || ($this->stirred->count() as int32) >= LIGHTS_STIRRED_MOST) {
+            return;
+        }
+
+        LightGpu $one = $row;
+        $one->flicker->y = -1.0f;
+        if ($wasLit) {
+            $one->flicker->y = $slot as float32;
+        }
+
+        $this->stirred[] = $one;
     }
 }
 
