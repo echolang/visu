@@ -4,7 +4,7 @@
 
 use visu::asset::{
     Assets, Blob, CookedModel, MODEL_VERTEX_BYTES, ModelLodDesc, ModelPrimitive, decodeCookedModel,
-    encodeModel
+    encodeModel, errorAt
 };
 use visu::geo::AABB;
 use visu::graphics::{Device, IndexType};
@@ -42,12 +42,12 @@ internal function sampleModel() : CookedModel
     $slots[] = 'model.bush';
     $slots[] = 'model.bush_01_imp';
     ModelLodDesc $lod0 = ModelLodDesc();
-    $lod0->distance = 0.0f;
+    $lod0->error = 0.0f;
     $lod0->bounds = AABB(Vec3(-1.0f, 0.0f, -1.0f), Vec3(1.0f, 2.0f, 1.0f));
     $lod0->primitives[] = ModelPrimitive(0, 0, 6);
     $lod0->primitives[] = ModelPrimitive(1, 6, 3);
     ModelLodDesc $lod1 = ModelLodDesc();
-    $lod1->distance = 50.0f;
+    $lod1->error = 30.0f;
     $lod1->bounds = AABB(Vec3(-1.0f, 0.0f, -1.0f), Vec3(1.0f, 1.9f, 1.0f));
     $lod1->primitives[] = ModelPrimitive(1, 9, 3);
     array<ModelLodDesc> $lods = array<ModelLodDesc>();
@@ -57,7 +57,6 @@ internal function sampleModel() : CookedModel
         $slots,
         $lods,
         AABB(Vec3(-1.0f, 0.0f, -1.0f), Vec3(1.0f, 2.0f, 1.0f)),
-        1.5f,
         900.0f,
         IndexType::uint16,
         modelBytes(8 * MODEL_VERTEX_BYTES, 7),
@@ -84,14 +83,13 @@ test model_round_trip_keeps_every_field
     assert($got->slots->count() == 2, 'slots');
     assert($got->slots[1]->equals('model.bush_01_imp'), 'slot name');
     assert($got->lods->count() == 2, 'lods');
-    assert(equal($got->lods[1]->distance, 50.0f), 'lod distance');
+    assert(equal($got->lods[1]->error, 30.0f), 'lod error');
     assert($got->lods[0]->primitives->count() == 2, 'lod0 primitives');
     assert($got->lods[0]->primitives[1]->slot == 1, 'primitive slot');
     assert($got->lods[0]->primitives[1]->firstIndex == 6, 'primitive first');
     assert($got->lods[1]->primitives[0]->indexCount == 3, 'primitive count');
     assert(equal($got->lods[1]->bounds->max->y, 1.9f), 'lod bounds');
     assert(equal($got->bounds->max->y, 2.0f), 'model bounds');
-    assert(equal($got->lodBias, 1.5f), 'lod bias');
     assert(equal($got->cullDistance, 900.0f), 'cull distance');
     assert(equal($got->sway, 0.03f), 'sway');
     assert($got->indexType == IndexType::uint16, 'index type');
@@ -106,17 +104,25 @@ test model_from_before_the_wind_stands_still
     Blob $blob = guard encodeModel(sampleModel()) else ($e) {
         die($e->message());
     }
-    // magic 4, version 2, flags 2, format 4, width 1, lods 1, slots 2, box 24, lod bias 4, cull distance 4
-    usize $sway = 48;
+    // magic 4, version 2, flags 2, format 4, width 1, lods 1, slots 2, box 24, cull distance 4; version 2 has a lod bias
+    // before the cull distance, 2.0 here, and no sway
+    usize $cull = 40;
+    usize $sway = 44;
     string $old = $blob->bytes->sub(0, 4)->clone();
     $old->push(2 as uint8);
     $old->push(0 as uint8);
-    $old->append($blob->bytes->sub(6, $sway - 6)->clone());
+    $old->append($blob->bytes->sub(6, $cull - 6)->clone());
+    $old->push(0 as uint8);
+    $old->push(0 as uint8);
+    $old->push(0 as uint8);
+    $old->push(64 as uint8);
+    $old->append($blob->bytes->sub($cull, 4)->clone());
     $old->append($blob->bytes->sub($sway + 4, $blob->bytes->size() - $sway - 4)->clone());
     CookedModel $got = guard decodeCookedModel(modelAssets(), Blob($old)) else ($e) {
         die($e->message());
     }
     assert($got->sway == 0.0f && equal($got->cullDistance, 900.0f) && $got->indexCount() == 12);
+    assert(equal($got->lods[1]->error, errorAt(15.0f)), 'metres over the bias are an error now');
 }
 
 test model_encode_rejects_bad_ranges

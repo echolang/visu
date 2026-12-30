@@ -17,7 +17,7 @@ constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(8u, 8u, 1u);
 static inline __attribute__((always_inline))
 float3 tap(thread const float2& uv, thread const float& x, thread const float& y, texture2d<float> u_from, sampler u_fromSmplr, constant BloomParams& _38)
 {
-    return fast::clamp(u_from.sample(u_fromSmplr, (uv + (float2(x, y) * _38.u_size.zw)), level(0.0)).xyz, float3(0.0), float3(4096.0));
+    return fast::clamp(u_from.sample(u_fromSmplr, (uv + (float2(x, y) * _38.u_size.zw)), level(0.0)).xyz, float3(0.0), float3(_38.u_step.z));
 }
 
 static inline __attribute__((always_inline))

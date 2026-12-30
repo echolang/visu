@@ -1,0 +1,238 @@
+/**
+ * What glossy things inside buildings show, traced: the far side of a table, the window behind the
+ * eye, the ceiling in a tiled floor. A ray for every second texel each way, only for surfaces
+ * smooth enough to show a picture (`visu/reflect_frame.glsl`); filtered over time and over the
+ * neighbours it takes the place of what `ScreenReflections` found, which it takes in, and
+ * `EnclosurePass` lays it over the picture of the room as before.
+ *
+ * What a ray meets is lit by the probes of `TracedLight`. Where that is off it runs them for this
+ * alone (`TracedLight.feeds`), and nothing else is lit by them. People are met by no ray and show
+ * only where the screen has them.
+ *
+ * Off (`enabled`, no ray queries, no baked sky, no building in view) adds no pass, and what it held
+ * is freed once it is switched off.
+ */
+
+namespace visu::graphics;
+
+public class ReflectionRays
+{
+    /**
+     * Read it. `choose` and `force` write it.
+     */
+    public bool $enabled;
+
+    /**
+     * What was chosen, `off` where the device has no ray queries.
+     */
+    public ReflectionRayMode $mode;
+
+    /**
+     * Frames the history of a pixel averages at most on a rough surface; a smooth one needs fewer.
+     */
+    public int32 $historyFrames;
+
+    /**
+     * The brightest a ray may be: one that met a flame would stand as a spark.
+     */
+    public float32 $brightest;
+
+    /**
+     * The same for glass, with the glints of lamps on it.
+     */
+    public float32 $glintMost;
+
+    /**
+     * How bright a pixel may be to the bloom (`Bloom.ceiling`) while this is on.
+     */
+    public float32 $glint;
+
+    /**
+     * Add all rays up under a still camera, unfiltered, to judge the filter by.
+     */
+    public bool $reference;
+
+    /**
+     * The last frame drew glass. This one's is not known when the ray scene is asked for.
+     */
+    private bool $glass;
+    private int64 $frames;
+    private bool $pinned;
+    private Device $device;
+    private RayTracing $rays;
+
+    /**
+     * The light with the metres to what it came from, and the surface with the frames it stands on.
+     */
+    private TemporalHistory? $lights;
+    private TemporalHistory? $places;
+
+    /**
+     * Traced through `$rays`, held on for good when `$pinned`.
+     */
+    public constructor(Device $device, RayTracing $rays, pinned: ReflectionRayMode $pinned = .off)
+    {
+        $this->device = $device;
+        $this->rays = $rays;
+        $this->enabled = false;
+        $this->mode = .off;
+        $this->historyFrames = 32;
+        $this->brightest = 20.0f;
+        $this->glint = 48.0f;
+        $this->glintMost = 120.0f;
+        $this->glass = false;
+        $this->frames = 0;
+        $this->reference = false;
+        $this->pinned = false;
+        $this->lights = null;
+        $this->places = null;
+        $this->choose($pinned);
+        $this->pinned = $pinned != ReflectionRayMode::off;
+    }
+
+    /**
+     * Take `$mode` from a settings screen. What was held is freed with the next frame.
+     */
+    public function choose(ReflectionRayMode $mode) : void
+    {
+        if ($this->pinned || $mode == $this->mode) {
+            return;
+        }
+
+        $this->force($mode);
+    }
+
+    /**
+     * Take `$mode` whatever a flag said (`reflections rays on`).
+     */
+    public function force(ReflectionRayMode $mode) : void
+    {
+        $this->mode = $mode;
+        if (!$this->rays->supported()) {
+            $this->mode = .off;
+        }
+
+        $this->enabled = $this->mode != ReflectionRayMode::off;
+        $this->rays->request(.reflections, $this->enabled);
+    }
+
+    /**
+     * Whether a frame lit by `$env` wants the ray scene and the probes. The buildings and the glass in
+     * view are those of the frame before: this one's are not looked for yet.
+     */
+    internal const function wants(Environment? $env, Enclosures $enclosures) : bool
+    {
+        return $this->enabled && $this->rays->on() && ($this->glass || ($enclosures->seen && $enclosures->glows)) && lightingOf($env) == Lighting::ibl;
+    }
+
+    /**
+     * Whether this frame has what it takes: probes that are traced and not replaced by a reference.
+     */
+    internal const function ready(TracedLight $light) : bool
+    {
+        return $this->enabled && ($light->feeds || ($light->live && $light->show != GiShow::reference));
+    }
+
+    /**
+     * Whether the screen should keep this frame's light for the next one's rays.
+     */
+    internal const function keeps() : bool
+    {
+        return $this->enabled && $this->glass;
+    }
+
+    /**
+     * Before the frame's rays are asked for: whether it draws `$glass`.
+     */
+    internal function look(TransparentPass $glass) : void
+    {
+        $this->glass = !$glass->empty();
+    }
+
+    /**
+     * Add the passes of this frame's glass, after the probes' and before `TransparentPass`.
+     */
+    internal function addGlass(RenderContext $ctx, DeferredGpu $gpu, TransparentPass $glass, ScreenReflections $screen, lamps: bool $lamps) : void
+    {
+        if ($glass->empty() || $ctx->frame->find<GiProbeData>() == null) {
+            return;
+        }
+
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        Texture? $kept = null;
+        if ($screen->holds($camera)) {
+            $kept = $screen->light;
+        }
+
+        float32 $dusk = 0.0f;
+        if ($lamps) {
+            $dusk = 1.0f;
+        }
+
+        $this->frames++;
+        $ctx->pipeline->add(GlassFormPass($gpu, $glass));
+        $ctx->pipeline->add(GlassRayPass($this, $gpu, $camera, $kept, $screen->before, $dusk, $this->frames));
+    }
+
+    /**
+     * Add this frame's pass, after the probes' and before the enclosures' shade. `lamps`: those are lit
+     * that burn from dusk on.
+     */
+    internal function add(RenderContext $ctx, DeferredGpu $gpu, Enclosures $enclosures, ScreenReflections $screen, lamps: bool $lamps) : void
+    {
+        if (!$enclosures->seen || !$enclosures->glows || $ctx->frame->find<GiProbeData>() == null) {
+            $this->idle();
+            return;
+        }
+
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        int32 $halvings = 1;
+        if ($this->mode == ReflectionRayMode::ultra) {
+            $halvings = 0;
+        }
+
+        int32 $w = bloomSize($gbuffer->target->width, $halvings);
+        int32 $h = bloomSize($gbuffer->target->height, $halvings);
+        TemporalHistory $lights = $this->lights ?? TemporalHistory($this->device, 'reflectrays.light', TEXTURE_STORAGE, $w, $h);
+        TemporalHistory $places = $this->places ?? TemporalHistory($this->device, 'reflectrays.place', TEXTURE_STORAGE, $w, $h);
+        $this->lights = $lights;
+        $this->places = $places;
+        $lights->fit($w, $h);
+        $places->fit($w, $h);
+        $ctx->pipeline->add(ReflectionRayPass($this, $gpu, $enclosures, $screen, $lights, $places, kept: $screen->holds($camera), lamps: $lamps));
+    }
+
+    /**
+     * `$bloom` as a frame wants it whose mirrors show something: a lamp's highlight in them does not
+     * outshine the room.
+     */
+    internal const function glowing(Bloom $bloom) : Bloom
+    {
+        if ($this->enabled) {
+            $bloom->ceiling = std::math::min($bloom->ceiling, $this->glint);
+        }
+
+        return $bloom;
+    }
+
+    /**
+     * A frame without the pass.
+     */
+    internal function idle() : void
+    {
+        $this->lights?->forget();
+        $this->places?->forget();
+        if (!$this->enabled) {
+            $this->destroy();
+        }
+    }
+
+    public function destroy() : void
+    {
+        $this->lights?->destroy();
+        $this->lights = null;
+        $this->places?->destroy();
+        $this->places = null;
+    }
+}

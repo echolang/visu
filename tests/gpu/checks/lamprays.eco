@@ -1,0 +1,169 @@
+/**
+ * A lamp of a known size over the edge of a slab, seen on the ground from under it: traced, the shadow
+ * goes from light to dark over the width geometry says, in what is played with and in the reference, and
+ * where the slab hides all of the lamp nothing of its light arrives. What a pixel gets is read against the
+ * same ground without the slab under a tenth and nine tenths of the lamp, so neither tone map nor sky
+ * matters. Skipped where the device has no ray queries.
+ */
+
+use visu::components::PointLight;
+use visu::ecs::Entity;
+use visu::geo::{Pose, Transform};
+use visu::graphics::{LampRayMode, Pipeline, RenderContext, TargetRef};
+use visu::math::{Quat, Vec3, radians};
+use visu::system::PointLightSystem;
+
+/**
+ * Metres: the ground, the slab's edge and the lamp's middle, all over x 0, how big the lamp is, and the eye.
+ */
+private const float32 LAMP_GROUND = -1.5f;
+private const float32 LAMP_EDGE = 0.51f;
+private const float32 LAMP_HEIGHT = 2.5f;
+private const float32 LAMP_BULB = 0.2f;
+private const float32 LAMP_EYE = 0.2f;
+
+internal class LampGround
+{
+    public SlabRoom $room;
+    public PointLightSystem $lights;
+    private Entity $lamp;
+
+    public constructor(GpuContext $gpu)
+    {
+        $this->room = SlabRoom($gpu, 0.5f);
+        $this->lights = PointLightSystem($gpu->device);
+        $this->lights->register($this->room->world);
+        $this->room->stock('edge', Vec3(-8.0f, 0.5f, -8.0f), Vec3(0.0f, 0.52f, 8.0f));
+        $this->room->stock('cover', Vec3(-8.0f, 0.5f, -8.0f), Vec3(8.0f, 0.52f, 8.0f));
+        $this->room->eye = Pose(Vec3(0.0f, LAMP_EYE, 0.0f), Quat(angleAxis: radians(-90.0f), Vec3(1.0f, 0.0f, 0.0f)), Vec3(1.0f));
+        $this->room->stand('ground');
+        $this->lamp = $this->hang(1.0f);
+    }
+
+    private function hang(float32 $share) : Entity
+    {
+        Entity $e = $this->room->world->create();
+        PointLight $light = PointLight(Vec3(1.0f), 12.0f * $share, 12.0f, LAMP_BULB, Vec3(0.0f), true);
+        $light->bulbRadius = LAMP_BULB;
+        Transform $at = Transform();
+        $at->position = Vec3(0.0f, LAMP_HEIGHT, 0.0f);
+        $this->room->world->attach($e, $at);
+        $this->room->world->attach($e, $light);
+        return $e;
+    }
+
+    /**
+     * The mean of every column of the picture, 0 to 255, after `$frames` under `$share` of the lamp.
+     */
+    public function columns(float32 $share, int32 $frames) : array<float32>
+    {
+        $this->room->world->destroy($this->lamp);
+        $this->lamp = $this->hang($share);
+        for (int32 $i = 0; $i < $frames; $i++) {
+            drawLampGround($this);
+            $this->room->world->roll();
+        }
+
+        array<uint8> $pixels = $this->room->gpu->readOffscreen('slabs');
+        array<float32> $out = array<float32>();
+        for (usize $x = 0; $x < 64; $x++) {
+            float32 $sum = 0.0f;
+            for (usize $y = 0; $y < 64; $y++) {
+                $sum = $sum + ($pixels[($y * 64 + $x) * 4] as float32);
+            }
+
+            $out[] = $sum / 64.0f;
+        }
+
+        return $out;
+    }
+
+    public function destroy() : void
+    {
+        $this->lights->unregister($this->room->world);
+        $this->room->destroy();
+    }
+}
+
+private function drawLampGround(LampGround $ground) : void
+{
+    SlabRoom $room = $ground->room;
+    $room->gpu->runFrame(function(Pipeline $p, RenderContext $ctx) : void {
+        TargetRef $out = offscreen64($p, 'slabs');
+        $ctx->frame->set($room->camera->data($room->eye, 64, 64, 1.0f, 1.0f, 0.0f));
+        $ground->lights->render($room->world, $ctx);
+        $room->renderer->render($ctx, $out);
+    });
+}
+
+/**
+ * The column, with its share, where `$seen` first gets as bright as `$level`.
+ */
+private function crossing(const array<float32>& $seen, const array<float32>& $level) : float32
+{
+    for (usize $x = 1; $x < 64; $x++) {
+        float32 $now = $seen[$x] - $level[$x];
+        if ($now >= 0.0f) {
+            float32 $before = $seen[$x - 1] - $level[$x - 1];
+            return ($x as float32) - $now / std::math::max($now - $before, 0.0001f);
+        }
+    }
+
+    return 64.0f;
+}
+
+public function checkLampRays(GpuContext $gpu) : void
+{
+    if (!$gpu->device->limits()->rayQuery) {
+        echo 'lamp rays: skipped, this device has no ray queries';
+        return;
+    }
+
+    LampGround $ground = LampGround($gpu);
+    SlabRoom $room = $ground->room;
+    int32 $frames = 0;
+    while ($frames < 3 || !$room->renderer->iblReady()) {
+        $ground->columns(1.0f, 1);
+        $frames++;
+        assert($frames < 300, 'lamp rays: the sky settles');
+    }
+
+    $room->renderer->lampRays->force(LampRayMode::on);
+    array<float32> $dark = $ground->columns(0.0f, 20);
+    array<float32> $tenth = $ground->columns(0.1f, 20);
+    array<float32> $most = $ground->columns(0.9f, 20);
+    array<float32> $full = $ground->columns(1.0f, 20);
+    assert($full[32] - $dark[32] > 30.0f, 'lamp rays: the lamp lights the ground');
+    assert($full[32] < 250.0f, 'lamp rays: and no more than a picture holds');
+
+    // a tenth to nine tenths of a disc a straight edge uncovers lie 0.687 of its width apart
+    float32 $metres = 2.0f * LAMP_BULB * (LAMP_EDGE - LAMP_GROUND) / (LAMP_HEIGHT - LAMP_EDGE) * 0.687f;
+    float32 $across = 2.0f * (LAMP_EYE - LAMP_GROUND) * std::math::tan(radians($room->camera->fov) * 0.5f);
+    float32 $want = $metres / $across * 64.0f;
+    Entity $edge = $room->stand('edge');
+    array<LampRayMode> $modes = [LampRayMode::on, LampRayMode::ultra];
+    foreach ($modes as $mode) {
+        $room->renderer->lampRays->force($mode);
+        array<float32> $seen = $ground->columns(1.0f, 120);
+        float32 $wide = crossing($seen, $most) - crossing($seen, $tenth);
+        echo "lamp rays: {$mode->label()}, {$wide:.1f} pixels from dark to light, {$want:.1f} by geometry";
+        assert(std::math::abs($wide - $want) < 0.2f * $want, 'lamp rays: the shadow is as soft as the lamp is wide');
+    }
+
+    $room->renderer->lampRays->reference = true;
+    array<float32> $right = $ground->columns(1.0f, 200);
+    $room->renderer->lampRays->reference = false;
+    float32 $exact = crossing($right, $most) - crossing($right, $tenth);
+    echo "lamp rays: reference, {$exact:.1f} pixels";
+    assert(std::math::abs($exact - $want) < 0.1f * $want, 'lamp rays: the reference agrees with geometry');
+
+    $room->world->destroy($edge);
+    $room->stand('cover');
+    array<float32> $shut = $ground->columns(1.0f, 60);
+    for (usize $x = 0; $x < 64; $x++) {
+        assert($shut[$x] - $dark[$x] < 1.0f, 'lamp rays: nothing comes through a slab');
+    }
+
+    $gpu->device->waitIdle();
+    $ground->destroy();
+}

@@ -5,8 +5,7 @@
 #define VISU_FALL_GLSL
 
 #include "visu/camera.glsl"
-#include "visu/lights.glsl"
-#include "visu/vsm_sample.glsl"
+#include "visu/air_light.glsl"
 #include "visu/shelter.glsl"
 
 layout(std140, set = 0, binding = 0) uniform FallUniforms {
@@ -59,48 +58,11 @@ vec3 fall_daylight(vec3 dir)
     return u_ambient.rgb * 1.15 + u_key.rgb * glow * 0.16;
 }
 
-// the lamps that reach a drop at `rel` from the eye, seen at pixel `pixel`. Its shadow is the coarsest
-// page's, which every lamp keeps, so a lamp in a room lights nothing before the house
+// the lamps that reach a drop at `rel` from the eye, seen at pixel `pixel`: on through the drop, toward
+// an eye behind it
 vec3 fall_lamps(vec3 rel, vec2 pixel, float depth)
 {
-    uvec2 range = light_range(depth, u_cluster_head, u_cluster_z);
-    if (range.x > range.y) {
-        return vec3(0.0);
-    }
-
-    vec3 at = rel + u_camera_position.xyz;
-    vec3 dir = normalize(rel);
-    uint base = light_tile_base(pixel, u_cluster_head);
-    vec3 sum = vec3(0.0);
-    for (uint w = range.x >> 5u; w <= range.y >> 5u; w++) {
-        uint bits = light_word(base, w, range);
-        while (bits != 0u) {
-            uint bit = uint(findLSB(bits));
-            bits &= bits - 1u;
-            uint slot = light_slot(w * 32u + bit);
-            LightGpu l = u_lights[slot];
-            vec3 from = at - l.position_radius.xyz;
-            float far = length(from);
-            if (far >= l.position_radius.w) {
-                continue;
-            }
-
-            vec3 way = from / max(far, 0.01);
-            float lit = light_cone(l, way);
-            if (lit <= 0.0) {
-                continue;
-            }
-
-            if (vsm_light_fade(l, u_camera_position.xyz, u_vsm) > 0.0) {
-                lit *= vsm_visibility(slot, l.position_radius.xyz, l.position_radius.w, at, 0.5, 0.0);
-            }
-
-            // on through the drop, toward an eye behind it
-            float ahead = max(dot(way, -dir), 0.0);
-            sum += light_radiance(l, far, u_cluster_z.w) * lit * (0.03 + 0.25 * ahead * ahead * ahead);
-        }
-    }
-    return sum;
+    return air_lamps(rel, pixel, depth, u_cluster_head, u_cluster_z, u_vsm, 0.03, 0.25);
 }
 
 #endif

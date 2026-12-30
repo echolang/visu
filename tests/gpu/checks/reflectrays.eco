@@ -1,0 +1,124 @@
+/**
+ * What glass and mirrors show by rays: a pane has what glows behind the eye instead of the sky, and
+ * the sky again once that is gone, and a mirror in a building has it where geometry puts its image,
+ * and nothing of it beside that, in both rungs and in the reference. Skipped where the device has no
+ * ray queries.
+ */
+
+use visu::ecs::Entity;
+use visu::geo::{AABB, Transform};
+use visu::graphics::{Enclosure, Material, ReflectionRayMode, buildModel};
+use visu::math::Vec3;
+
+/**
+ * Metres along z in the building: the mirror's face, the eye and the front of what glows behind it.
+ */
+private const float32 MIRROR_AT = -1.0f;
+private const float32 MIRROR_EYE = 0.9f;
+private const float32 MIRROR_GLOW = 1.1f;
+
+private function stockLook(GlassRoom $room, string $id, const AABB& $box, Material $look) : void
+{
+    $model = buildModel($room->assets, $id, boxModel('all', $box->min, $box->max));
+    $model->materials[0] = $look;
+    $room->bank->adopt($model);
+}
+
+/**
+ * The colour at `$at` after `$frames` more of them.
+ */
+private function later(GlassRoom $room, Vec3 $at, int32 $frames) : Vec3
+{
+    array<uint8> $pixels = $room->frame();
+    for (int32 $i = 1; $i < $frames; $i++) {
+        $pixels = $room->frame();
+    }
+
+    return $room->seen($pixels, $at);
+}
+
+public function checkReflectionRays(GpuContext $gpu) : void
+{
+    if (!$gpu->device->limits()->rayQuery) {
+        echo 'reflection rays: skipped, this device has no ray queries';
+        return;
+    }
+
+    GlassRoom $room = GlassRoom($gpu);
+    Material $glow = Material(id: 'glow');
+    $glow->diffuseColor = Vec3(0.0f);
+    $glow->emissiveFactor = Vec3(2.0f, 0.0f, 0.0f);
+    $glow->roughnessFactor = 1.0f;
+    stockLook($room, 'glow', AABB(Vec3(-2.0f, -2.0f, 0.0f), Vec3(2.0f, 2.0f, 0.1f)), $glow);
+    Material $patch = Material(id: 'patch');
+    $patch->diffuseColor = Vec3(0.0f);
+    $patch->emissiveFactor = Vec3(2.0f, 0.0f, 0.0f);
+    $patch->roughnessFactor = 1.0f;
+    stockLook($room, 'patch', AABB(Vec3(0.2f, -0.6f, 0.0f), Vec3(0.9f, 0.6f, 0.05f)), $patch);
+    Material $mirror = Material(id: 'mirror');
+    $mirror->diffuseColor = Vec3(1.0f);
+    $mirror->metallicFactor = 1.0f;
+    $mirror->roughnessFactor = 0.04f;
+    stockLook($room, 'mirror', AABB(Vec3(-0.6f, -0.6f, -0.05f), Vec3(0.6f, 0.6f, 0.0f)), $mirror);
+
+    // a pane, and what glows behind the eye
+    $middle = Vec3(0.0f);
+    $room->look(Vec3(0.0f, 0.0f, 4.0f), 0.0f);
+    $room->stand('clear', $middle);
+    Entity $behind = $room->stand('glow', Vec3(0.0f, 0.0f, 5.0f));
+    $room->settle();
+    Vec3 $maps = later($room, $middle, 10);
+    assert($maps->z > $maps->x * 2.0f, 'reflection rays: without them a pane shows the sky');
+    $room->renderer->reflectionRays->force(ReflectionRayMode::on);
+    Vec3 $traced = later($room, $middle, 40);
+    assert($traced->x > 20.0f && $traced->x > $traced->z * 2.0f, 'reflection rays: a pane shows what is behind the eye');
+    $room->world->destroy($behind);
+    Vec3 $open = later($room, $middle, 40);
+    assert($open->z > $maps->z * 0.7f && $open->z > $open->x * 2.0f, 'reflection rays: and the sky where there is nothing');
+    echo "reflection rays: a pane {$maps->x:.0f} {$maps->z:.0f} by maps, {$traced->x:.0f} {$traced->z:.0f} by rays, {$open->x:.0f} {$open->z:.0f} in the open";
+    $room->renderer->reflectionRays->force(ReflectionRayMode::off);
+
+    // a mirror in a closed building
+    Enclosure $house = guard $room->renderer->enclosures->add(Transform());
+    $house->grid->put(1, [
+        AABB(Vec3(-1.6f, -1.6f, -1.6f), Vec3(1.6f, -1.2f, 1.6f)),
+        AABB(Vec3(-1.6f, 1.2f, -1.6f), Vec3(1.6f, 1.6f, 1.6f)),
+        AABB(Vec3(-1.6f, -1.6f, -1.6f), Vec3(-1.2f, 1.6f, 1.6f)),
+        AABB(Vec3(1.2f, -1.6f, -1.6f), Vec3(1.6f, 1.6f, 1.6f)),
+        AABB(Vec3(-1.6f, -1.6f, -1.6f), Vec3(1.6f, 1.6f, -1.2f)),
+        AABB(Vec3(-1.6f, -1.6f, 1.2f), Vec3(1.6f, 1.6f, 1.6f))
+    ]);
+    $house->commit();
+    $room->look(Vec3(0.0f, 0.0f, MIRROR_EYE), 0.0f);
+    $room->stand('mirror', Vec3(0.0f, 0.0f, MIRROR_AT));
+    $room->stand('patch', Vec3(0.0f, 0.0f, MIRROR_GLOW));
+    $room->settle();
+    float32 $image = 2.0f * MIRROR_AT - MIRROR_GLOW;
+    array<ReflectionRayMode> $modes = [ReflectionRayMode::on, ReflectionRayMode::ultra];
+    foreach ($modes as $mode) {
+        $room->renderer->reflectionRays->force($mode);
+        checkImage($room, $image, $mode->label());
+    }
+
+    $room->renderer->reflectionRays->reference = true;
+    checkImage($room, $image, 'reference');
+    $gpu->device->waitIdle();
+    $room->models->unregister($room->world);
+    $room->bank->destroy();
+    $room->renderer->destroy();
+}
+
+/**
+ * The glowing patch reaches from x 0.2 to 0.9: a hand inside either end the mirror is red, a hand
+ * outside it is not.
+ */
+private function checkImage(GlassRoom $room, float32 $image, string $way) : void
+{
+    Vec3 $near = later($room, Vec3(0.4f, 0.0f, $image), 60);
+    Vec3 $far = later($room, Vec3(0.75f, 0.0f, $image), 1);
+    Vec3 $beside = later($room, Vec3(0.0f, 0.0f, $image), 1);
+    Vec3 $across = later($room, Vec3(-0.5f, 0.0f, $image), 1);
+    echo "reflection rays: {$way}, the image {$near->x:.0f} {$far->x:.0f}, beside it {$beside->x:.0f} {$across->x:.0f}";
+    assert($near->x > 100.0f && $far->x > 100.0f, 'reflection rays: a mirror shows what glows behind the eye');
+    assert($beside->x < $near->x * 0.6f && $across->x < $near->x * 0.6f, 'reflection rays: where it is and not beside it');
+}

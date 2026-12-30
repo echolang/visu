@@ -84,6 +84,11 @@ internal const int32 VSM_MIPS = 5;
 public const int32 VSM_QUIET_FRAMES = 3;
 
 /**
+ * Frames nobody reads a page before the atlas sleeps: longer than one looks away from a pond.
+ */
+private const int32 VSM_UNREAD_FRAMES = 60;
+
+/**
  * The widest light radius a change is assumed to be seen by: a change farther than the shadow
  * distance plus this from the eye leaves every drawn shadow as it was. A headlight-sized spot
  * reaches about 25 m.
@@ -180,6 +185,14 @@ public class ShadowAtlas
     private array<AABB> $moved;
 
     /**
+     * Whether anything reads a page this frame. While nothing does (`LampRays` lights the scene and no
+     * water, no rain and no snow is there) the atlas sleeps after `VSM_UNREAD_FRAMES`, and starts empty
+     * when it wakes.
+     */
+    internal bool $wanted;
+    private int32 $unread;
+
+    /**
      * Slots of lights that changed this frame, for the invalidation kernel.
      */
     private array<uint32> $slots;
@@ -238,6 +251,8 @@ public class ShadowAtlas
         $this->alphaPass = null;
         $this->readbacks = array<Buffer>();
         $this->quiet = 0;
+        $this->wanted = true;
+        $this->unread = 0;
         $this->drawing = false;
         $this->lastView = Mat4();
     }
@@ -260,7 +275,20 @@ public class ShadowAtlas
         CameraData $camera = guard $ctx->frame->find<CameraData>() else {
             return;
         }
-        if (!$this->enabled || $lights->casting <= 0 || $clusters->main->rows <= 0) {
+        bool $slept = $this->unread > VSM_UNREAD_FRAMES;
+        $this->unread = std::math::min($this->unread + 1, VSM_UNREAD_FRAMES + 1);
+        if ($this->wanted) {
+            $this->unread = 0;
+        }
+
+        bool $asleep = $this->unread > VSM_UNREAD_FRAMES;
+        if ($slept && !$asleep) {
+            // what changed meanwhile was not kept
+            $this->forget();
+            $this->quiet = 0;
+        }
+
+        if ($asleep || !$this->enabled || $lights->casting <= 0 || $clusters->main->rows <= 0) {
             $this->drawing = false;
             $scene->pages->culled = false;
             return;
@@ -720,13 +748,22 @@ public class ShadowAtlas
         $this->gens = Buffer($device, BufferDesc(BUFFER_STORAGE, $n * 4, 'vsm.gens'));
         $this->requests = Buffer($device, BufferDesc(BUFFER_STORAGE, $n * (VSM_REQUEST_WORDS as uint64) * 4, 'vsm.requests'));
         $this->table = Buffer($device, BufferDesc(BUFFER_STORAGE, $n * (VSM_LIGHT_PAGES as uint64) * 4, 'vsm.table'));
+        $this->forget();
+    }
+
+    /**
+     * No light has a page any more.
+     */
+    private function forget() : void
+    {
+        uint64 $n = $this->rowCapacity as uint64;
         Buffer $g = guard $this->gens;
         Buffer $t = guard $this->table;
         Buffer $p = guard $this->phys;
-        $device->fillBuffer($g, 0 as uint64, $n * 4, 0 as uint32);
-        $device->fillBuffer($t, 0 as uint64, $n * (VSM_LIGHT_PAGES as uint64) * 4, 0xFFFFFFFF);
+        $this->device->fillBuffer($g, 0 as uint64, $n * 4, 0 as uint32);
+        $this->device->fillBuffer($t, 0 as uint64, $n * (VSM_LIGHT_PAGES as uint64) * 4, 0xFFFFFFFF);
         // every page belonged to an entry of the old table
-        $device->fillBuffer($p, 0 as uint64, (VSM_PAGES * 8) as uint64, 0xFFFFFFFF);
+        $this->device->fillBuffer($p, 0 as uint64, (VSM_PAGES * 8) as uint64, 0xFFFFFFFF);
     }
 
     /**

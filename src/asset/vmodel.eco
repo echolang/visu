@@ -4,7 +4,8 @@
  * `visu::graphics::decodeModel` turns it into buffers. A rigid vertex is `MODEL_VERTEX_BYTES`:
  * position, normal, tangent (w is handedness), uv. A skinned vertex adds four joint bytes and four
  * weight bytes, and the blob then ends with the `Skeleton`. Indices are absolute into the vertex
- * buffer. Version 1 blobs (rigid only) still decode.
+ * buffer. Versions 1 to 3 still decode: version 1 is rigid only, and all three say metres where a level
+ * takes over instead of its error.
  */
 
 namespace visu::asset;
@@ -14,7 +15,7 @@ use visu::graphics::{IndexType, indexWidth};
 use visu::math::{Vec2, Vec3, Vec4};
 
 internal const string MODEL_MAGIC = 'VMDL';
-internal const uint16 MODEL_VERSION = 3;
+internal const uint16 MODEL_VERSION = 4;
 
 /**
  * Header flag: the blob ends with a skeleton section.
@@ -54,17 +55,17 @@ public struct ModelPrimitive
 }
 
 /**
- * One level of detail. `$distance` is where this level switches in (0 for level 0).
+ * One level of detail. `$error` is how far off it looks, in millimetres (`metresAt`), 0 for level 0.
  */
 public struct ModelLodDesc
 {
-    public float32 $distance;
+    public float32 $error;
     public AABB $bounds;
     public array<ModelPrimitive> $primitives;
 
     public constructor()
     {
-        $this->distance = 0.0f;
+        $this->error = 0.0f;
         $this->bounds = AABB(Vec3(0.0f), Vec3(0.0f));
         $this->primitives = array<ModelPrimitive>();
     }
@@ -78,11 +79,6 @@ public class CookedModel
     public array<string> $slots;
     public array<ModelLodDesc> $lods;
     public AABB $bounds;
-
-    /**
-     * Multiplies the measured distance before the LOD table is read.
-     */
-    public float32 $lodBias;
 
     /**
      * Instances further away than this are not drawn. 0 means never culled by distance.
@@ -108,7 +104,6 @@ public class CookedModel
         array<string> $slots,
         array<ModelLodDesc> $lods,
         const AABB& $bounds,
-        float32 $lodBias,
         float32 $cullDistance,
         IndexType $indexType,
         string $vertices,
@@ -118,7 +113,6 @@ public class CookedModel
         $this->slots = $slots;
         $this->lods = $lods;
         $this->bounds = $bounds;
-        $this->lodBias = $lodBias;
         $this->cullDistance = $cullDistance;
         $this->indexType = $indexType;
         $this->vertices = $vertices;
@@ -190,7 +184,6 @@ public function encodeModel(const CookedModel& $model) : result<Blob, AssetError
     putU8($out, $lods as uint8);
     putU16($out, $slots as uint16);
     putAabb($out, $model->bounds);
-    putF32($out, $model->lodBias);
     putF32($out, $model->cullDistance);
     putF32($out, $model->sway);
 
@@ -204,7 +197,7 @@ public function encodeModel(const CookedModel& $model) : result<Blob, AssetError
             return .error(.corrupt($id, 'primitive count'));
         }
 
-        putF32($out, $lod->distance);
+        putF32($out, $lod->error);
         putAabb($out, $lod->bounds);
         putU16($out, $prims as uint16);
         foreach ($lod->primitives as $prim) {
@@ -297,8 +290,14 @@ public function decodeCookedModel(Assets $assets, Blob $blob) : result<CookedMod
     AABB $bounds = guard getAabb($s, $i, $id) else ($e) {
         return .error($e);
     }
-    float32 $lodBias = guard getF32($s, $i, $id) else ($e) {
-        return .error($e);
+    float32 $lodBias = 1.0f;
+    if ($ver < 4) {
+        float32 $held = guard getF32($s, $i, $id) else ($e) {
+            return .error($e);
+        }
+        if ($held > 0.0f) {
+            $lodBias = $held;
+        }
     }
     float32 $cullDistance = guard getF32($s, $i, $id) else ($e) {
         return .error($e);
@@ -325,7 +324,7 @@ public function decodeCookedModel(Assets $assets, Blob $blob) : result<CookedMod
     int32 $l = 0;
     while ($l < ($lodCount as int32)) {
         ModelLodDesc $lod = ModelLodDesc();
-        float32 $distance = guard getF32($s, $i, $id) else ($e) {
+        float32 $error = guard getF32($s, $i, $id) else ($e) {
             return .error($e);
         }
         AABB $lodBounds = guard getAabb($s, $i, $id) else ($e) {
@@ -334,7 +333,11 @@ public function decodeCookedModel(Assets $assets, Blob $blob) : result<CookedMod
         uint16 $prims = guard getU16($s, $i, $id) else ($e) {
             return .error($e);
         }
-        $lod->distance = $distance;
+        $lod->error = $error;
+        if ($ver < 4) {
+            $lod->error = errorAt($error / $lodBias);
+        }
+
         $lod->bounds = $lodBounds;
         int32 $p = 0;
         while ($p < ($prims as int32)) {
@@ -387,7 +390,7 @@ public function decodeCookedModel(Assets $assets, Blob $blob) : result<CookedMod
         }
     }
 
-    CookedModel $model = CookedModel($slots, $lods, $bounds, $lodBias, $cullDistance, $indexType, $vertices, $indices);
+    CookedModel $model = CookedModel($slots, $lods, $bounds, $cullDistance, $indexType, $vertices, $indices);
     $model->format = $format;
     $model->sway = $sway;
     if ($skinned) {

@@ -18,7 +18,8 @@ layout(std140, set = 0, binding = 0) uniform DemandParams {
     vec4 u_look;
     // the eye's view
     vec4 u_planes[6];
-    // x the frame's lod bias, y the most pixels a view has
+    // x the frame's lod bias, y the most pixels a view has, z an eye's w through a usual lens (0: metres
+    // count as they are) and w what each counts besides (visu::graphics::LensView)
     vec4 u_scale;
     // x first row, y rows, z materials there is room for
     uvec4 u_range;
@@ -55,11 +56,16 @@ layout(std430, set = 2, binding = 4) readonly buffer Models {
 void demand_ask(SceneModel m, vec3 lo, vec3 hi, float rowScale, float worldScale, vec4 eye, uint slot)
 {
     float dist = max(scene_box_distance(eye.xyz, lo, hi), DEMAND_NEAREST);
-    if (m.bias.y > 0.0 && dist > m.bias.y) {
+    float near = 1.0;
+    if (u_scale.z > 0.0) {
+        near = u_scale.z / eye.w;
+        near = (near > 0.999 ? 1.0 : near) * u_scale.w;
+    }
+    if (m.bias.y > 0.0 && dist * near > m.bias.y) {
         return;
     }
 
-    uint level = scene_lod_pick(m, dist, rowScale, u_scale.x);
+    uint level = scene_lod_pick(m, dist * near, rowScale, u_scale.x);
     uint slots = uint(m.bias.w);
     uint first = uint(m.bias.z) + level * slots;
     float metre = eye.w / dist;

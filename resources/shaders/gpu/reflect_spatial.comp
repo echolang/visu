@@ -1,0 +1,76 @@
+#version 450
+
+// visu::graphics::ReflectionRays, over the neighbours: as wide as the roughness spreads what is that
+// far off, the more frames a pixel stands on the narrower. Writes what `EnclosurePass` lays over the
+// picture of the room, a how much of it.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/reflect_frame.glsl"
+
+layout(set = 1, binding = 0) uniform sampler2D u_light;
+layout(set = 1, binding = 1) uniform sampler2D u_place;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_normal;
+layout(set = 1, binding = 3) uniform sampler2D gbuffer_material;
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_to;
+
+const int TAPS = 8;
+const float WIDEST = 20.0;
+
+float luma(vec3 c)
+{
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(u_size.xy);
+    if (any(greaterThanEqual(p, size))) {
+        return;
+    }
+    vec4 light = texelFetch(u_light, p, 0);
+    vec4 place = texelFetch(u_place, p, 0);
+    if (place.w < 0.5) {
+        imageStore(u_to, p, vec4(0.0));
+        return;
+    }
+    vec2 uv = (vec2(p) + 0.5) / u_size.xy;
+    float roughness = textureLod(gbuffer_material, uv, 0.0).r;
+    float sure = 1.0 - smoothstep(REFLECT_ROUGH_FROM, REFLECT_ROUGHEST, roughness);
+    float dist = length(place.xyz);
+    float radius = reflect_spread(roughness, light.a) * u_eye.w / max(dist + light.a, 0.1);
+    radius = min(radius * mix(1.0, 0.3, clamp(place.w / 16.0, 0.0, 1.0)), WIDEST);
+    if (radius < 0.75 || u_look.y > 0.5) {
+        imageStore(u_to, p, vec4(light.rgb, sure));
+        return;
+    }
+
+    vec3 n = normalize(textureLod(gbuffer_normal, uv, 0.0).xyz);
+    float turn = 6.2831853 * (float((p.x & 1) + (p.y & 1) * 2) * 0.03125 + 0.31);
+    vec2 arm = vec2(cos(turn), sin(turn));
+    const mat2 STEP = mat2(-0.7373688, 0.6754903, -0.6754903, -0.7373688);
+    float total = 1.0 / (1.0 + luma(light.rgb));
+    vec3 sum = light.rgb * total;
+    for (int i = 0; i < TAPS; i++) {
+        float r = sqrt((float(i) + 0.5) / float(TAPS)) * radius;
+        ivec2 q = p + ivec2(round(arm * r));
+        arm = STEP * arm;
+        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+            continue;
+        }
+        vec4 there = texelFetch(u_place, q, 0);
+        if (there.w < 0.5) {
+            continue;
+        }
+        vec2 at = (vec2(q) + 0.5) / u_size.xy;
+        vec3 c = texelFetch(u_light, q, 0).rgb;
+        float w = exp(-abs(dot(there.xyz - place.xyz, n)) / (0.01 + 0.004 * dist));
+        w *= pow(max(dot(normalize(textureLod(gbuffer_normal, at, 0.0).xyz), n), 0.0), 32.0);
+        w *= max(1.0 - abs(textureLod(gbuffer_material, at, 0.0).r - roughness) * 8.0, 0.0);
+        w /= 1.0 + luma(c);
+        sum += c * w;
+        total += w;
+    }
+    imageStore(u_to, p, vec4(sum / total, sure));
+}

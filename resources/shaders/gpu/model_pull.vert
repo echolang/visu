@@ -3,6 +3,10 @@
 #pragma visu variant skinned SKINNED=1
 #pragma visu variant pane PANE=1
 #pragma visu variant skinned_pane SKINNED=1 PANE=1
+#pragma visu variant paneform PANE=1 PANE_FORM=1
+#pragma visu variant skinned_paneform SKINNED=1 PANE=1 PANE_FORM=1
+#pragma visu variant pane_traced PANE=1 PANE_TRACED=1
+#pragma visu variant skinned_pane_traced SKINNED=1 PANE=1 PANE_TRACED=1
 #pragma visu variant parallax MODEL_PARALLAX=1
 #pragma visu variant skinned_parallax SKINNED=1 MODEL_PARALLAX=1
 // the depth pre-pass reuses this program unchanged (PREPASS is the fragment's): the same code

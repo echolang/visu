@@ -21,15 +21,21 @@ private const int32 SCREEN_LEVELS = 6;
 private const float32 SCREEN_REACH = 10.0f;
 
 /**
- * The trace of this frame, for `EnclosurePass`.
+ * The trace of this frame, for `EnclosurePass`: the screen's, or that of `ReflectionRays` over it.
  */
 internal class ScreenFound
 {
     public const TargetRef $target;
     public const TextureRef $color;
 
-    public constructor(TargetRef $target, TextureRef $color)
+    /**
+     * By rays, so it has the lamps in it.
+     */
+    public const bool $traced;
+
+    public constructor(TargetRef $target, TextureRef $color, traced: bool $traced = false)
     {
+        $this->traced = $traced;
         $this->target = $target;
         $this->color = $color;
     }
@@ -116,11 +122,19 @@ public class ScreenReflections
     }
 
     /**
+     * Whether the light kept is that of the frame before the one `$camera` sees.
+     */
+    internal const function holds(CameraData $camera) : bool
+    {
+        return $this->enabled && $this->filled && !$camera->cut && distance($camera->position, $this->eye) <= HISTORY_CUT_METRES;
+    }
+
+    /**
      * Trace this frame, when the last one was kept and the eye did not jump.
      */
     internal function trace(Pipeline $pipeline, DeferredGpu $gpu, Enclosures $enclosures, CameraData $camera, temporal: bool $temporal) : void
     {
-        if (!$this->enabled || !$this->filled || $camera->cut || distance($camera->position, $this->eye) > HISTORY_CUT_METRES) {
+        if (!$this->holds($camera)) {
             return;
         }
 
@@ -213,8 +227,21 @@ internal class ScreenTracePass : Pass
     private ScreenReflections $screen;
     private Enclosures $enclosures;
 
+    /**
+     * What the kept light was seen through, taken now: `keep` puts this frame's there before any
+     * pass runs.
+     */
+    private Mat4 $before;
+
+    /**
+     * Its own, so that it needs no lookup to run.
+     */
+    private TargetRef? $target;
+
     public constructor(DeferredGpu $gpu, ScreenReflections $screen, Enclosures $enclosures)
     {
+        $this->target = null;
+        $this->before = $screen->before;
         $this->gpu = $gpu;
         $this->screen = $screen;
         $this->enclosures = $enclosures;
@@ -238,12 +265,14 @@ internal class ScreenTracePass : Pass
         TargetRef $target = $pipeline->createTarget('ssr', bloomSize($gbuffer->target->width, 1), bloomSize($gbuffer->target->height, 1));
         $frame->set(ScreenFound($target, $pipeline->createColor($target, 'found', $options)));
         $io->writes($target);
+        $this->target = $target;
     }
 
     public function execute(RenderContext $ctx) : status<PipelineError>
     {
         GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
-        RenderTarget $target = guard $ctx->pool->getTarget($ctx->frame->get<ScreenFound>()->target) else ($e) {
+        TargetRef $own = guard $this->target;
+        RenderTarget $target = guard $ctx->pool->getTarget($own) else ($e) {
             return .error(.pool($e));
         }
         Texture $to = $target->colors[0];
@@ -263,7 +292,7 @@ internal class ScreenTracePass : Pass
         ComputeEncoder $enc = $ctx->beginCompute();
         $enc->setKernel(sceneKernel($ctx->device, $ctx->device->gpuShaders, 'ssr_trace'));
         $enc->upload(ScreenTraceParams(
-            $this->screen->before,
+            $this->before,
             Vec4($wide as float32, $high as float32, $light->desc->width as float32, $light->desc->height as float32),
             Vec4(SCREEN_REACH, $this->screen->offset, $this->screen->dither, 0.0f)
         ), slot: 0);

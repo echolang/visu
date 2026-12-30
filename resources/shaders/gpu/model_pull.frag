@@ -20,6 +20,12 @@
 // (visu::graphics::Glazing)
 #pragma visu variant pane PANE=1
 #pragma visu variant skinned_pane SKINNED=1 PANE=1
+// where that glass is and which way it faces, for the rays off it, and the same glass showing what
+// they found (visu::graphics::GlassRays)
+#pragma visu variant paneform PANE=1 PANE_FORM=1
+#pragma visu variant skinned_paneform SKINNED=1 PANE=1 PANE_FORM=1
+#pragma visu variant pane_traced PANE=1 PANE_TRACED=1
+#pragma visu variant skinned_pane_traced SKINNED=1 PANE=1 PANE_TRACED=1
 
 // pbr/model.frag for the GPU-driven G-buffer draw: the material is the table row the meshlet
 // names, its maps are TextureTable slots, so one draw covers every material of a class
@@ -39,7 +45,12 @@ layout(location = 5) flat in uint v_material;
 layout(location = 7) in vec3 v_surface;
 layout(location = 8) flat in uint v_seed;
 #endif
+#ifdef PANE_FORM
+#include "visu/pane_wave.glsl"
+#include "visu/octahedron.glsl"
+#else
 #include "visu/pane.glsl"
+#endif
 layout(location = 0) out vec4 color;
 
 void main()
@@ -47,6 +58,7 @@ void main()
     ModelMaterial mat = materials[v_material];
     vec2 uv = v_uv * mat.uv_scale.xy;
     int flags = int(mat.factors.z + 0.5);
+#ifndef PANE_FORM
     vec4 film = vec4(mat.base_color.rgb, 1.0);
     if ((flags & MODEL_MAP_ALBEDO) != 0) {
         film = table_sample(mat.maps0.x, MODEL_TABLE_SAMPLER, uv);
@@ -56,6 +68,7 @@ void main()
     }
     film.rgb *= v_tint.rgb;
     film.a *= mat.emissive.a;
+#endif
     float roughness = mat.factors.x;
     if ((flags & MODEL_MAP_ROUGHNESS) != 0) {
         roughness = table_sample(mat.maps0.z, MODEL_TABLE_SAMPLER, uv).r;
@@ -69,8 +82,12 @@ void main()
     N = pane_wave(N, v_surface, v_seed);
 #endif
 
+#ifdef PANE_FORM
+    color = vec4(octahedron(N), roughness, distance(v_position, u_camera_position.xyz));
+#else
     float glow = (flags & MODEL_DUSK_EMISSION) != 0 ? u_sun_color.w : 1.0;
     color = pane_shade(v_position, N, film, mat.emissive.rgb * glow, roughness);
+#endif
 }
 #else
 #include "visu/gbuffer_layout.glsl"
@@ -144,7 +161,7 @@ bool card_edge_on()
     float away = length(to_eye);
     vec3 plane = cross(dFdx(v_position), dFdy(v_position));
     float facing = abs(dot(plane, to_eye)) / max(length(plane) * away, 1e-12);
-    float whole = max(smoothstep(CARD_EDGE.x, CARD_EDGE.y, facing), smoothstep(CARD_NEAR.x, CARD_NEAR.y, away));
+    float whole = max(smoothstep(CARD_EDGE.x, CARD_EDGE.y, facing), smoothstep(CARD_NEAR.x, CARD_NEAR.y, away * camera_lens()));
     vec2 leaf = floor(v_uv * vec2(CARD_PATCHES, CARD_PATCHES * 0.5));
     return fract(52.9829189 * fract(dot(leaf, vec2(0.06711056, 0.00583715)))) >= whole;
 }
@@ -199,7 +216,7 @@ void main()
 #ifdef MODEL_PARALLAX
     g_height = mat.maps1.w;
     vec3 to_eye = u_camera_position.xyz - v_position;
-    float near_by = parallax_fade(length(to_eye), mat.uv_scale.w * u_parallax_reach.x);
+    float near_by = parallax_fade(length(to_eye) * camera_lens(), mat.uv_scale.w * u_parallax_reach.x);
     g_dx = dFdx(uv);
     g_dy = dFdy(uv);
     float held = 0.0;
@@ -283,7 +300,7 @@ void main()
         if (mat.detail.z > 0.0) {
             vec3 dx = dFdx(v_position);
             vec3 dy = dFdy(v_position);
-            float near = 1.0 - smoothstep(GRAIN_FADE.x, GRAIN_FADE.y, length(u_camera_position.xyz - v_position));
+            float near = 1.0 - smoothstep(GRAIN_FADE.x, GRAIN_FADE.y, length(u_camera_position.xyz - v_position) * camera_lens());
             if (near > 0.0) {
                 vec4 grain = surface_grain(uint(mat.surface.w + 0.5), v_position, dx, dy, normalize(v_normal), mat.detail.z, near);
                 n = normalize(n + grain.xyz);

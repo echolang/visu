@@ -1,0 +1,335 @@
+/**
+ * Keeps the renderer's `ParticleField` in step with the `ParticleEmitter`s of a world: attached, edited
+ * (`changed<ParticleEmitter>`), moved (`changed<Transform>` or by what carries it), lit (`changed<PointLight>`),
+ * gone. Nothing walks them: a frame costs the emitters whose carrier moves. An effect is read with
+ * the first emitter that names it, so `warm` at load whatever may be attached or burst later.
+ */
+
+namespace visu::system;
+
+use visu::app::info;
+use visu::asset::{Assets, Vfx, loadVfxFile};
+use visu::components::{ParticleEmitter, PointLight};
+use visu::ecs::{Entities, Entity, EntityHook, Schedule, System};
+use visu::geo::Transform;
+use visu::graphics::{ModelBank, ParticleEffect, ParticleField, RenderContext};
+use visu::math::{Mat4, Vec4};
+
+public class ParticleSystem : System
+{
+    private ParticleField $field;
+    private Assets $assets;
+    private map<Entity, int32> $handleOf;
+    private map<Entity, array<Entity>> $ridersOf;
+    private map<Entity, Entity> $carrierOf;
+    private array<Entity> $riding;
+    private array<Entity> $moved;
+    private int32 $reader = -1;
+    private array<EntityHook> $hooks;
+
+    public constructor(ParticleField $field, ModelBank $bank, Assets $assets)
+    {
+        $this->field = $field;
+        $this->assets = $assets;
+        $field->bank = $bank;
+        $this->handleOf = map<Entity, int32>();
+        $this->ridersOf = map<Entity, array<Entity>>();
+        $this->carrierOf = map<Entity, Entity>();
+        $this->riding = arr::room<Entity>(64);
+        $this->moved = arr::room<Entity>(4096);
+        $this->hooks = array<EntityHook>();
+    }
+
+    /**
+     * Read `$effect` and its sheets now, for emitters and bursts to come. False when there is none.
+     */
+    public function warm(const string& $effect) : bool
+    {
+        if ($this->field->knows($effect)) {
+            return true;
+        }
+
+        Vfx $file = guard $this->assets->load<Vfx>($effect) else ($e) {
+            info("particles: no '{$effect}' ({$e->message()})");
+            return false;
+        }
+        string? $wrong = $this->stock($file);
+        if ($wrong != null) {
+            string $said = guard $wrong;
+            info("particles: {$said}");
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Take `$effect` from its source under `$folder` as it is now, without a cook; what is wrong with it.
+     */
+    public function reload(const string& $effect, const string& $folder) : string?
+    {
+        Vfx $file = guard loadVfxFile("{$folder}/{$effect}.vfx", $effect) else ($e) {
+            return $e->message();
+        }
+        return $this->stock($file);
+    }
+
+    private function stock(Vfx $file) : string?
+    {
+        ParticleEffect $effect = guard ParticleEffect::read($file) else ($e) {
+            return $e;
+        }
+        $this->field->stock($effect);
+        return null;
+    }
+
+    public function register(Entities $entities) : void
+    {
+        ParticleSystem $sys = $this;
+        $this->hooks[] = $entities->onAttach<ParticleEmitter>(function(Entities $w, Entity $e, const ParticleEmitter& $c) : void {
+            $sys->take($w, $e);
+        });
+        $this->hooks[] = $entities->onDetach<ParticleEmitter>(function(Entities $w, Entity $e, const ParticleEmitter& $c) : void {
+            $sys->drop($e);
+        });
+        $this->hooks[] = $entities->onChange<ParticleEmitter>(function(Entities $w, Entity $e, const ParticleEmitter& $c) : void {
+            $sys->change($w, $e, null);
+        });
+        $this->hooks[] = $entities->onChange<Transform>(function(Entities $w, Entity $e, const Transform& $t) : void {
+            $sys->place($w, $e);
+        });
+        $this->hooks[] = $entities->onAttach<PointLight>(function(Entities $w, Entity $e, const PointLight& $c) : void {
+            $sys->change($w, $e, shines($c));
+        });
+        $this->hooks[] = $entities->onChange<PointLight>(function(Entities $w, Entity $e, const PointLight& $c) : void {
+            $sys->change($w, $e, shines($c));
+        });
+        $this->hooks[] = $entities->onDetach<PointLight>(function(Entities $w, Entity $e, const PointLight& $c) : void {
+            $sys->change($w, $e, false);
+        });
+        foreach ($entities->view<ParticleEmitter>() as $id => &$each) {
+            $this->take($entities, $id);
+        }
+
+        $this->reader = $entities->moveReader();
+    }
+
+    public function unregister(Entities $entities) : void
+    {
+        foreach ($this->hooks as $hook) {
+            $entities->release($hook);
+        }
+
+        $this->hooks->clear();
+        if ($this->reader >= 0) {
+            $entities->releaseMoveReader($this->reader);
+            $this->reader = -1;
+        }
+
+        $this->handleOf->clear();
+        $this->ridersOf->clear();
+        $this->carrierOf->clear();
+        $this->riding->clear();
+        $this->field->clear();
+    }
+
+    public function schedule(Schedule& $schedule) : void
+    {
+        $schedule->update = false;
+    }
+
+    public function update(Entities $entities) : void
+    {
+    }
+
+    /**
+     * Take along what rides something that moves, at the frame's place between two updates.
+     */
+    public function render(Entities $entities, RenderContext $ctx) : void
+    {
+        if ($this->reader < 0) {
+            return;
+        }
+
+        $this->moved->clear();
+        $entities->moves($this->reader, $this->moved);
+        if ($this->handleOf->count() == 0) {
+            return;
+        }
+
+        foreach ($this->moved as $m) {
+            if (!$this->ridersOf->has($m)) {
+                continue;
+            }
+
+            const array<Entity>& $riders = $this->ridersOf[$m];
+            foreach ($riders as $rider) {
+                $this->rideAlong($rider);
+            }
+        }
+
+        usize $kept = 0;
+        for (usize $i = 0; $i < $this->riding->count(); $i++) {
+            Entity $e = $this->riding[$i];
+            if (!$this->handleOf->has($e)) {
+                continue;
+            }
+
+            bool $moves = $entities->movedNow($this->carrierOf[$e]);
+            float32 $alpha = 1.0f;
+            if ($moves) {
+                $alpha = $ctx->compensation;
+                $this->riding[$kept] = $e;
+                $kept++;
+            }
+
+            $this->put($entities, $e, $alpha, $moves);
+        }
+
+        while ($this->riding->count() > $kept) {
+            $this->riding->pop();
+        }
+    }
+
+    /**
+     * Put `$e`'s effect up. It needs a `Transform`, which has to be on it before the emitter.
+     */
+    internal function take(Entities $entities, Entity $e) : void
+    {
+        if ($this->handleOf->has($e) || !$entities->has<Transform>($e)) {
+            return;
+        }
+
+        ParticleEmitter $emitter = $entities->get<ParticleEmitter>($e);
+        if (!$this->warm($emitter->effect)) {
+            return;
+        }
+
+        Mat4 $world = emitterWorld($emitter, $entities->get<Transform>($e)->world($entities));
+        int32 $handle = $this->field->add($emitter->effect, $world, rate: $emitter->rate, size: $emitter->size, on: burns($entities, $e, $emitter, null));
+        if ($handle < 0) {
+            return;
+        }
+
+        $this->handleOf[$e] = $handle;
+        $this->ride($entities, $e);
+    }
+
+    internal function drop(Entity $e) : void
+    {
+        if (!$this->handleOf->has($e)) {
+            return;
+        }
+
+        $this->field->remove($this->handleOf[$e]);
+        $this->handleOf->remove($e);
+        $this->unride($e);
+    }
+
+    /**
+     * The emitter or its light was edited; `$light` says whether that shines where the world cannot yet.
+     */
+    internal function change(Entities $entities, Entity $e, bool? $light) : void
+    {
+        if (!$this->handleOf->has($e)) {
+            return;
+        }
+
+        ParticleEmitter $emitter = $entities->get<ParticleEmitter>($e);
+        $this->field->change($this->handleOf[$e], on: burns($entities, $e, $emitter, $light), rate: $emitter->rate, size: $emitter->size);
+        $this->put($entities, $e, 1.0f, false);
+    }
+
+    internal function place(Entities $entities, Entity $e) : void
+    {
+        if (!$this->handleOf->has($e)) {
+            return;
+        }
+
+        if ($this->carrierOf[$e] != lightAnchor($entities, $e)) {
+            $this->unride($e);
+            $this->ride($entities, $e);
+        }
+
+        $this->put($entities, $e, 1.0f, false);
+    }
+
+    private function put(Entities $entities, Entity $e, float32 $alpha, bool $mix) : void
+    {
+        Transform& $transform = $entities->get<Transform>($e);
+        Mat4 $world = $transform->world($entities);
+        if ($mix) {
+            $world = $transform->world($entities, $alpha);
+        }
+
+        $this->field->move($this->handleOf[$e], emitterWorld($entities->get<ParticleEmitter>($e), $world));
+    }
+
+    private function rideAlong(Entity $e) : void
+    {
+        foreach ($this->riding as $each) {
+            if ($each == $e) {
+                return;
+            }
+        }
+
+        $this->riding[] = $e;
+    }
+
+    private function ride(Entities $entities, Entity $e) : void
+    {
+        Entity $carrier = lightAnchor($entities, $e);
+        $this->carrierOf[$e] = $carrier;
+        if (!$this->ridersOf->has($carrier)) {
+            $this->ridersOf[$carrier] = array<Entity>();
+        }
+
+        array<Entity>& $riders = $this->ridersOf[$carrier];
+        $riders[] = $e;
+    }
+
+    private function unride(Entity $e) : void
+    {
+        Entity $carrier = $this->carrierOf[$e];
+        $this->carrierOf->remove($e);
+        array<Entity>& $riders = $this->ridersOf[$carrier];
+        for (usize $i = 0; $i < $riders->count(); $i++) {
+            if ($riders[$i] == $e) {
+                $riders->remove($i);
+                break;
+            }
+        }
+
+        if ($riders->empty()) {
+            $this->ridersOf->remove($carrier);
+        }
+    }
+}
+
+private function shines(const PointLight& $light) : bool
+{
+    return $light->radius > 0.0f && $light->intensity > 0.0f;
+}
+
+private function burns(Entities $entities, Entity $e, const ParticleEmitter& $emitter, bool? $light) : bool
+{
+    if (!$emitter->on || !$emitter->withLight) {
+        return $emitter->on;
+    }
+
+    if ($light != null) {
+        return $light ?? false;
+    }
+
+    return $entities->has<PointLight>($e) && shines($entities->get<PointLight>($e));
+}
+
+/**
+ * `$world` with the emitter's offset in it.
+ */
+internal function emitterWorld(const ParticleEmitter& $emitter, const Mat4& $world) : Mat4
+{
+    Mat4 $out = $world;
+    $out->c3 = $world * Vec4($emitter->offset, 1.0f);
+    return $out;
+}

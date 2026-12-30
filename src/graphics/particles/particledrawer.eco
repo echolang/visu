@@ -1,0 +1,150 @@
+/**
+ * Records a draw of particles: what the two passes that show them share.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec3, Vec4};
+
+/**
+ * Mirrors ParticleUniforms in visu/particle_view.glsl; std140.
+ */
+internal struct ParticleUniforms
+{
+    public Mat4 $view;
+    public Vec4 $ambient = Vec4(0.0f);
+    public Vec4 $key = Vec4(0.0f);
+    public Vec4 $toward = Vec4(0.0f);
+    public Vec4 $target = Vec4(0.0f);
+    public Vec4 $clusterHead = Vec4(0.0f);
+    public Vec4 $clusterZ = Vec4(0.0f);
+    public Vec4 $vsm = Vec4(0.0f);
+    public Mat4[5] $skySpace;
+
+    public constructor(const Mat4& $view)
+    {
+        $this->view = $view;
+        for (int32 $i = 0; $i < SHADOW_CASCADES; $i++) {
+            $this->skySpace[$i] = $view;
+        }
+    }
+}
+
+internal class ParticleDrawer
+{
+    private DeferredGpu $gpu;
+    private ParticleField $field;
+    private ModelBank $bank;
+
+    /**
+     * What lights this frame's air.
+     */
+    public FogLighting $light = FogLighting();
+
+    public constructor(DeferredGpu $gpu, ParticleField $field, ModelBank $bank)
+    {
+        $this->gpu = $gpu;
+        $this->field = $field;
+        $this->bank = $bank;
+    }
+
+    /**
+     * The blocks in view of the `soft:` layers, or of the others, into `$enc` over `$target`.
+     */
+    public function draw(RenderContext $ctx, RenderEncoder $enc, TargetRef $target, soft: bool $soft) : status<PipelineError>
+    {
+        bool $sheets = $this->field->sharpSheets;
+        if ($soft) {
+            $sheets = $this->field->softSheets;
+        }
+
+        string $name = 'particle+plain';
+        if ($sheets) {
+            $name = 'particle';
+        }
+
+        ShaderProgram $program = guard $this->gpu->shaders->program($name) else ($e) {
+            return .error(.shader($e));
+        }
+        Raster $raster = Raster::none();
+        $raster->depthWrite = false;
+        $raster->blend = .premultiplied;
+        $this->gpu->barePass($program, $raster)->bind($enc);
+        $this->gpu->camera->bind($enc);
+        ParticleUniforms $u = $this->shared($ctx);
+        float32 $wide = $target->width as float32;
+        float32 $high = $target->height as float32;
+        $u->target = Vec4($wide, $high, 1.0f / $wide, 1.0f / $high);
+        LightUniforms $lights = LightUniforms(Vec4(0.0f), Vec4(0.0f), Vec4(0.0f));
+        bindClusters($enc, $this->gpu, $ctx->frame->find<LightClusterData>(), null, $lights);
+        $u->clusterHead = $lights->clusterHead;
+        $u->clusterZ = $lights->clusterZ;
+        $u->vsm = $lights->vsm;
+        ShadowMapData? $shadows = $ctx->frame->find<ShadowMapData>();
+        if ($shadows != null) {
+            ShadowMapData $found = guard $shadows;
+            $u->toward->w = 1.0f;
+            for (int32 $i = 0; $i < SHADOW_CASCADES; $i++) {
+                $u->skySpace[$i] = $found->cascades[$i]->lightSpace;
+            }
+        }
+
+        $enc->upload($u, slot: 0);
+        try bindShadowOrDummy($ctx, $enc, $this->gpu);
+        try bindPooled($ctx, $enc, 1, $ctx->frame->get<GBufferData>()->position, $this->gpu->point);
+        TransientSlice $rows = guard $this->field->rowSlice;
+        $enc->bindStorage(7, $this->field->buffer());
+        $enc->bindStorage(9, transient: $rows);
+        $enc->bindStorage(10, $this->field->layers->buffer());
+        $enc->bindStorage(11, transient: $this->blocks($ctx->device, $soft));
+        if ($sheets) {
+            $enc->bindStorage(8, $this->bank->materialTable());
+            $enc->bindTextureTable($this->bank->textureTable());
+        }
+
+        usize $many = $this->field->sharp->count();
+        if ($soft) {
+            $many = $this->field->soft->count();
+        }
+
+        $enc->draw(0, 6, ($many as int32) * PARTICLE_BLOCK);
+        return .ok;
+    }
+
+    private function blocks(Device $device, bool $soft) : TransientSlice
+    {
+        if ($soft) {
+            return transientRows<ParticleBlock>($device, $this->field->soft, 1);
+        }
+
+        return transientRows<ParticleBlock>($device, $this->field->sharp, 1);
+    }
+
+    private function shared(RenderContext $ctx) : ParticleUniforms
+    {
+        ParticleUniforms $u = ParticleUniforms($ctx->frame->get<CameraData>()->projectionView);
+        Vec3 $key = $this->light->sun;
+        Vec3 $toward = $this->light->toSun;
+        if ($key->x + $key->y + $key->z <= 0.0f) {
+            $key = $this->light->moon;
+            $toward = $this->light->toMoon;
+        }
+
+        $u->ambient = Vec4($this->light->ambient, 0.0f);
+        $u->key = Vec4($key, 0.0f);
+        $u->toward = Vec4($toward, 0.0f);
+        return $u;
+    }
+}
+
+/**
+ * What lies in the shade of a wall or a crown is seen in the cascades.
+ */
+internal function readSkyShadow(Frame $frame, IoSink $io) : void
+{
+    ShadowMapData? $shadows = $frame->find<ShadowMapData>();
+    if ($shadows != null) {
+        ShadowMapData $found = guard $shadows;
+        $io->reads($found->map);
+    }
+}

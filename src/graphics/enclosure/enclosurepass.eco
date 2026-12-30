@@ -107,7 +107,7 @@ public class EnclosurePass : Pass
                 $this->rooms = $this->enclosures->rooms->import($pipeline);
             }
 
-            $this->found = $frame->find<ScreenFound>();
+            $this->found = $frame->find<RaysFound>()?->found ?? $frame->find<ScreenFound>();
             foreach ([$this->rooms, $this->found?->color] as $mirrored) {
                 if ($mirrored != null) {
                     TextureRef $read = guard $mirrored;
@@ -201,6 +201,42 @@ public class EnclosurePass : Pass
 
         $this->gpu->quad->draw($enc);
         $enc->endRender();
+        if ($this->found?->traced ?? false) {
+            return $this->hush($ctx, $gbuffer);
+        }
+
+        return .ok;
+    }
+
+    /**
+     * Take the lamps' highlights off metal that shows the lamps. Here and not in a pass of its own:
+     * whoever writes the albedo runs before everybody who reads it, and this pass has just read it.
+     */
+    private function hush(RenderContext $ctx, GBufferData $gbuffer) : status<PipelineError>
+    {
+        ShaderProgram $program = guard $this->gpu->shaders->program('mirror_metal') else ($e) {
+            return .error(.shader($e));
+        }
+        Texture $albedo = guard $ctx->pool->getTexture($gbuffer->albedo) else ($e) {
+            return .error(.pool($e));
+        }
+        ScreenFound $found = guard $this->found;
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->colors[] = ColorTarget($albedo);
+        RenderEncoder $enc = $ctx->device->beginRender($desc);
+        Raster $raster = Raster::none();
+        $raster->blend = .lay;
+        $this->gpu->quadPass($program, $raster)->bind($enc);
+        guard bindPooled($ctx, $enc, 0, $gbuffer->material, $this->gpu->point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        guard bindPooled($ctx, $enc, 1, $found->color, $this->gpu->linear) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
         return .ok;
     }
 
@@ -212,7 +248,11 @@ public class EnclosurePass : Pass
             $enc->bindTexture(6, $this->gpu->white, $this->gpu->point);
         } else {
             ScreenFound $found = guard $this->found;
-            $size = Vec4(1.0f, 0.0f, $found->target->width as float32, $found->target->height as float32);
+            float32 $rays = 0.0f;
+            if ($found->traced) {
+                $rays = 1.0f;
+            }
+            $size = Vec4(1.0f, $rays, $found->target->width as float32, $found->target->height as float32);
             try bindPooled($ctx, $enc, 6, $found->color, $this->gpu->point);
         }
 

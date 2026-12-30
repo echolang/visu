@@ -130,7 +130,7 @@ The switch distances are not on the mesh. They are a comma-separated string on t
 6, 14
 ```
 
-First number is when `_L1_` takes over, then `_L2_`, and so on. The cooker wants `lods - 1` numbers. Empty uses engine defaults (20, 50, 100, ...).
+First number is the metres at which `_L1_` takes over, then `_L2_`, and so on, seen through 45 degrees on a screen of 1440 lines. The `.vmod` does not keep the metres: it says how far off each level looks, in millimetres (`error`, `levelerror.py`), and the game works out where that shows from its lens and its lines. The cooker wants `lods - 1` numbers. Empty uses engine defaults (20, 50, 100, ...).
 
 The N-panel **LOD preview** hides every stand-in except the one the game would show at that distance. **All** unhides everything so you can edit; they sit on top of each other, which is ugly on purpose.
 
@@ -169,7 +169,7 @@ Each object carries two custom properties: `visu_atlas` (which texture set it sh
 {
     "triangles": 65000,
     "lods": [20000, 6000, 1500],
-    "distances": [7, 16, 36],
+    "errors": [4.03, 9.2, 20.7],
     "size": 2048,
     "materials": {
         "leather": {
@@ -194,6 +194,17 @@ Do not run two of these at once on one GPU. Cycles on Metal hangs, and it does n
 File > Import > VISU model. Pick either the `.glb` or the `.vmod` in the same folder.
 
 The `.vmod` is JSON. It is not the mesh. Import loads the sibling `.glb`, puts each named mesh in its own collection, hides `_L1_` through `_L5_` stand-ins, and wires textures from the PNG files named in each `.vmat`. The sidecars are the source of truth for maps.
+
+## Measuring levels
+
+`visu_io/levels.py` draws every level beside the next, as large as each distance shows it, and says from where the coarser one will do. A spec for `publish.py` or `kit.py` that leaves `errors` out gets them that way. For models that exist it only reports, and changes nothing:
+
+```bash
+blender -b --factory-startup --python-exit-code 1 -P tools/blender/visu_io/levels.py -- out.json 1/3 a.glb b.glb ..
+python3 tools/blender/visu_io/levels.py out.json ..
+```
+
+`1/3` is a third of the files, so three may run side by side. Plants are left to the eye: a leaf that lies elsewhere counts as a change, though nobody sees it.
 
 ## Tests
 

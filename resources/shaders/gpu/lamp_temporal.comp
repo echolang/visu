@@ -1,0 +1,185 @@
+#version 450
+
+// visu::graphics::LampRays, over time: this frame's rays into last frame's history at the place the
+// pixel was seen. A ray finds nothing or what a lit one is worth there, so how far a mean of n of them
+// may lie from the truth is known without measuring it: what the neighbours found now holds the
+// history to that, and no closer, or it would be pulled to whatever most of them say. Writes the share
+// of the light, that of the highlight, the frames with the penumbra (`lamp_keep`) and the distance
+// from the eye.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/screen.glsl"
+#include "visu/noise.glsl"
+#include "visu/lamp_history.glsl"
+
+layout(std140, set = 0, binding = 0) uniform LampTemporalParams {
+    mat4 u_prev_projection_view;
+    // xyz the eye, w 1 when last frame's history may be read
+    vec4 u_eye;
+    // xyz last frame's eye, w the distance mismatch (a share of the distance) that drops history
+    vec4 u_prev_eye;
+    // xy the image, z most frames a history holds, w how many deviations it may stray
+    vec4 u_size;
+    // x 1 when every second pixel was traced, y the frame, which says which, z 1 with a velocity
+    // attachment
+    vec4 u_rate;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D u_raw;
+layout(set = 1, binding = 1) uniform sampler2D u_previous;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_position;
+layout(set = 1, binding = 3) uniform sampler2D gbuffer_velocity;
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_history;
+
+// frames a history that contradicts the present still counts for, and one beside a lamp that changed
+const float LAMP_DOUBTED = 6.0;
+
+// what rays round a pixel found: the sum, that of the squares, how many, what a lit one is worth in all
+struct LampFound {
+    float sum;
+    float squares;
+    float n;
+    float worth;
+};
+
+void lamp_find(inout LampFound f, float value, float worth)
+{
+    f.sum += value;
+    f.squares += value * value;
+    f.n += 1.0;
+    f.worth += worth;
+}
+
+// `before` held to what was found, in x, and in y 1 when it had to give way
+vec2 lamp_hold(LampFound f, float before)
+{
+    if (f.n < 0.5) {
+        return vec2(before, 0.0);
+    }
+    float mean = f.sum / f.n;
+    float worth = f.worth / f.n;
+    // as if one more ray had hit and one had not: a few that agree do not prove it
+    float likely = min((f.sum / worth + 1.0) / (f.n + 2.0), 0.95);
+    // a lamp nobody had seen counts for several rays when one gets there, which is more than that allows
+    float strewn = max(f.squares / f.n - mean * mean, 0.0);
+    float spread = u_size.w * sqrt(max(worth * worth * likely * (1.0 - likely), strewn) / f.n);
+    float held = clamp(before, mean - spread, mean + spread);
+    return vec2(held, abs(held - before) > 0.02 ? 1.0 : 0.0);
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(u_size.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+
+    vec4 position = texelFetch(gbuffer_position, p, 0);
+    float dist = length(position.xyz);
+    if (position.a < 0.5) {
+        imageStore(u_history, p, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    // what the rays round it found, those on the same surface; with every second pixel traced four or
+    // five of the nine
+    bool halved = u_rate.x > 0.5;
+    int odd = int(u_rate.y);
+    bool own = !halved || ((p.x + p.y + odd) & 1) == 0;
+    LampFound light = LampFound(0.0, 0.0, 0.0, 0.0);
+    LampFound gleam = light;
+    vec4 raw = vec4(0.0);
+    float width = 0.0;
+    float blocked = 0.0;
+    bool split = false;
+    bool stirred = false;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            ivec2 at = p + ivec2(x, y);
+            if ((halved && ((at.x + at.y + odd) & 1) != 0) || any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, size))) {
+                continue;
+            }
+            vec4 q = texelFetch(u_raw, at, 0);
+            if (x == 0 && y == 0) {
+                raw = q;
+            }
+            if (q.b == 0.0 || abs(q.a - dist) >= 0.02 * dist + 0.02) {
+                continue;
+            }
+            float code = abs(q.b);
+            float says = floor(code / 8.0) * 8.0;
+            float worth = code - says;
+            stirred = stirred || q.b < 0.0;
+            split = split || says != LAMP_BOTH;
+            if (says != LAMP_GLEAM) {
+                lamp_find(light, q.r, worth);
+            }
+            if (says != LAMP_LIGHT) {
+                lamp_find(gleam, q.r, worth);
+            }
+            if (q.g > 0.0) {
+                width += q.g;
+                blocked += 1.0;
+            }
+        }
+    }
+    if (own ? raw.b == 0.0 : light.n + gleam.n < 0.5) {
+        imageStore(u_history, p, vec4(1.0, 1.0, 0.0, dist));
+        return;
+    }
+    width = blocked > 0.0 ? width / blocked : 0.0;
+
+    float code = abs(raw.b);
+    bool asLight = own && code < LAMP_GLEAM;
+    bool asGleam = own && (code < LAMP_LIGHT || code >= LAMP_GLEAM);
+    // without a history what the neighbours say does
+    vec2 share;
+    share.x = light.n > 0.5 ? light.sum / light.n : gleam.sum / gleam.n;
+    share.y = gleam.n > 0.5 ? gleam.sum / gleam.n : share.x;
+    float frames = 1.0;
+    if (u_eye.w > 0.5) {
+        vec3 world = position.xyz + u_eye.xyz;
+        vec4 clip = u_prev_projection_view * vec4(world, 1.0);
+        vec2 uv = uv_from_ndc(clip.xy / max(clip.w, 1e-4));
+        bool moved = false;
+        if (u_rate.z > 0.5) {
+            // what moved itself is not where last frame's eye measured it: its motion is trusted
+            vec2 object = texelFetch(gbuffer_velocity, p, 0).rg;
+            moved = dot(object, object) > 0.0;
+            uv -= object;
+        }
+        if (clip.w > 0.0 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
+            // the frames and the penumbra are whole numbers: never mixed
+            vec4 before = texelFetch(u_previous, ivec2(uv * u_size.xy), 0);
+            vec4 smoothed = textureLod(u_previous, uv, 0.0);
+            float expect = moved ? before.a : length(world - u_prev_eye.xyz);
+            float reject = u_prev_eye.w * max(expect, 1.0);
+            if (lamp_frames(before.b) > 0.5 && abs(before.a - expect) < reject) {
+                if (abs(smoothed.a - before.a) < 0.25 * reject) {
+                    before.rg = smoothed.rg;
+                }
+                vec2 heldLight = lamp_hold(light, before.r);
+                vec2 heldGleam = lamp_hold(gleam, before.g);
+                frames = min(lamp_frames(before.b) + (own ? 1.0 : 0.0), u_size.z);
+                if (stirred || heldLight.y + heldGleam.y > 0.5) {
+                    frames = min(frames, LAMP_DOUBTED);
+                }
+                share = vec2(heldLight.x, heldGleam.x);
+                // where two are asked for in turns, each stands on its own rays alone
+                if (asLight) {
+                    share.x = mix(share.x, raw.r, min((split ? 1.5 : 1.0) / frames, 1.0));
+                }
+                if (asGleam) {
+                    share.y = mix(share.y, raw.r, min((split ? 3.0 : 1.0) / frames, 1.0));
+                }
+                float kept = lamp_width(before.b);
+                width = blocked > 0.0 ? (kept > 0.0 ? mix(kept, width, max(1.0 / frames, 0.1)) : width) : kept;
+            }
+        }
+    }
+
+    float dither = fract(interleaved_gradient_noise(vec2(p)) + u_rate.y * 0.618034);
+    imageStore(u_history, p, vec4(share, lamp_keep(frames, width, dither), dist));
+}

@@ -4,7 +4,8 @@
  * moon's highlight through their cascades, a film of dirt, and what stands behind, blurred by the
  * roughness. Returned premultiplied: the alpha is what the scene behind loses.
  *
- * It reflects no room, lamp or neighbour: what the probe does not hold is missing.
+ * It reflects no room, lamp or neighbour: what the probe does not hold is missing. With PANE_TRACED
+ * the nearest pane of a pixel does, by a ray of its own.
  */
 #ifndef VISU_PANE_GLSL
 #define VISU_PANE_GLSL
@@ -46,23 +47,17 @@ layout(set = 1, binding = 11) uniform sampler2DArray shadowmap;
 #define VISU_ENCLOSURE_BLOCKS_SLOT 6
 #define VISU_ENCLOSURE_SHOWN_SLOT 7
 #include "visu/enclosure_light.glsl"
+#include "visu/pane_wave.glsl"
+
+#ifdef PANE_TRACED
+// what rays off the nearest pane found (gpu/glass_trace.comp), and where that pane is
+layout(set = 1, binding = 12) uniform sampler2D u_traced;
+layout(set = 1, binding = 13) uniform sampler2D u_form;
+#endif
 
 // mirrors visu::graphics::PANE_CLEAR: smoother than this the scene behind is simply blended
 #define PANE_CLEAR 0.2
 #define PANE_F0 0.04
-
-#ifndef SKINNED
-// old panes: each stands a little off true and none is quite flat
-vec3 pane_wave(vec3 N, vec3 at, uint seed)
-{
-    const float e = 0.06;
-    vec3 p = at * 1.7 + float(seed);
-    float h = surface_noise(p);
-    vec3 slope = vec3(surface_noise(p + vec3(e, 0.0, 0.0)), surface_noise(p + vec3(0.0, e, 0.0)), surface_noise(p + vec3(0.0, 0.0, e))) - h;
-    vec3 lean = vec3(surface_crop(seed), fract(float(seed) * 0.4180339887)) - 0.5;
-    return normalize(N + slope * (0.012 / e) + lean * 0.02);
-}
-#endif
 
 vec3 pane_sky(vec3 d, float roughness)
 {
@@ -119,7 +114,19 @@ vec4 pane_shade(vec3 P, vec3 N, vec4 film, vec3 emissive, float own)
     float mirror = 2.0 * F / (1.0 + F);
 
     vec2 open = enclosure_light(P, N, R);
-    vec3 light = pane_sky(R, roughness) * (open.y * mirror);
+    vec3 light = pane_sky(R, roughness);
+#ifdef PANE_TRACED
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    float dist = distance(P, u_camera_position.xyz);
+    float share = 0.0;
+    vec4 traced = texelFetch(u_traced, pixel, 0);
+    if (abs(texelFetch(u_form, pixel, 0).w - dist) < 0.003 + 0.003 * dist) {
+        share = abs(traced.a);
+    }
+    light = mix(light * open.y, traced.a > 0.0 ? traced.rgb : light + traced.rgb, share) * mirror;
+#else
+    light *= open.y * mirror;
+#endif
     light += film.rgb * film.a * (pane_sky(N, 1.0) * open.x) + emissive * film.a;
     bool moonKey = u_moon_color.w > 0.5;
     light += pane_sun(P, N, V, u_sun_direction, u_sun_color.rgb, !moonKey, roughness, film.rgb * film.a);

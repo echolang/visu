@@ -1,0 +1,250 @@
+/**
+ * Lamp shadows by rays: a lamp has a size, so its shadow is sharp where a thing stands and soft
+ * farther off. Each pixel picks one of the lamps that reach it by what each would give there and
+ * traces one ray to a point of its ball. Filtered, that is the share of the lamps' light which
+ * arrives, and the light pass shades every lamp as ever and takes that share, instead of looking up
+ * a page of the shadow atlas for each. So its cost hardly follows the number of lamps.
+ *
+ * Rays go first to the lamps that arrived round a pixel in the last frames, a fifth as often to the
+ * others. A surface with a gloss asks for the share of its highlight by rays of its own. A flame's
+ * flicker is left out of the picking, and where a lamp is switched or moved the history gives way.
+ *
+ * People throw no shadow in it: no ray meets them. The water, its
+ * mirror and what falls from the sky keep the atlas, which sleeps while none of them is there.
+ *
+ * Off (`mode`, no ray queries, no lamps, no baked sky) adds no pass and frees what it held, and
+ * the light pass runs its old programs.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * Pixels across a tile that shares the lamps seen in it (`lamp_trace.comp`).
+ */
+internal const int32 LAMP_TILE = 8;
+
+public class LampRays
+{
+    public LampRayMode $mode;
+
+    /**
+     * A flag (`light.lamprays`) holds the mode whatever a settings screen says.
+     */
+    private bool $pinned;
+
+    /**
+     * Put every lamp's share there by many rays, added up under a still camera, in place of what is
+     * played with.
+     */
+    public bool $reference;
+
+    /**
+     * A frame traces every second pixel, and the next the others.
+     */
+    public bool $halved;
+
+    /**
+     * Metres a ray starts off its surface, and the same for every metre from the eye.
+     */
+    public float32 $offset;
+    public float32 $offsetPerMetre;
+
+    /**
+     * Metres before the ball of the lamp a ray ends: what holds a bulb throws no shadow.
+     */
+    public float32 $clear;
+
+    /**
+     * How many times its own size (`PointLight.bulbRadius`) every lamp is taken for.
+     */
+    public float32 $size;
+
+    /**
+     * Rays of its own the history of a pixel averages at most (63), and how many standard deviations of the neighbourhood it
+     * may stray from this frame's rays.
+     */
+    public int32 $historyFrames;
+    public float32 $clampSigma;
+
+    /**
+     * Pixels round it a share is filtered over: half the penumbra, and between these.
+     */
+    public float32 $widest;
+    public float32 $narrowest;
+    internal GiReference $sum;
+    private Device $device;
+    private RayTracing $rays;
+    private TemporalHistory? $history;
+    private Buffer? $words;
+    private int32 $wordCount;
+
+    /**
+     * The lamps seen in every tile of the image, for this frame and the two before.
+     */
+    private Buffer? $sets;
+    private int32 $setWords;
+
+    /**
+     * The lamps that changed, taken from the table while the frame is set up: the shadow atlas and
+     * whoever comes after may add to it again.
+     */
+    internal array<LightGpu> $stirred;
+
+    /**
+     * Traced through `$rays`, held at `$pinned` for good unless that is off.
+     */
+    public constructor(Device $device, RayTracing $rays, pinned: LampRayMode $pinned = .off)
+    {
+        $this->device = $device;
+        $this->rays = $rays;
+        $this->mode = .off;
+        $this->pinned = false;
+        $this->reference = false;
+        $this->halved = true;
+        $this->offset = 0.01f;
+        $this->offsetPerMetre = 0.0015f;
+        $this->clear = 0.03f;
+        $this->size = 1.0f;
+        $this->historyFrames = 32;
+        $this->clampSigma = 2.5f;
+        $this->widest = 16.0f;
+        $this->narrowest = 2.0f;
+        $this->sum = GiReference($device, 'lamps.reference');
+        $this->history = null;
+        $this->words = null;
+        $this->wordCount = 0;
+        $this->sets = null;
+        $this->setWords = 0;
+        $this->stirred = arr::room<LightGpu>(LIGHTS_STIRRED_MOST as usize);
+        $this->choose($pinned);
+        $this->pinned = $pinned != LampRayMode::off;
+    }
+
+    /**
+     * Take `$mode` from a settings screen. What was held is freed with the next frame.
+     */
+    public function choose(LampRayMode $mode) : void
+    {
+        if ($this->pinned || $mode == $this->mode) {
+            return;
+        }
+
+        $this->force($mode);
+    }
+
+    /**
+     * Take `$mode` whatever a flag said (`lamps rays on`).
+     */
+    public function force(LampRayMode $mode) : void
+    {
+        $this->mode = $mode;
+        if (!$this->rays->supported()) {
+            $this->mode = .off;
+        }
+
+        $this->halved = $this->mode != LampRayMode::ultra;
+        $this->rays->request(.lamps, $this->mode != LampRayMode::off);
+    }
+
+    /**
+     * Whether a frame lit by `$env` with the lamps of `$clusters` wants the ray scene built.
+     */
+    internal const function wants(Environment? $env, LightClusterData? $clusters) : bool
+    {
+        return $this->mode != LampRayMode::off && $this->rays->on() && $clusters != null && lightingOf($env) == Lighting::ibl;
+    }
+
+    /**
+     * Add this frame's pass, after the G-buffer and before the light pass, or drop what is stale. Answers
+     * whether it did.
+     */
+    internal function add(RenderContext $ctx, DeferredGpu $gpu, Environment? $env) : bool
+    {
+        LightClusterData? $clusters = $ctx->frame->find<LightClusterData>();
+        if (!$this->wants($env, $clusters) || $ctx->frame->find<RaySceneData>() == null) {
+            $this->idle();
+            return false;
+        }
+
+        LightClusterData $lamps = guard $clusters;
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        $this->rays->reach(Vec4($camera->position, $lamps->atlas->shadowDistance + VSM_LIGHT_REACH));
+        int32 $w = std::math::max($camera->renderWidth, 1);
+        int32 $h = std::math::max($camera->renderHeight, 1);
+        $this->stirred->clear();
+        foreach ($lamps->table->stirred as const &$row) {
+            $this->stirred[] = $row;
+        }
+
+        $lamps->table->stirred->clear();
+        int32 $words = ((($w + LAMP_TILE - 1) / LAMP_TILE) * (($h + LAMP_TILE - 1) / LAMP_TILE)) * 4;
+        $ctx->pipeline->add(LampRayPass($this, $gpu, $lamps, $this->fitHistory($w, $h), $this->fitWords($w * $h), $this->fitSets($words)));
+        return true;
+    }
+
+    private function idle() : void
+    {
+        $this->history?->forget();
+        $this->sum->restart();
+        if ($this->mode == LampRayMode::off) {
+            $this->destroy();
+        }
+    }
+
+    private function fitHistory(int32 $w, int32 $h) : TemporalHistory
+    {
+        TemporalHistory $have = guard $this->history else {
+            TemporalHistory $fresh = TemporalHistory($this->device, 'deferred.lamprays', TEXTURE_STORAGE, $w, $h);
+            $this->history = $fresh;
+            return $fresh;
+        }
+        $have->fit($w, $h);
+        return $have;
+    }
+
+    private function fitWords(int32 $count) : Buffer
+    {
+        if ($this->words != null && $this->wordCount == $count) {
+            Buffer $have = guard $this->words;
+            return $have;
+        }
+
+        $this->words?->destroy();
+        Buffer $fresh = Buffer($this->device, BufferDesc(BUFFER_STORAGE, ($count * 4) as uint64, 'lamps.share'));
+        $this->words = $fresh;
+        $this->wordCount = $count;
+        return $fresh;
+    }
+
+    /**
+     * Room for three sets of `$words` each.
+     */
+    private function fitSets(int32 $words) : Buffer
+    {
+        if ($this->sets != null && $this->setWords == $words) {
+            Buffer $have = guard $this->sets;
+            return $have;
+        }
+
+        $this->sets?->destroy();
+        Buffer $fresh = Buffer($this->device, BufferDesc(BUFFER_STORAGE, ($words * 12) as uint64, 'lamps.seen'));
+        $this->sets = $fresh;
+        $this->setWords = $words;
+        return $fresh;
+    }
+
+    public function destroy() : void
+    {
+        $this->history?->destroy();
+        $this->history = null;
+        $this->words?->destroy();
+        $this->words = null;
+        $this->wordCount = 0;
+        $this->sets?->destroy();
+        $this->sets = null;
+        $this->setWords = 0;
+        $this->sum->destroy();
+    }
+}

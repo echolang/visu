@@ -1,0 +1,107 @@
+/**
+ * JSON effect (`*.vfx`): what particles make of one fire, one puff of dust, one spray. A list of `layers`,
+ * each a kind of particle; `visu::graphics::ParticleEffect` reads them. Cook turns the names of their
+ * sheets into catalog ids.
+ */
+
+namespace visu::asset;
+
+use json;
+
+public const string KIND_VFX = 'vfx';
+
+public class Vfx
+{
+    public const string $id;
+    public json::Value $root;
+
+    public constructor(string $id, json::Value $root)
+    {
+        $this->id = $id;
+        $this->root = $root;
+    }
+}
+
+public function decodeVfx(Assets $assets, Blob $blob) : result<Vfx, AssetError>
+{
+    json::Value $root = guard json::parse($blob->bytes) else ($e) {
+        return .error(.decode($assets->loading, $e->message()));
+    }
+    if (!$root->isObject()) {
+        return .error(.decode($assets->loading, 'vfx is not a JSON object'));
+    }
+
+    return .ok(Vfx($assets->loading, $root));
+}
+
+/**
+ * The effect in the file at `$path` as the cook would leave it, for a console that reads it again.
+ */
+public function loadVfxFile(const string& $path, const string& $id) : result<Vfx, AssetError>
+{
+    json::Value $root = guard loadVmatFile($path) else ($e) {
+        return .error($e);
+    }
+    vfxResolve($root, parentId($id));
+    return .ok(Vfx($id, $root));
+}
+
+/**
+ * A layer's `sheet` without a folder is a material beside the file.
+ */
+internal function vfxResolve(json::Value& $root, const string& $folder) : void
+{
+    json::Value? $got = $root->get('layers');
+    json::Value $list = guard $got else {
+        return;
+    }
+    array<json::Value> $layers = guard $list->asArray() else {
+        return;
+    }
+    array<json::Value> $out = array<json::Value>();
+    foreach ($layers as $layer) {
+        json::Value $own = $layer->clone();
+        string $sheet = vmatStr($own, 'sheet', '');
+        if (!$sheet->empty() && !$sheet->contains('/') && !$folder->empty()) {
+            $own['sheet'] = json::Value::str("{$folder}/{$sheet}");
+        }
+
+        $out[] = $own;
+    }
+
+    $root['layers'] = json::Value::arr($out);
+}
+
+public class EffectCooker : Cooker
+{
+    public function kind() : string
+    {
+        return KIND_VFX;
+    }
+
+    public function accepts(const string& $path) : bool
+    {
+        return str::lower($path)->ends('.vfx');
+    }
+
+    public function cook(const Source& $src) : result<array<PackItem>, AssetError>
+    {
+        Vfx $effect = guard loadVfxFile($src->path, $src->id) else ($e) {
+            return .error($e);
+        }
+        array<PackItem> $items = array<PackItem>();
+        $items[] = PackItem($src->id, KIND_VFX, Blob(json::pretty($effect->root)));
+        return .ok($items);
+    }
+}
+
+test a_sheet_beside_the_file_gets_its_folder
+{
+    json::Value $root = guard json::parse('{"layers": [{"sheet": "fire"}, {"sheet": "a/b"}, {"rate": 2}]}');
+    vfxResolve($root, 'effects');
+    json::Value $list = guard $root->get('layers');
+    array<json::Value> $layers = guard $list->asArray();
+    assert($layers->count() == 3);
+    assert(vmatStr($layers[0], 'sheet', '') == 'effects/fire');
+    assert(vmatStr($layers[1], 'sheet', '') == 'a/b' && vmatStr($layers[2], 'sheet', '') == '');
+}

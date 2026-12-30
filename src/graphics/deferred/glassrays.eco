@@ -1,0 +1,172 @@
+/**
+ * What glass shows, traced: `ReflectionRays` for panes, bottles, jars and windscreens, indoors and out.
+ * Glass is in no G-buffer, so `GlassFormPass` first draws where the nearest pane of every pixel is and
+ * which way it faces, `GlassRayPass` sends a ray off it (`glass_trace.comp`), and the glass programs
+ * read what that found (`PANE_TRACED` in `pane.glsl`). A pane behind another one shows the sky's
+ * picture as before.
+ *
+ * dcapture: `pool:glass.form.attachment.color_color`, `pool:glass.found.attachment.color_color`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec4};
+
+/**
+ * On a frame with glass to trace: the nearest pane of every pixel.
+ */
+internal class GlassFormData
+{
+    public const TargetRef $target;
+    public const TextureRef $form;
+
+    public constructor(TargetRef $target, TextureRef $form)
+    {
+        $this->target = $target;
+        $this->form = $form;
+    }
+}
+
+/**
+ * What the rays off it found, for `TransparentPass`. A caster that finds it draws its glass with the
+ * programs that read it.
+ */
+public class GlassFoundData
+{
+    public const TargetRef $target;
+    public const TextureRef $found;
+
+    internal constructor(TargetRef $target, TextureRef $found)
+    {
+        $this->target = $target;
+        $this->found = $found;
+    }
+}
+
+internal class GlassFormPass : Pass
+{
+    private DeferredGpu $gpu;
+    private TransparentPass $glass;
+
+    public constructor(DeferredGpu $gpu, TransparentPass $glass)
+    {
+        $this->gpu = $gpu;
+        $this->glass = $glass;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.glassform';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        // after the G-buffer, whose cull it draws from
+        $io->reads($gbuffer->depth);
+        TargetRef $target = $pipeline->createTarget('glass.form', $gbuffer->target->width, $gbuffer->target->height);
+        TextureRef $form = $pipeline->createColor($target, 'color', TextureOptions($format: .rgba16f));
+        $pipeline->createDepth($target);
+        $frame->set(GlassFormData($target, $form));
+        $io->writes($target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        TargetRef $target = $ctx->frame->get<GlassFormData>()->target;
+        $ctx->pipeline->requestClear($target, ClearPassOptions(color: Vec4(0.0f, 0.0f, 0.0f, 0.0f)));
+        RenderEncoder $enc = guard $ctx->beginRender($target) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->camera->bind($enc);
+        $this->glass->form($ctx, $enc);
+        $enc->endRender();
+        return .ok;
+    }
+}
+
+internal class GlassRayPass : Pass
+{
+    private ReflectionRays $rays;
+    private DeferredGpu $gpu;
+    private ReflectFrame $params;
+    private Texture? $kept;
+
+    /**
+     * `$kept` is the light of the last frame seen through `$before`, null without, and `$lamps` 1
+     * while those are lit that burn from dusk on.
+     */
+    public constructor(ReflectionRays $rays, DeferredGpu $gpu, CameraData $camera, Texture? $kept, Mat4 $before, float32 $lamps, int64 $frame)
+    {
+        $this->rays = $rays;
+        $this->gpu = $gpu;
+        $this->kept = $kept;
+        int32 $w = bloomSize($camera->renderWidth, 1);
+        int32 $h = bloomSize($camera->renderHeight, 1);
+        ReflectFrame $f = ReflectFrame();
+        $f->now = $camera->projectionView;
+        $f->kept = $before;
+        $f->back = $camera->inverseProjectionView;
+        $f->eye = Vec4($camera->position, 1.0f / rayPixelSpread($camera, $h));
+        $f->size = reflectSize($w, $h, $kept);
+        $f->ray = Vec4(($frame % 65536) as float32, 0.0f, 0.0f, $rays->brightest);
+        $f->look = Vec4($lamps, 0.0f, $rays->glintMost, 0.0f);
+        $this->params = $f;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.glassrays';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $io->reads($frame->get<GlassFormData>()->form);
+        $frame->get<GiWorldData>()->reads($io);
+        $frame->get<GiProbeData>()->reads($io);
+        TextureOptions $options = TextureOptions($format: .rgba16f);
+        $options->storage = true;
+        TargetRef $target = $pipeline->createTarget('glass.found', $gbuffer->target->width, $gbuffer->target->height);
+        $frame->set(GlassFoundData($target, $pipeline->createColor($target, 'color', $options)));
+        $io->writes($target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        RenderTarget $target = guard $ctx->pool->getTarget($ctx->frame->get<GlassFoundData>()->target) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $to = $target->colors[0];
+        if (!$ctx->frame->get<RaySceneData>()->ready()) {
+            clearFound($ctx, $to);
+            return .ok;
+        }
+
+        $ctx->device->transitionTexture($to, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($ctx->device, 'glass_trace'));
+        $enc->upload($this->params, slot: 0);
+        status<PipelineError> $bound = $this->bind($ctx, $enc);
+        if (!$bound->failed()) {
+            $enc->bindStorageTexture(0, $to);
+            $enc->dispatch($to->desc->width as uint32, $to->desc->height as uint32);
+        }
+
+        $enc->endCompute();
+        $ctx->device->transitionTexture($to, .shaderRead);
+        return $bound;
+    }
+
+    private const function bind(RenderContext $ctx, ComputeEncoder $enc) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        try $ctx->frame->get<GiWorldData>()->bind($ctx, $enc);
+        try computePooled($ctx, $enc, 0, $gbuffer->position, $this->gpu->point);
+        try computePooled($ctx, $enc, 1, $gbuffer->normal, $this->gpu->point);
+        $enc->bindTexture(3, $this->kept ?? $this->gpu->white, $this->gpu->linear);
+        return computePooled($ctx, $enc, 2, $ctx->frame->get<GlassFormData>()->form, $this->gpu->point);
+    }
+}

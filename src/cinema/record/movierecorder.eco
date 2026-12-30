@@ -15,6 +15,11 @@ public class MovieRecorder
 {
     private FrameSink? $sink = null;
     private function<bool()>? $rolling = null;
+
+    /**
+     * Who hears that the film is written, once `end` was asked for.
+     */
+    private function<void(bool)>? $ending = null;
     private int32 $width = 0;
     private int32 $height = 0;
     private PixelFormat $format = PixelFormat::rgba8;
@@ -53,6 +58,7 @@ public class MovieRecorder
     public function start(FrameSink $sink, function<bool()> $rolling) : void
     {
         $this->stop();
+        $this->ending = null;
         $this->sink = $sink;
         $this->rolling = $rolling;
         $this->width = 0;
@@ -60,6 +66,27 @@ public class MovieRecorder
         $this->count = 0;
         $this->written = 0;
         $this->error = null;
+    }
+
+    /**
+     * Take no more pictures and end the film as soon as the frame under way is over. `$then` hears whether
+     * it is whole. From anywhere, inside a frame too.
+     */
+    public function end(function<void(bool)> $then) : void
+    {
+        $this->ending = $then;
+    }
+
+    /**
+     * The frame is over: end the film if somebody asked for it.
+     */
+    public function settle() : void
+    {
+        function<void(bool)> $then = guard $this->ending else {
+            return;
+        }
+        $this->ending = null;
+        $then($this->stop());
     }
 
     /**
@@ -97,7 +124,7 @@ public class MovieRecorder
      */
     public function afterScene(TextureRef $picture, Pool $pool) : void
     {
-        if ($this->sink == null || $this->error != null) {
+        if ($this->sink == null || $this->error != null || $this->ending != null) {
             return;
         }
 

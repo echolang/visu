@@ -30,10 +30,15 @@ internal function lightingOf(Environment? $env) : Lighting
 /**
  * The light-pass program for `$mode`, with the spot cone when the light table holds a lit spot
  * and the traced key light shadow when the frame has one (`RayShadowData`). `$around`: the frame
- * has traced light (`GiAmbientData`), which only `Lighting::ibl` reads.
+ * has traced light (`GiAmbientData`), and `$lamps`: it has traced lamp shadows (`LampShareData`), both
+ * of which only `Lighting::ibl` reads.
  */
-internal function lightProgram(DeferredGpu $gpu, Lighting $mode, bool $spots, bool $traced = false, bool $people = false, bool $around = false) : result<ShaderProgram, ShaderError>
+internal function lightProgram(DeferredGpu $gpu, Lighting $mode, bool $spots, bool $traced = false, bool $people = false, bool $around = false, bool $lamps = false) : result<ShaderProgram, ShaderError>
 {
+    if ($lamps) {
+        return $gpu->shaders->program(lampProgram($spots, $traced, $people, $around));
+    }
+
     if ($around) {
         return tracedProgram($gpu, $spots, $traced, $people);
     }
@@ -80,6 +85,58 @@ private function peopleProgram(DeferredGpu $gpu, bool $spots) : result<ShaderPro
     }
 
     return $gpu->shaders->program('lightpass+people_ibl');
+}
+
+/**
+ * The light-pass programs that take the lamps' shadows from `LampShareData`.
+ */
+private function lampProgram(bool $spots, bool $shadow, bool $people, bool $around) : string
+{
+    if ($people) {
+        if ($spots && $around) {
+            return 'lightpass+people_ibl_spot_rtgi_lamps';
+        }
+
+        if ($around) {
+            return 'lightpass+people_ibl_rtgi_lamps';
+        }
+
+        if ($spots) {
+            return 'lightpass+people_ibl_spot_lamps';
+        }
+
+        return 'lightpass+people_ibl_lamps';
+    }
+
+    if ($around) {
+        if ($spots && $shadow) {
+            return 'lightpass+ibl_spot_rtshadow_rtgi_lamps';
+        }
+
+        if ($shadow) {
+            return 'lightpass+ibl_rtshadow_rtgi_lamps';
+        }
+
+        if ($spots) {
+            return 'lightpass+ibl_spot_rtgi_lamps';
+        }
+
+        return 'lightpass+ibl_rtgi_lamps';
+    }
+
+    if ($spots && $shadow) {
+        return 'lightpass+ibl_spot_rtshadow_lamps';
+    }
+
+    if ($shadow) {
+        return 'lightpass+ibl_rtshadow_lamps';
+    }
+
+    if ($spots) {
+        return 'lightpass+ibl_spot_lamps';
+    }
+
+    return 'lightpass+ibl_lamps';
 }
 
 /**

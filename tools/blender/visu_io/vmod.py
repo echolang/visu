@@ -48,8 +48,7 @@ def canonical(data: dict[str, Any], stem: str) -> dict[str, Any]:
             "nodes": nodes,
         }
     part = {
-        "lod": list(data.get("lod") or []),
-        "lodBias": float(data.get("lodBias") or 1),
+        "error": list(data.get("error") or []),
         "cullDistance": float(data.get("cullDistance") or 0),
         "sway": float(data.get("sway") or 0),
         "slots": dict(data.get("slots") or {}),
@@ -75,10 +74,8 @@ def compact(data: dict[str, Any], stem: str = "") -> dict[str, Any]:
         # shorthand reloads as `{stem: part}`; only safe when that is the glTF object name
         if same and (not stem or name == stem):
             out: dict[str, Any] = {}
-            if part.get("lod"):
-                out["lod"] = part["lod"]
-            if part.get("lodBias", 1) != 1:
-                out["lodBias"] = part["lodBias"]
+            if part.get("error"):
+                out["error"] = part["error"]
             if part.get("cullDistance"):
                 out["cullDistance"] = part["cullDistance"]
             if part.get("sway"):

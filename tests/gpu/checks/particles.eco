@@ -1,0 +1,104 @@
+/**
+ * Particles on the real device, one emitter before a black sky, read off the picture: a steady one stands
+ * complete in its first frame, one that comes on begins with nothing and fills, what is thrown up is
+ * higher a moment later, a burst is over after its life and gives its slots back, and out of reach nothing
+ * is left. Pins the clock, so it runs last.
+ */
+
+use json;
+use std::math;
+use visu::asset::Vfx;
+use visu::graphics::{ParticleEffect, ParticleField, Pipeline, RenderContext, TargetRef};
+use visu::math::{Mat4, Vec3, Vec4, translate};
+
+private const int64 PARTICLE_FRAME_NS = 16666667;
+
+private function effectOf(string $id, string $layer) : ParticleEffect
+{
+    string $text = '{"reach": 50, "layers": [';
+    $text->append($layer);
+    $text->append(']}');
+    json::Value $root = guard json::parse($text) else ($e) {
+        die($e->message());
+    }
+    ParticleEffect $effect = guard ParticleEffect::read(Vfx($id, $root)) else ($e) {
+        die($e);
+    }
+    return $effect;
+}
+
+/**
+ * After `$frames` more: how bright the picture is in all, and the row in its middle by light, 0 at the bottom.
+ */
+private function shown(SlabRoom $room, int32 $frames) : Vec3
+{
+    for (int32 $i = 1; $i < $frames; $i++) {
+        visu::runtime::stepClock(PARTICLE_FRAME_NS);
+        $room->after(1);
+    }
+
+    visu::runtime::stepClock(PARTICLE_FRAME_NS);
+    array<uint8> $pixels = $room->after(1);
+    float32 $sum = 0.0f;
+    float32 $rows = 0.0f;
+    for (usize $i = 0; $i < 4096; $i++) {
+        float32 $bright = math::max(($pixels[$i * 4] as float32) - 2.0f, 0.0f);
+        $sum = $sum + $bright;
+        $rows = $rows + $bright * (($i / 64) as float32);
+    }
+
+    return Vec3($sum, $rows / math::max($sum, 1.0f), 0.0f);
+}
+
+public function checkParticles(GpuContext $gpu) : void
+{
+    SlabRoom $room = SlabRoom($gpu, 0.5f);
+    ParticleField $field = $room->renderer->particles;
+    $field->bank = $room->bank;
+    visu::runtime::pinClock();
+    $room->renderer->background = Vec4(0.0f, 0.0f, 0.0f, 1.0f);
+    $field->stock(effectOf('fountain', '{"rate": 200, "life": [1, 1], "speed": [3, 3], "lift": -3, "size": 0.2, "glow": 1, "hot": [4, 4, 4], "lit": 0, "opacity": 0}'));
+    $field->stock(effectOf('puff', '{"rate": 0, "burst": 100, "life": [0.4, 0.5], "shape": "ball", "radius": 0.4, "size": 0.3, "glow": 1, "hot": [4, 4, 4], "lit": 0, "opacity": 0, "speed": 0.5, "soft": true}'));
+    Mat4 $before = translate(Vec3(0.0f, -0.8f, -4.0f));
+    float32 $dark = shown($room, 2)->x;
+
+    int32 $steady = $field->add('fountain', $before, rate: 1.0f, size: 1.0f, on: true);
+    Vec3 $first = shown($room, 1);
+    echo "particles: {$dark} dark, {$first->x} at once at {$first->y}, {$field->facts()}";
+    assert($first->x > $dark + 2000.0f, 'particles: one that burned all along stands there at once');
+    Vec3 $later = shown($room, 70);
+    echo "particles: {$later->x} later at {$later->y}";
+    assert(math::abs($later->x - $first->x) < $first->x * 0.25f, 'particles: and stays as it is');
+    assert(math::abs($later->y - $first->y) < 4.0f, 'particles: at the same height');
+
+    $field->change($steady, on: false, rate: 1.0f, size: 1.0f);
+    assert(shown($room, 75)->x < $dark + 100.0f, 'particles: turned off, the last one goes its way');
+    $field->change($steady, on: true, rate: 1.0f, size: 1.0f);
+    Vec3 $few = shown($room, 6);
+    assert($few->x > $dark + 100.0f && $few->x < $first->x * 0.6f, 'particles: turned on it begins with nothing');
+    Vec3 $risen = shown($room, 24);
+    echo "particles: lit again {$few->x} at {$few->y}, then {$risen->x} at {$risen->y}";
+    assert($risen->y > $few->y + 3.0f, 'particles: and rises');
+
+    $field->move($steady, translate(Vec3(0.0f, 0.0f, -80.0f)));
+    assert(shown($room, 2)->x < $dark + 100.0f && !$field->seen, 'particles: out of reach there is nothing');
+    $field->remove($steady);
+    shown($room, 1);
+    assert($field->count() == 0, 'particles: and one that was taken away there is gone');
+
+    $field->burst('puff', $before);
+    assert(shown($room, 3)->x > $dark + 1000.0f, 'particles: a burst is there at once');
+    shown($room, 40);
+    assert($field->count() == 0, 'particles: and is over after its life');
+    $room->destroy();
+}
+
+#[if: os != darwin]
+#[group: "glfw"]
+test gpu_particles
+{
+    GpuContext $gpu = gpuHidden('particles');
+    checkParticles($gpu);
+    $gpu->end();
+}
+#[end]

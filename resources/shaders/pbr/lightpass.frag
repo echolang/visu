@@ -30,6 +30,21 @@
 #pragma visu variant people_ibl_rtgi VISU_PEOPLE=1 USE_IBL=1 VISU_RTGI=1
 #pragma visu variant people_ibl_spot_rtgi VISU_PEOPLE=1 USE_IBL=1 VISU_SPOTS=1 VISU_RTGI=1
 
+// a frame whose lamp shadows are traced (visu::graphics::LampRays): every lamp is shaded as ever and
+// the share of their light that arrives is known by the pixel, so no shadow page is looked up
+#pragma visu variant ibl_lamps USE_IBL=1 VISU_LAMPS=1
+#pragma visu variant ibl_spot_lamps USE_IBL=1 VISU_SPOTS=1 VISU_LAMPS=1
+#pragma visu variant ibl_rtshadow_lamps USE_IBL=1 VISU_RTSHADOW=1 VISU_LAMPS=1
+#pragma visu variant ibl_spot_rtshadow_lamps USE_IBL=1 VISU_SPOTS=1 VISU_RTSHADOW=1 VISU_LAMPS=1
+#pragma visu variant people_ibl_lamps VISU_PEOPLE=1 USE_IBL=1 VISU_LAMPS=1
+#pragma visu variant people_ibl_spot_lamps VISU_PEOPLE=1 USE_IBL=1 VISU_SPOTS=1 VISU_LAMPS=1
+#pragma visu variant ibl_rtgi_lamps USE_IBL=1 VISU_RTGI=1 VISU_LAMPS=1
+#pragma visu variant ibl_spot_rtgi_lamps USE_IBL=1 VISU_SPOTS=1 VISU_RTGI=1 VISU_LAMPS=1
+#pragma visu variant ibl_rtshadow_rtgi_lamps USE_IBL=1 VISU_RTSHADOW=1 VISU_RTGI=1 VISU_LAMPS=1
+#pragma visu variant ibl_spot_rtshadow_rtgi_lamps USE_IBL=1 VISU_SPOTS=1 VISU_RTSHADOW=1 VISU_RTGI=1 VISU_LAMPS=1
+#pragma visu variant people_ibl_rtgi_lamps VISU_PEOPLE=1 USE_IBL=1 VISU_RTGI=1 VISU_LAMPS=1
+#pragma visu variant people_ibl_spot_rtgi_lamps VISU_PEOPLE=1 USE_IBL=1 VISU_SPOTS=1 VISU_RTGI=1 VISU_LAMPS=1
+
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 fragment_color;
 #ifdef VISU_PEOPLE
@@ -92,7 +107,11 @@ layout(std140, set = 0, binding = 2) uniform LightUniforms {
 };
 
 #include "visu/lights.glsl"
+#ifdef VISU_LAMPS
+#include "visu/lamp_share.glsl"
+#else
 #include "visu/vsm_sample.glsl"
+#endif
 
 #ifdef USE_ENV_CUBEMAP
 layout(set = 1, binding = 6) uniform samplerCube environment_cubemap;
@@ -281,8 +300,13 @@ void main()
         if (range.x <= range.y) {
             vec2 pixel = min(v_uv * u_resolution.xy, u_resolution.xy - vec2(1.0));
             uint base = light_tile_base(pixel, u_cluster_head);
+#ifdef VISU_LAMPS
+            vec2 shares = lamp_shares(pixel, u_resolution.xy);
+            float vis = shares.x;
+#else
             // the world size of one screen pixel here, which picks the shadow page level
             float footprint = vsm_footprint(viewDepth, u_projection[1][1], u_resolution.y);
+#endif
             for (uint w = range.x >> 5u; w <= (range.y >> 5u); w++) {
                 uint bits = light_word(base, w, range);
                 while (bits != 0u) {
@@ -312,6 +336,7 @@ void main()
                     radiance *= cone;
 #endif
                     vec3 Ls = pbr_sphere_l(toLight, s.V, s.N, l.source.x);
+#ifndef VISU_LAMPS
                     float vis = 1.0;
                     float fade = vsm_light_fade(l, u_camera_position.xyz, u_vsm);
                     if (fade > 0.0) {
@@ -322,7 +347,8 @@ void main()
                             vsmDebug += seen < -1.5 ? vec3(1.0, 0.0, 1.0) : (seen < -0.5 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, seen, 1.0 - seen));
                         }
                     }
-#ifndef VISU_PEOPLE
+#endif
+#if !defined(VISU_PEOPLE) && !defined(VISU_LAMPS)
                     if (vis <= 0.0) {
                         continue;
                     }
@@ -330,6 +356,8 @@ void main()
 #ifdef VISU_PEOPLE
                     float beside = vis > 0.0 ? vis * people_contact(Lc, 0.05) : 0.0;
                     Lo += people_lit(s, Lc, Ls, radiance, beside, vis);
+#elif defined(VISU_LAMPS)
+                    Lo += lamp_lit(s, Lc, Ls, radiance, wrap, shares);
 #else
                     Lo += pbr_shade_sphere(s, Lc, Ls, radiance, wrap) * vis;
 #endif

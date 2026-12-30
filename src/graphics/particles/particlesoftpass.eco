@@ -1,0 +1,52 @@
+/**
+ * The soft particles in view, large and blurred, into a smaller picture of their own that `ParticlePass` lays over
+ * the frame: up close they cover each other many times, and nobody sees the size.
+ * dcapture: `pool:particles.soft.attachment.color_color`.
+ */
+
+namespace visu::graphics;
+
+internal class ParticleSoftPass : Pass
+{
+    private ParticleDrawer $drawer;
+    private TargetRef? $target = null;
+
+    public constructor(ParticleDrawer $drawer)
+    {
+        $this->drawer = $drawer;
+    }
+
+    public function into(TargetRef $target) : void
+    {
+        $this->target = $target;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.particles.soft';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        TargetRef $target = guard $this->target;
+        $io->reads($frame->get<GBufferData>()->position);
+        readSkyShadow($frame, $io);
+        $io->writes($target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        TargetRef $target = guard $this->target;
+        RenderTarget $picture = guard $ctx->pool->getTarget($target) else ($e) {
+            return .error(.pool($e));
+        }
+        ColorTarget $color = ColorTarget($picture->colors[0]);
+        $color->load = .clear;
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->colors[] = $color;
+        RenderEncoder $enc = $ctx->device->beginRender($desc);
+        status<PipelineError> $drawn = $this->drawer->draw($ctx, $enc, $target, soft: true);
+        $enc->endRender();
+        return $drawn;
+    }
+}

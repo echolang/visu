@@ -1,0 +1,285 @@
+/**
+ * `ReflectionRays`' frame: the rays (`reflect_trace.comp`), the filter over time
+ * (`reflect_temporal.comp`) and over the neighbours (`reflect_spatial.comp`). dcapture:
+ * `pool:reflectrays.raw.attachment.color_color`, `pool:reflectrays.found.attachment.color_color`,
+ * `pool:reflectrays.light`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec4};
+
+internal class ReflectionRayPass : Pass
+{
+    private ReflectionRays $rays;
+    private DeferredGpu $gpu;
+    private Enclosures $enclosures;
+    private TemporalHistory $lights;
+    private TemporalHistory $places;
+
+    /**
+     * The light the screen kept of the last frame, null without, and what it was seen through:
+     * taken now, as it is this frame's by the time the pass runs.
+     */
+    private Texture? $kept;
+    private Mat4 $before;
+    private ReflectFrame $params;
+
+    /**
+     * 1 while the lamps are lit that burn from dusk on (`Material.duskEmission`).
+     */
+    private float32 $dusk;
+    private ScreenFound? $screen;
+    private TargetRef? $raw;
+    private TextureRef? $rawColor;
+    private TargetRef? $found;
+    private TextureRef? $foundColor;
+    private TextureRef? $light;
+    private TextureRef? $lightBefore;
+    private TextureRef? $place;
+    private TextureRef? $placeBefore;
+
+    public constructor(ReflectionRays $rays, DeferredGpu $gpu, Enclosures $enclosures, ScreenReflections $screen, TemporalHistory $lights, TemporalHistory $places, kept: bool $kept, lamps: bool $lamps)
+    {
+        $this->rays = $rays;
+        $this->gpu = $gpu;
+        $this->enclosures = $enclosures;
+        $this->lights = $lights;
+        $this->places = $places;
+        Texture? $held = null;
+        if ($kept) {
+            $held = $screen->light;
+        }
+
+        $this->kept = $held;
+        $this->before = $screen->before;
+        $this->dusk = 0.0f;
+        if ($lamps) {
+            $this->dusk = 1.0f;
+        }
+
+        $this->params = ReflectFrame();
+        $this->screen = null;
+        $this->raw = null;
+        $this->rawColor = null;
+        $this->found = null;
+        $this->foundColor = null;
+        $this->light = null;
+        $this->lightBefore = null;
+        $this->place = null;
+        $this->placeBefore = null;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.reflectrays';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        CameraData $camera = $frame->get<CameraData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $io->reads($gbuffer->material);
+        $frame->get<GiWorldData>()->reads($io);
+        $frame->get<GiProbeData>()->reads($io);
+        float32 $traced = 0.0f;
+        ScreenFound? $screen = $frame->find<ScreenFound>();
+        if ($screen != null) {
+            ScreenFound $held = guard $screen;
+            $io->reads($held->color);
+            $traced = 1.0f;
+        }
+
+        $this->screen = $screen;
+        int32 $w = $this->lights->width;
+        int32 $h = $this->lights->height;
+        TextureOptions $options = TextureOptions($format: .rgba16f);
+        $options->storage = true;
+        TargetRef $raw = $pipeline->createTarget('reflectrays.raw', $w, $h);
+        $this->rawColor = $pipeline->createColor($raw, 'color', $options);
+        $this->raw = $raw;
+        $io->writes($raw);
+        TargetRef $found = $pipeline->createTarget('reflectrays.found', $w, $h);
+        TextureRef $color = $pipeline->createColor($found, 'color', $options);
+        $this->foundColor = $color;
+        $this->found = $found;
+        $io->writes($found);
+
+        float32 $past = 0.0f;
+        if ($this->lights->kept($camera) && $this->places->kept($camera)) {
+            $past = 1.0f;
+        }
+
+        float32 $adds = 0.0f;
+        if ($this->rays->reference) {
+            $adds = 1.0f;
+        }
+
+        ReflectFrame $f = ReflectFrame();
+        $f->now = $camera->projectionView;
+        $f->kept = $this->before;
+        $f->before = $this->lights->prevProjectionView;
+        $f->eye = Vec4($camera->position, 1.0f / rayPixelSpread($camera, $h));
+        $f->eyeBefore = Vec4($this->lights->prevEye, $past);
+        $f->size = reflectSize($w, $h, $this->kept);
+        $f->ray = Vec4(($this->lights->frame % 65536) as float32, $traced, $this->rays->historyFrames as float32, $this->rays->brightest);
+        $f->look = Vec4($this->dusk, $adds, 0.0f, 0.0f);
+        $this->params = $f;
+        $this->lights->advance($camera);
+        $this->places->advance($camera);
+        $this->light = $this->imported($pipeline, $io, 'reflectrays.light', $this->lights->written(), written: true);
+        $this->lightBefore = $this->imported($pipeline, $io, 'reflectrays.light.before', $this->lights->read(), written: false);
+        $this->place = $this->imported($pipeline, $io, 'reflectrays.place', $this->places->written(), written: true);
+        $this->placeBefore = $this->imported($pipeline, $io, 'reflectrays.place.before', $this->places->read(), written: false);
+        $frame->set(RaysFound(ScreenFound($found, $color, traced: true)));
+    }
+
+    private const function imported(Pipeline $pipeline, IoSink $io, string $name, Texture $texture, written: bool $written) : TextureRef
+    {
+        TextureRef $ref = $pipeline->importTexture($name, $texture);
+        if ($written) {
+            $io->writes($ref);
+        } else {
+            $io->reads($ref);
+        }
+
+        return $ref;
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        TargetRef $rawTarget = guard $this->raw;
+        TargetRef $foundTarget = guard $this->found;
+        TextureRef $raw = guard $this->rawColor;
+        TextureRef $found = guard $this->foundColor;
+        TextureRef $light = guard $this->light;
+        TextureRef $lightBefore = guard $this->lightBefore;
+        TextureRef $place = guard $this->place;
+        TextureRef $placeBefore = guard $this->placeBefore;
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        guard $ctx->pool->getTarget($rawTarget) else ($e) {
+            return .error(.pool($e));
+        }
+        guard $ctx->pool->getTarget($foundTarget) else ($e) {
+            return .error(.pool($e));
+        }
+        if (!$ctx->frame->get<RaySceneData>()->ready()) {
+            // the first frames of a scene: everything shows its room's picture
+            $this->lights->forget();
+            $this->places->forget();
+            Texture $none = guard $ctx->pool->getTexture($found) else ($e) {
+                return .error(.pool($e));
+            }
+            clearFound($ctx, $none);
+            return .ok;
+        }
+
+        visu::profile::begin('trace');
+        ComputeEncoder $enc = guard $this->open($ctx, [$raw]) else ($e) {
+            return .error($e);
+        }
+        $enc->setKernel(rayKernel($ctx->device, 'reflect_trace'));
+        $enc->upload($this->params, slot: 0);
+        $this->enclosures->uploadViews($enc, 2);
+        status<PipelineError> $bound = $this->bindTrace($ctx, $enc, $gbuffer);
+        try $this->run($ctx, $enc, [$raw], $bound);
+        visu::profile::end();
+
+        visu::profile::begin('temporal');
+        ComputeEncoder $over = guard $this->open($ctx, [$light, $place]) else ($e) {
+            return .error($e);
+        }
+        $over->setKernel(rayKernel($ctx->device, 'reflect_temporal'));
+        $over->upload($this->params, slot: 0);
+        $bound = $this->textures($ctx, $over, [$raw, $gbuffer->position, $gbuffer->normal, $gbuffer->material, $lightBefore, $placeBefore], smooth: 4);
+        try $this->run($ctx, $over, [$light, $place], $bound);
+        visu::profile::end();
+
+        visu::profile::begin('spatial');
+        ComputeEncoder $across = guard $this->open($ctx, [$found]) else ($e) {
+            return .error($e);
+        }
+        $across->setKernel(rayKernel($ctx->device, 'reflect_spatial'));
+        $across->upload($this->params, slot: 0);
+        $bound = $this->textures($ctx, $across, [$light, $place, $gbuffer->normal, $gbuffer->material], smooth: -1);
+        try $this->run($ctx, $across, [$found], $bound);
+        visu::profile::end();
+        return .ok;
+    }
+
+    private function bindTrace(RenderContext $ctx, ComputeEncoder $enc, GBufferData $gbuffer) : status<PipelineError>
+    {
+        try $ctx->frame->get<GiWorldData>()->bind($ctx, $enc);
+        try $this->textures($ctx, $enc, [$gbuffer->position, $gbuffer->normal, $gbuffer->material], smooth: -1);
+        $enc->bindTexture(3, $this->kept ?? $this->gpu->white, $this->gpu->linear);
+        ScreenFound $screen = guard $this->screen else {
+            $enc->bindTexture(4, $this->gpu->white, $this->gpu->point);
+            return .ok;
+        }
+        return computePooled($ctx, $enc, 4, $screen->color, $this->gpu->point);
+    }
+
+    /**
+     * `$from` in slots from 0 on, read point by point but for the one at `smooth`.
+     */
+    private const function textures(RenderContext $ctx, ComputeEncoder $enc, const array<TextureRef>& $from, smooth: int32 $smooth) : status<PipelineError>
+    {
+        foreach ($from as $i => $ref) {
+            Sampler $sampler = $this->gpu->point;
+            if ($i as int32 == $smooth) {
+                $sampler = $this->gpu->linear;
+            }
+
+            try computePooled($ctx, $enc, $i as uint32, $ref, $sampler);
+        }
+
+        return .ok;
+    }
+
+    /**
+     * An encoder that is about to write `$to`.
+     */
+    private const function open(RenderContext $ctx, const array<TextureRef>& $to) : result<ComputeEncoder, PipelineError>
+    {
+        foreach ($to as $ref) {
+            Texture $texture = guard $ctx->pool->getTexture($ref) else ($e) {
+                return .error(.pool($e));
+            }
+            $ctx->device->transitionTexture($texture, .storage);
+        }
+
+        return .ok($ctx->beginCompute());
+    }
+
+    /**
+     * Run what `$enc` is set up for into `$to`, unless it could not be, and end it.
+     */
+    private const function run(RenderContext $ctx, ComputeEncoder $enc, const array<TextureRef>& $to, status<PipelineError> $bound) : status<PipelineError>
+    {
+        if ($bound->failed()) {
+            $enc->endCompute();
+            return $bound;
+        }
+
+        foreach ($to as $i => $ref) {
+            Texture $texture = guard $ctx->pool->getTexture($ref) else ($e) {
+                $enc->endCompute();
+                return .error(.pool($e));
+            }
+            $enc->bindStorageTexture($i as uint32, $texture);
+        }
+
+        $enc->dispatch($this->lights->width as uint32, $this->lights->height as uint32);
+        $enc->endCompute();
+        foreach ($to as $ref) {
+            Texture $texture = guard $ctx->pool->getTexture($ref) else ($e) {
+                return .error(.pool($e));
+            }
+            $ctx->device->transitionTexture($texture, .shaderRead);
+        }
+
+        return .ok;
+    }
+}

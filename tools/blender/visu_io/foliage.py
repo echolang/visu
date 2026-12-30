@@ -18,7 +18,9 @@ A part whose spec says `cell` ends in an impostor (`impostor.py`): its nearest l
 from all round, `cell` texels a picture, on a square added to its last level. What the recipe put in
 that level is `<name>_shade`, a plain solid that only casts the shadow.
 
-`spec` keys: `cards` (texels, or [wide, tall]) and `far` (texels), `parts` {name: {"distances": [..], "cell": texels, "cullDistance": metres, "sway": share}}, `materials` ({material:
+The `errors` of a plant are judged by eye: `levels.py` cannot tell them, a leaf that lies elsewhere counts as a change.
+
+`spec` keys: `cards` (texels, or [wide, tall]) and `far` (texels), `parts` {name: {"errors": [millimetres, ..], "cell": texels, "cullDistance": metres, "sway": share}}, `materials` ({material:
 .vmat keys}), `depth` (how much the baked occlusion darkens the far colour, 0 to 1),
 `cardMip` ("max" keeps thin sprays from fading with distance; "box" keeps the holes of full ones, whose
 leaves would close into one blade under "max"; "coverage" keeps as much of a spray over the cutoff at
@@ -71,7 +73,7 @@ def publish(glb_path: Path, spec: dict[str, Any]) -> list[str]:
         middle, reach = impostor.shoot([game[part]], cards_of[part], folder, looks, PICTURES, said["cell"], float(spec.get("depth", 0.5)))
         _vtex(folder / f"{cards_of[part]}_albedo.vtex", {"format": "compressed"})
         _vtex(folder / f"{cards_of[part]}_normal.vtex", {"srgb": False, "format": "compressed"})
-        _add(game[f"_L{len(said['distances'])}_{part}"], impostor.card(f"{part}_card", middle, reach, bpy.data.materials.new(cards_of[part])))
+        _add(game[f"_L{len(said['errors'])}_{part}"], impostor.card(f"{part}_card", middle, reach, bpy.data.materials.new(cards_of[part])))
 
     objects = list(bpy.data.collections["game"].objects)
     for obj in bpy.data.objects:
@@ -91,7 +93,7 @@ def publish(glb_path: Path, spec: dict[str, Any]) -> list[str]:
         materials[stem].update(keys)
     used = {part: {m.name for o in objects if o.name == part or re.fullmatch(rf"_L\d+_{re.escape(part)}", o.name) for m in o.data.materials} for part in spec["parts"]}
     parts = [
-        {"name": part, "slots": {m: m for m in materials if m in used[part]}, "lod": said["distances"], "cullDistance": said.get("cullDistance", 0), "sway": said.get("sway", 0)}
+        {"name": part, "slots": {m: m for m in materials if m in used[part]}, "error": said["errors"], "cullDistance": said.get("cullDistance", 0), "sway": said.get("sway", 0)}
         for part, said in spec["parts"].items()
     ]
     export.write_asset(glb_path, export.assembly_for_parts(name, names.folder_id(glb_path), parts), materials, {})

@@ -10,8 +10,8 @@ reach below the ground.
 
 `spec` keys: `size`, `sizes`, `halves`, `compress`, `materials` as in `publish.py`, and
 
-    kinds       {"boulder": {"lods": [triangles, ..], "distances": [metres, ..], "cullDistance": metres}}
-                by what a part's name begins with, `boulder_03`
+    kinds       {"boulder": {"lods": [triangles, ..], "errors": [millimetres, ..], "cullDistance": metres}}
+                by what a part's name begins with, `boulder_03`; without `errors` each part is measured (levels.py)
     extrusion   atlas -> metres the light mesh may lie off the detailed one
 """
 
@@ -28,7 +28,7 @@ except ImportError:  # pragma: no cover - tests import the package without Blend
     bpy = None
     np = None
 
-from . import bake, check, export, lods, names
+from . import bake, check, export, levels as measuring, lods, names
 from .publish import _STEMS, _vtex, texels, tiled
 
 
@@ -57,7 +57,7 @@ def publish(sources: list, glb_path: Path, spec: dict[str, Any], root: Path) -> 
         atlases.setdefault(obj["visu_atlas"], []).append((obj.name, high, low))
     for obj in sources:
         obj.name += "_source"
-    materials, parts, meshes = {}, [], []
+    materials, parts, meshes, wanted = {}, [], [], set()
     for atlas, rows in atlases.items():
         if atlas == glb_path.stem:
             raise ValueError(f"atlas {atlas} has the model's own name: rename it")
@@ -94,12 +94,16 @@ def publish(sources: list, glb_path: Path, spec: dict[str, Any], root: Path) -> 
             levels = lods.make(low, said["lods"], work)
             _thinned(name, levels, said["lods"])
             meshes += [low, *levels]
-            parts.append({"name": name, "slots": {atlas: atlas}, "lod": said["distances"], "cullDistance": said.get("cullDistance", 0)})
+            if levels and "errors" not in said:
+                wanted.add(name)
+            parts.append({"name": name, "slots": {atlas: atlas}, "error": said.get("errors", []), "cullDistance": said.get("cullDistance", 0)})
         print(f"kit: {atlas}: {len(rows)} parts, {metres:.1f} m a tile, {size / metres:.0f} texels a metre ({time.time() - clock:.0f} s)", flush=True)
     for obj in meshes:
         obj.hide_render = False
     export.write_glb(bpy.context, meshes, glb_path)
     export.write_asset(glb_path, export.assembly_for_parts(glb_path.stem, names.folder_id(glb_path), parts), materials, {})
+    if measuring.fill(parts, wanted, glb_path):
+        export.write_asset(glb_path, export.assembly_for_parts(glb_path.stem, names.folder_id(glb_path), parts), materials, {})
     return check.problems(glb_path, density=2.6, centred=False, grounded=False, slivers=0.015)
 
 

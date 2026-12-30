@@ -1,0 +1,467 @@
+/**
+ * One kind of particle of a `ParticleEffect`: where it is born, how it moves, what it looks like over its
+ * life. All of it is worked out on the GPU from the particle's number and age.
+ *
+ * Fields of a layer in a `.vfx`, with what holds when one is left out. A pair is the least and the most.
+ *
+ * - `rate` (10) a second, `burst` (0) at once in a one-off, `life` ([1, 2]) seconds.
+ * - `shape` ("point"; "disc", "ball", "air"), `radius` (0), `height` (0) of a disc, `hollow` (0) the radius left free.
+ *   "air" fills a box `radius` and `height` to each side that stays round the emitter: what leaves it on one side comes
+ *   in on the other, so it is as thick however fast the emitter goes. For what is all round the eye.
+ * - `speed` ([0, 0]) out of there in a cone of `spread` (0) degrees round up, or away from a ball's middle.
+ *   `inherit` (0) is its share of the emitter's own speed.
+ * - `lift` (0, -9.8 falls), `drag` (0), `wind` (0) share of it, `eddies` (0) metres a second in swirls
+ *   `eddySize` (1) metres wide that change `eddySpeed` (1).
+ * - `size` (1) metres, a curve, times `sizes` ([1, 1]) of its own, `aspect` (1) its width by its height,
+ *   `turn` (0) and `spin` (0) degrees at most.
+ * - `colour` ([1, 1, 1]) linear, one or a list over its life, `opacity` (1) a curve, `lit` (1) how much light
+ *   it takes: lamps, the sun or the moon with their shadow, and `sky` (1) the share of the light from all round, which
+ *   knows no roof. `glow` (0) a curve times `cool` and `hot`, linear; `clear` (1) how much a glowing part lets through.
+ *   `blink` ([times a second, share of that time]) lets the glow come and go.
+ * - `sheet` a material whose colour map holds `across` by `down` pictures (red how hot, green how much it covers, blue
+ *   and alpha the way it goes), played `plays` (1) times a life, begun `anywhere` (false), `flow` (0).
+ *   Without one it is a soft ball, `ragged` (0) at its rim.
+ * - `fade` (0.1) metres before what it meets, `stretch` (0) seconds it is drawn out over, `foot` (false) it stands
+ *   on its place, `upright` (false) it only turns round. An upright one leans by `stretch` and is not drawn out;
+ *   on its foot it stays there as well, so a flame bends in the wind and does not walk off.
+ * - `floor` (false) it comes down at the emitter's own height and not lower, with `bounce` (0) and `slide` (0),
+ *   the shares of its fall and its slide that are left then.
+ * - `soft` (false) draws it in the smaller picture: for what is large and blurred.
+ *
+ * A curve is a number, a list of numbers spread over the life, or a list of [share of the life, number].
+ */
+
+namespace visu::graphics;
+
+use json;
+use std::math;
+use visu::asset::{vmatBool, vmatF32, vmatRgb, vmatStr, vmatVec2};
+use visu::math::{Vec2, Vec3, Vec4, radians};
+
+/**
+ * Points a curve is kept as.
+ */
+internal const int32 PARTICLE_CURVE = 8;
+
+/**
+ * Longest step, seconds: after a hitch particles go on from there and do not jump.
+ */
+public const float32 PARTICLE_STEP_MOST = 0.1f;
+
+/**
+ * std430 `ParticleLayer` in visu/particle.glsl.
+ */
+internal struct ParticleLayerGpu
+{
+    public Vec4[8] $tint;
+    public Vec4[2] $size;
+    public Vec4[2] $glow;
+    public Vec4 $cool;
+    public Vec4 $hot;
+    public Vec4 $place;
+    public Vec4 $throwing;
+    public Vec4 $life;
+    public Vec4 $force;
+    public Vec4 $eddy;
+    public Vec4 $sheet;
+    public Vec4 $look;
+    public Vec4 $ground;
+    public Vec4 $flow;
+    public Vec4 $extra;
+}
+
+private const array<string> LAYER_FIELDS = [
+    'name', 'rate', 'burst', 'life', 'shape', 'radius', 'height', 'hollow', 'speed', 'spread', 'inherit', 'lift', 'drag', 'wind',
+    'eddies', 'eddySize', 'eddySpeed', 'size', 'sizes', 'aspect', 'turn', 'spin', 'colour', 'opacity', 'lit', 'glow', 'cool', 'hot',
+    'clear', 'sheet', 'across', 'down', 'plays', 'anywhere', 'flow', 'ragged', 'fade', 'stretch', 'foot', 'upright', 'floor', 'bounce', 'slide', 'soft',
+    'sky', 'blink'
+];
+
+public class ParticleLayer
+{
+    public string $name = '';
+    public float32 $rate = 10.0f;
+    public int32 $burst = 0;
+    public Vec2 $life = Vec2(1.0f, 2.0f);
+
+    /**
+     * Drawn into the smaller picture.
+     */
+    public bool $soft = false;
+
+    /**
+     * Day and lamps light it, so it needs their shadows.
+     */
+    public bool $lit = true;
+
+    /**
+     * The material of its sheet by id, '' for a soft ball.
+     */
+    public string $sheet = '';
+
+    /**
+     * Metres from the emitter one of them gets at most, roughly.
+     */
+    public float32 $room = 1.0f;
+
+    /**
+     * Metres its largest is across.
+     */
+    public float32 $largest = 1.0f;
+    internal ParticleLayerGpu $row;
+
+    private constructor(ParticleLayerGpu $row)
+    {
+        $this->row = $row;
+    }
+
+    /**
+     * Slots it takes to have `$times` its rate in the air: a slot's turn comes again only once whoever
+     * was in it is gone, even after the longest step.
+     */
+    public const function slots(float32 $times) : int32
+    {
+        return particleSlots($this->rate * $times, $this->life->y);
+    }
+
+    /**
+     * A layer out of a `.vfx`, or what is wrong with it.
+     */
+    public static function read(json::Value $v) : result<ParticleLayer, string>
+    {
+        ordered_map<string, json::Value> $fields = guard $v->asObject() else {
+            return .error('a layer is not an object');
+        }
+        foreach ($fields->keys() as const &$key) {
+            if (!layerField($key)) {
+                return .error("a layer has no '{$key}'");
+            }
+        }
+
+        ParticleLayerGpu $row = blankLayer();
+        ParticleLayer $l = ParticleLayer($row);
+        $l->name = vmatStr($v, 'name', '');
+        $l->rate = vmatF32($v, 'rate', 10.0f);
+        $l->burst = vmatF32($v, 'burst', 0.0f) as int32;
+        $l->life = pair($v, 'life', Vec2(1.0f, 2.0f));
+        $l->soft = vmatBool($v, 'soft', false)->or(false);
+        $l->sheet = vmatStr($v, 'sheet', '');
+        if ($l->rate < 0.0f || $l->burst < 0) {
+            return .error("'{$l->name}': a rate cannot be below zero");
+        }
+
+        if ($l->life->x <= 0.0f || $l->life->y < $l->life->x) {
+            return .error("'{$l->name}': life is [least, most] seconds, above zero");
+        }
+
+        float32 $kind = 0.0f;
+        string $shape = vmatStr($v, 'shape', 'point');
+        if ($shape == 'disc') {
+            $kind = 1.0f;
+        } else if ($shape == 'ball') {
+            $kind = 2.0f;
+        } else if ($shape == 'air') {
+            $kind = 3.0f;
+        } else if ($shape != 'point') {
+            return .error("'{$l->name}': shape is point, disc, ball or air, not '{$shape}'");
+        }
+
+        float32 $radius = vmatF32($v, 'radius', 0.0f);
+        float32 $height = vmatF32($v, 'height', 0.0f);
+        if ($shape == 'air' && ($radius <= 0.0f || $height <= 0.0f)) {
+            return .error("'{$l->name}': air needs a radius and a height");
+        }
+
+        $row->place = Vec4($kind, $radius, $height, math::min(vmatF32($v, 'hollow', 0.0f), $radius));
+        Vec2 $speed = pair($v, 'speed', Vec2(0.0f, 0.0f));
+        $row->throwing = Vec4($speed->x, $speed->y, radians(vmatF32($v, 'spread', 0.0f)), vmatF32($v, 'inherit', 0.0f));
+        Vec2 $sizes = pair($v, 'sizes', Vec2(1.0f, 1.0f));
+        $row->life = Vec4($l->life->x, $l->life->y, $sizes->x, $sizes->y);
+        $row->force = Vec4(vmatF32($v, 'lift', 0.0f), vmatF32($v, 'drag', 0.0f), vmatF32($v, 'wind', 0.0f), vmatF32($v, 'eddies', 0.0f));
+        float32 $eddy = math::max(vmatF32($v, 'eddySize', 1.0f), 0.01f);
+        $row->eddy = Vec4(3.1415927f / $eddy, vmatF32($v, 'eddySpeed', 1.0f), radians(vmatF32($v, 'turn', 0.0f)), radians(vmatF32($v, 'spin', 0.0f)));
+        array<float32> $size = try curve($v, 'size', 1.0f);
+        array<float32> $opacity = try curve($v, 'opacity', 1.0f);
+        array<float32> $glow = try curve($v, 'glow', 0.0f);
+        array<Vec3> $colour = try colours($v);
+        float32 $widest = 0.0f;
+        for (int32 $i = 0; $i < PARTICLE_CURVE; $i++) {
+            usize $at = $i as usize;
+            $row->tint[$i] = Vec4($colour[$at], $opacity[$at]);
+            $widest = math::max($widest, $size[$at]);
+        }
+
+        for (int32 $i = 0; $i < 2; $i++) {
+            usize $at = ($i * 4) as usize;
+            $row->size[$i] = Vec4($size[$at], $size[$at + 1], $size[$at + 2], $size[$at + 3]);
+            $row->glow[$i] = Vec4($glow[$at], $glow[$at + 1], $glow[$at + 2], $glow[$at + 3]);
+        }
+
+        float32 $lit = vmatF32($v, 'lit', 1.0f);
+        $l->lit = $lit > 0.0f;
+        Vec3 $hot = vmatRgb($v, 'hot', Vec3(1.0f));
+        $row->cool = Vec4(vmatRgb($v, 'cool', $hot), math::clamp(vmatF32($v, 'clear', 1.0f), 0.0f, 1.0f));
+        $row->hot = Vec4($hot, $lit);
+        float32 $across = math::max(vmatF32($v, 'across', 1.0f), 1.0f);
+        float32 $down = math::max(vmatF32($v, 'down', 1.0f), 1.0f);
+        $row->sheet = Vec4(-1.0f, $across, $down, vmatF32($v, 'plays', 1.0f));
+        float32 $stretch = vmatF32($v, 'stretch', 0.0f);
+        $row->look = Vec4(vmatF32($v, 'fade', 0.1f), $stretch, flag($v, 'foot'), flag($v, 'upright'));
+        $row->ground = Vec4(vmatF32($v, 'bounce', 0.0f), vmatF32($v, 'slide', 0.0f), flag($v, 'floor'), vmatF32($v, 'ragged', 0.0f));
+        $row->flow = Vec4(vmatF32($v, 'flow', 0.0f), flag($v, 'anywhere'), math::max(vmatF32($v, 'aspect', 1.0f), 0.01f), 0.0f);
+        Vec2 $blink = pair($v, 'blink', Vec2(0.0f, 0.5f));
+        $row->extra = Vec4(vmatF32($v, 'sky', 1.0f), $blink->x, $blink->y, 0.0f);
+        $l->row = $row;
+        $l->largest = $widest * $sizes->y;
+        $l->room = $radius + $height + $l->largest + $speed->y * $stretch + travel($speed->y, $row->force, $l->life->y);
+        if ($shape == 'air') {
+            $l->room = $radius * 1.5f + $height + $l->largest;
+        }
+
+        return .ok($l);
+    }
+}
+
+/**
+ * Slots for `$rate` a second that live `$life` seconds at most.
+ */
+internal function particleSlots(float32 $rate, float32 $life) : int32
+{
+    return math::ceil($rate * ($life + PARTICLE_STEP_MOST)) as int32 + 1;
+}
+
+/**
+ * Metres something thrown at `$speed` comes along in `$life` seconds under `$force`, in a fresh wind.
+ */
+private function travel(float32 $speed, Vec4 $force, float32 $life) : float32
+{
+    float32 $drag = $force->y;
+    // what drags it holds it to the air's speed and to where lift and drag even out
+    float32 $carried = 3.0f * $force->z + 2.0f * $force->w;
+    if ($drag < 0.05f) {
+        return $speed * $life + 0.5f * math::abs($force->x) * $life * $life;
+    }
+
+    float32 $within = math::min($life, 1.0f / $drag);
+    return $speed * $within + (math::abs($force->x) / $drag + $carried) * $life;
+}
+
+private function layerField(const string& $key) : bool
+{
+    foreach (LAYER_FIELDS as const &$field) {
+        if ($field == $key) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+private function blankLayer() : ParticleLayerGpu
+{
+    Vec4 $none = Vec4(0.0f);
+    Vec4[8] $tint;
+    for (int32 $i = 0; $i < 8; $i++) {
+        $tint[$i] = $none;
+    }
+
+    Vec4[2] $size;
+    Vec4[2] $glow;
+    for (int32 $i = 0; $i < 2; $i++) {
+        $size[$i] = $none;
+        $glow[$i] = $none;
+    }
+
+    return ParticleLayerGpu($tint, $size, $glow, $none, $none, $none, $none, $none, $none, $none, $none, $none, $none, $none, $none);
+}
+
+private function flag(json::Value $v, string $key) : float32
+{
+    if (vmatBool($v, $key, false)->or(false)) {
+        return 1.0f;
+    }
+
+    return 0.0f;
+}
+
+/**
+ * One number for both ends, or [least, most].
+ */
+private function pair(json::Value $v, string $key, Vec2 $fallback) : Vec2
+{
+    return vmatVec2($v, $key, $fallback);
+}
+
+/**
+ * `$key` as `PARTICLE_CURVE` points over a life.
+ */
+internal function curve(json::Value $v, const string& $key, float32 $fallback) : result<array<float32>, string>
+{
+    array<float32> $at = array<float32>();
+    array<float32> $value = array<float32>();
+    json::Value? $got = $v->get($key);
+    if ($got == null) {
+        $at[] = 0.0f;
+        $value[] = $fallback;
+        return .ok(spread($at, $value));
+    }
+
+    json::Value $n = guard $got;
+    float64? $one = $n->asFloat();
+    if ($one != null) {
+        float64 $same = guard $one;
+        $at[] = 0.0f;
+        $value[] = $same as float32;
+        return .ok(spread($at, $value));
+    }
+
+    array<json::Value> $list = guard $n->asArray() else {
+        return .error("'{$key}' is a number or a list");
+    }
+    if ($list->empty()) {
+        return .error("'{$key}' is empty");
+    }
+
+    usize $many = $list->count();
+    for (usize $i = 0; $i < $many; $i++) {
+        float64? $number = $list[$i]->asFloat();
+        if ($number != null) {
+            float64 $x = guard $number;
+            $at[] = ($i as float32) / (math::max($many as int32 - 1, 1) as float32);
+            $value[] = $x as float32;
+            continue;
+        }
+
+        array<json::Value> $key2 = guard $list[$i]->asArray() else {
+            return .error("'{$key}' holds numbers or [share of the life, number]");
+        }
+        if ($key2->count() != 2) {
+            return .error("'{$key}' holds numbers or [share of the life, number]");
+        }
+
+        float32 $when = ($key2[0]->asFloat() ?? -1.0) as float32;
+        if ($when < 0.0f || $when > 1.0f || (!$at->empty() && $when < $at[$at->count() - 1])) {
+            return .error("'{$key}' goes from 0 to 1 in order");
+        }
+
+        $at[] = $when;
+        $value[] = ($key2[1]->asFloat() ?? 0.0) as float32;
+    }
+
+    return .ok(spread($at, $value));
+}
+
+/**
+ * `$value` at the shares `$at`, read at `PARTICLE_CURVE` even ones.
+ */
+private function spread(const array<float32>& $at, const array<float32>& $value) : array<float32>
+{
+    array<float32> $out = arr::room<float32>(PARTICLE_CURVE as usize);
+    usize $last = $at->count() - 1;
+    for (int32 $i = 0; $i < PARTICLE_CURVE; $i++) {
+        float32 $t = ($i as float32) / ((PARTICLE_CURVE - 1) as float32);
+        usize $k = 0;
+        while ($k < $last && $at[$k + 1] < $t) {
+            $k++;
+        }
+
+        if ($k == $last || $t <= $at[$k]) {
+            $out[] = $value[$k];
+            continue;
+        }
+
+        float32 $share = ($t - $at[$k]) / math::max($at[$k + 1] - $at[$k], 0.00001f);
+        $out[] = $value[$k] + ($value[$k + 1] - $value[$k]) * $share;
+    }
+
+    return $out;
+}
+
+/**
+ * `colour` over a life: one, or a list spread over it.
+ */
+private function colours(json::Value $v) : result<array<Vec3>, string>
+{
+    array<Vec3> $out = arr::room<Vec3>(PARTICLE_CURVE as usize);
+    array<json::Value> $list = array<json::Value>();
+    json::Value? $got = $v->get('colour');
+    if ($got != null) {
+        json::Value $n = guard $got;
+        array<json::Value> $held = guard $n->asArray() else {
+            return .error("'colour' is [r, g, b] or a list of them");
+        }
+        $list = $held;
+    }
+
+    if ($list->empty() || $list[0]->asFloat() != null) {
+        Vec3 $one = vmatRgb($v, 'colour', Vec3(1.0f));
+        for (int32 $i = 0; $i < PARTICLE_CURVE; $i++) {
+            $out[] = $one;
+        }
+
+        return .ok($out);
+    }
+
+    array<Vec3> $keys = array<Vec3>();
+    foreach ($list as $each) {
+        array<json::Value> $rgb = guard $each->asArray() else {
+            return .error("'colour' is [r, g, b] or a list of them");
+        }
+        if ($rgb->count() != 3) {
+            return .error("'colour' is [r, g, b] or a list of them");
+        }
+
+        $keys[] = Vec3(($rgb[0]->asFloat() ?? 0.0) as float32, ($rgb[1]->asFloat() ?? 0.0) as float32, ($rgb[2]->asFloat() ?? 0.0) as float32);
+    }
+
+    int32 $last = $keys->count() as int32 - 1;
+    for (int32 $i = 0; $i < PARTICLE_CURVE; $i++) {
+        float32 $x = ($i as float32) / ((PARTICLE_CURVE - 1) as float32) * ($last as float32);
+        int32 $k = math::min($x as int32, math::max($last - 1, 0));
+        int32 $next = math::min($k + 1, $last);
+        $out[] = $keys[$k as usize] + ($keys[$next as usize] - $keys[$k as usize]) * ($x - ($k as float32));
+    }
+
+    return .ok($out);
+}
+
+test a_curve_goes_through_its_keys
+{
+    json::Value $v = guard json::parse('{"a": [[0, 0], [0.5, 1], [1, 0]], "b": 3, "c": [0, 7]}');
+    array<float32> $a = guard curve($v, 'a', 0.0f);
+    assert($a->count() == 8 && $a[0] == 0.0f && $a[7] == 0.0f && $a[3] > 0.8f && $a[4] > 0.8f);
+    array<float32> $b = guard curve($v, 'b', 0.0f);
+    assert($b[0] == 3.0f && $b[7] == 3.0f);
+    array<float32> $c = guard curve($v, 'c', 0.0f);
+    assert(math::abs($c[3] - 3.0f) < 0.001f && math::abs($c[7] - 7.0f) < 0.001f);
+    array<float32> $d = guard curve($v, 'none', 0.5f);
+    assert($d[5] == 0.5f);
+}
+
+test a_layer_says_what_is_wrong_with_it
+{
+    json::Value $typo = guard json::parse('{"rat": 3}');
+    assert(ParticleLayer::read($typo)->failure()->contains("'rat'"));
+    json::Value $life = guard json::parse('{"life": [2, 1]}');
+    assert(ParticleLayer::read($life)->failed());
+    json::Value $shape = guard json::parse('{"shape": "cube"}');
+    assert(ParticleLayer::read($shape)->failure()->contains('cube'));
+    json::Value $order = guard json::parse('{"size": [[0.5, 1], [0.2, 2]]}');
+    assert(ParticleLayer::read($order)->failed());
+    json::Value $colour = guard json::parse('{"colour": [[1, 0]]}');
+    assert(ParticleLayer::read($colour)->failed());
+    json::Value $good = guard json::parse('{"rate": 20, "life": [1, 3], "colour": [[1, 0, 0], [0, 0, 1]], "soft": true}');
+    ParticleLayer $l = guard ParticleLayer::read($good);
+    assert($l->soft && $l->rate == 20.0f && $l->row->tint[0]->x == 1.0f && $l->row->tint[7]->z == 1.0f);
+}
+
+test a_slot_is_free_again_when_its_turn_comes
+{
+    // births come a second apart by 1 / rate: a full round takes longer than the longest life and a step
+    foreach ([1.0f, 13.0f, 120.0f, 2000.0f] as $rate) {
+        foreach ([0.2f, 1.7f, 9.0f] as $life) {
+            float32 $round = (particleSlots($rate, $life) as float32) / $rate;
+            assert($round >= $life + PARTICLE_STEP_MOST);
+        }
+    }
+}
