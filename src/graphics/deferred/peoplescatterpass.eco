@@ -10,10 +10,24 @@ use visu::math::Vec4;
 internal struct PeopleScatterUniforms
 {
     public Vec4 $spread;
+    public Vec4 $light;
+    public Vec4 $medium;
+    public Vec4 $dark;
 
-    public constructor(Vec4 $spread)
+    public constructor(const PeopleLight& $people, float32 $turn)
     {
-        $this->spread = $spread;
+        float32 $fresh = 1.0f;
+        if ($people->model == SkinModel::old) {
+            $fresh = 0.0f;
+        }
+        float32 $bare = 0.0f;
+        if ($people->view == SkinView::bare) {
+            $bare = 1.0f;
+        }
+        $this->spread = Vec4($people->spread, $turn);
+        $this->light = Vec4($people->light, $fresh);
+        $this->medium = Vec4($people->medium, $bare);
+        $this->dark = Vec4($people->dark, 0.0f);
     }
 }
 
@@ -41,6 +55,7 @@ internal class PeopleScatterPass : Pass
         $io->reads($data->skin);
         $io->reads($gbuffer->position);
         $io->reads($gbuffer->albedo);
+        $io->reads($gbuffer->depth);
         $io->writes($frame->get<LightPassData>()->target);
     }
 
@@ -56,7 +71,7 @@ internal class PeopleScatterPass : Pass
         $this->gpu->camera->bind($enc);
         // the taps turn with the frame, which TAA averages; the same turn every run at a pinned clock
         float32 $turn = (($ctx->device->frameIndex() % (8 as uint64)) as float32) * 0.7853982f;
-        $enc->upload(PeopleScatterUniforms(Vec4($this->people->spread, $turn)), slot: 0);
+        $enc->upload(PeopleScatterUniforms($this->people, $turn), slot: 0);
         guard $this->bindInputs($ctx, $enc) else ($e) {
             $enc->endRender();
             return .error($e);
@@ -74,6 +89,7 @@ internal class PeopleScatterPass : Pass
         try bindPooled($ctx, $enc, 0, $data->rest, $point);
         try bindPooled($ctx, $enc, 1, $data->skin, $point);
         try bindPooled($ctx, $enc, 2, $gbuffer->position, $point);
-        return bindPooled($ctx, $enc, 3, $gbuffer->albedo, $point);
+        try bindPooled($ctx, $enc, 3, $gbuffer->albedo, $point);
+        return bindPooled($ctx, $enc, 4, $gbuffer->depth, $point);
     }
 }

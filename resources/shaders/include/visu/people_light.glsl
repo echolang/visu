@@ -1,24 +1,44 @@
 /**
  * How the light pass's people variants light skin, hair and eyes (visu/people_surface.glsl wrote
- * them). Skin sends its diffuse light to `g_skin` instead of returning it, over the square root of
- * its albedo: people_scatter.frag blurs it as light spreads under skin and takes the other root.
+ * them). Skin sends its diffuse light to `g_skin` instead of returning it, without its colour:
+ * people_scatter.frag blurs it as light spreads under skin and lays the colour on after, as a
+ * photograph has seen the light spread already (Golubev 2018). The old model (0)
+ * splits the colour over both sides of the blur by its root.
  */
 #ifndef VISU_PEOPLE_LIGHT_GLSL
 #define VISU_PEOPLE_LIGHT_GLSL
 
 #include "visu/people_surface.glsl"
 #include "visu/people_contact.glsl"
+#include "visu/self_shade.glsl"
+#include "visu/eye.glsl"
 
 vec3 g_skin = vec3(0.0);
+// the share of the skin's colour that lies on the light before it spreads
+vec3 g_dye = vec3(1.0);
+// skin of the new model, 1 with today's lobes and 2 with the two measured ones
+int g_model = 0;
+// how much the place mirrors, against an even skin
+float g_gloss = 1.0;
+// the share of the light all round this skin sees past the person, and how far up it comes from
+float g_sees = 1.0;
+float g_lean = 0.0;
 // how much light comes through this skin
 float g_through = 0.0;
+// millimetres of flesh between this side and where the light went in, none where it is too thick
+float g_slab = -1.0;
 vec3 g_strand = vec3(0.0);
 // how far this strand's scales tip its glint along it
 float g_tip = 0.0;
 // 1 for a strand on top, 0 for one deep among the others
 float g_open = 1.0;
+// an eye: the normal of what lies under its wet skin, and how much of that is iris
+vec3 g_inner = vec3(0.0, 1.0, 0.0);
+float g_iris = 0.0;
 // what the lids leave of the light on this place of the eyeball
 float g_lids = 1.0;
+// what lids and lashes leave of the one direction its wet skin mirrors
+float g_mirror = 1.0;
 
 const int FOLD_TAPS = 8;
 
@@ -62,46 +82,81 @@ void people_lids(vec2 uv, vec3 relative, inout PBRSurface s)
     float near = clamp(metre.y * u_resolution.y * 0.0012 - 0.4, 0.0, 1.0);
     if (near <= 0.0) {
         g_lids = 0.6;
+        g_mirror = 0.7;
         s.ao *= 0.6;
         return;
     }
 
-    float turn = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float turn = 6.2831853 * g_dither;
     float cover = 0.0;
     float total = 0.0;
     float tears = 0.0;
-    for (int i = 0; i < 16; i++) {
+    float before = 0.0;
+    float looked = 0.0;
+    vec3 R = reflect(-s.V, s.N);
+    for (int i = 0; i < 25; i++) {
         float a = float(i) * 2.39996323 + turn;
-        float r = i < 5 ? 0.0007 : 0.0055 * sqrt((float(i) - 4.0) / 12.0);
+        float r = i < 5 ? 0.0009 : 0.0055 * sqrt((float(i) - 4.5 + 0.5 * g_dither) / 20.5);
         vec2 at = uv + vec2(cos(a), sin(a)) * r * metre;
         uint id = gbuffer_id_decode(textureLod(gbuffer_id, at, 0.0).r);
         float lid = id == GBUFFER_ID_SKIN ? 1.0 : id == GBUFFER_ID_HAIR ? 0.5 : 0.0;
         // light comes from above, so the upper lid takes more of it
-        float above = (textureLod(gbuffer_position, at, 0.0).xyz - relative).y;
+        vec3 to = textureLod(gbuffer_position, at, 0.0).xyz - relative;
+        float above = to.y;
         if (i < 5) {
             tears += above < 0.0 && lid > 0.75 ? 0.5 : 0.0;
         } else {
             float w = above > 0.0 ? 1.5 : 0.6;
             cover += lid * w;
             total += w;
+            // only what stands where the mirror looks is seen in it
+            float there = max(dot(to, R) * inversesqrt(max(dot(to, to), 1e-10)), 0.0);
+            before += lid * there * there;
+            looked += there * there;
         }
     }
 
     g_lids = mix(0.6, 1.0 - 0.75 * smoothstep(0.05, 0.75, cover / total), near);
     s.ao *= g_lids;
+    g_mirror = mix(0.7, 1.0 - 0.85 * smoothstep(0.15, 0.85, before / max(looked, 0.5)), near);
     // blood in the lids colours what light gets in under them
     s.albedo *= mix(vec3(0.92, 0.66, 0.58), vec3(1.0), smoothstep(0.25, 1.0, g_lids));
     tears = min(tears, 1.0) * near;
-    s.N = normalize(mix(s.N, normalize(s.V + vec3(0.0, 0.9, 0.0)), tears * 0.45));
-    s.F0 = mix(s.F0, vec3(0.035), tears);
+    s.N = normalize(mix(s.N, normalize(s.V + vec3(0.0, 1.1, 0.0)), tears * 0.7));
+    s.F0 = mix(s.F0, vec3(0.016), tears);
+    // it is a rounded edge of water a few tenths of a millimetre wide: what it mirrors is drawn out
+    s.roughness = mix(s.roughness, max(s.roughness, 0.42), tears);
 }
 
-void people_begin(GBuffer g, inout PBRSurface s)
+/**
+ * The share of the light from `L` that gets to this skin past the person themselves, softly: four
+ * numbers know no edge. For the lights nobody looks up a shadow of a person for.
+ */
+float people_sees(vec3 N, vec3 L)
+{
+    if (g_sees > 0.995) {
+        return 1.0;
+    }
+    vec3 way = N + vec3(0.0, g_lean, 0.0);
+    way *= inversesqrt(max(dot(way, way), 1e-4));
+    float open = max(0.5 + 0.75 * dot(N, L), 0.1);
+    return clamp(g_sees * max(0.5 + 0.75 * dot(way, L), 0.0) / open, 0.0, 1.0);
+}
+
+// `model` is visu::graphics::PeopleLight.word
+void people_begin(GBuffer g, float model, inout PBRSurface s)
 {
     people_place(g.id, g.relative, s.N);
     if (g.id == GBUFFER_ID_SKIN) {
         g_through = people_through(g.finish);
         s.F0 = vec3(0.028);
+        g_sees = 1.0 - g.metallic;
+        g_lean = self_shade_lean(1.0 - g.crown / GBUFFER_CROWN_MOST);
+        s.metallic = 0.0;
+        g_model = int(mod(model, 4.0) + 0.5);
+        g_dye = g_model > 0 ? vec3(1.0) : sqrt(s.albedo);
+        // oil lies on nose and forehead: the smoother a place, the more it mirrors too
+        g_gloss = g_model > 0 ? mix(0.65, 1.35, clamp((0.62 - s.roughness) / 0.28, 0.0, 1.0)) : 1.0;
         s.specular = 1.0;
         s.ao *= people_fold(v_uv);
     } else if (g.id == GBUFFER_ID_HAIR) {
@@ -121,8 +176,15 @@ void people_begin(GBuffer g, inout PBRSurface s)
     } else if (g.id == GBUFFER_ID_CLOTH) {
         s.ao *= mix(1.0, people_fold(v_uv), 0.8);
     } else {
-        s.F0 = vec3(0.025);
+        // the film of oil on the tears mirrors more than the water under it
+        s.F0 = vec3(0.034);
         s.specular = 1.0;
+        g_sees = 1.0 - g.metallic;
+        g_iris = g.crown / GBUFFER_CROWN_MOST;
+        g_inner = eye_unpack(vec2(texture(gbuffer_material, v_uv).b, g.finish));
+        s.ao = texture(gbuffer_ao, v_uv).r * g_sees;
+        s.metallic = 0.0;
+        s.sheen = 0.0;
         people_lids(v_uv, g.relative, s);
     }
 }
@@ -181,6 +243,51 @@ vec3 people_hair_lit(vec3 T, vec3 N, vec3 V, vec3 L, vec3 color, float vis)
     return ((glint + back) * faces + through) * g_open * vis + mass * vis;
 }
 
+// the share of the light that gets through the surface of skin at this angle, 1 straight on
+float people_enters(float x)
+{
+    float g = 1.0 - clamp(x, 0.0, 1.0);
+    return 1.0 - g * g * g * g * g;
+}
+
+/**
+ * The highlight of skin as measured on faces: two Blinn-Phong lobes of 12 and 48 (Riviere et al.
+ * 2020), narrower where the skin is smoother than an even one. Oily places have more of the narrow one.
+ */
+vec3 people_gloss(PBRSurface s, vec3 H, vec3 S)
+{
+    float NdotL = max(dot(s.N, S), 0.0);
+    float NdotV = max(dot(s.N, s.V), 1e-3);
+    if (NdotL <= 0.0) {
+        return vec3(0.0);
+    }
+    float NdotH = clamp(dot(s.N, H), 0.0, 1.0);
+    float keen = clamp(0.26 / max(s.roughness * s.roughness, 1e-3), 0.4, 8.0);
+    vec2 n = vec2(12.0, 48.0) * keen;
+    vec2 lobes = (n + 2.0) / (2.0 * PI) * pow(vec2(NdotH), n);
+    float D = mix(lobes.x, lobes.y, clamp(0.25 + 0.35 * (g_gloss - 0.65) / 0.7, 0.0, 1.0));
+    float a = sqrt(2.0 / (n.x + 2.0));
+    float seen = 0.5 / max(mix(2.0 * NdotL * NdotV, NdotL + NdotV, a), 1e-3);
+    float g = 1.0 - clamp(dot(s.V, H), 0.0, 1.0);
+    return (s.F0 + (1.0 - s.F0) * g * g * g * g * g) * D * seen;
+}
+
+/**
+ * What comes out of `g_slab` millimetres of flesh lit from behind, of light that fell on it squarely.
+ * Most of it wandered: blood and pigment take the blue and the green within a millimetre and leave the
+ * red for several. A little of it bounced once and goes on nearly straight, so thin places brighten
+ * toward the light (Zhang and d'Eon 2025 take one such step inside beside the blur).
+ */
+vec3 people_slab(vec3 V, vec3 L)
+{
+    vec3 wandered = 0.42 * exp(-g_slab * vec3(0.34, 0.82, 1.45));
+    float c = dot(-V, L);
+    const float G = 0.75;
+    float ahead = (1.0 - G * G) / pow(1.0 + G * G - 2.0 * G * c, 1.5);
+    vec3 once = 0.10 * min(ahead, 6.0) * exp(-g_slab * vec3(0.9, 1.4, 2.1));
+    return wandered + once;
+}
+
 /**
  * The diffuse and the highlight of one light. `S` is the highlight's own direction (a lamp has a
  * size), `beyond` the share of it that reaches the far side of thin skin.
@@ -204,23 +311,35 @@ vec3 people_lit(PBRSurface s, vec3 L, vec3 S, vec3 radiance, float vis, float be
     vec3 H = normalize(s.V + S);
     vec3 F;
     if (g_person == GBUFFER_ID_SKIN) {
-        vec3 sharp = pbr_specular(s.N, s.V, H, S, s.F0, s.roughness * 0.72, F);
-        vec3 broad = pbr_specular(s.N, s.V, H, S, s.F0, min(s.roughness * 1.35, 1.0), F);
-        vec3 root = sqrt(s.albedo);
-        g_skin += root * radiance * lit * vis / PI;
+        vec3 gloss;
+        if (g_model == 2) {
+            gloss = people_gloss(s, H, S);
+        } else {
+            vec3 sharp = pbr_specular(s.N, s.V, H, S, s.F0, s.roughness * 0.72, F);
+            vec3 broad = pbr_specular(s.N, s.V, H, S, s.F0, min(s.roughness * 1.35, 1.0), F);
+            gloss = mix(broad, sharp, 0.35);
+        }
+        vec3 root = g_dye;
+        // what the surface mirrors never got in, and never gets out either; the photograph the
+        // colour is from was lit and seen straight on
+        float enters = g_model > 0 ? people_enters(NdotL) * people_enters(dot(s.N, s.V)) * 1.01 : 1.0;
+        g_skin += root * radiance * lit * vis * enters / PI;
         // through an ear or a nostril the light comes out red
-        float turned = clamp(0.35 - NdotL * 0.9, 0.0, 1.0);
-        g_skin += root * vec3(1.0, 0.20, 0.09) * radiance * turned * g_through * g_through * beyond * 0.16 / PI;
+        if (g_model == 0) {
+            float turned = clamp(0.35 - NdotL * 0.9, 0.0, 1.0);
+            g_skin += root * vec3(1.0, 0.20, 0.09) * radiance * turned * g_through * g_through * beyond * 0.16 / PI;
+        } else if (g_slab >= 0.0) {
+            // round the edge of the light the blur has done it already
+            g_skin += root * people_slab(s.V, L) * radiance * smoothstep(0.0, 0.35, -NdotL) * beyond / PI;
+        }
         // the down on a cheek catches the light where one looks along it
         float edge = 1.0 - max(dot(s.N, s.V), 0.0);
         g_skin += root * radiance * vis * edge * edge * edge * edge * max((NdotL + 0.4) / 1.4, 0.0) * 0.07;
-        return mix(broad, sharp, 0.35) * radiance * lit * vis;
+        return gloss * g_gloss * radiance * lit * vis;
     }
 
     vec3 spec = pbr_specular(s.N, s.V, H, S, s.F0, s.roughness, F);
-    // the ball is soft inside: light wraps a little
-    float soft = max((NdotL + 0.25) / 1.25, 0.0);
-    return (s.albedo / PI * soft + spec * lit) * radiance * vis * g_lids;
+    return (s.albedo / PI * eye_under(s.N, g_inner, L, g_iris) + spec * lit) * radiance * vis * g_lids;
 }
 
 #endif

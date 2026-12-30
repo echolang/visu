@@ -89,6 +89,11 @@ public const int32 VSM_QUIET_FRAMES = 3;
 private const int32 VSM_UNREAD_FRAMES = 60;
 
 /**
+ * Frames after it woke until its pages are there: read before, whoever steps up to a lamp would flash.
+ */
+private const int32 VSM_READY_FRAMES = 12;
+
+/**
  * The widest light radius a change is assumed to be seen by: a change farther than the shadow
  * distance plus this from the eye leaves every drawn shadow as it was. A headlight-sized spot
  * reaches about 25 m.
@@ -193,6 +198,22 @@ public class ShadowAtlas
     private int32 $unread;
 
     /**
+     * People read pages in a frame that traces the lamps' shadows (`LampRays`): no ray meets a person,
+     * and without a page no hat would shade the face under it.
+     */
+    internal bool $people;
+
+    /**
+     * And nobody else does, so only their pixels ask for any.
+     */
+    internal bool $only;
+
+    /**
+     * Frames it has been awake, up to `VSM_READY_FRAMES`.
+     */
+    private int32 $awake;
+
+    /**
      * Slots of lights that changed this frame, for the invalidation kernel.
      */
     private array<uint32> $slots;
@@ -253,8 +274,19 @@ public class ShadowAtlas
         $this->quiet = 0;
         $this->wanted = true;
         $this->unread = 0;
+        $this->people = false;
+        $this->only = false;
+        $this->awake = 0;
         $this->drawing = false;
         $this->lastView = Mat4();
+    }
+
+    /**
+     * Whether people are to take the lamps' shadows from its pages in a frame that traces them.
+     */
+    internal const function forPeople() : bool
+    {
+        return $this->people && $this->enabled && $this->awake >= VSM_READY_FRAMES;
     }
 
     public const function ready() : bool
@@ -266,7 +298,7 @@ public class ShadowAtlas
      * Receivers, cache, allocation and the pages' caster cull, after the G-buffer is written.
      * Outside any encoder.
      */
-    public function update(RenderContext $ctx, LightClusterData $clusters, GpuScene $scene, Texture $position) : void
+    public function update(RenderContext $ctx, LightClusterData $clusters, GpuScene $scene, Texture $position, Texture $ids) : void
     {
         LightTable $lights = $clusters->table;
         $this->scene = $scene;
@@ -286,6 +318,10 @@ public class ShadowAtlas
             // what changed meanwhile was not kept
             $this->forget();
             $this->quiet = 0;
+            $this->awake = 0;
+        }
+        if (!$asleep) {
+            $this->awake = std::math::min($this->awake + 1, VSM_READY_FRAMES);
         }
 
         if ($asleep || !$this->enabled || $lights->casting <= 0 || $clusters->main->rows <= 0) {
@@ -334,6 +370,10 @@ public class ShadowAtlas
         $this->device->fillBuffer($viewsState, $stateOffset + (VSM_STATE_PAIRED * 4) as uint64, 4, 0 as uint32);
         TransientSlice $boxes = $this->uploadBoxes();
         LightCull $main = $clusters->main;
+        float32 $only = 0.0f;
+        if ($this->only) {
+            $only = 1.0f;
+        }
         VsmParams $params = VsmParams(
             $view: $camera->view,
             $eye: Vec4($camera->position, $camera->projection->c1->y),
@@ -344,7 +384,7 @@ public class ShadowAtlas
             $frame: $this->frame,
             $budget: $this->budget(),
             $boxes: ($this->boxes->count() + $this->moved->count()) as uint32,
-            $shadow: Vec4($this->shadowDistance, $this->slots->count() as float32, $this->movingBias, 0.0f)
+            $shadow: Vec4($this->shadowDistance, $this->slots->count() as float32, $this->movingBias, $only)
         );
 
         ComputeEncoder $enc = $ctx->beginCompute();
@@ -367,6 +407,7 @@ public class ShadowAtlas
         $enc->setKernel($request);
         $enc->upload($params, slot: 0);
         $enc->bindTexture(0, $position, $this->pointSampler());
+        $enc->bindTexture(1, $ids, $this->pointSampler());
         $enc->bindStorage(0, $lights->buffer());
         $main->bindCompute($enc);
         $enc->bindStorage(4, $requests);

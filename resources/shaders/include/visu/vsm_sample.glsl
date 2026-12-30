@@ -8,6 +8,11 @@
 #include "visu/vsm.glsl"
 #include "visu/light_gpu.glsl"
 
+// `vsm_soft`: places it looks at, and how far round, in texels and at least in metres
+const int VSM_SOFT_TAPS = 12;
+const float VSM_SOFT_TEXELS = 2.2;
+const float VSM_SOFT_LEAST = 0.004;
+
 layout(std430, set = 2, binding = 4) readonly buffer VsmPageTable {
     uint u_vsm_table[];
 };
@@ -72,6 +77,84 @@ float vsm_lookup(uint slot, vec3 L, float radius, vec3 P, float footprint, float
         return clamp(1.0 - shadow / 9.0, 0.0, 1.0);
     }
     return missing;
+}
+
+/**
+ * The same for a place on somebody. A texel is some millimetres there, wider than a lock of hair: read hard,
+ * a lock is a blot and the edge of a hat's shade jumps from texel to texel as the head moves. Twelve places
+ * round `P` on the plane that faces `N`, turned by `noise`, each between its four texels, make one soft edge.
+ */
+float vsm_soft(uint slot, vec3 L, float radius, vec3 P, vec3 N, float footprint, float mipBias, float noise)
+{
+    vec3 d = P - L;
+    uint face = vsm_face(d);
+    vec3 v = vsm_view(face, d);
+    if (v.z <= VSM_NEAR) {
+        return 1.0;
+    }
+
+    uint gen = u_vsm_gens[slot] & VSM_GEN_MASK;
+    uint base = slot * VSM_LIGHT_PAGES;
+    float missing = -1.0;
+    uint m = vsm_mip(footprint, v.z, mipBias);
+    for (; m < VSM_MIPS; m++) {
+        uint entry = u_vsm_table[base + vsm_page_index(face, m, vsm_page_xy(v.xy / v.z, m))];
+        if (entry != VSM_NONE) {
+            if ((entry >> 16u) == gen) {
+                break;
+            }
+            missing = -2.0;
+        }
+    }
+    if (m == VSM_MIPS) {
+        return missing;
+    }
+
+    // what the looks share is worked out before them
+    float texel = 2.0 * v.z / (VSM_FACE / float(1u << m));
+    float wide = max(texel * VSM_SOFT_TEXELS, VSM_SOFT_LEAST);
+    vec3 side = normalize(cross(N, abs(N.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 along = vsm_view(face, side) * wide;
+    vec3 over = vsm_view(face, cross(N, side)) * wide;
+    float pages = float(vsm_mip_side(m));
+    uint row = vsm_mip_side(m);
+    uint first = base + face * VSM_FACE_PAGES + vsm_mip_offset(m);
+    // zero-to-one depth of a face depth z is far.x - far.y / z
+    float f = max(radius, VSM_NEAR * 2.0);
+    vec2 far = vec2(f / (f - VSM_NEAR), f / (f - VSM_NEAR) * VSM_NEAR);
+    float turn = noise * 8.6831857;
+    vec2 way = vec2(cos(turn), sin(turn));
+    float open = 0.0;
+    float found = 0.0;
+    for (int k = 0; k < VSM_SOFT_TAPS; k++) {
+        // the first four lie all round, near and far: where they agree there is no edge
+        if (k == 4 && found == 4.0 && (open == 0.0 || open == 4.0)) {
+            break;
+        }
+
+        vec2 r = way * sqrt((float((k * 5) % VSM_SOFT_TAPS) + 0.5) / float(VSM_SOFT_TAPS));
+        // on by the golden angle
+        way = vec2(way.x * -0.7373688 - way.y * 0.6754903, way.x * 0.6754903 + way.y * -0.7373688);
+        vec3 q = v + along * r.x + over * r.y;
+        vec2 uv = clamp(q.xy / q.z * 0.5 + 0.5, 0.0, 0.99999) * pages;
+        uvec2 xy = uvec2(uv);
+        uint entry = u_vsm_table[first + xy.y * row + xy.x];
+        // the page beside it may not be there: the others speak for it
+        if (entry == VSM_NONE || (entry >> 16u) != gen) {
+            continue;
+        }
+
+        // the cell holds the page and a guard round it
+        vec2 t = (uv - vec2(xy)) * float(VSM_PAGE) + float(VSM_GUARD) - 0.5;
+        uvec2 lo = uvec2(t);
+        vec2 w = t - vec2(lo);
+        uint at = (entry & VSM_ENTRY_PAGE) * VSM_CELL_TEXELS + lo.y * VSM_CELL + lo.x;
+        vec4 stored = vec4(u_vsm_atlas[at], u_vsm_atlas[at + 1u], u_vsm_atlas[at + VSM_CELL], u_vsm_atlas[at + VSM_CELL + 1u]);
+        vec4 lit = step(vec4(far.x - far.y / (q.z - texel * 1.5)), stored);
+        open += mix(mix(lit.x, lit.y, w.x), mix(lit.z, lit.w, w.x), w.y);
+        found += 1.0;
+    }
+    return found > 0.0 ? clamp(open / found, 0.0, 1.0) : 1.0;
 }
 
 float vsm_visibility(uint slot, vec3 L, float radius, vec3 P, float footprint, float mipBias)

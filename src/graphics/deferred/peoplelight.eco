@@ -15,6 +15,13 @@ use visu::math::Vec3;
 private const usize PEOPLE_SEEN_MOST = 64;
 private const float32 PEOPLE_ROOM = 0.25f;
 
+/**
+ * Metres, as near as the lens brings them, within which somebody takes a lamp's shadow from its pages
+ * where the rest is traced, and how much farther before they let go.
+ */
+private const float32 PEOPLE_PAGES = 8.0f;
+private const float32 PEOPLE_PAGES_SLACK = 2.0f;
+
 public class PeopleLight
 {
     /**
@@ -23,8 +30,25 @@ public class PeopleLight
     public bool $enabled = true;
 
     /**
-     * How far red, green and blue light spreads under skin: `d` of Burley's curve, metres, the
-     * published distances of skin (3.67, 1.37 and 0.68 mm) over his 3.5.
+     * Where lamp shadows are traced (`LampRays`), whoever is near still reads the shadow pages: no ray
+     * meets a person, so nothing else gives a hat's shadow on a face an edge.
+     */
+    public bool $lampPages = true;
+
+    public SkinModel $model = .measured;
+    public SkinView $view = .all;
+
+    /**
+     * How far red, green and blue light spreads under light, medium and dark skin: `d` of Burley's
+     * curve, metres, as fitted to real people (arXiv 2611.14451, figure 14).
+     */
+    public Vec3 $light = Vec3(0.000522f, 0.000427f, 0.000357f);
+    public Vec3 $medium = Vec3(0.000522f, 0.000345f, 0.000259f);
+    public Vec3 $dark = Vec3(0.000408f, 0.000278f, 0.000161f);
+
+    /**
+     * The same for everybody in the old model, the published distances of skin (3.67, 1.37 and
+     * 0.68 mm) over his 3.5.
      */
     public Vec3 $spread = Vec3(0.00105f, 0.00039f, 0.00019f);
 
@@ -32,6 +56,12 @@ public class PeopleLight
      * Someone is in view this frame.
      */
     private bool $seen = false;
+
+    /**
+     * How near the nearest in view is, metres as the lens brings them, and whether they read pages.
+     */
+    private float32 $nearest = 1000000.0f;
+    private bool $paged = false;
 
     /**
      * Where everybody in view stands, the first `PEOPLE_SEEN_MOST` of them.
@@ -45,6 +75,7 @@ public class PeopleLight
     internal function begin() : void
     {
         $this->seen = false;
+        $this->nearest = 1000000.0f;
         $this->bounds->clear();
     }
 
@@ -58,6 +89,7 @@ public class PeopleLight
         }
 
         $this->seen = true;
+        $this->nearest = std::math::min($this->nearest, $camera->lens->seen($bounds));
         $this->bounds[] = $bounds;
     }
 
@@ -78,6 +110,28 @@ public class PeopleLight
         }
 
         return false;
+    }
+
+    /**
+     * The model and the view in one number, as the light pass's people programs take it.
+     */
+    internal const function word() : float32
+    {
+        return $this->model->word() + $this->view->word() * 4.0f;
+    }
+
+    /**
+     * Whether people read the lamps' shadow pages this frame though the rest of it is traced.
+     */
+    internal function takesPages() : bool
+    {
+        float32 $reach = PEOPLE_PAGES;
+        if ($this->paged) {
+            $reach = PEOPLE_PAGES + PEOPLE_PAGES_SLACK;
+        }
+
+        $this->paged = $this->lampPages && $this->active() && $this->nearest < $reach;
+        return $this->paged;
     }
 
     internal const function active() : bool

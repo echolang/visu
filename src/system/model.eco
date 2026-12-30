@@ -1547,7 +1547,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         if ($this->cpu == null) {
             // the GPU views read the swept box; the shadows change where the row was rewritten
             $draw->bounds = $bounds;
-            $this->noteMover($e, $bounds, $h->anyCast, $eye);
+            $this->noteMover($e, $bounds, $h->anyCast, $eye, still: $this->scene->still);
         }
 
         $this->keepMoving($e, $rec, $update);
@@ -1603,7 +1603,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         $bounds->extend($h->model->bounds->transformed($now));
         SceneRow $row = $this->staticRow($rec, $static, $bounds, $h->anyCast);
         $this->scene->write($rec->row, $row, moving: decomposePose($was), decomposePose($now));
-        $this->noteMover($e, $bounds, $h->anyCast, $eye);
+        $this->noteMover($e, $bounds, $h->anyCast, $eye, still: $this->scene->still);
         $this->keepMoving($e, $rec, $update);
     }
 
@@ -1691,7 +1691,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             DynamicDraw& $draw = $this->tables->dynamics->at($rec->slot as usize);
             $draw->world = $world;
             $draw->bounds = $bounds;
-            $this->noteMover($e, $bounds, $h->anyCast, $eye);
+            $this->noteMover($e, $bounds, $h->anyCast, $eye, still: $this->scene->still);
         }
     }
 
@@ -1745,7 +1745,12 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             }
             $rec->shown = true;
             $rec->frame = $this->moverFrame;
-            $this->noteMover($skin->entity, $skin->bounds, $h->anyCast, $eye);
+            float32 $still = $this->scene->still;
+            if ($skin->close) {
+                $still = 0.0f;
+            }
+
+            $this->noteMover($skin->entity, $skin->bounds, $h->anyCast, $eye, still: $still);
         }
 
         // a skin that dropped out of the palette this frame draws nothing until it is back
@@ -1815,7 +1820,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
             $draw->bounds = $bounds;
             $what->stood = $world;
             $what->seen = $this->moverFrame;
-            $this->noteMover($id, $bounds, $h->anyCast, $eye);
+            $this->noteMover($id, $bounds, $h->anyCast, $eye, still: $this->scene->still);
         }
     }
 
@@ -1823,9 +1828,10 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
      * A caster that moved changes the point-light shadows under where it was drawn and where
      * it is: at once near the eye, every `MOVER_SHADOW_EVERY` frames farther out (the flame
      * flicker hides the lag) and every `MOVER_SHADOW_IDLE` while it hardly moves, then over the whole
-     * sweep so no stale shadow is left. O(1) a mover.
+     * sweep so no stale shadow is left. `$still` is how far it may go and still count as hardly
+     * moving. O(1) a mover.
      */
-    private function noteMover(Entity $e, const AABB& $bounds, bool $casts, Vec3 $eye) : void
+    private function noteMover(Entity $e, const AABB& $bounds, bool $casts, Vec3 $eye, still: float32 $still) : void
     {
         if (!$casts) {
             return;
@@ -1852,7 +1858,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
         // each mover takes its turn on its own frame of the cycle, so the redraws spread out
         bool $turn = (($this->moverFrame + ($e->fold() as int32)) % MOVER_SHADOW_EVERY) == 0;
         bool $near = length($bounds->center() - $eye) < MOVER_SHADOW_NEAR;
-        bool $strays = $track->strayed($bounds, $this->scene->still);
+        bool $strays = $track->strayed($bounds, $still);
         bool $waited = $this->moverFrame - $track->at >= MOVER_SHADOW_IDLE;
         if (($turn && ($strays || $waited)) || ($near && $strays)) {
             $this->scene->move($track->swept);
@@ -1930,6 +1936,7 @@ public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, Ou
 
             SkinDraw $draw = SkinDraw($id, $handles, $world, $bounds, $skin->tint, $skin->lodBias, $base as float32, $world);
             $draw->shown = $skin->shown;
+            $draw->close = $h->person && $lens->seen($bounds) < PERSON_SHADOW_CLOSE;
             if ($h->person && $skin->shown) {
                 $this->renderer->people->show($view, $bounds);
             }

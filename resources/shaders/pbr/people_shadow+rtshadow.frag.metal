@@ -67,15 +67,15 @@ uint gbuffer_id_decode(thread const float& t)
 }
 
 static inline __attribute__((always_inline))
-void people_place(thread const uint& id, thread const float3& relative, thread const float3& normal, thread uint& g_person, thread float3& g_at, thread float3& g_faces, thread float& g_metre, thread float& g_dither, thread float& g_grain, constant CameraUniforms& _550, thread float4& gl_FragCoord)
+void people_place(thread const uint& id, thread const float3& relative, thread const float3& normal, thread uint& g_person, thread float3& g_at, thread float3& g_faces, thread float& g_metre, thread float& g_dither, thread float& g_grain, constant CameraUniforms& _632, thread float4& gl_FragCoord)
 {
     g_person = id;
     g_at = relative;
     g_faces = normal;
-    g_metre = ((abs(_550.u_projection[1].y) * 0.5) * _550.u_resolution.y) / fast::max(-(float3x3(_550.u_view[0].xyz, _550.u_view[1].xyz, _550.u_view[2].xyz) * relative).z, 0.0500000007450580596923828125);
+    g_metre = ((abs(_632.u_projection[1].y) * 0.5) * _632.u_resolution.y) / fast::max(-(float3x3(_632.u_view[0].xyz, _632.u_view[1].xyz, _632.u_view[2].xyz) * relative).z, 0.0500000007450580596923828125);
     float3 off = abs(relative);
     g_grain = fast::max(exp2(floor(log2(fast::max(fast::max(off.x, off.y), fast::max(off.z, 0.001000000047497451305389404296875)))) - 10.0) - 0.001000000047497451305389404296875, 0.0);
-    g_dither = fract((52.98291778564453125 * fract(dot(gl_FragCoord.xy, float2(0.067110560834407806396484375, 0.005837149918079376220703125)))) + dot(_550.u_jitter.xy * _550.u_resolution.xy, float2(3.650000095367431640625, 1.5499999523162841796875)));
+    g_dither = fract((52.98291778564453125 * fract(dot(gl_FragCoord.xy, float2(0.067110560834407806396484375, 0.005837149918079376220703125)))) + dot(_632.u_jitter.xy * _632.u_resolution.xy, float2(3.650000095367431640625, 1.5499999523162841796875)));
 }
 
 static inline __attribute__((always_inline))
@@ -85,11 +85,11 @@ float2 ndc_from_uv(thread const float2& uv)
 }
 
 static inline __attribute__((always_inline))
-float3 unstepped(thread const float3& relative, thread float& g_dither, constant CameraUniforms& _550, thread float2& v_uv)
+float3 unstepped(thread const float3& relative, thread float& g_dither, constant CameraUniforms& _632, thread float2& v_uv)
 {
     float2 param = v_uv;
-    float4 far = _550.u_inverse_projection * float4(ndc_from_uv(param), 1.0, 1.0);
-    float3 way = fast::normalize(transpose(float3x3(_550.u_view[0].xyz, _550.u_view[1].xyz, _550.u_view[2].xyz)) * (far.xyz / float3(far.w)));
+    float4 far = _632.u_inverse_projection * float4(ndc_from_uv(param), 1.0, 1.0);
+    float3 way = fast::normalize(transpose(float3x3(_632.u_view[0].xyz, _632.u_view[1].xyz, _632.u_view[2].xyz)) * (far.xyz / float3(far.w)));
     float3 off = abs(relative);
     float rounded = exp2(floor(log2(fast::max(fast::max(off.x, off.y), fast::max(off.z, 0.001000000047497451305389404296875)))) - 10.0);
     return way * (dot(relative, way) + ((g_dither - 0.5) * rounded));
@@ -102,28 +102,28 @@ float person_exit(thread const float3& relative, constant PersonShadowUniforms& 
     int count = int(_141.u_person_head.x);
     for (int i = 0; i < count; i++)
     {
-        PersonTile _463;
-        _463.centre = _141.u_person[i].centre;
-        _463.across = _141.u_person[i].across;
-        _463.up = _141.u_person[i].up;
-        _463.along = _141.u_person[i].along;
-        _463.rect = _141.u_person[i].rect;
-        PersonTile t = _463;
+        PersonTile _546;
+        _546.centre = _141.u_person[i].centre;
+        _546.across = _141.u_person[i].across;
+        _546.up = _141.u_person[i].up;
+        _546.along = _141.u_person[i].along;
+        _546.rect = _141.u_person[i].rect;
+        PersonTile t = _546;
         float3 at = relative - t.centre.xyz;
         float2 q = float2(dot(t.across.xyz, at) * t.across.w, dot(t.up.xyz, at) * t.up.w);
         float deep = t.centre.w - 6.0;
         float along = dot(t.along.xyz, at);
-        bool _503 = all(abs(q) < float2(1.0));
-        bool _510;
-        if (_503)
+        bool _585 = all(abs(q) < float2(1.0));
+        bool _592;
+        if (_585)
         {
-            _510 = abs(along) < deep;
+            _592 = abs(along) < deep;
         }
         else
         {
-            _510 = _503;
+            _592 = _585;
         }
-        if (_510)
+        if (_592)
         {
             exit = fast::max(exit, along + deep);
         }
@@ -195,82 +195,82 @@ float shadow_gather(texture2d_array<float> shadowmap, sampler shadowmapSmplr, th
         before = float2(1.0) - after;
         uv = (floor(at) + float2(0.5)) / size;
     }
-    float _1032;
-    float _1040;
-    float _1050;
-    float _1058;
+    float _1105;
+    float _1113;
+    float _1123;
+    float _1131;
     for (int x = -1; x <= 1; x++)
     {
         for (int y = -1; y <= 1; y++)
         {
             float2 sample_uv = uv + (float2(float(x), float(y)) * texel.xy);
-            bool _994 = sample_uv.x < 0.0;
-            bool _1001;
-            if (!_994)
+            bool _1067 = sample_uv.x < 0.0;
+            bool _1074;
+            if (!_1067)
             {
-                _1001 = sample_uv.x > 1.0;
+                _1074 = sample_uv.x > 1.0;
             }
             else
             {
-                _1001 = _994;
+                _1074 = _1067;
             }
-            bool _1008;
-            if (!_1001)
+            bool _1081;
+            if (!_1074)
             {
-                _1008 = sample_uv.y < 0.0;
+                _1081 = sample_uv.y < 0.0;
             }
             else
             {
-                _1008 = _1001;
+                _1081 = _1074;
             }
-            bool _1015;
-            if (!_1008)
+            bool _1088;
+            if (!_1081)
             {
-                _1015 = sample_uv.y > 1.0;
+                _1088 = sample_uv.y > 1.0;
             }
             else
             {
-                _1015 = _1008;
+                _1088 = _1081;
             }
-            if (_1015)
+            if (_1088)
             {
                 continue;
             }
-            float3 _1026 = float3(sample_uv, float(shadow_index));
-            float closest = shadowmap.sample(shadowmapSmplr, _1026.xy, uint(rint(_1026.z))).x;
+            float3 _1099 = float3(sample_uv, float(shadow_index));
+            float closest = shadowmap.sample(shadowmapSmplr, _1099.xy, uint(rint(_1099.z))).x;
             if (x < 0)
             {
-                _1032 = before.x;
+                _1105 = before.x;
             }
             else
             {
                 if (x > 0)
                 {
-                    _1040 = after.x;
+                    _1113 = after.x;
                 }
                 else
                 {
-                    _1040 = 1.0;
+                    _1113 = 1.0;
                 }
-                _1032 = _1040;
+                _1105 = _1113;
             }
             if (y < 0)
             {
-                _1050 = before.y;
+                _1123 = before.y;
             }
             else
             {
                 if (y > 0)
                 {
-                    _1058 = after.y;
+                    _1131 = after.y;
                 }
                 else
                 {
-                    _1058 = 1.0;
+                    _1131 = 1.0;
                 }
-                _1050 = _1058;
+                _1123 = _1131;
             }
-            float weight = _1032 * _1050;
+            float weight = _1105 * _1123;
             shadow += (((current_depth - bias0) > closest) ? weight : 0.0);
             taps += weight;
         }
@@ -295,15 +295,15 @@ float shadow_sample(texture2d_array<float> shadowmap, sampler shadowmapSmplr, th
 }
 
 static inline __attribute__((always_inline))
-float cascades(thread const float3& world, thread const float3& normal, thread float& g_dither, constant CameraUniforms& _550, constant PeopleShadowUniforms& _1121, texture2d_array<float> shadowmap, sampler shadowmapSmplr)
+float cascades(thread const float3& world, thread const float3& normal, thread float& g_dither, constant CameraUniforms& _632, constant PeopleShadowUniforms& _1194, texture2d_array<float> shadowmap, sampler shadowmapSmplr)
 {
-    float param = (_550.u_view * float4(world, 1.0)).z;
-    float4 param_1 = _1121.u_splits;
+    float param = (_632.u_view * float4(world, 1.0)).z;
+    float4 param_1 = _1194.u_splits;
     int c = csm_index(param, param_1);
-    float4x4 space = _1121.u_light_space[c];
+    float4x4 space = _1194.u_light_space[c];
     float texel = 2.0 / (length(float3(space[0].x, space[1].x, space[2].x)) * float(int3(shadowmap.get_width(), shadowmap.get_height(), shadowmap.get_array_size()).x));
-    float3 side = fast::normalize(cross(_1121.u_key.xyz, (abs(_1121.u_key.y) < 0.9900000095367431640625) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
-    float3 over = cross(_1121.u_key.xyz, side);
+    float3 side = fast::normalize(cross(_1194.u_key.xyz, (abs(_1194.u_key.y) < 0.9900000095367431640625) ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+    float3 over = cross(_1194.u_key.xyz, side);
     float shut = 0.0;
     for (int i = 0; i < 4; i++)
     {
@@ -311,10 +311,10 @@ float cascades(thread const float3& world, thread const float3& normal, thread f
         float r = (texel * 1.39999997615814208984375) * sqrt((float(i) + 0.5) / 4.0);
         float3 param_2 = world + (((side * cos(a)) + (over * sin(a))) * r);
         float3 param_3 = normal;
-        float3 param_4 = _1121.u_key.xyz;
+        float3 param_4 = _1194.u_key.xyz;
         float4x4 param_5 = space;
         int param_6 = c;
-        bool param_7 = _1121.u_key.w > 0.5;
+        bool param_7 = _1194.u_key.w > 0.5;
         shut += shadow_sample(shadowmap, shadowmapSmplr, param_2, param_3, param_4, param_5, param_6, param_7);
     }
     return 1.0 - (shut * 0.25);
@@ -412,28 +412,28 @@ float person_open(thread const float3& relative, thread const float3& normal, th
 }
 
 static inline __attribute__((always_inline))
-float people_contact(thread const float3& L, thread const float& reach, thread uint& g_person, thread float3& g_at, thread float3& g_faces, thread float& g_metre, thread float& g_dither, thread float& g_grain, constant CameraUniforms& _550, texture2d<float> gbuffer_position, sampler gbuffer_positionSmplr, texture2d<float> gbuffer_id, sampler gbuffer_idSmplr)
+float people_contact(thread const float3& L, thread const float& reach, thread uint& g_person, thread float3& g_at, thread float3& g_faces, thread float& g_metre, thread float& g_dither, thread float& g_grain, constant CameraUniforms& _632, texture2d<float> gbuffer_position, sampler gbuffer_positionSmplr, texture2d<float> gbuffer_id, sampler gbuffer_idSmplr)
 {
-    bool _634 = (g_person == 7u) || (g_person == 8u);
-    bool _642;
-    if (!_634)
+    bool _708 = (g_person == 7u) || (g_person == 8u);
+    bool _716;
+    if (!_708)
     {
-        _642 = (g_metre * reach) < 6.0;
+        _716 = (g_metre * reach) < 6.0;
     }
     else
     {
-        _642 = _634;
+        _716 = _708;
     }
-    bool _650;
-    if (!_642)
+    bool _724;
+    if (!_716)
     {
-        _650 = dot(g_faces, L) <= 0.0;
+        _724 = dot(g_faces, L) <= 0.0;
     }
     else
     {
-        _650 = _642;
+        _724 = _716;
     }
-    if (_650)
+    if (_724)
     {
         return 1.0;
     }
@@ -444,20 +444,20 @@ float people_contact(thread const float3& L, thread const float& reach, thread u
         float k = (float(i) + g_dither) / 14.0;
         float t = ((reach * k) * k) + 0.000600000028498470783233642578125;
         float3 at = start + (L * t);
-        float4 clip = _550.u_projection_view * float4(at + _550.u_camera_position.xyz, 1.0);
+        float4 clip = _632.u_projection_view * float4(at + _632.u_camera_position.xyz, 1.0);
         float2 param = clip.xy / float2(clip.w);
         float2 uv = uv_from_ndc(param);
-        bool _715 = any(uv < float2(0.0));
-        bool _722;
-        if (!_715)
+        bool _789 = any(uv < float2(0.0));
+        bool _796;
+        if (!_789)
         {
-            _722 = any(uv > float2(1.0));
+            _796 = any(uv > float2(1.0));
         }
         else
         {
-            _722 = _715;
+            _796 = _789;
         }
-        if (_722)
+        if (_796)
         {
             break;
         }
@@ -478,12 +478,36 @@ float people_contact(thread const float3& L, thread const float& reach, thread u
 }
 
 static inline __attribute__((always_inline))
-float people_through(thread const float& finish)
+float person_flesh(thread const float3& relative, thread const float& _noise, constant PersonShadowUniforms& _141, texture2d_array<float> person_shadow_map, sampler person_shadow_mapSmplr)
 {
-    return fast::clamp((1.0 - finish) / 0.4900000095367431640625, 0.0, 1.0);
+    int count = int(_141.u_person_head.x);
+    for (int i = 0; i < count; i++)
+    {
+        float3 at = relative - _141.u_person[i].centre.xyz;
+        float sum = 0.0;
+        float hits = 0.0;
+        for (int k = 0; k < 6; k++)
+        {
+            float a = (float(k) + _noise) * 2.3999631404876708984375;
+            int param = i;
+            float3 param_1 = at;
+            float2 param_2 = (float2(cos(a), sin(a)) * sqrt((float(k) + _noise) / 6.0)) * 0.002199999988079071044921875;
+            float gap = person_gap(param, param_1, param_2, _141, person_shadow_map, person_shadow_mapSmplr);
+            if (gap > 0.00039999998989515006542205810546875)
+            {
+                sum += gap;
+                hits += 1.0;
+            }
+        }
+        if (hits > 0.0)
+        {
+            return sum / hits;
+        }
+    }
+    return -1.0;
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant PeopleShadowUniforms& _1121 [[buffer(2)]], constant CameraUniforms& _550 [[buffer(3)]], constant PersonShadowUniforms& _141 [[buffer(4)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d<float> gbuffer_normal [[texture(1)]], texture2d<float> gbuffer_material [[texture(2)]], texture2d<float> gbuffer_id [[texture(3)]], texture2d_array<float> shadowmap [[texture(4)]], texture2d_array<float> person_shadow_map [[texture(5)]], texture2d<float> rtshadow [[texture(6)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler gbuffer_normalSmplr [[sampler(1)]], sampler gbuffer_materialSmplr [[sampler(2)]], sampler gbuffer_idSmplr [[sampler(3)]], sampler shadowmapSmplr [[sampler(4)]], sampler person_shadow_mapSmplr [[sampler(5)]], sampler rtshadowSmplr [[sampler(6)]], float4 gl_FragCoord [[position]])
+fragment fs_out fs(fs_in in [[stage_in]], constant PeopleShadowUniforms& _1194 [[buffer(2)]], constant CameraUniforms& _632 [[buffer(3)]], constant PersonShadowUniforms& _141 [[buffer(4)]], texture2d<float> gbuffer_position [[texture(0)]], texture2d<float> gbuffer_normal [[texture(1)]], texture2d<float> gbuffer_id [[texture(3)]], texture2d_array<float> shadowmap [[texture(4)]], texture2d_array<float> person_shadow_map [[texture(5)]], texture2d<float> rtshadow [[texture(6)]], sampler gbuffer_positionSmplr [[sampler(0)]], sampler gbuffer_normalSmplr [[sampler(1)]], sampler gbuffer_idSmplr [[sampler(3)]], sampler shadowmapSmplr [[sampler(4)]], sampler person_shadow_mapSmplr [[sampler(5)]], sampler rtshadowSmplr [[sampler(6)]], float4 gl_FragCoord [[position]])
 {
     fs_out out = {};
     uint g_person = 0u;
@@ -500,102 +524,103 @@ fragment fs_out fs(fs_in in [[stage_in]], constant PeopleShadowUniforms& _1121 [
     }
     float3 relative = gbuffer_position.sample(gbuffer_positionSmplr, in.v_uv).xyz;
     float3 normal = fast::normalize(gbuffer_normal.sample(gbuffer_normalSmplr, in.v_uv).xyz);
-    float3 L = _1121.u_key.xyz;
+    float3 L = _1194.u_key.xyz;
     uint param_1 = id;
     float3 param_2 = relative;
     float3 param_3 = normal;
-    people_place(param_1, param_2, param_3, g_person, g_at, g_faces, g_metre, g_dither, g_grain, _550, gl_FragCoord);
+    people_place(param_1, param_2, param_3, g_person, g_at, g_faces, g_metre, g_dither, g_grain, _632, gl_FragCoord);
     float3 param_4 = relative;
-    relative = unstepped(param_4, g_dither, _550, in.v_uv);
+    relative = unstepped(param_4, g_dither, _632, in.v_uv);
     g_at = relative;
     bool hair = id == 7u;
     float3 param_5 = relative;
     float exit = person_exit(param_5, _141);
-    float3 world = relative + _550.u_camera_position.xyz;
+    float3 world = relative + _632.u_camera_position.xyz;
     float open = 1.0;
     float2 traced = rtshadow.sample(rtshadowSmplr, in.v_uv).xy;
     if (traced.y < 1.0)
     {
-        float _1365;
+        float _1438;
         if (exit > 0.0)
         {
             float3 param_6 = world + (L * (exit + 0.0500000007450580596923828125));
             float3 param_7 = L;
-            _1365 = cascades(param_6, param_7, g_dither, _550, _1121, shadowmap, shadowmapSmplr);
+            _1438 = cascades(param_6, param_7, g_dither, _632, _1194, shadowmap, shadowmapSmplr);
         }
         else
         {
             float3 param_8 = world;
             float3 param_9 = normal;
-            _1365 = cascades(param_8, param_9, g_dither, _550, _1121, shadowmap, shadowmapSmplr);
+            _1438 = cascades(param_8, param_9, g_dither, _632, _1194, shadowmap, shadowmapSmplr);
         }
-        open = _1365;
+        open = _1438;
     }
     open = mix(open, traced.x, traced.y);
     float through = open;
+    float thin = 0.0;
     if (open > 0.0)
     {
         float facing = dot(normal, L);
-        bool _1411;
+        bool _1485;
         if (!hair)
         {
-            _1411 = facing > ((id == 9u) ? (-0.5) : 0.0);
+            _1485 = facing > ((id == 9u) ? (-0.5) : 0.0);
         }
         else
         {
-            _1411 = hair;
+            _1485 = hair;
         }
-        if (_1411)
+        if (_1485)
         {
-            float _1416;
+            float _1490;
             if (hair)
             {
-                _1416 = 0.0;
+                _1490 = 0.0;
             }
             else
             {
-                _1416 = 1.0 - smoothstep(0.0, 0.449999988079071044921875, facing);
+                _1490 = 1.0 - smoothstep(0.0, 0.449999988079071044921875, facing);
             }
-            float graze = _1416;
+            float graze = _1490;
             bool cloth = id == 9u;
-            float _1429;
+            float _1503;
             if (hair)
             {
-                _1429 = 0.01200000010430812835693359375;
+                _1503 = 0.01200000010430812835693359375;
             }
             else
             {
-                _1429 = cloth ? 0.00999999977648258209228515625 : 0.0035000001080334186553955078125;
+                _1503 = cloth ? 0.00999999977648258209228515625 : 0.0035000001080334186553955078125;
             }
-            float least = (_1429 + (0.02999999932944774627685546875 * graze)) + g_grain;
-            float _1446;
+            float least = (_1503 + (0.02999999932944774627685546875 * graze)) + g_grain;
+            float _1520;
             if (hair)
             {
-                _1446 = 0.007000000216066837310791015625;
+                _1520 = 0.007000000216066837310791015625;
             }
             else
             {
-                _1446 = cloth ? 0.006000000052154064178466796875 : 0.00120000005699694156646728515625;
+                _1520 = cloth ? 0.006000000052154064178466796875 : 0.00120000005699694156646728515625;
             }
-            float soft = _1446 + (0.01200000010430812835693359375 * graze);
+            float soft = _1520 + (0.01200000010430812835693359375 * graze);
             float3 param_10 = relative;
             float3 param_11 = normal;
             float param_12 = least;
             float param_13 = soft;
             float param_14 = g_dither;
             open *= person_open(param_10, param_11, param_12, param_13, param_14, _141, person_shadow_map, person_shadow_mapSmplr);
-            float _1473;
+            float _1547;
             if (open > 0.0)
             {
                 float3 param_15 = L;
                 float param_16 = 0.0199999995529651641845703125;
-                _1473 = people_contact(param_15, param_16, g_person, g_at, g_faces, g_metre, g_dither, g_grain, _550, gbuffer_position, gbuffer_positionSmplr, gbuffer_id, gbuffer_idSmplr);
+                _1547 = people_contact(param_15, param_16, g_person, g_at, g_faces, g_metre, g_dither, g_grain, _632, gbuffer_position, gbuffer_positionSmplr, gbuffer_id, gbuffer_idSmplr);
             }
             else
             {
-                _1473 = 1.0;
+                _1547 = 1.0;
             }
-            open *= _1473;
+            open *= _1547;
         }
         else
         {
@@ -604,28 +629,24 @@ fragment fs_out fs(fs_in in [[stage_in]], constant PeopleShadowUniforms& _1121 [
                 open = 0.0;
             }
         }
-        bool _1491 = id == 6u;
-        bool _1503;
-        if (_1491)
+        if ((id == 6u) && (facing < 0.100000001490116119384765625))
         {
-            float param_17 = gbuffer_material.sample(gbuffer_materialSmplr, in.v_uv).w;
-            _1503 = people_through(param_17) > 0.300000011920928955078125;
-        }
-        else
-        {
-            _1503 = _1491;
-        }
-        if (_1503)
-        {
-            float3 param_18 = relative;
-            float3 param_19 = L;
-            float param_20 = 0.017999999225139617919921875;
-            float param_21 = 0.00120000005699694156646728515625;
-            float param_22 = g_dither;
-            through *= person_open(param_18, param_19, param_20, param_21, param_22, _141, person_shadow_map, person_shadow_mapSmplr);
+            float3 param_17 = relative;
+            float param_18 = g_dither;
+            float flesh = person_flesh(param_17, param_18, _141, person_shadow_map, person_shadow_mapSmplr);
+            if ((flesh > 0.0) && (flesh < 0.01600000075995922088623046875))
+            {
+                thin = 1.0 - sqrt(flesh / 0.01600000075995922088623046875);
+                float3 param_19 = relative;
+                float3 param_20 = L;
+                float param_21 = 0.0192000009119510650634765625;
+                float param_22 = 0.00120000005699694156646728515625;
+                float param_23 = g_dither;
+                through *= person_open(param_19, param_20, param_21, param_22, param_23, _141, person_shadow_map, person_shadow_mapSmplr);
+            }
         }
     }
-    out.fragment_color = float4(open, through, 0.0, 1.0);
+    out.fragment_color = float4(open, through, thin, 1.0);
     return out;
 }
 

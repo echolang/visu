@@ -100,6 +100,7 @@ layout(location = 6) in vec3 v_previous;
 #if defined(SKINNED) && !defined(PREPASS)
 layout(location = 9) in vec4 v_push;
 layout(location = 10) in vec3 v_from_eye;
+layout(location = 7) in vec4 v_shade;
 #endif
 
 #if !defined(SKINNED) && !defined(PREPASS)
@@ -189,6 +190,8 @@ void main()
 #include "visu/wear.glsl"
 #else
 #include "visu/people_surface.glsl"
+#include "visu/eye.glsl"
+#include "visu/self_shade.glsl"
 #include "visu/cloth.glsl"
 #endif
 
@@ -257,6 +260,8 @@ void main()
     albedo *= v_tint.rgb;
 #ifdef SKINNED
     float smooth_by = 1.0;
+    float pore = 1.0;
+    float lost = 0.0;
     vec3 strand = albedo;
     if ((flags & (MODEL_CLOTH | MODEL_SKIN)) != 0 && (flags & MODEL_MAP_ALBEDO) != 0) {
         vec3 dye = mat.base_color.rgb;
@@ -275,8 +280,10 @@ void main()
     if ((flags & MODEL_MAP_NORMAL) != 0) {
 #ifdef SKINNED
         // a person's map keeps z: how long the mean normal is says how smooth the spot is
-        vec3 tn = MAP_SAMPLE(mat.maps0.y, uv).rgb * 2.0 - 1.0;
+        vec4 bump = MAP_SAMPLE(mat.maps0.y, uv);
+        vec3 tn = bump.rgb * 2.0 - 1.0;
         smooth_by = length(tn);
+        pore = bump.a;
 #else
         vec3 tn = tangent_normal(MAP_SAMPLE(mat.maps0.y, uv).rg);
 #endif
@@ -292,8 +299,12 @@ void main()
     // the close-up layer: rg a tangent-space normal, b cavity around 0.5. Its mips fade it to
     // nothing with distance
     if (mat.detail.y > 0.0) {
-        vec3 fine = table_sample(uint(mat.surface.w + 0.5), MODEL_TABLE_SAMPLER, uv * mat.detail.x).rgb;
+        vec4 fine = table_sample(uint(mat.surface.w + 0.5), MODEL_TABLE_SAMPLER, uv * mat.detail.x);
         vec2 tilt = (fine.xy * 2.0 - 1.0) * mat.detail.y;
+#ifdef SKINNED
+        // alpha is the slope squared, four times: what a mip has evened out of the slope itself is lost
+        lost = max(fine.a * 0.25 * mat.detail.y * mat.detail.y - dot(tilt, tilt), 0.0);
+#endif
         n = normalize(n + t * tilt.x + b * tilt.y);
         albedo *= mix(1.0, fine.z * 2.0, min(mat.detail.y, 1.0));
 #ifndef SKINNED
@@ -356,16 +367,36 @@ void main()
 #ifdef SKINNED
     if ((flags & (MODEL_SKIN | MODEL_HAIR | MODEL_EYE)) != 0) {
         PersonPixel person;
+        float iris = 0.0;
         if ((flags & MODEL_SKIN) != 0) {
-            person = people_skin(mat, flags, uv, albedo, n, t, b, smooth_by);
+            person = people_skin(mat, flags, uv, albedo, n, t, b, smooth_by, pore, lost);
         } else if ((flags & MODEL_HAIR) != 0) {
             person = people_hair(mat, (flags & MODEL_MAP_ALBEDO) != 0 ? strand : vec3(0.16, 0.5, 0.5), n, t, b, v_uv.y);
         } else {
-            person = people_eye(mat, uv, strand, n, t, b, u_camera_position.xyz - v_position);
+            EyePixel eye = eye_surface(mat, uv, strand, n, t, b, u_camera_position.xyz - v_position);
+            vec2 inner = eye_pack(eye.inner);
+            person = PersonPixel(eye.albedo, eye.normal, eye.roughness, 0.0, inner.y, inner.x, GBUFFER_ID_EYE);
+            iris = eye.iris;
         }
 
+        float lean = 0.0;
+        if (person.id == GBUFFER_ID_SKIN || person.id == GBUFFER_ID_EYE) {
+            // neither is a metal, so that byte says how much of what is round it the person hides
+            vec2 sees = self_shade_skin(v_shade, person.normal, normalize(v_normal));
+            if (person.id == GBUFFER_ID_SKIN) {
+                // what stands in the way is mostly skin and hair near by, and gives some light back
+                // and some wanders in between the strands, as it does onto the strands themselves
+                sees.x = mix(0.08, 1.0, sees.x);
+                sees.x /= 1.0 - 0.6 * dot(person.albedo, vec3(0.30, 0.59, 0.11)) * (1.0 - sees.x);
+            }
+            person.metallic = 1.0 - sees.x;
+            lean = sees.y;
+        } else if (person.id == GBUFFER_ID_HAIR) {
+            person.ao = self_shade_hair(self_shade_strands(v_shade, person.normal), person.albedo * person.albedo);
+        }
         gbuffer_write(v_position, person.normal, person.albedo, person.metallic, person.roughness, vec3(0.0), person.ao, person.id);
         gbuffer_finish(person.finish);
+        gbuffer_lean(person.id == GBUFFER_ID_EYE ? 1.0 - iris : self_shade_pack(lean));
 #ifdef VISU_GBUFFER_MOTION
         gbuffer_motion(v_position, v_previous);
 #endif

@@ -33,6 +33,9 @@ void people_place(uint id, vec3 relative, vec3 normal)
         + dot(u_jitter.xy * u_resolution.xy, vec2(3.65, 1.55)));
 }
 
+// metres of flesh no light gets through any more
+const float SKIN_SLAB_MOST = 0.016;
+
 // how much light comes through skin with this finish
 float people_through(float finish)
 {

@@ -26,8 +26,8 @@
 // the base (above or below M) and d the detail kept. Colour scales by the luminance change, so
 // chromaticity is kept. The curve is this variant's TONEMAP_METHOD (`ToneCurve.program` picks
 // the variant): ACES (the default, after its pre-exposure in u_tm_exposure.w), Khronos PBR
-// Neutral, Reinhard, or the filmic curve, which runs per channel in a wide gamut with white
-// balance folded into the matrix that enters it.
+// Neutral, Reinhard, or the filmic curve, which runs per channel in a wide gamut. White balance is
+// in the matrix that goes before every curve.
 //
 // With `grade` the display colour then goes through the colour grade's table (`GradeTable`) and is
 // dithered, since a grade stretches an 8-bit target.
@@ -119,6 +119,8 @@ void main()
     color = tm_filmic(color);
     color = clamp(tm_row(u_tm_out[0], u_tm_out[1], u_tm_out[2], color), 0.0, 1.0);
 #else
+    // white balance, the identity unless a film or the console asks for one
+    color = max(tm_row(u_tm_in[0], u_tm_in[1], u_tm_in[2], color), vec3(0.0));
     color = apply_tonemap(color);
 #endif
 #ifdef TONEMAP_GRADE

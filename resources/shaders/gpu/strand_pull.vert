@@ -16,10 +16,13 @@ layout(location = 5) flat out uint v_material;
 #ifdef VISU_GBUFFER_MOTION
 layout(location = 6) out vec3 v_previous;
 #endif
+// the strands over this one toward the open (visu/self_shade.glsl)
+layout(location = 7) out float v_over;
 
 #include "visu/camera.glsl"
 #include "visu/skin.glsl"
 #include "visu/layer.glsl"
+#include "visu/self_shade.glsl"
 #include "visu/scene.glsl"
 
 layout(std140, set = 0, binding = 0) uniform StrandDraw {
@@ -165,7 +168,10 @@ void main()
     // never thinner than its share of a pixel, or it breaks into dots
     float pixel = away * 2.0 / (u_projection[1][1] * u_resolution.y);
     float thick = u_shape.x * (0.75 + 0.5 * a) * (1.0 - 0.7 * smoothstep(0.6, 1.0, along));
-    float half_ = max(thick, abs(pixel) * u_shape.w * mix(0.62, 1.0, lengthy) * 0.5);
+    // but one by itself against the sky, and the end of any, may: where frames are gathered (TAA) a hair
+    // half a pixel wide is met by every second one, and comes out half as strong instead of twice as thick
+    float alone = any(notEqual(u_jitter.xy, vec2(0.0))) ? max(stray, smoothstep(0.65, 1.0, along)) : 0.0;
+    float half_ = max(thick, abs(pixel) * u_shape.w * mix(0.62, 1.0, lengthy) * mix(1.0, 0.42, alone) * 0.5);
     // a hair comes out of the skin as a point: a row of blunt ends would read as teeth
     half_ *= mix(1.0, mix(0.12, 1.0, smoothstep(0.0, 0.011, (s - from) * whole)), lengthy);
     float edge = (gl_VertexIndex & 1) == 0 ? -1.0 : 1.0;
@@ -174,6 +180,9 @@ void main()
     v_position = world;
     v_normal = normalize(mat3(model) * n);
     v_along = along_world;
+    vec4 shade0 = self_shade_unpack(uvec2(words[near + SCENE_WORD_CHANGE], words[near + SCENE_WORD_CHANGE + 1u]), mat3(model), v_normal);
+    vec4 shade1 = self_shade_unpack(uvec2(words[next + SCENE_WORD_CHANGE], words[next + SCENE_WORD_CHANGE + 1u]), mat3(model), v_normal);
+    v_over = self_shade_strands(mix(shade0, shade1, t), v_normal);
     v_side = side;
     // what lies deep in the lock is darker, and so is a root among its neighbours
     float own_lock = number(lock * 31u + 7u) - 0.5;

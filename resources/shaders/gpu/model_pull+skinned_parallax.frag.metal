@@ -50,6 +50,15 @@ struct PersonPixel
     uint id;
 };
 
+struct EyePixel
+{
+    float3 albedo;
+    float3 normal;
+    float3 inner;
+    float roughness;
+    float iris;
+};
+
 struct CameraUniforms
 {
     float4x4 u_projection;
@@ -111,14 +120,15 @@ struct fs_in
     float2 v_uv [[user(locn3)]];
     float4 v_tint [[user(locn4)]];
     uint v_material [[user(locn5)]];
+    float4 v_shade [[user(locn7)]];
     float4 v_push [[user(locn9)]];
     float3 v_from_eye [[user(locn10)]];
 };
 
 static inline __attribute__((always_inline))
-float camera_lens(constant CameraUniforms& _266)
+float camera_lens(constant CameraUniforms& _298)
 {
-    return 1.0 + _266.u_jitter.w;
+    return 1.0 + _298.u_jitter.w;
 }
 
 static inline __attribute__((always_inline))
@@ -130,8 +140,8 @@ float parallax_fade(thread const float& dist, thread const float& fade)
 static inline __attribute__((always_inline))
 float2 table_size(thread const uint& tex, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _249 = tex;
-    return float2(int2(u_tableTextures[_249].get_width(), u_tableTextures[_249].get_height()));
+    uint _281 = tex;
+    return float2(int2(u_tableTextures[_281].get_width(), u_tableTextures[_281].get_height()));
 }
 
 static inline __attribute__((always_inline))
@@ -168,9 +178,9 @@ float3 parallax_view(thread const float3& t, thread const float3& b, thread cons
 static inline __attribute__((always_inline))
 float4 table_sample_lod(thread const uint& tex, thread const uint& samp, thread const float2& uv, thread const float& lod, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _235 = tex;
-    uint _239 = samp;
-    return u_tableTextures[_235].sample(u_tableSamplers[_239], uv, level(lod));
+    uint _267 = tex;
+    uint _271 = samp;
+    return u_tableTextures[_267].sample(u_tableSamplers[_271], uv, level(lod));
 }
 
 static inline __attribute__((always_inline))
@@ -246,17 +256,17 @@ ParallaxHit map_march(thread const ParallaxField& f, thread const float3& eye, t
         }
         hit.open = 1.0 - (f.gap_share * smoothstep(0.0, 1.0, over / (f.gap * 2.0)));
     }
-    bool _687 = f.shade > 0.0;
-    bool _694;
-    if (_687)
+    bool _721 = f.shade > 0.0;
+    bool _728;
+    if (_721)
     {
-        _694 = key.z > 0.0199999995529651641845703125;
+        _728 = key.z > 0.0199999995529651641845703125;
     }
     else
     {
-        _694 = _687;
+        _728 = _721;
     }
-    if (_694)
+    if (_728)
     {
         float from = fast::max(ray, f.low) + f.lift;
         float2 run = key.xy / float2(fast::max(key.z, 0.119999997317790985107421875));
@@ -264,26 +274,26 @@ ParallaxHit map_march(thread const ParallaxField& f, thread const float3& eye, t
         int i_3 = 1;
         for (;;)
         {
-            bool _726 = i_3 <= 5;
-            bool _735;
-            if (_726)
+            bool _760 = i_3 <= 5;
+            bool _769;
+            if (_760)
             {
-                _735 = left > (f.lift * 0.300000011920928955078125);
+                _769 = left > (f.lift * 0.300000011920928955078125);
             }
             else
             {
-                _735 = _726;
+                _769 = _760;
             }
-            bool _741;
-            if (_735)
+            bool _775;
+            if (_769)
             {
-                _741 = hit.held < 1.0;
+                _775 = hit.held < 1.0;
             }
             else
             {
-                _741 = _735;
+                _775 = _769;
             }
-            if (_741)
+            if (_775)
             {
                 float k = float(i_3) / 5.0;
                 float up = (left * k) * k;
@@ -306,17 +316,17 @@ ParallaxHit map_march(thread const ParallaxField& f, thread const float3& eye, t
 static inline __attribute__((always_inline))
 float4 table_sample_grad(thread const uint& tex, thread const uint& samp, thread const float2& uv, thread const float2& dx, thread const float2& dy, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _220 = tex;
-    uint _224 = samp;
-    return u_tableTextures[_220].sample(u_tableSamplers[_224], uv, gradient2d(dx, dy));
+    uint _252 = tex;
+    uint _256 = samp;
+    return u_tableTextures[_252].sample(u_tableSamplers[_256], uv, gradient2d(dx, dy));
 }
 
 static inline __attribute__((always_inline))
 float4 table_sample(thread const uint& tex, thread const uint& samp, thread const float2& uv, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    uint _199 = tex;
-    uint _209 = samp;
-    return u_tableTextures[_199].sample(u_tableSamplers[_209], uv);
+    uint _231 = tex;
+    uint _241 = samp;
+    return u_tableTextures[_231].sample(u_tableSamplers[_241], uv);
 }
 
 static inline __attribute__((always_inline))
@@ -445,34 +455,34 @@ float people_noise(thread const float2& p)
 }
 
 static inline __attribute__((always_inline))
-PersonPixel people_skin(thread const ModelMaterial& mat, thread const int& flags, thread const float2& uv, thread float3& albedo, thread float3& n, thread const float3& t, thread const float3& b, thread const float& smooth_by, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
+PersonPixel people_skin(thread const ModelMaterial& mat, thread const int& flags, thread const float2& uv, thread float3& albedo, thread float3& n, thread const float3& t, thread const float3& b, thread const float& smooth_by, thread const float& pore, thread const float& lost, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
-    float4 _902;
+    float4 _936;
     if ((flags & 8192) != 0)
     {
         uint param = mat.maps1.x;
         uint param_1 = 0u;
         float2 param_2 = uv;
-        _902 = table_sample(param, param_1, param_2, u_tableTextures, u_tableSamplers);
+        _936 = table_sample(param, param_1, param_2, u_tableTextures, u_tableSamplers);
     }
     else
     {
-        _902 = float4(0.0);
+        _936 = float4(0.0);
     }
-    float4 mask = _902;
-    float4 _919;
+    float4 mask = _936;
+    float4 _953;
     if ((flags & 16384) != 0)
     {
         uint param_3 = mat.maps0.z;
         uint param_4 = 0u;
         float2 param_5 = uv;
-        _919 = table_sample(param_3, param_4, param_5, u_tableTextures, u_tableSamplers);
+        _953 = table_sample(param_3, param_4, param_5, u_tableTextures, u_tableSamplers);
     }
     else
     {
-        _919 = float4(0.0, 0.0, 0.0, 0.180000007152557373046875);
+        _953 = float4(0.0, 0.0, 0.0, 0.180000007152557373046875);
     }
-    float4 marks = _919;
+    float4 marks = _953;
     uint param_6 = mat.maps0.w;
     float4 lips = people_paint(param_6);
     uint param_7 = mat.maps1.y;
@@ -523,17 +533,19 @@ PersonPixel people_skin(thread const ModelMaterial& mat, thread const int& flags
         albedo = mix(albedo, float3(0.1500000059604644775390625, 0.097999997437000274658203125, 0.0599999986588954925537109375) * (0.75 + (0.5 * people_noise(param_16))), float3(dirt));
     }
     albedo = mix(albedo, (albedo * float3(1.14999997615814208984375, 0.7200000286102294921875, 0.660000026226043701171875)) + float3(0.0500000007450580596923828125, 0.014999999664723873138427734375, 0.01200000010430812835693359375), float3(wet * (0.800000011920928955078125 - (0.60000002384185791015625 * mat.detail.w))));
+    albedo *= mix(float3(0.62000000476837158203125, 0.4600000083446502685546875, 0.4199999868869781494140625), float3(1.0), float3(pore));
     PersonPixel p;
     p.albedo = albedo;
     p.normal = n;
-    p.ao = form.z;
+    p.ao = form.z * mix(0.60000002384185791015625, 1.0, pore);
     float shine = fast::clamp(((oily * (0.3499999940395355224609375 + mat.surface.x)) + (mat.surface.x * 0.25)) + (mat.emissive.z * (0.4000000059604644775390625 + (0.60000002384185791015625 * oily))), 0.0, 1.0);
     p.roughness = mix(0.62000000476837158203125, 0.3400000035762786865234375, shine);
     p.roughness = mix(p.roughness, 0.85000002384185791015625, dirt);
     p.roughness = mix(p.roughness, mix(0.4799999892711639404296875, 0.2199999988079071044921875, mat.surface.y), mask.x);
     p.roughness = mix(p.roughness, 0.699999988079071044921875, fast::max(roots, mask.w * brows.w) * 0.60000002384185791015625);
     p.roughness = mix(p.roughness, 0.180000007152557373046875, wet);
-    p.roughness = fast::min(sqrt((p.roughness * p.roughness) + (0.5 * fast::clamp(1.0 - smooth_by, 0.0, 0.300000011920928955078125))), 1.0);
+    p.roughness = fast::min(sqrt((p.roughness * p.roughness) + (0.5 * fast::clamp((1.0 - smooth_by) + (lost * 0.5), 0.0, 0.300000011920928955078125))), 1.0);
+    p.roughness = mix(fast::max(p.roughness, 0.7799999713897705078125), p.roughness, pore);
     p.metallic = 0.0;
     p.finish = 1.0 - (marks.w * 0.4900000095367431640625);
     p.id = 6u;
@@ -543,16 +555,16 @@ PersonPixel people_skin(thread const ModelMaterial& mat, thread const int& flags
 static inline __attribute__((always_inline))
 void people_frame(thread const float3& n, thread float3& a, thread float3& b)
 {
-    float3 _810;
+    float3 _844;
     if (abs(n.y) < 0.949999988079071044921875)
     {
-        _810 = fast::normalize(cross(float3(0.0, 1.0, 0.0), n));
+        _844 = fast::normalize(cross(float3(0.0, 1.0, 0.0), n));
     }
     else
     {
-        _810 = fast::normalize(cross(float3(1.0, 0.0, 0.0), n));
+        _844 = fast::normalize(cross(float3(1.0, 0.0, 0.0), n));
     }
-    a = _810;
+    a = _844;
     b = cross(n, a);
 }
 
@@ -581,14 +593,31 @@ PersonPixel people_hair(thread const ModelMaterial& mat, thread const float3& st
 }
 
 static inline __attribute__((always_inline))
-PersonPixel people_eye(thread const ModelMaterial& mat, thread const float2& uv, thread float3& white, thread const float3& n, thread const float3& t, thread const float3& b, thread const float3& to_eye, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
+EyePixel eye_surface(thread const ModelMaterial& mat, thread const float2& uv, thread float3& white, thread const float3& n, thread const float3& t, thread const float3& b, thread const float3& to_eye, constant array<texture2d<float>, 4096>& u_tableTextures, constant array<sampler, 16>& u_tableSamplers)
 {
     float2 d = uv - float2(0.5);
     float r = length(d);
-    float cornea = 1.0 - smoothstep(0.109039999544620513916015625, 0.12992000579833984375, r);
+    float out_ = r / 0.115999996662139892578125;
+    EyePixel p;
+    p.iris = 1.0 - smoothstep(0.89999997615814208984375, 1.16999995708465576171875, out_);
+    float3 _1575;
+    if (r > 9.9999997473787516355514526367188e-05)
+    {
+        _1575 = ((t * d.x) - (b * d.y)) / float3(r);
+    }
+    else
+    {
+        _1575 = t;
+    }
+    float3 outward = _1575;
+    float turned = fast::min(r * 5.5, 0.699999988079071044921875);
+    float3 looks = fast::normalize((n * sqrt(1.0 - (turned * turned))) - (outward * turned));
+    float3 right = fast::normalize(t - (looks * dot(t, looks)));
+    float3 down = cross(looks, right);
+    down *= ((dot(down, b) > 0.0) ? (-1.0) : 1.0);
     float3 ray = refract(-fast::normalize(to_eye), n, 0.726744174957275390625);
-    float behind = 0.00260000000707805156707763671875 * fast::max(1.0 - ((r * r) / 0.01345600001513957977294921875), 0.0);
-    float2 shift = ((float2(dot(ray, t), dot(ray, b)) / float2(fast::max(-dot(ray, n), 0.25))) * behind) * 20.0;
+    float behind = 0.00289999996311962604522705078125 * fast::max(1.0 - (out_ * out_), 0.0);
+    float2 shift = ((float2(dot(ray, right), dot(ray, down)) / float2(fast::max(-dot(ray, looks), 0.25))) * behind) * 21.700000762939453125;
     float2 q = (d + shift) / float2(0.115999996662139892578125);
     float s = length(q);
     uint param = mat.maps1.x;
@@ -596,24 +625,102 @@ PersonPixel people_eye(thread const ModelMaterial& mat, thread const float2& uv,
     float2 param_2 = (q * 0.5) + float2(0.5);
     float4 iris = table_sample(param, param_1, param_2, u_tableTextures, u_tableSamplers);
     float pupil = mix(0.23999999463558197021484375, 0.519999980926513671875, mat.factors.y);
-    float3 color = mix(mat.base_color.xyz, mat.emissive.xyz, float3(smoothstep(0.62000000476837158203125, 0.980000019073486328125, s) * 0.800000011920928955078125));
-    color *= (0.14000000059604644775390625 + ((1.7000000476837158203125 * iris.x) * iris.x));
+    float3 color = mix(mat.base_color.xyz, mat.emissive.xyz, float3(smoothstep(0.699999988079071044921875, 1.019999980926513671875, s) * 0.699999988079071044921875));
+    color *= (0.1599999964237213134765625 + ((2.2999999523162841796875 * iris.x) * iris.x));
     color = mix(color, (color * float3(1.5499999523162841796875, 1.12000000476837158203125, 0.62000000476837158203125)) + float3(0.0350000001490116119384765625, 0.01899999938905239105224609375, 0.0030000000260770320892333984375), float3(iris.y * 0.60000002384185791015625));
     color *= mix(float3(1.0), float3(1.12000000476837158203125, 0.949999988079071044921875, 0.800000011920928955078125), float3(fast::clamp((iris.z * 2.0) - 1.0, 0.0, 1.0)));
-    color *= smoothstep(pupil - 0.0199999995529651641845703125, pupil + 0.0350000001490116119384765625, s);
-    color *= (1.0 - (0.800000011920928955078125 * smoothstep(0.800000011920928955078125, 1.0, s)));
-    white = mix(white, white * float3(1.019999980926513671875, 0.7200000286102294921875, 0.680000007152557373046875), float3(mat.factors.w)) * 0.62000000476837158203125;
-    white *= mix(float3(1.0), float3(0.949999988079071044921875, 0.62000000476837158203125, 0.550000011920928955078125), float3(smoothstep(0.17000000178813934326171875, 0.300000011920928955078125, abs(d.x))));
-    PersonPixel p;
-    p.albedo = mix(white, color, float3(cornea));
-    float bulge = cornea * smoothstep(1.25, 0.89999997615814208984375, r / 0.115999996662139892578125);
-    p.normal = fast::normalize(n + ((((t * d.x) + (b * d.y)) * 2.599999904632568359375) * bulge));
-    p.roughness = mix(0.20000000298023223876953125, 0.070000000298023223876953125, cornea);
-    p.metallic = 0.0;
-    p.finish = 1.0;
-    p.ao = 1.0;
-    p.id = 8u;
+    color *= smoothstep(pupil - 0.014999999664723873138427734375, pupil + 0.04500000178813934326171875, s);
+    color = mix(color, (color * 0.3499999940395355224609375) + float3(0.00999999977648258209228515625, 0.01400000043213367462158203125, 0.0199999995529651641845703125), float3(smoothstep(0.800000011920928955078125, 1.03999996185302734375, s)));
+    white = mix(white, white * float3(1.019999980926513671875, 0.7200000286102294921875, 0.680000007152557373046875), float3(mat.factors.w)) * 0.660000026226043701171875;
+    white *= mix(float3(1.0), float3(0.959999978542327880859375, 0.699999988079071044921875, 0.63999998569488525390625), float3(smoothstep(0.12999999523162841796875, 0.3400000035762786865234375, abs(d.x))));
+    white *= mix(float3(0.660000026226043701171875, 0.730000019073486328125, 0.829999983310699462890625), float3(1.0), float3(smoothstep(1.019999980926513671875, 1.41999995708465576171875, out_)));
+    p.albedo = mix(white, color, float3(p.iris));
+    float here = iris.x;
+    uint param_3 = mat.maps1.x;
+    uint param_4 = 0u;
+    float2 param_5 = ((q + float2(0.009090908803045749664306640625, 0.0)) * 0.5) + float2(0.5);
+    float gx = table_sample(param_3, param_4, param_5, u_tableTextures, u_tableSamplers).x - here;
+    uint param_6 = mat.maps1.x;
+    uint param_7 = 0u;
+    float2 param_8 = ((q + float2(0.0, 0.009090908803045749664306640625)) * 0.5) + float2(0.5);
+    float gy = table_sample(param_6, param_7, param_8, u_tableTextures, u_tableSamplers).x - here;
+    float3 bowl = (looks - (((right * q.x) + (down * q.y)) * 0.4199999868869781494140625)) - (((right * gx) + (down * gy)) * 2.2000000476837158203125);
+    p.inner = fast::normalize(mix(n, fast::normalize(bowl), float3(p.iris)));
+    float bulge = smoothstep(1.25, 0.89999997615814208984375, out_);
+    float3 skin = n + (((outward * r) * 2.599999904632568359375) * bulge);
+    float2 w = uv * float2(46.0, 78.0);
+    float2 param_9 = w;
+    float film = people_noise(param_9);
+    float2 param_10 = w + float2(0.25, 0.0);
+    float2 param_11 = w + float2(0.0, 0.25);
+    float2 lies = float2(people_noise(param_10), people_noise(param_11)) - float2(film);
+    skin += ((((t * lies.x) - (b * lies.y)) * 0.300000011920928955078125) * (1.0 - bulge));
+    p.normal = fast::normalize(skin);
+    float3 dx = dfdx(n);
+    float3 dy = dfdy(n);
+    float grain = fast::min(dot(dx, dx) + dot(dy, dy), 0.180000007152557373046875);
+    p.roughness = sqrt(mix(0.008100000210106372833251953125, 0.00200000009499490261077880859375, p.iris) + (0.25 * grain));
     return p;
+}
+
+static inline __attribute__((always_inline))
+float2 octahedron(thread const float3& d)
+{
+    float2 p = d.xy / float2((abs(d.x) + abs(d.y)) + abs(d.z));
+    if (d.z < 0.0)
+    {
+        p = (float2(1.0) - abs(p.yx)) * float2((p.x >= 0.0) ? 1.0 : (-1.0), (p.y >= 0.0) ? 1.0 : (-1.0));
+    }
+    return p;
+}
+
+static inline __attribute__((always_inline))
+float2 eye_pack(thread const float3& n)
+{
+    float3 param = n;
+    return (octahedron(param) * 0.5) + float2(0.5);
+}
+
+static inline __attribute__((always_inline))
+float2 self_shade_skin(thread const float4& shade, thread const float3& n, thread const float3& flat_)
+{
+    float whole = fast::max(0.5 + (0.5 * dot(flat_, n)), 0.0500000007450580596923828125);
+    float share = fast::clamp((shade.w + (dot(shade.xyz, n) * 0.666666686534881591796875)) / whole, 0.0, 1.0);
+    float size = length(shade.xyz);
+    float _2026;
+    if (size > 0.001000000047497451305389404296875)
+    {
+        _2026 = (shade.y / size) - flat_.y;
+    }
+    else
+    {
+        _2026 = 0.0;
+    }
+    float lean = _2026;
+    return float2(share, fast::clamp(lean, -1.0, 1.0) * smoothstep(0.0, 0.1500000059604644775390625, 1.0 - share));
+}
+
+static inline __attribute__((always_inline))
+float self_shade_strands(thread const float4& shade, thread const float3& n)
+{
+    float3 to = n + float3(0.0, 0.5, 0.0);
+    float _1960;
+    if (shade.w > 0.0)
+    {
+        _1960 = 0.0;
+    }
+    else
+    {
+        _1960 = fast::max(((-1.0) - shade.w) + dot(shade.xyz, to * rsqrt(fast::max(dot(to, to), 9.9999997473787516355514526367188e-05))), 0.0);
+    }
+    return _1960;
+}
+
+static inline __attribute__((always_inline))
+float self_shade_hair(thread const float& strands, thread const float3& color)
+{
+    float fair = sqrt(fast::clamp(dot(color, float3(0.300000011920928955078125, 0.589999973773956298828125, 0.10999999940395355224609375)), 0.0, 1.0));
+    return fast::max(exp((-strands) * mix(0.5, 0.1599999964237213134765625, fair)), 0.0500000007450580596923828125);
 }
 
 static inline __attribute__((always_inline))
@@ -623,9 +730,9 @@ float gbuffer_id_encode(thread const uint& id)
 }
 
 static inline __attribute__((always_inline))
-void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread const uint& id, constant CameraUniforms& _266, thread float4& gbuffer_out_position, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id, thread float4& gbuffer_out_velocity)
+void gbuffer_write(thread const float3& position, thread const float3& normal, thread const float3& albedo, thread const float& metallic, thread const float& roughness, thread const float3& emissive, thread const float& ao, thread const uint& id, constant CameraUniforms& _298, thread float4& gbuffer_out_position, thread float4& gbuffer_out_normal, thread float4& gbuffer_out_albedo, thread float4& gbuffer_out_material, thread float4& gbuffer_out_emissive, thread float4& gbuffer_out_id, thread float4& gbuffer_out_velocity)
 {
-    gbuffer_out_position = float4(position - _266.u_camera_position.xyz, 1.0);
+    gbuffer_out_position = float4(position - _298.u_camera_position.xyz, 1.0);
     gbuffer_out_normal = float4(normal, 0.0);
     gbuffer_out_albedo = float4(albedo, 1.0);
     gbuffer_out_material = float4(roughness, metallic, fast::clamp(ao, 0.0, 1.0), 1.0);
@@ -642,6 +749,27 @@ void gbuffer_finish(thread const float& finish, thread float4& gbuffer_out_mater
 }
 
 static inline __attribute__((always_inline))
+float self_shade_pack(thread const float& lean)
+{
+    float _2052;
+    if (abs(lean) < 0.007936508394777774810791015625)
+    {
+        _2052 = 1.0;
+    }
+    else
+    {
+        _2052 = (round(lean * 126.0) + 127.0) / 255.0;
+    }
+    return _2052;
+}
+
+static inline __attribute__((always_inline))
+void gbuffer_lean(thread const float& packed_lean, thread float4& gbuffer_out_albedo)
+{
+    gbuffer_out_albedo.w = packed_lean;
+}
+
+static inline __attribute__((always_inline))
 float leaf_pack(thread const float& thin, thread const float& open)
 {
     float a = floor((fast::clamp(thin, 0.0, 1.0) * 7.0) + 0.5);
@@ -649,40 +777,40 @@ float leaf_pack(thread const float& thin, thread const float& open)
     return ((a * 32.0) + b) / 255.0;
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _266 [[buffer(3)]], constant ParallaxUniforms& _2126 [[buffer(5)]], const device MaterialTable& _2045 [[buffer(14)]], bool gl_FrontFacing [[front_facing]])
+fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvDescriptorSet3 [[buffer(18)]], constant CameraUniforms& _298 [[buffer(3)]], constant ParallaxUniforms& _2539 [[buffer(5)]], const device MaterialTable& _2458 [[buffer(14)]], bool gl_FrontFacing [[front_facing]])
 {
     fs_out out = {};
-    ModelMaterial _2052;
-    _2052.base_color = _2045.materials[in.v_material].base_color;
-    _2052.factors = _2045.materials[in.v_material].factors;
-    _2052.uv_scale = _2045.materials[in.v_material].uv_scale;
-    _2052.emissive = _2045.materials[in.v_material].emissive;
-    _2052.surface = _2045.materials[in.v_material].surface;
-    _2052.detail = _2045.materials[in.v_material].detail;
-    _2052.maps0 = _2045.materials[in.v_material].maps0;
-    _2052.maps1 = _2045.materials[in.v_material].maps1;
-    ModelMaterial mat = _2052;
+    ModelMaterial _2465;
+    _2465.base_color = _2458.materials[in.v_material].base_color;
+    _2465.factors = _2458.materials[in.v_material].factors;
+    _2465.uv_scale = _2458.materials[in.v_material].uv_scale;
+    _2465.emissive = _2458.materials[in.v_material].emissive;
+    _2465.surface = _2458.materials[in.v_material].surface;
+    _2465.detail = _2458.materials[in.v_material].detail;
+    _2465.maps0 = _2458.materials[in.v_material].maps0;
+    _2465.maps1 = _2458.materials[in.v_material].maps1;
+    ModelMaterial mat = _2465;
     float2 uv = in.v_uv * mat.uv_scale.xy;
     int flags = int(mat.factors.z + 0.5);
     float3 n = fast::normalize(in.v_normal);
-    bool _2074 = !gl_FrontFacing;
+    bool _2487 = !gl_FrontFacing;
     uint g_height;
     float2 g_uv;
     float g_lod;
     float g_middle;
     float g_depth;
-    bool _2081;
+    bool _2494;
     float2 g_dx;
     float2 g_dy;
-    if (_2074)
+    if (_2487)
     {
-        _2081 = (flags & 2304) == 0;
+        _2494 = (flags & 2304) == 0;
     }
     else
     {
-        _2081 = _2074;
+        _2494 = _2487;
     }
-    if (_2081)
+    if (_2494)
     {
         n = -n;
     }
@@ -690,9 +818,9 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     t = fast::normalize(t - (n * dot(n, t)));
     float3 b = cross(n, t) * in.v_tangent.w;
     g_height = mat.maps1.w;
-    float3 to_eye = _266.u_camera_position.xyz - in.v_position;
-    float param = length(to_eye) * camera_lens(_266);
-    float param_1 = mat.uv_scale.w * _2126.u_parallax_reach.x;
+    float3 to_eye = _298.u_camera_position.xyz - in.v_position;
+    float param = length(to_eye) * camera_lens(_298);
+    float param_1 = mat.uv_scale.w * _2539.u_parallax_reach.x;
     float near_by = parallax_fade(param, param_1);
     g_dx = dfdx(uv);
     g_dy = dfdy(uv);
@@ -712,7 +840,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float param_7 = g_middle;
         float param_8 = floor(mat.uv_scale.z);
         float param_9 = 0.60000002384185791015625 * near_by;
-        float param_10 = (mat.emissive.w * _2126.u_parallax_key.w) * near_by;
+        float param_10 = (mat.emissive.w * _2539.u_parallax_key.w) * near_by;
         ParallaxField field = parallax_field(param_6, param_7, param_8, param_9, param_10);
         float3 down = -b;
         float3 param_11 = t;
@@ -722,7 +850,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float3 param_15 = t;
         float3 param_16 = down;
         float3 param_17 = n;
-        float3 param_18 = _2126.u_parallax_key.xyz;
+        float3 param_18 = _2539.u_parallax_key.xyz;
         ParallaxField param_19 = field;
         float3 param_20 = parallax_view(param_11, param_12, param_13, param_14);
         float3 param_21 = parallax_view(param_15, param_16, param_17, param_18);
@@ -753,34 +881,36 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float2 param_31 = g_dy;
         alpha = table_sample_grad(param_27, param_28, param_29, param_30, param_31, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).x;
     }
-    bool _2267 = mat.base_color.w > 0.0;
-    bool _2274;
-    if (_2267)
+    bool _2680 = mat.base_color.w > 0.0;
+    bool _2687;
+    if (_2680)
     {
-        _2274 = alpha < mat.base_color.w;
+        _2687 = alpha < mat.base_color.w;
     }
     else
     {
-        _2274 = _2267;
+        _2687 = _2680;
     }
-    if (_2274)
+    if (_2687)
     {
         discard_fragment();
     }
     albedo *= in.v_tint.xyz;
     float smooth_by = 1.0;
+    float pore = 1.0;
+    float lost = 0.0;
     float3 strand = albedo;
-    bool _2289 = (flags & 1536) != 0;
-    bool _2295;
-    if (_2289)
+    bool _2704 = (flags & 1536) != 0;
+    bool _2710;
+    if (_2704)
     {
-        _2295 = (flags & 1) != 0;
+        _2710 = (flags & 1) != 0;
     }
     else
     {
-        _2295 = _2289;
+        _2710 = _2704;
     }
-    if (_2295)
+    if (_2710)
     {
         float3 dye = mat.base_color.xyz;
         if ((flags & 8704) == 8704)
@@ -788,8 +918,8 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
             ModelMaterial param_32 = mat;
             float2 param_33 = uv;
             float3 param_34 = dye;
-            float3 _2314 = cloth_pattern(param_32, param_33, param_34, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
-            dye = _2314;
+            float3 _2729 = cloth_pattern(param_32, param_33, param_34, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
+            dye = _2729;
         }
         albedo *= dye;
     }
@@ -800,8 +930,10 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         float2 param_37 = uv;
         float2 param_38 = g_dx;
         float2 param_39 = g_dy;
-        float3 tn = (table_sample_grad(param_35, param_36, param_37, param_38, param_39, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).xyz * 2.0) - float3(1.0);
+        float4 bump = table_sample_grad(param_35, param_36, param_37, param_38, param_39, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
+        float3 tn = (bump.xyz * 2.0) - float3(1.0);
         smooth_by = length(tn);
+        pore = bump.w;
         n = fast::normalize(float3x3(float3(t), float3(b), float3(n)) * tn);
     }
     if ((flags & 16896) == 16896)
@@ -818,8 +950,9 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
         uint param_45 = uint(mat.surface.w + 0.5);
         uint param_46 = 0u;
         float2 param_47 = uv * mat.detail.x;
-        float3 fine = table_sample(param_45, param_46, param_47, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers).xyz;
+        float4 fine = table_sample(param_45, param_46, param_47, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
         float2 tilt = ((fine.xy * 2.0) - float2(1.0)) * mat.detail.y;
+        lost = fast::max((((fine.w * 0.25) * mat.detail.y) * mat.detail.y) - dot(tilt, tilt), 0.0);
         n = fast::normalize((n + (t * tilt.x)) + (b * tilt.y));
         albedo *= mix(1.0, fine.z * 2.0, fast::min(mat.detail.y, 1.0));
     }
@@ -869,16 +1002,16 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     albedo *= parallax_dim(param_68);
     float3 emissive = float3(0.0);
     bool glows = (flags & 7680) == 0;
-    bool _2531;
+    bool _2963;
     if (glows)
     {
-        _2531 = dot(mat.emissive.xyz, float3(1.0)) > 0.0;
+        _2963 = dot(mat.emissive.xyz, float3(1.0)) > 0.0;
     }
     else
     {
-        _2531 = glows;
+        _2963 = glows;
     }
-    if (_2531)
+    if (_2963)
     {
         uint param_69 = mat.maps1.z;
         uint param_70 = 0u;
@@ -889,6 +1022,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     }
     if ((flags & 7168) != 0)
     {
+        float iris = 0.0;
         PersonPixel person;
         if ((flags & 1024) != 0)
         {
@@ -900,49 +1034,103 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
             float3 param_79 = t;
             float3 param_80 = b;
             float param_81 = smooth_by;
-            PersonPixel _2579 = people_skin(param_74, param_75, param_76, param_77, param_78, param_79, param_80, param_81, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
-            person = _2579;
+            float param_82 = pore;
+            float param_83 = lost;
+            PersonPixel _3016 = people_skin(param_74, param_75, param_76, param_77, param_78, param_79, param_80, param_81, param_82, param_83, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
+            person = _3016;
         }
         else
         {
             if ((flags & 2048) != 0)
             {
-                ModelMaterial param_82 = mat;
-                float3 param_83 = ((flags & 1) != 0) ? strand : float3(0.1599999964237213134765625, 0.5, 0.5);
-                float3 param_84 = n;
-                float3 param_85 = t;
-                float3 param_86 = b;
-                float param_87 = in.v_uv.y;
-                PersonPixel _2606 = people_hair(param_82, param_83, param_84, param_85, param_86, param_87);
-                person = _2606;
+                ModelMaterial param_84 = mat;
+                float3 param_85 = ((flags & 1) != 0) ? strand : float3(0.1599999964237213134765625, 0.5, 0.5);
+                float3 param_86 = n;
+                float3 param_87 = t;
+                float3 param_88 = b;
+                float param_89 = in.v_uv.y;
+                PersonPixel _3042 = people_hair(param_84, param_85, param_86, param_87, param_88, param_89);
+                person = _3042;
             }
             else
             {
-                ModelMaterial param_88 = mat;
-                float2 param_89 = uv;
-                float3 param_90 = strand;
-                float3 param_91 = n;
-                float3 param_92 = t;
-                float3 param_93 = b;
-                float3 param_94 = _266.u_camera_position.xyz - in.v_position;
-                PersonPixel _2626 = people_eye(param_88, param_89, param_90, param_91, param_92, param_93, param_94, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
-                person = _2626;
+                ModelMaterial param_90 = mat;
+                float2 param_91 = uv;
+                float3 param_92 = strand;
+                float3 param_93 = n;
+                float3 param_94 = t;
+                float3 param_95 = b;
+                float3 param_96 = _298.u_camera_position.xyz - in.v_position;
+                EyePixel _3063 = eye_surface(param_90, param_91, param_92, param_93, param_94, param_95, param_96, spvDescriptorSet3.u_tableTextures, spvDescriptorSet3.u_tableSamplers);
+                EyePixel eye = _3063;
+                float3 param_97 = eye.inner;
+                float2 inner = eye_pack(param_97);
+                person = PersonPixel{ eye.albedo, eye.normal, eye.roughness, 0.0, inner.y, inner.x, 8u };
+                iris = eye.iris;
             }
         }
-        float3 param_95 = in.v_position;
-        float3 param_96 = person.normal;
-        float3 param_97 = person.albedo;
-        float param_98 = person.metallic;
-        float param_99 = person.roughness;
-        float3 param_100 = float3(0.0);
-        float param_101 = person.ao;
-        uint param_102 = person.id;
-        gbuffer_write(param_95, param_96, param_97, param_98, param_99, param_100, param_101, param_102, _266, out.gbuffer_out_position, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
-        float param_103 = person.finish;
-        gbuffer_finish(param_103, out.gbuffer_out_material);
+        float lean = 0.0;
+        bool _3086 = person.id == 6u;
+        bool _3093;
+        if (!_3086)
+        {
+            _3093 = person.id == 8u;
+        }
+        else
+        {
+            _3093 = _3086;
+        }
+        if (_3093)
+        {
+            float4 param_98 = in.v_shade;
+            float3 param_99 = person.normal;
+            float3 param_100 = fast::normalize(in.v_normal);
+            float2 sees = self_shade_skin(param_98, param_99, param_100);
+            if (person.id == 6u)
+            {
+                sees.x = mix(0.07999999821186065673828125, 1.0, sees.x);
+                sees.x /= (1.0 - ((0.60000002384185791015625 * dot(person.albedo, float3(0.300000011920928955078125, 0.589999973773956298828125, 0.10999999940395355224609375))) * (1.0 - sees.x)));
+            }
+            person.metallic = 1.0 - sees.x;
+            lean = sees.y;
+        }
+        else
+        {
+            if (person.id == 7u)
+            {
+                float4 param_101 = in.v_shade;
+                float3 param_102 = person.normal;
+                float param_103 = self_shade_strands(param_101, param_102);
+                float3 param_104 = person.albedo * person.albedo;
+                person.ao = self_shade_hair(param_103, param_104);
+            }
+        }
+        float3 param_105 = in.v_position;
+        float3 param_106 = person.normal;
+        float3 param_107 = person.albedo;
+        float param_108 = person.metallic;
+        float param_109 = person.roughness;
+        float3 param_110 = float3(0.0);
+        float param_111 = person.ao;
+        uint param_112 = person.id;
+        gbuffer_write(param_105, param_106, param_107, param_108, param_109, param_110, param_111, param_112, _298, out.gbuffer_out_position, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
+        float param_113 = person.finish;
+        gbuffer_finish(param_113, out.gbuffer_out_material);
+        float _3186;
+        if (person.id == 8u)
+        {
+            _3186 = 1.0 - iris;
+        }
+        else
+        {
+            float param_114 = lean;
+            _3186 = self_shade_pack(param_114);
+        }
+        float param_115 = _3186;
+        gbuffer_lean(param_115, out.gbuffer_out_albedo);
         return out;
     }
-    float3 V = fast::normalize(_266.u_camera_position.xyz - in.v_position);
+    float3 V = fast::normalize(_298.u_camera_position.xyz - in.v_position);
     float facing = dot(n, V);
     ao *= mix(0.300000011920928955078125, 1.0, smoothstep(-0.699999988079071044921875, 0.0, facing));
     if (facing < 0.119999997317790985107421875)
@@ -951,28 +1139,28 @@ fragment fs_out fs(fs_in in [[stage_in]], constant spvDescriptorSetBuffer3& spvD
     }
     uint kind = ((flags & 256) != 0) ? 4u : 1u;
     kind = ((flags & 512) != 0) ? 9u : kind;
-    float3 param_104 = in.v_position;
-    float3 param_105 = n;
-    float3 param_106 = albedo;
-    float param_107 = metallic;
-    float param_108 = roughness;
-    float3 param_109 = emissive;
-    float param_110 = ao;
-    uint param_111 = kind;
-    gbuffer_write(param_104, param_105, param_106, param_107, param_108, param_109, param_110, param_111, _266, out.gbuffer_out_position, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
-    float _2715;
+    float3 param_116 = in.v_position;
+    float3 param_117 = n;
+    float3 param_118 = albedo;
+    float param_119 = metallic;
+    float param_120 = roughness;
+    float3 param_121 = emissive;
+    float param_122 = ao;
+    uint param_123 = kind;
+    gbuffer_write(param_116, param_117, param_118, param_119, param_120, param_121, param_122, param_123, _298, out.gbuffer_out_position, out.gbuffer_out_normal, out.gbuffer_out_albedo, out.gbuffer_out_material, out.gbuffer_out_emissive, out.gbuffer_out_id, out.gbuffer_out_velocity);
+    float _3260;
     if (kind == 4u)
     {
-        float param_112 = mat.detail.w;
-        float param_113 = in.v_tint.w;
-        _2715 = leaf_pack(param_112, param_113);
+        float param_124 = mat.detail.w;
+        float param_125 = in.v_tint.w;
+        _3260 = leaf_pack(param_124, param_125);
     }
     else
     {
-        _2715 = mat.detail.w;
+        _3260 = mat.detail.w;
     }
-    float param_114 = _2715;
-    gbuffer_finish(param_114, out.gbuffer_out_material);
+    float param_126 = _3260;
+    gbuffer_finish(param_126, out.gbuffer_out_material);
     out.gbuffer_out_normal.w = held;
     return out;
 }

@@ -13,6 +13,7 @@
  * What the light pass reads back (visu/people_light.glsl): a skin's finish byte says how much
  * light comes through it, a hair's metallic byte which way the strand runs from root to tip, about
  * the normal, its albedo the root of its colour, its finish byte a number of the strand's own and its roughness how deep it lies.
+ * An eye is two surfaces, one under the other: visu/eye.glsl.
  */
 #ifndef VISU_PEOPLE_SURFACE_GLSL
 #define VISU_PEOPLE_SURFACE_GLSL
@@ -60,8 +61,10 @@ float people_noise(vec2 p)
                mix(people_hash(i + vec2(0.0, 1.0)), people_hash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
 
-// `smooth_by` is the length the normal map's mean normal has left: short where many lie in a pixel
-PersonPixel people_skin(ModelMaterial mat, int flags, vec2 uv, vec3 albedo, vec3 n, vec3 t, vec3 b, float smooth_by)
+// `smooth_by` is the length the normal map's mean normal has left: short where many lie in a pixel.
+// `pore` is 1 on top of the skin and less down in a pore or a fold, `lost` the slope squared of the
+// close-up tile that is too fine for the pixel
+PersonPixel people_skin(ModelMaterial mat, int flags, vec2 uv, vec3 albedo, vec3 n, vec3 t, vec3 b, float smooth_by, float pore, float lost)
 {
     PersonPixel p;
     vec4 mask = (flags & PEOPLE_MASK) != 0 ? table_sample(mat.maps1.x, MODEL_TABLE_SAMPLER, uv) : vec4(0.0);
@@ -116,9 +119,11 @@ PersonPixel people_skin(ModelMaterial mat, int flags, vec2 uv, vec3 albedo, vec3
     // the wet edge of the lids is bare flesh
     albedo = mix(albedo, albedo * vec3(1.15, 0.72, 0.66) + vec3(0.05, 0.015, 0.012), wet * (0.8 - 0.6 * mat.detail.w));
 
+    // light that went down a pore comes out again through more skin: darker, and red the least
+    albedo *= mix(vec3(0.62, 0.46, 0.42), vec3(1.0), pore);
     p.albedo = albedo;
     p.normal = n;
-    p.ao = form.b;
+    p.ao = form.b * mix(0.6, 1.0, pore);
     float shine = clamp(oily * (0.35 + mat.surface.x) + mat.surface.x * 0.25 + mat.emissive.b * (0.4 + 0.6 * oily), 0.0, 1.0);
     p.roughness = mix(0.62, 0.34, shine);
     p.roughness = mix(p.roughness, 0.85, dirt);
@@ -126,7 +131,9 @@ PersonPixel people_skin(ModelMaterial mat, int flags, vec2 uv, vec3 albedo, vec3
     p.roughness = mix(p.roughness, 0.7, max(roots, mask.a * brows.a) * 0.6);
     p.roughness = mix(p.roughness, 0.18, wet);
     // pores too small for a pixel spread its highlight instead of sparkling
-    p.roughness = min(sqrt(p.roughness * p.roughness + 0.5 * clamp(1.0 - smooth_by, 0.0, 0.3)), 1.0);
+    p.roughness = min(sqrt(p.roughness * p.roughness + 0.5 * clamp(1.0 - smooth_by + lost * 0.5, 0.0, 0.3)), 1.0);
+    // and what lies down in one hardly shines
+    p.roughness = mix(max(p.roughness, 0.78), p.roughness, pore);
     p.metallic = 0.0;
     p.finish = 1.0 - marks.a * 0.49;
     p.id = GBUFFER_ID_SKIN;
@@ -155,49 +162,6 @@ PersonPixel people_hair(ModelMaterial mat, vec3 strand, vec3 n, vec3 across, vec
     p.finish = strand.g;
     p.ao = 1.0;
     p.id = GBUFFER_ID_HAIR;
-    return p;
-}
-
-// uv of the eyeball: the middle of the pupil at a half, 0.2 of it a centimetre
-const float EYE_UV_METRE = 20.0;
-const float EYE_IRIS = 0.116;
-
-PersonPixel people_eye(ModelMaterial mat, vec2 uv, vec3 white, vec3 n, vec3 t, vec3 b, vec3 to_eye)
-{
-    PersonPixel p;
-    vec2 d = uv - 0.5;
-    float r = length(d);
-    float cornea = 1.0 - smoothstep(EYE_IRIS * 0.94, EYE_IRIS * 1.12, r);
-
-    // look through the cornea onto the iris behind it
-    vec3 ray = refract(-normalize(to_eye), n, 1.0 / 1.376);
-    float behind = 0.0026 * max(1.0 - r * r / (EYE_IRIS * EYE_IRIS), 0.0);
-    vec2 shift = vec2(dot(ray, t), dot(ray, b)) / max(-dot(ray, n), 0.25) * behind * EYE_UV_METRE;
-    vec2 q = (d + shift) / EYE_IRIS;
-    float s = length(q);
-    vec4 iris = table_sample(mat.maps1.x, MODEL_TABLE_SAMPLER, q * 0.5 + 0.5);
-    float pupil = mix(0.24, 0.52, mat.factors.y);
-    vec3 color = mix(mat.base_color.rgb, mat.emissive.rgb, smoothstep(0.62, 0.98, s) * 0.8);
-    // pale fibres over a dark ground: squared, so the gaps between them stay deep
-    color *= 0.14 + 1.7 * iris.r * iris.r;
-    color = mix(color, color * vec3(1.55, 1.12, 0.62) + vec3(0.035, 0.019, 0.003), iris.g * 0.6);
-    color *= mix(vec3(1.0), vec3(1.12, 0.95, 0.80), clamp(iris.b * 2.0 - 1.0, 0.0, 1.0));
-    color *= smoothstep(pupil - 0.02, pupil + 0.035, s);
-    color *= 1.0 - 0.80 * smoothstep(0.80, 1.00, s);
-
-    // the white is no white: greyer than it looks, redder toward the corners. What the lids do to it
-    // the light pass sees (people_light.glsl)
-    white = mix(white, white * vec3(1.02, 0.72, 0.68), mat.factors.w) * 0.62;
-    white *= mix(vec3(1.0), vec3(0.95, 0.62, 0.55), smoothstep(0.17, 0.30, abs(d.x)));
-    p.albedo = mix(white, color, cornea);
-    // the cornea stands out from the ball, rounder than it: twice as far as the mesh has it
-    float bulge = cornea * smoothstep(1.25, 0.9, r / EYE_IRIS);
-    p.normal = normalize(n + (t * d.x + b * d.y) * 2.6 * bulge);
-    p.roughness = mix(0.20, 0.07, cornea);
-    p.metallic = 0.0;
-    p.finish = 1.0;
-    p.ao = 1.0;
-    p.id = GBUFFER_ID_EYE;
     return p;
 }
 
