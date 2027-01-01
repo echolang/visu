@@ -1,0 +1,327 @@
+/**
+ * Stands a posed body on the ground it is really on. A clip is made on a flat floor; here each foot
+ * is brought to the height and slope under it, the hips go down as far as the lower foot needs, and
+ * the knees are worked out from both. A foot a change of clip drags along the ground is lifted into
+ * a small step, and the body leans into its turns, starts and stops.
+ *
+ * `SkinSystem` calls it between the joint worlds and the palette. O(joints), two ground lookups, no
+ * allocation.
+ */
+
+namespace visu::animation;
+
+use visu::math::{Mat4, Quat, Vec3, cross, dot, length, mix, normalize};
+
+/**
+ * Farthest a foot is brought down and up from the height the body stands at, metres.
+ */
+private const float32 LEG_DOWN = 0.42f;
+private const float32 LEG_UP = 0.38f;
+
+/**
+ * How fast a foot and the hips follow the ground, a second.
+ */
+private const float32 LEG_FOLLOW = 16.0f;
+private const float32 LEG_HIPS = 11.0f;
+
+/**
+ * How far the ball of the foot is ahead of the ankle, metres.
+ */
+private const float32 LEG_BALL = 0.09f;
+
+/**
+ * Metres over its lowest from which on a foot counts as off the ground.
+ */
+private const float32 LEG_OFF = 0.12f;
+
+/**
+ * The step of a foot that would slide: metres a second it starts at, what each adds, and the most.
+ */
+private const float32 STEP_FROM = 0.2f;
+private const float32 STEP_BY = 0.07f;
+private const float32 STEP_MOST = 0.055f;
+
+/**
+ * How much of the lean that would balance a push the body takes, and the most, radians.
+ */
+private const float32 LEAN_SHARE = 0.55f;
+private const float32 LEAN_MOST = 0.13f;
+
+/**
+ * Metres a second nobody goes on foot: the body was put somewhere else.
+ */
+private const float32 LEG_LEAP = 14.0f;
+
+public class LegPose
+{
+    /**
+     * Thigh, calf and foot, the left leg's and then the right's.
+     */
+    private fixed_array<int32, 6> $bones;
+
+    /**
+     * Behind the last joint that hangs on each.
+     */
+    private fixed_array<int32, 6> $ends;
+
+    /**
+     * World height and facing of the ground each foot is on, how low its clip has it, how far it is
+     * lifted to step, and where it was.
+     */
+    private fixed_array<float32, 2> $level;
+    private fixed_array<Vec3, 2> $facing;
+    private fixed_array<float32, 2> $floor;
+    private fixed_array<float32, 2> $lift;
+    private fixed_array<Vec3, 2> $was;
+
+    private float32 $hips = 0.0f;
+    private Vec3 $rootWas;
+    private Vec3 $pace;
+    private Vec3 $lean;
+    private bool $fresh = true;
+
+    internal constructor(const JointTree& $tree, fixed_array<int32, 6> $bones)
+    {
+        $this->bones = $bones;
+        for (int32 $i = 0; $i < 6; $i++) {
+            $this->ends[$i] = $tree->ends[$bones[$i] as usize];
+        }
+        for (int32 $i = 0; $i < 2; $i++) {
+            $this->level[$i] = 0.0f;
+            $this->facing[$i] = Vec3(0.0f, 1.0f, 0.0f);
+            $this->floor[$i] = 0.0f;
+            $this->lift[$i] = 0.0f;
+            $this->was[$i] = Vec3(0.0f);
+        }
+
+        $this->rootWas = Vec3(0.0f);
+        $this->pace = Vec3(0.0f);
+        $this->lean = Vec3(0.0f);
+    }
+
+    /**
+     * Nobody watched for a while: start over from wherever the body stands next.
+     */
+    public function forget() : void
+    {
+        $this->fresh = true;
+    }
+
+    /**
+     * Bring the joints `$world` holds, in the space of `$root`, onto `$ground`, `$span` seconds after
+     * the last time. `$gliding` while the pose is on its way from one clip to another. A body that is
+     * `$aloft` has its feet where the clip does, and finds the ground again when it comes down.
+     */
+    public function stand(array<Mat4>& $world, const Mat4& $root, FootGround $ground, float32 $span, bool $gliding, bool $aloft = false) : void
+    {
+        Vec3 $at = spot($root);
+        float32 $dt = std::math::clamp($span, 0.0f, 0.1f);
+        if (!$this->fresh && $dt > 0.0f && length($at - $this->rootWas) > LEG_LEAP * $dt) {
+            $this->fresh = true;
+        }
+
+        $this->balance($at, $root, $dt);
+        bool $level = length($this->lean) < 0.0005f;
+        fixed_array<Vec3, 2> $ankle;
+        fixed_array<float32, 2> $rise;
+        fixed_array<float32, 2> $down;
+        for (int32 $i = 0; $i < 2; $i++) {
+            Vec3 $a = spot($world[$this->bones[$i * 3 + 2] as usize]);
+            $ankle[$i] = $a;
+            Vec3 $over = $at + across($root, $a);
+            float32 $want = $at->y;
+            Vec3 $facing = Vec3(0.0f, 1.0f, 0.0f);
+            // the ball of the foot is on a tread, or on the next one, before the heel is
+            Vec3 $ball = across($root, Vec3(0.0f, 0.0f, LEG_BALL));
+            FootSpot? $found = null;
+            if ($aloft) {
+                // what it was off the ground by goes up with it and fades
+                $this->level[$i] = $this->level[$i] + $at->y - $this->rootWas->y;
+            } else {
+                $found = $ground->under(Vec3($over->x + $ball->x, $at->y, $over->z + $ball->z));
+            }
+            if ($found != null) {
+                FootSpot $under = guard $found;
+                $facing = $under->normal;
+                $want = $under->height + ($facing->x * $ball->x + $facing->z * $ball->z) / std::math::max($facing->y, 0.3f);
+            }
+
+            float32 $k = 1.0f - std::math::exp(-LEG_FOLLOW * $dt);
+            if ($this->fresh) {
+                $k = 1.0f;
+                $this->floor[$i] = $a->y;
+                $this->lift[$i] = 0.0f;
+                $this->was[$i] = $over;
+            }
+
+            $this->level[$i] = $this->level[$i] + ($want - $this->level[$i]) * $k;
+            $this->facing[$i] = normalize($this->facing[$i] + ($facing - $this->facing[$i]) * $k);
+            // the lowest it has been, forgotten slowly: other shoes, another clip
+            if (!$aloft) {
+                $this->floor[$i] = std::math::min($a->y, $this->floor[$i] + 0.05f * $dt);
+            }
+            float32 $high = eased(($a->y - $this->floor[$i]) / LEG_OFF);
+            $down[$i] = 1.0f - $high;
+            $this->step($i, $over, $dt, $down[$i], $gliding && !$aloft);
+            $rise[$i] = std::math::clamp($this->level[$i] - $at->y, -LEG_DOWN, LEG_UP);
+            $level = $level && std::math::abs($rise[$i]) < 0.001f && $this->lift[$i] < 0.0005f && $this->facing[$i]->y > 0.99999f;
+        }
+
+        // the foot in the air has less say in how low the hips go
+        float32 $left = mix($rise[1], $rise[0], $down[0]);
+        float32 $right = mix($rise[0], $rise[1], $down[1]);
+        float32 $low = std::math::min($left, $right);
+        float32 $follow = 1.0f - std::math::exp(-LEG_HIPS * $dt);
+        if ($this->fresh) {
+            $follow = 1.0f;
+        }
+        $this->hips = $this->hips + ($low - $this->hips) * $follow;
+        $this->fresh = false;
+        $this->rootWas = $at;
+        if ($level && std::math::abs($this->hips) < 0.001f) {
+            return;
+        }
+
+        $this->bend($world, $root, $ankle, $rise, $down);
+    }
+
+    /**
+     * Where the push of a turn, a start or a stop has the body lean, in its own space.
+     */
+    private function balance(Vec3 $at, const Mat4& $root, float32 $dt) : void
+    {
+        if ($this->fresh || $dt <= 0.0f) {
+            if ($this->fresh) {
+                $this->pace = Vec3(0.0f);
+                $this->lean = Vec3(0.0f);
+            }
+            return;
+        }
+
+        Vec3 $go = ($at - $this->rootWas) * (1.0f / $dt);
+        $go->y = 0.0f;
+        Vec3 $push = ($go - $this->pace) * 5.0f;
+        $this->pace = $this->pace + ($go - $this->pace) * (1.0f - std::math::exp(-5.0f * $dt));
+        Vec3 $want = into($root, $push) * (LEAN_SHARE / 9.81f);
+        float32 $much = length($want);
+        if ($much > LEAN_MOST) {
+            $want = $want * (LEAN_MOST / $much);
+        }
+        $this->lean = $this->lean + ($want - $this->lean) * (1.0f - std::math::exp(-7.0f * $dt));
+    }
+
+    /**
+     * A foot on the ground that a glide moves takes a step instead of sliding there.
+     */
+    private function step(int32 $i, Vec3 $over, float32 $dt, float32 $down, bool $gliding) : void
+    {
+        float32 $want = 0.0f;
+        if ($gliding && $dt > 0.0f) {
+            float32 $x = $over->x - $this->was[$i]->x;
+            float32 $z = $over->z - $this->was[$i]->z;
+            float32 $speed = std::math::sqrt($x * $x + $z * $z) / $dt;
+            $want = std::math::clamp(($speed - STEP_FROM) * STEP_BY, 0.0f, STEP_MOST) * $down;
+        }
+
+        $this->was[$i] = $over;
+        $this->lift[$i] = $this->lift[$i] + ($want - $this->lift[$i]) * (1.0f - std::math::exp(-18.0f * $dt));
+    }
+
+    /**
+     * The body goes to the hips, the feet to the ground, and each knee where both reach it, bent the
+     * way it was.
+     */
+    private function bend(
+        array<Mat4>& $world,
+        const Mat4& $root,
+        const fixed_array<Vec3, 2>& $ankle,
+        const fixed_array<float32, 2>& $rise,
+        const fixed_array<float32, 2>& $down
+    ) : void
+    {
+        Vec3 $up = Vec3(0.0f, 1.0f, 0.0f);
+        // tipping over the feet toward the push
+        Quat $tip = spun(cross($up, $this->lean));
+        Vec3 $drop = Vec3(0.0f, $this->hips, 0.0f);
+        fixed_array<Quat, 6> $turn;
+        fixed_array<Vec3, 6> $from;
+        fixed_array<Vec3, 6> $to;
+        for (int32 $i = 0; $i < 2; $i++) {
+            Vec3 $hip = spot($world[$this->bones[$i * 3] as usize]);
+            Vec3 $knee = spot($world[$this->bones[$i * 3 + 1] as usize]);
+            Vec3 $foot = $ankle[$i];
+            Vec3 $newHip = $tip * $hip + $drop;
+            Vec3 $newFoot = $foot + Vec3(0.0f, $rise[$i] + $this->lift[$i], 0.0f);
+
+            // a straight leg: knees go forward
+            TwoBone $leg = TwoBone($hip, $knee, $foot, $newHip, $newFoot, Vec3(0.0f, 0.0f, 1.0f));
+
+            int32 $r = $i * 3;
+            $from[$r] = $hip;
+            $to[$r] = $newHip;
+            $turn[$r] = $leg->upper;
+            $from[$r + 1] = $knee;
+            $to[$r + 1] = $leg->middle;
+            $turn[$r + 1] = $leg->lower;
+            $from[$r + 2] = $foot;
+            $to[$r + 2] = $leg->tip;
+            Vec3 $slope = normalize($up + (into($root, $this->facing[$i]) - $up) * $down[$i]);
+            $turn[$r + 2] = between($up, $slope);
+        }
+
+        int32 $j = 0;
+        int32 $n = $world->count() as int32;
+        while ($j < $n) {
+            int32 $r = $this->row($j);
+            if ($r < 0) {
+                carried($world[$j as usize], $tip, Vec3(0.0f), $drop);
+            } else {
+                carried($world[$j as usize], $turn[$r], $from[$r], $to[$r]);
+            }
+            $j++;
+        }
+    }
+
+    /**
+     * The row of `bones` joint `$j` goes with, the lowest it hangs on, or -1 for the body.
+     */
+    #[inline]
+    private const function row(int32 $j) : int32
+    {
+        for (int32 $i = 0; $i < 6; $i = $i + 3) {
+            if ($j < $this->bones[$i] || $j >= $this->ends[$i]) {
+                continue;
+            }
+            if ($j >= $this->bones[$i + 2] && $j < $this->ends[$i + 2]) {
+                return $i + 2;
+            }
+            if ($j >= $this->bones[$i + 1] && $j < $this->ends[$i + 1]) {
+                return $i + 1;
+            }
+            return $i;
+        }
+
+        return -1;
+    }
+}
+
+/**
+ * The legs of `$skeleton` by the names the clips use, or null when it has not got two.
+ */
+internal function findLegs(const Skeleton& $skeleton) : LegPose?
+{
+    fixed_array<int32, 6> $bones;
+    $bones[0] = $skeleton->find('thigh_l');
+    $bones[1] = $skeleton->find('calf_l');
+    $bones[2] = $skeleton->find('foot_l');
+    $bones[3] = $skeleton->find('thigh_r');
+    $bones[4] = $skeleton->find('calf_r');
+    $bones[5] = $skeleton->find('foot_r');
+    for (int32 $i = 0; $i < 6; $i++) {
+        if ($bones[$i] < 0) {
+            return null;
+        }
+    }
+
+    return LegPose($skeleton->tree, $bones);
+}

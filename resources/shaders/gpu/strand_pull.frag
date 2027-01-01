@@ -32,6 +32,6 @@ void main()
     gbuffer_write(v_position, p.normal, p.albedo, p.metallic, p.roughness, vec3(0.0), p.ao, p.id);
     gbuffer_finish(p.finish);
 #ifdef VISU_GBUFFER_MOTION
-    gbuffer_motion(v_position, v_previous);
+    gbuffer_moved(v_position, v_previous);
 #endif
 }

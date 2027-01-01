@@ -1,0 +1,109 @@
+/**
+ * What the clips of one asset are measured on, gathered while its parts are cooked: the joints of its skins and
+ * the nodes of its assembly, each with as much as hangs on it.
+ */
+
+namespace visu::asset;
+
+use visu::animation::{CLIP_TIP, ClipRig, Skeleton};
+use visu::geo::AABB;
+use visu::math::{Quat, Vec3, abs, length, max};
+
+internal class ClipRigBuilder
+{
+    private array<string> $names;
+    private array<int32> $parents;
+    private array<Vec3> $position;
+    private array<Quat> $orientation;
+    private array<Vec3> $scale;
+    private array<float32> $tips;
+    private map<string, int32> $rows;
+
+    /**
+     * Metres each part's mesh reaches from its origin.
+     */
+    private map<string, float32> $sizes;
+
+    public constructor()
+    {
+        $this->names = array<string>();
+        $this->parents = array<int32>();
+        $this->position = array<Vec3>();
+        $this->orientation = array<Quat>();
+        $this->scale = array<Vec3>();
+        $this->tips = array<float32>();
+        $this->rows = map<string, int32>();
+        $this->sizes = map<string, float32>();
+    }
+
+    /**
+     * Parts of one body have the same joints: a name that is there stays as it is.
+     */
+    public function skeleton(const Skeleton& $of) : void
+    {
+        for (usize $j = 0; $j < $of->tree->names->count(); $j++) {
+            int32 $parent = $of->tree->parents[$j];
+            int32 $on = -1;
+            if ($parent >= 0) {
+                $on = $this->rows[$of->tree->names[$parent as usize]];
+            }
+            $this->add($of->tree->names[$j], $on, $of->restPosition[$j], $of->restOrientation[$j], $of->restScale[$j], CLIP_TIP);
+        }
+    }
+
+    public function mesh(const string& $part, const AABB& $bounds) : void
+    {
+        $this->sizes[$part] = length(max(abs($bounds->min), abs($bounds->max)));
+    }
+
+    /**
+     * After the last part, as a node is as large as its mesh.
+     */
+    public function nodes(const Assembly& $doc) : void
+    {
+        // a sheet may name a node before what it hangs on
+        array<bool> $done = array<bool>();
+        foreach ($doc->nodes as $node) {
+            $done[] = false;
+        }
+        bool $more = true;
+        while ($more) {
+            $more = false;
+            foreach ($doc->nodes as $i => $node) {
+                if ($done[$i] || (!$node->parent->empty() && !$this->rows->has($node->parent))) {
+                    continue;
+                }
+                int32 $on = -1;
+                if (!$node->parent->empty()) {
+                    $on = $this->rows[$node->parent];
+                }
+                float32 $tip = CLIP_TIP;
+                if ($this->sizes->has($node->part)) {
+                    $tip = std::math::max($tip, $this->sizes[$node->part]);
+                }
+                $this->add($node->name, $on, $node->position, $node->orientation, $node->scale, $tip);
+                $done[$i] = true;
+                $more = true;
+            }
+        }
+    }
+
+    public const function build() : ClipRig
+    {
+        return ClipRig($this->names->clone(), $this->parents->clone(), $this->position->clone(), $this->orientation->clone(), $this->scale->clone(), $this->tips->clone());
+    }
+
+    private function add(const string& $name, int32 $parent, Vec3 $position, Quat $orientation, Vec3 $scale, float32 $tip) : void
+    {
+        if ($this->rows->has($name)) {
+            return;
+        }
+        $this->rows[$name] = $this->names->count() as int32;
+        $this->names[] = $name;
+        $this->parents[] = $parent;
+        $this->position[] = $position;
+        $this->orientation[] = $orientation;
+        $this->scale[] = $scale;
+        $this->tips[] = $tip;
+    }
+}

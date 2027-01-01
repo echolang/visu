@@ -2,7 +2,7 @@
 
 New `.eco` should be indistinguishable from the files already here; every rule below comes from this tree, not from generic Echo or from PHP VISU. When unsure, copy a reference file listed at the end.
 
-Namespaces are `visu::math`, `visu::geo`, `visu::os`, `visu::os::input`, `visu::app`, `visu::asset`, `visu::runtime`, `visu::quickstart`, `visu::graphics`, `visu::ecs`, `visu::components`, `visu::system`, `visu::scene`, `visu::signal`, `visu::instrument`, `visu::profile`, `visu::ui`, `visu::audio`, `visu::console`. File path is layout, not a nested namespace: pipeline, shader, renderer, device, camera, dca, deferred, image, and primitive files still live in the parent namespace (`visu::graphics`, `visu::geo`). `src/components/`, `src/system/`, `src/scene/`, `src/asset/`, `src/os/input/`, and `src/console/` are the exceptions — the folder is the namespace.
+Namespaces are `visu::math`, `visu::geo`, `visu::os`, `visu::os::input`, `visu::app`, `visu::asset`, `visu::runtime`, `visu::quickstart`, `visu::graphics`, `visu::ecs`, `visu::components`, `visu::animation`, `visu::system`, `visu::scene`, `visu::signal`, `visu::instrument`, `visu::profile`, `visu::ui`, `visu::audio`, `visu::console`. `visu::math` and `visu::animation` are modules of their own, in `math/` and `animation/`. File path is layout, not a nested namespace: pipeline, shader, renderer, device, camera, dca, deferred, image, and primitive files still live in the parent namespace (`visu::graphics`, `visu::geo`). `src/components/`, `src/system/`, `src/scene/`, `src/asset/`, `src/os/input/`, and `src/console/` are the exceptions — the folder is the namespace.
 
 ## Formatting
 

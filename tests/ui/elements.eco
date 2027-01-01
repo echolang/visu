@@ -1,0 +1,292 @@
+/**
+ * The parts an editor is made of, under a hand that is written down: number, border, menu, search, day.
+ */
+
+use visu::graphics::Device;
+use visu::math::Vec2;
+use visu::os::input::{Key, MOD_SHIFT};
+use visu::ui::{Board, Glyph, Menu, MenuRow, NumberEdit, NumberLook, Toast, Ui, menuLine, strokesOf};
+
+private const float32 WIDE = 300.0f;
+
+private function hand(Ui $ui, float32 $x, float32 $y, bool $pressed, bool $released, bool $down) : void
+{
+    $ui->seed(Vec2($x, $y), $pressed, $released, $down);
+}
+
+private function numberFrame(Ui $ui, float32& $value, bool $mixed = false) : NumberEdit
+{
+    $ui->beginFrame(Vec2(WIDE, 200.0f));
+    NumberEdit $out = $ui->dragNumber('Exposure', $value, id: 'ev', look: NumberLook(0.05f, 2, -4.0f, 4.0f), usual: 0.0f, mixed: $mixed);
+    $ui->endFrame();
+    match ($out) {
+        .to($to) => { $value = $to; },
+        else => {},
+    };
+    return $out;
+}
+
+test a_number_is_dragged_typed_and_reset
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    float32 $ev = 1.0f;
+    numberFrame($ui, $ev);
+    hand($ui, 250.0f, 10.0f, true, false, true);
+    numberFrame($ui, $ev);
+    hand($ui, 260.0f, 10.0f, false, false, true);
+    numberFrame($ui, $ev);
+    assert(std::math::abs($ev - 1.5f) < 0.001f, 'ten points are ten steps');
+    $ui->seedMods(MOD_SHIFT);
+    hand($ui, 262.0f, 10.0f, false, false, true);
+    numberFrame($ui, $ev);
+    assert(std::math::abs($ev - 2.5f) < 0.001f, 'shift makes the rest of the way coarse');
+    hand($ui, 299.0f, 10.0f, false, false, true);
+    numberFrame($ui, $ev);
+    assert($ev == 4.0f, 'no farther than it goes');
+    $ui->seedMods(0);
+    hand($ui, 299.0f, 10.0f, false, true, false);
+    numberFrame($ui, $ev);
+    hand($ui, 250.0f, 10.0f, false, false, false);
+    numberFrame($ui, $ev);
+    assert(!$ui->typing(), 'a drag is no click');
+
+    hand($ui, 230.0f, 10.0f, true, false, true);
+    numberFrame($ui, $ev);
+    hand($ui, 230.0f, 10.0f, false, true, false);
+    numberFrame($ui, $ev);
+    assert($ui->typing(), 'a click types');
+    hand($ui, 230.0f, 10.0f, false, false, false);
+    $ui->seedChars([45, 49, 46, 53]);
+    numberFrame($ui, $ev);
+    assert($ev == 4.0f, 'not before it is done');
+    $ui->seedKey(Key::enter);
+    numberFrame($ui, $ev);
+    assert($ev == -1.5f, 'the first letter took the place of what was there');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+test a_number_typed_over_is_kept_by_escape
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    float32 $ev = 1.0f;
+    numberFrame($ui, $ev);
+    hand($ui, 250.0f, 10.0f, true, false, true);
+    numberFrame($ui, $ev);
+    hand($ui, 250.0f, 10.0f, false, true, false);
+    numberFrame($ui, $ev);
+    hand($ui, 250.0f, 10.0f, false, false, false);
+    $ui->seedChars([51]);
+    numberFrame($ui, $ev);
+    $ui->seedKey(Key::escape);
+    numberFrame($ui, $ev);
+    assert($ev == 1.0f && !$ui->typing(), 'as it was');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+test several_numbers_move_together
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    float32 $ev = 1.0f;
+    numberFrame($ui, $ev, true);
+    hand($ui, 250.0f, 10.0f, true, false, true);
+    numberFrame($ui, $ev, true);
+    hand($ui, 256.0f, 10.0f, false, false, true);
+    float32 $by = 0.0f;
+    match (numberFrame($ui, $ev, true)) {
+        .by($x) => { $by = $x; },
+        else => {},
+    };
+    assert(std::math::abs($by - 0.3f) < 0.001f, 'each gets as much more');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+private function splitFrame(Ui $ui, float32& $size, bool $after) : void
+{
+    $ui->beginFrame(Vec2(WIDE, 200.0f));
+    $ui->beginLine(0.0f);
+    float32 $left = $size;
+    if ($after) {
+        $left = WIDE - 5.0f - $size;
+    }
+
+    $ui->space($left, 50.0f);
+    $ui->split('border', $size, upright: true, after: $after, min: 40.0f, max: 200.0f);
+    $ui->end();
+    $ui->endFrame();
+}
+
+test a_border_follows_the_pointer_and_stops
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    float32 $size = 100.0f;
+    splitFrame($ui, $size, true);
+    // `$size` is what lies behind it: the border is at 195
+    hand($ui, 197.0f, 20.0f, true, false, true);
+    splitFrame($ui, $size, true);
+    hand($ui, 177.0f, 20.0f, false, false, true);
+    splitFrame($ui, $size, true);
+    assert($size == 120.0f, 'to the left makes it wider');
+    splitFrame($ui, $size, true);
+    assert($size == 120.0f, 'and it rests when the hand does');
+    hand($ui, 5.0f, 20.0f, false, false, true);
+    splitFrame($ui, $size, true);
+    assert($size == 200.0f, 'as far as it goes');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+private function menuFrame(Ui $ui, Menu $menu) : int32?
+{
+    $ui->beginFrame(Vec2(WIDE, 200.0f));
+    $ui->button('Under it', id: 'under', fill: true);
+    int32? $out = $ui->menu($menu);
+    $ui->endFrame();
+    return $out;
+}
+
+private function rows() : array<MenuRow>
+{
+    MenuRow $more = MenuRow('More', 3);
+    $more->more = [MenuRow('Inner', 4)];
+    MenuRow $dead = MenuRow('Not now', 2);
+    $dead->free = false;
+    return [MenuRow('Split', 1), menuLine(), $dead, $more];
+}
+
+test a_menu_is_chosen_from_by_hand_and_by_key
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    Menu $menu = Menu();
+    hand($ui, 5.0f, 150.0f, false, false, false);
+    $menu->open(Vec2(20.0f, 20.0f), rows());
+    menuFrame($ui, $menu);
+    menuFrame($ui, $menu);
+    hand($ui, 40.0f, 30.0f, true, false, true);
+    assert(menuFrame($ui, $menu) == null, 'not on the press');
+    hand($ui, 40.0f, 30.0f, false, true, false);
+    assert((menuFrame($ui, $menu) ?? 0) == 1, 'on letting go');
+    assert(!$menu->shows(), 'and it is gone');
+
+    hand($ui, 5.0f, 150.0f, false, false, false);
+    $menu->open(Vec2(20.0f, 20.0f), rows());
+    menuFrame($ui, $menu);
+    menuFrame($ui, $menu);
+    $ui->seedKey(Key::down);
+    menuFrame($ui, $menu);
+    $ui->seedKey(Key::down);
+    menuFrame($ui, $menu);
+    $ui->seedKey(Key::right);
+    menuFrame($ui, $menu);
+    $ui->seedKey(Key::enter);
+    assert((menuFrame($ui, $menu) ?? 0) == 4, 'past the line and what is not free, into the inner one');
+
+    $menu->open(Vec2(20.0f, 20.0f), rows());
+    menuFrame($ui, $menu);
+    menuFrame($ui, $menu);
+    hand($ui, 280.0f, 190.0f, true, false, true);
+    menuFrame($ui, $menu);
+    assert(!$menu->shows(), 'a press beside it shuts it');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+private function searchFrame(Ui $ui, string& $value) : bool
+{
+    $ui->beginFrame(Vec2(WIDE, 200.0f));
+    bool $out = $ui->searchField($value, id: 'find');
+    $ui->endFrame();
+    return $out;
+}
+
+test a_search_is_typed_and_emptied
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    string $value = '';
+    searchFrame($ui, $value);
+    hand($ui, 60.0f, 10.0f, true, false, true);
+    searchFrame($ui, $value);
+    hand($ui, 60.0f, 10.0f, false, true, false);
+    searchFrame($ui, $value);
+    hand($ui, 60.0f, 10.0f, false, false, false);
+    $ui->seedChars([104, 105]);
+    assert(searchFrame($ui, $value) && $value == 'hi', 'at once');
+    hand($ui, 290.0f, 10.0f, true, false, true);
+    searchFrame($ui, $value);
+    hand($ui, 290.0f, 10.0f, false, true, false);
+    searchFrame($ui, $value);
+    assert($value->empty(), 'the cross');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+test the_day_bar_answers_the_hour_under_the_pointer
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    float32 $hour = 6.0f;
+    for (int32 $i = 0; $i < 2; $i++) {
+        $ui->beginFrame(Vec2(WIDE, 200.0f));
+        $ui->dayBar($hour, id: 'hour');
+        $ui->endFrame();
+        hand($ui, 150.0f, 5.0f, true, false, true);
+    }
+
+    assert(std::math::abs($hour - 12.0f) < 0.001f, 'the middle is noon');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+private function boardClicks(Ui $ui) : Board
+{
+    $ui->beginFrame(Vec2(WIDE, 200.0f));
+    Board $b = $ui->board('b', Vec2(100.0f, 100.0f));
+    $ui->endFrame();
+    return $b;
+}
+
+test a_board_knows_clicks_double_clicks_and_the_right_button
+{
+    Device $device = Device();
+    Ui $ui = Ui($device);
+    boardClicks($ui);
+    hand($ui, 50.0f, 50.0f, true, false, true);
+    assert(!boardClicks($ui)->doubled, 'the first');
+    hand($ui, 50.0f, 50.0f, false, true, false);
+    assert(boardClicks($ui)->clicked, 'let go where it was pressed');
+    hand($ui, 51.0f, 50.0f, true, false, true);
+    assert(boardClicks($ui)->doubled, 'the second');
+    hand($ui, 80.0f, 50.0f, false, false, true);
+    assert(boardClicks($ui)->dragged, 'away from it');
+    hand($ui, 80.0f, 50.0f, false, true, false);
+    assert(!boardClicks($ui)->clicked, 'a drag');
+    hand($ui, 80.0f, 50.0f, false, false, false);
+    $ui->seedAsk();
+    assert(boardClicks($ui)->asked, 'the right one');
+    assert(!boardClicks($ui)->asked, 'once');
+    $ui->destroy();
+    $device->shutdown();
+}
+
+test glyph_lines_become_strokes
+{
+    assert(strokesOf('M 0 0 L 4 0 L 4 4 Z')->count() == 3, 'closed');
+    assert(strokesOf('T 0 0 4 0 4 4')->count() == 1, 'filled');
+    assert(strokesOf('O 4 4 2')->count() == 15, 'round');
+}
+
+test a_toast_takes_only_its_own_press
+{
+    Toast $t = Toast();
+    assert(!$t->shows() && !$t->takes(Vec2(0.0f)), 'silent');
+    $t->say('Shot deleted', action: 'Undo');
+    assert($t->shows(), 'now');
+}

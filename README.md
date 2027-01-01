@@ -362,10 +362,7 @@ pass pulls it with `$ctx->frame->get<CameraData>()`. `Camera::spawn`
 makes the entity (`Camera` + `Transform`) and does not activate it.
 Attach `ActiveCamera` (optional `$tick`) to mark which camera `CameraSystem` publishes. A second
 component is the controller: `FlyingCamera` is WASD plus hold-left to
-look, `OrbitCamera` sits on a sphere around a target, `RtsCamera` pans a
-ground focus (WASD, Q/E yaw, left- or middle-drag orbit, scroll zoom) and can
-follow a `Heightmap`; `RtsCamera.follow($entity)` glides the focus after an entity until a pan key
-releases it. A camera with none of those is static or scripted —
+look, `OrbitCamera` sits on a sphere around a target. A camera with none of those is static or scripted —
 move its `Transform` from your own system.
 
 `CameraData.ray($ndc)` is the picking ray through a screen point;
@@ -375,21 +372,6 @@ top-left plus depth, null behind the eye. Hand that point to FlyUI's
 float leaves the flow, keeps inside the frame, and draws under the screen's
 panels in call order (sort far to near). `beginCard(..., solid: false)` lets
 the pointer through a card so it never blocks the click on what it labels.
-
-## Films
-
-Cutscenes and trailers are JSON films: shots with a camera way, a lens, and tracks that drive the hour, the wind or whatever the app declares.
-
-```json
-{ "title": "Balls",
-  "tracks": { "wind.strength": [[0, 0.2], [6, 1]] },
-  "shots": [
-    { "name": "along", "seconds": 3, "in": { "fade": 0.6 },
-      "move": { "rail": [[-12, 1.2, 9], [-4, 1.6, 7.5], [6, 3, 9]], "ride": "smooth" },
-      "aim": { "at": [0, 0, 0] }, "lens": { "mm": 35 } }] }
-```
-
-`parseFilm` reads one, `Reel::seat` puts it into a place, `CinematicSystem.play` shows it and `Host.movie` writes it to an mp4 through `ffmpeg`. `examples/cinema` does all four; `AGENTS.md`, Cinema, has the rules.
 
 ## Deferred PBR
 

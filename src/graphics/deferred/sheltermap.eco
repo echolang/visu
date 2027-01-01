@@ -4,7 +4,8 @@
  * Only what rests is in it, and nothing cut out of a card: rain comes through a crown.
  *
  * It is drawn again when the eye has moved on, and every `SHELTER_FRAMES` frames for what was built or
- * moved since. A frame nobody asks (`want`) draws nothing; dry weather never makes the map at all.
+ * moved since. A `RenderFeature` asks for it (`ask`); a frame nobody asks draws nothing, and who never
+ * asks never makes the map at all.
  * dcapture: `pool:shelter.map`.
  */
 
@@ -67,7 +68,7 @@ internal struct ShelterGroundUniforms
 /**
  * This frame's map, for the passes that ask it.
  */
-internal class ShelterData
+public class ShelterData
 {
     public const TextureRef $map;
 
@@ -89,6 +90,7 @@ public class ShelterMap
     private Vec3 $centre = Vec3(0.0f, 0.0f, 0.0f);
     private bool $drawn = false;
     private uint64 $drawnAt = 0;
+    private bool $asked = false;
 
     /**
      * It is drawn this frame, and what the GPU scene culls for it.
@@ -104,9 +106,30 @@ public class ShelterMap
     }
 
     /**
-     * Somebody asks it this frame, seen from `$eye`.
+     * Have it in this frame.
      */
-    internal function want(Vec3 $eye) : void
+    public function ask() : void
+    {
+        $this->asked = true;
+    }
+
+    /**
+     * Whether somebody asked it for this frame, seen from `$eye`. The next frame has to be asked for anew.
+     */
+    internal function look(Vec3 $eye) : bool
+    {
+        bool $asked = $this->asked && $this->enabled;
+        $this->asked = false;
+        if (!$asked) {
+            $this->idle();
+            return false;
+        }
+
+        $this->want($eye);
+        return true;
+    }
+
+    private function want(Vec3 $eye) : void
     {
         $this->due = false;
         $this->frustum = null;
@@ -131,7 +154,7 @@ public class ShelterMap
     /**
      * Nobody asks: the next one who does gets a fresh map.
      */
-    internal function idle() : void
+    private function idle() : void
     {
         $this->due = false;
         $this->frustum = null;
@@ -174,7 +197,7 @@ public class ShelterMap
      * The map for a pass that reads it, asked for before it opens its encoder: it is bound even in a
      * frame that never drew one.
      */
-    internal function readable() : Texture
+    public function readable() : Texture
     {
         Texture $map = $this->texture();
         if ($map->state == ResourceState::undefined) {
@@ -188,7 +211,7 @@ public class ShelterMap
      * Where the map lies, seen from `$eye` (`u_shelter` in visu/shelter.glsl): xz its middle, y its
      * top, w one over half its side. All zero in the open.
      */
-    internal const function place(Vec3 $eye) : Vec4
+    public const function place(Vec3 $eye) : Vec4
     {
         if (!$this->enabled || !$this->drawn) {
             return Vec4(0.0f);

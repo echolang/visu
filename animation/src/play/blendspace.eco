@@ -1,0 +1,286 @@
+/**
+ * Gaits as one: clips laid out by how fast and which way they go, and for any speed and way between them the
+ * few that make it up. Each ring is one gait at its speeds, with a clip for every way. Between two rings
+ * one goes over into the other, and where one begins as the last ends there is nothing between: the pose glides.
+ * That is for gaits that do not mix, as a walk and a run: one stands for well over half of a round, the other for a
+ * third. Speeds, lengths and the moments the feet come down are the clips' own
+ * (`Clip.speed`, `Clip.marks`).
+ */
+
+namespace visu::animation;
+
+public enum BlendError
+{
+    /**
+     * The set has no such clip.
+     */
+    case missing(string $clip);
+
+    /**
+     * The clip does not say how fast it goes, or when its second foot comes down.
+     */
+    case still(string $clip);
+    case empty;
+}
+
+public struct BlendRing
+{
+    /**
+     * The speeds this gait has for itself, metres a second. Beginning where the one before ends it is gone over
+     * to at once (a seam), else the two mix from there to here.
+     */
+    public float32 $from;
+    public float32 $to;
+
+    /**
+     * Its clips by their way, counted to the left from straight ahead, evenly round. One alone goes ahead only:
+     * to the side the ring before it takes over.
+     */
+    public array<string> $around;
+}
+
+private struct BlendClip
+{
+    public int32 $row;
+    public float32 $seconds;
+    public float32 $metres;
+    public float32 $half;
+}
+
+private struct BlendGait
+{
+    /**
+     * Ways after which the next one is another kind of step, see `BlendSpace::make`.
+     */
+    public array<int32> $seams;
+
+    /**
+     * How many seams of speed lie below it.
+     */
+    public int32 $step;
+    public float32 $from;
+    public float32 $to;
+    public array<BlendClip> $around;
+}
+
+/**
+ * Radians off straight ahead at which a gait that only goes ahead is gone.
+ */
+private const float32 BLEND_AHEAD = 0.39269908f;
+private const float32 BLEND_ROUND = 6.2831853f;
+
+/**
+ * How far past the middle of a seam one goes on by the clip one has, as a share of the way between the two.
+ */
+private const float32 BLEND_HOLDS = 0.15f;
+
+/**
+ * The same over a seam of speed, as a share of the speed it lies at.
+ */
+private const float32 BLEND_KEEPS = 0.05f;
+
+/**
+ * More kinds of step than a ring has.
+ */
+private const int32 BLEND_KINDS = 64;
+
+public class BlendSpace
+{
+    public const ClipSet $clips;
+
+    /**
+     * What the marks of the two feet are called. Every round begins with the first.
+     */
+    public const string $first;
+    public const string $second;
+    private const array<BlendGait> $gaits;
+
+    private constructor(ClipSet $clips, array<BlendGait> $gaits, string $first, string $second)
+    {
+        $this->clips = $clips;
+        $this->gaits = $gaits;
+        $this->first = $first;
+        $this->second = $second;
+    }
+
+    /**
+     * Lay out `$rings`, slowest first, of clips of `$clips` that begin as the foot `$first` comes down and have a
+     * mark `$second` for the other. `$seams` are the ways after which a ring turns to another kind of step: one
+     * walked sideways with the hips turned into it is a step ahead, the next one round is a step back, and half of
+     * each is no step at all. Over a seam there is the nearer clip alone, and `AnimationPlayer.drive` glides from one
+     * to the other. Load-time work.
+     */
+    public static function make(
+        ClipSet $clips,
+        const array<BlendRing>& $rings,
+        seams: array<int32> $seams = [],
+        string $first = 'left',
+        string $second = 'right'
+    ) : result<BlendSpace, BlendError>
+    {
+        array<BlendGait> $gaits = arr::room<BlendGait>($rings->count());
+        foreach ($rings as const &$ring) {
+            array<BlendClip> $around = arr::room<BlendClip>($ring->around->count());
+            foreach ($ring->around as const &$name) {
+                Clip $clip = guard $clips->clip($name) else {
+                    return .error(.missing($name));
+                }
+                float32 $half = $clip->mark($second) ?? 0.0f;
+                if ($clip->speed <= 0.0f || $clip->duration <= 0.0f || $half <= 0.0f || $half >= 1.0f) {
+                    return .error(.still($name));
+                }
+                $around[] = BlendClip($clips->find($name), $clip->duration, $clip->speed * $clip->duration, $half);
+            }
+            if ($around->empty()) {
+                return .error(.empty);
+            }
+            int32 $step = 0;
+            if ($gaits->count() > 0) {
+                const BlendGait& $below = $gaits[$gaits->count() - 1];
+                $step = $below->step;
+                if ($ring->from <= $below->to) {
+                    $step = $step + 1;
+                }
+            }
+            $gaits[] = BlendGait($seams, $step, $ring->from, $ring->to, $around);
+        }
+        if ($gaits->empty()) {
+            return .error(.empty);
+        }
+
+        return .ok(BlendSpace($clips, $gaits, $first, $second));
+    }
+
+    /**
+     * What makes up going `$angle` radians to the left of straight ahead at `$speed` metres a second. `$held` is
+     * the `BlendMix.kind` one goes by now, so that nobody goes to and fro over a seam. No allocation, no walk over the
+     * clips.
+     */
+    public const function at(float32 $speed, float32 $angle, int32 $held = -1) : BlendMix
+    {
+        BlendMix $out = BlendMix();
+        usize $k = 0;
+        while ($k + 1 < $this->gaits->count() && $speed > $this->ends($k, $held)) {
+            $k++;
+        }
+
+        float32 $share = 1.0f;
+        if ($k > 0 && $this->gaits[$k]->step == $this->gaits[$k - 1]->step) {
+            float32 $low = $this->gaits[$k - 1]->to;
+            $share = std::math::clamp(($speed - $low) / std::math::max($this->gaits[$k]->from - $low, 0.0001f), 0.0f, 1.0f);
+            if ($this->gaits[$k]->around->count() == 1) {
+                float32 $off = std::math::abs($angle - BLEND_ROUND * std::math::round($angle / BLEND_ROUND));
+                $share = $share * std::math::max(1.0f - $off / BLEND_AHEAD, 0.0f);
+            }
+        }
+
+        if ($share < 1.0f) {
+            around($out, $this->gaits[$k - 1], $angle, 1.0f - $share, $held);
+        }
+        if ($share > 0.0f) {
+            around($out, $this->gaits[$k], $angle, $share, $held);
+        }
+        $out->settle();
+        return $out;
+    }
+
+    /**
+     * Up to which speed ring `$k` goes. At a seam that is a little farther for who goes by it, and a little less
+     * far for who is above it.
+     */
+    private const function ends(usize $k, int32 $held) : float32
+    {
+        float32 $to = $this->gaits[$k]->to;
+        int32 $step = $this->gaits[$k]->step;
+        if ($held < 0 || $this->gaits[$k + 1]->step == $step) {
+            return $to;
+        }
+        if ($held / BLEND_KINDS <= $step) {
+            return $to * (1.0f + BLEND_KEEPS);
+        }
+        return $to * (1.0f - BLEND_KEEPS);
+    }
+}
+
+/**
+ * Add the two clips of `$gait` on either side of `$angle` to `$out`, `$share` in all.
+ */
+private function around(BlendMix& $out, const BlendGait& $gait, float32 $angle, float32 $share, int32 $held) : void
+{
+    int32 $n = $gait->around->count() as int32;
+    if ($n == 1) {
+        if ($out->count == 0) {
+            $out->kind = $gait->step * BLEND_KINDS;
+        }
+        add($out, $gait->around[0], $share, 1.0f);
+        return;
+    }
+
+    float32 $step = BLEND_ROUND / ($n as float32);
+    float32 $at = $angle / $step;
+    float32 $low = std::math::floor($at);
+    float32 $past = ($at - $low) * $step;
+    float32 $short = $step - $past;
+    float32 $part = $past / $step;
+    if ($n > 2) {
+        // so much of each that the two together go exactly that way
+        $part = std::math::sin($past) / (std::math::sin($past) + std::math::sin($short));
+    }
+    int32 $i = (($low as int32) % $n + $n) % $n;
+    int32 $next = ($i + 1) % $n;
+    if (kindOf($gait, $i) != kindOf($gait, $next)) {
+        float32 $middle = 0.5f;
+        if ($held == kindOf($gait, $i)) {
+            $middle = 0.5f + BLEND_HOLDS;
+        } else if ($held == kindOf($gait, $next)) {
+            $middle = 0.5f - BLEND_HOLDS;
+        }
+        if ($at - $low < $middle) {
+            $out->kind = kindOf($gait, $i);
+            add($out, $gait->around[$i as usize], $share, 1.0f);
+        } else {
+            $out->kind = kindOf($gait, $next);
+            add($out, $gait->around[$next as usize], $share, 1.0f);
+        }
+        return;
+    }
+
+    $out->kind = kindOf($gait, $i);
+    add($out, $gait->around[$i as usize], $share * (1.0f - $part), std::math::cos($past));
+    add($out, $gait->around[$next as usize], $share * $part, std::math::cos($short));
+}
+
+/**
+ * Which kind of step way `$i` is: how many seams lie before it. Behind the last one it is the first again.
+ */
+private function kindOf(const BlendGait& $gait, int32 $i) : int32
+{
+    int32 $n = 0;
+    foreach ($gait->seams as $seam) {
+        if ($seam < $i) {
+            $n = $n + 1;
+        }
+    }
+    if ($n as usize == $gait->seams->count()) {
+        $n = 0;
+    }
+    return $gait->step * BLEND_KINDS + $n;
+}
+
+/**
+ * `$along` is how much of what the clip goes is the way asked for: two ways mixed cut the corner between them.
+ */
+private function add(BlendMix& $out, const BlendClip& $clip, float32 $weight, float32 $along) : void
+{
+    if ($weight < 0.0001f || $out->count >= BLEND_MOST) {
+        return;
+    }
+
+    int32 $i = $out->count;
+    $out->clip[$i] = $clip->row;
+    $out->weight[$i] = $weight;
+    $out->seconds[$i] = $clip->seconds;
+    $out->half[$i] = $clip->half;
+    $out->metres = $out->metres + $clip->metres * $weight * $along;
+    $out->count = $i + 1;
+}

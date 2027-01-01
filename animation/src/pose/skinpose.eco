@@ -1,0 +1,257 @@
+/**
+ * One skinned instance's pose: joint locals, joint worlds and the palette rows the GPU reads.
+ * Every array is sized once from the skeleton when `SkinSystem` prepares the instance, and
+ * refilled in place each frame. Which joint a track drives comes from the set's `ClipBinding`, so
+ * sampling never touches a name.
+ */
+
+namespace visu::animation;
+
+use visu::math::{Mat4, Quat, Vec3, Vec4};
+
+public class SkinPose
+{
+    public Skeleton $skeleton;
+    public array<Vec3> $position;
+    public array<Quat> $orientation;
+    public array<Vec3> $scale;
+
+    /**
+     * Joint to part space, `rootOffset` included.
+     */
+    public array<Mat4> $world;
+
+    /**
+     * Three rows per joint: the rows of `world * inverseBind`'s top 3x4. `ModelSystem` copies
+     * these into the frame palette.
+     */
+    public array<Vec4> $palette;
+
+    /**
+     * The clips it is posed from, and what they drive on this skeleton.
+     */
+    public ClipSet $clips;
+    private ClipBinding $binding;
+
+    /**
+     * What swings on this instance, one for every `Skeleton.soft`, its rows behind the bones' own.
+     */
+    public array<SoftBody> $soft;
+
+    /**
+     * Seconds since it was posed last, for whoever poses what is far off less often.
+     */
+    public float32 $waited = 1.0f;
+
+    /**
+     * Carries the pose over a change of clip.
+     */
+    public PoseGlide $glide;
+
+    /**
+     * What sets its feet on the ground, or null for a body without two legs.
+     */
+    public LegPose? $legs;
+
+    /**
+     * What keeps its arms out of its trunk, or null for a body nobody measured.
+     */
+    public ArmPose? $arms;
+
+    /**
+     * What turns its head, or null for a body without a neck.
+     */
+    public HeadPose? $head;
+
+    public constructor(Skeleton $skeleton, ClipSet $clips)
+    {
+        $this->skeleton = $skeleton;
+        int32 $n = $skeleton->count();
+        $this->position = arr::room<Vec3>($n as usize);
+        $this->orientation = arr::room<Quat>($n as usize);
+        $this->scale = arr::room<Vec3>($n as usize);
+        $this->world = arr::room<Mat4>($n as usize);
+        $this->palette = arr::room<Vec4>(($n * 3) as usize);
+        int32 $j = 0;
+        while ($j < $n) {
+            $this->position[] = $skeleton->restPosition[$j as usize];
+            $this->orientation[] = $skeleton->restOrientation[$j as usize];
+            $this->scale[] = $skeleton->restScale[$j as usize];
+            $this->world[] = Mat4();
+            $this->palette[] = Vec4(1.0f, 0.0f, 0.0f, 0.0f);
+            $this->palette[] = Vec4(0.0f, 1.0f, 0.0f, 0.0f);
+            $this->palette[] = Vec4(0.0f, 0.0f, 1.0f, 0.0f);
+            $j = $j + 1;
+        }
+
+        $this->soft = array<SoftBody>();
+        int32 $first = $n;
+        foreach ($skeleton->soft as $grid) {
+            $this->soft[] = SoftBody($grid, $first);
+            for (int32 $i = 0; $i < $grid->points(); $i++) {
+                $this->palette[] = Vec4(1.0f, 0.0f, 0.0f, 0.0f);
+                $this->palette[] = Vec4(0.0f, 1.0f, 0.0f, 0.0f);
+                $this->palette[] = Vec4(0.0f, 0.0f, 1.0f, 0.0f);
+            }
+            $first = $first + $grid->points();
+        }
+
+        $this->glide = PoseGlide($n);
+        $this->legs = findLegs($skeleton);
+        $this->arms = findArms($skeleton);
+        $this->head = findHead($skeleton);
+        $this->clips = $clips;
+        $this->binding = $clips->bound($skeleton->tree);
+    }
+
+    public const function joints() : int32
+    {
+        return $this->skeleton->count();
+    }
+
+    /**
+     * Be posed from another set. Only the first body of a kind to ask for it costs anything.
+     */
+    public function bind(ClipSet $clips) : void
+    {
+        $this->clips = $clips;
+        $this->binding = $clips->bound($this->skeleton->tree);
+    }
+
+    /**
+     * Every joint back to its rest pose. Tracks the cooker dropped (constant at rest) then read
+     * right without being written.
+     */
+    public function rest() : void
+    {
+        int32 $n = $this->skeleton->count();
+        int32 $j = 0;
+        while ($j < $n) {
+            usize $k = $j as usize;
+            $this->position[$k] = $this->skeleton->restPosition[$k];
+            $this->orientation[$k] = $this->skeleton->restOrientation[$k];
+            $this->scale[$k] = $this->skeleton->restScale[$k];
+            $j = $j + 1;
+        }
+    }
+
+    /**
+     * Sample the clip in row `$index` of the set at `$time` onto the joint locals. `$weight` 1
+     * overwrites; below 1 moves that far from what the locals already hold.
+     */
+    public function apply(int32 $index, float32 $time, float32 $weight) : void
+    {
+        if (!$this->clips->has($index)) {
+            return;
+        }
+
+        const array<AnimTrack>& $tracks = $this->clips->all[$index as usize]->tracks;
+        const array<int32>& $joints = $this->binding->joints[$index as usize];
+        usize $n = $tracks->count();
+        for (usize $t = 0; $t < $n; $t++) {
+            if ($joints[$t] >= 0) {
+                usize $k = $joints[$t] as usize;
+                blendSample($tracks[$t], $time, $weight, $this->position[$k], $this->orientation[$k], $this->scale[$k]);
+            }
+        }
+    }
+
+    /**
+     * Lay `$layer` as it was `$lag` seconds ago over the joint locals. A joint its mask leaves out, or
+     * its clip says nothing of, keeps what it has.
+     */
+    public function lay(const AnimationLayer& $layer, float32 $lag) : void
+    {
+        if (!$this->clips->has($layer->clip)) {
+            return;
+        }
+
+        const Clip& $clip = $this->clips->all[$layer->clip as usize];
+        const array<int32>& $joints = $this->binding->joints[$layer->clip as usize];
+        float32 $time = $layer->sampleTime($lag, $clip->duration);
+        usize $n = $clip->tracks->count();
+        for (usize $t = 0; $t < $n; $t++) {
+            if ($joints[$t] < 0) {
+                continue;
+            }
+
+            usize $k = $joints[$t] as usize;
+            float32 $weight = $layer->weight;
+            if ($layer->mask != null) {
+                JointMask $mask = guard $layer->mask;
+                $weight = $weight * $mask->on($this->skeleton->tree)[$k];
+            }
+            if ($weight <= 0.0f) {
+                continue;
+            }
+            if ($layer->additive) {
+                addSample($clip->tracks[$t], $time, $weight, $this->position[$k], $this->orientation[$k], $this->scale[$k]);
+            } else {
+                blendSample($clip->tracks[$t], $time, $weight, $this->position[$k], $this->orientation[$k], $this->scale[$k]);
+            }
+        }
+    }
+
+    /**
+     * Joint worlds and the palette rows.
+     */
+    public function compose() : void
+    {
+        $this->carry();
+        $this->fill();
+    }
+
+    /**
+     * Joint worlds down the ordered hierarchy. Parents precede children, so one forward walk is
+     * enough.
+     */
+    public function carry() : void
+    {
+        int32 $n = $this->skeleton->count();
+        int32 $j = 0;
+        while ($j < $n) {
+            usize $k = $j as usize;
+            Vec3 $at = $this->position[$k];
+            if ($j == $this->skeleton->hip) {
+                $at = $at * $this->skeleton->stride;
+            }
+            Mat4 $local = poseMatrix($at, $this->orientation[$k], $this->scale[$k]);
+            int32 $parent = $this->skeleton->tree->parents[$k];
+            if ($parent < 0) {
+                $this->world[$k] = $this->skeleton->rootOffset * $local;
+            } else {
+                $this->world[$k] = $this->world[$parent as usize] * $local;
+            }
+
+            $j = $j + 1;
+        }
+    }
+
+    /**
+     * The palette rows of the joint worlds as they stand.
+     */
+    public function fill() : void
+    {
+        int32 $n = $this->skeleton->count();
+        int32 $j = 0;
+        while ($j < $n) {
+            usize $k = $j as usize;
+            Mat4 $skin = $this->world[$k] * $this->skeleton->inverseBind[$k];
+            usize $row = $k * 3;
+            $this->palette[$row] = Vec4($skin->c0->x, $skin->c1->x, $skin->c2->x, $skin->c3->x);
+            $this->palette[$row + 1] = Vec4($skin->c0->y, $skin->c1->y, $skin->c2->y, $skin->c3->y);
+            $this->palette[$row + 2] = Vec4($skin->c0->z, $skin->c1->z, $skin->c2->z, $skin->c3->z);
+            $j = $j + 1;
+        }
+    }
+
+    /**
+     * Hang what is soft where the bones, as `compose` left them, take it, and nothing more.
+     */
+    public function hang() : void
+    {
+        foreach ($this->soft as $body) {
+            $body->rest($this->palette);
+        }
+    }
+}

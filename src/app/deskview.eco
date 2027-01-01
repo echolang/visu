@@ -1,0 +1,86 @@
+/**
+ * A `Desk` on a `Host`: its `Ui`, and the picture and the panels brought together into the target `desk`,
+ * which a dump finds as `pool:desk.attachment.color_color`.
+ */
+
+namespace visu::app;
+
+use visu::graphics::{
+    ClearPass, ClearPassOptions, Device, FullscreenTextureRenderer, Pipeline, Sampler, SamplerDesc, TargetRef, Texture,
+    TextureOptions, TextureRef
+};
+use visu::math::{Vec2, Vec4};
+use visu::os::input::InputHub;
+use visu::ui::{Ui, UiError};
+
+/**
+ * The name its `Ui` claims the pointer under.
+ */
+public const string DESK_CLAIM = 'visu/desk';
+
+internal class DeskView
+{
+    public Desk $desk;
+    public Ui $ui;
+    private Sampler $sampler;
+
+    public constructor(Desk $desk, Ui $ui, Sampler $sampler)
+    {
+        $this->desk = $desk;
+        $this->ui = $ui;
+        $this->sampler = $sampler;
+    }
+
+    public static function load(Desk $desk, Device $device, InputHub $input, const string& $fonts) : result<DeskView, UiError>
+    {
+        Ui $ui = Ui($device, $input, claim: DESK_CLAIM);
+        guard $ui->load($fonts) else ($e) {
+            $ui->destroy();
+            return .error($e);
+        }
+        $ui->tabs = false;
+        $desk->dress($ui);
+        SamplerDesc $smooth = SamplerDesc();
+        return .ok(DeskView($desk, $ui, $device->createSampler($smooth)));
+    }
+
+    /**
+     * Pixels of the picture in a window of `$w` by `$h` pixels.
+     */
+    public function pixels(int32 $w, int32 $h, float32 $dpi) : Vec2
+    {
+        Vec4 $box = $this->desk->picture(Vec2($w as float32 / $dpi, $h as float32 / $dpi));
+        return Vec2(std::math::max(std::math::round($box->z * $dpi), 16.0f), std::math::max(std::math::round($box->w * $dpi), 16.0f));
+    }
+
+    /**
+     * Lay `$scene` and the panels on a target of the window's size.
+     */
+    public function compose(Pipeline $pipeline, FullscreenTextureRenderer $blit, Texture $scene, TargetRef $window) : TextureRef
+    {
+        TargetRef $target = $pipeline->createTarget('desk', $window->width, $window->height);
+        $target->contentScaleX = $window->contentScaleX;
+        $target->contentScaleY = $window->contentScaleY;
+        $target->depthStencil = false;
+        TextureRef $color = $pipeline->createColor($target, 'color', TextureOptions());
+        $pipeline->add(ClearPass($target, ClearPassOptions(color: Vec4(0.0f, 0.0f, 0.0f, 1.0f))));
+        float32 $dpi = std::math::max($target->contentScaleX, 0.0001f);
+        Vec4 $box = $this->desk->picture(Vec2($target->width as float32 / $dpi, $target->height as float32 / $dpi));
+        // no pass of this pipeline drew it, so nobody else says that it is read from here on
+        $this->ui->device->transitionTexture($scene, .shaderRead);
+        $this->desk->seen($pipeline, $blit, $scene);
+        $blit->stamp($pipeline, $target, $scene, $this->sampler, $box->xy(), Vec2($box->z, $box->w), Vec2(1.0f));
+        visu::profile::begin('desk');
+        $this->ui->beginFrame(Vec2($target->width as float32, $target->height as float32), $dpi);
+        $this->desk->paint($this->ui);
+        $this->ui->endFrame();
+        visu::profile::end();
+        $this->ui->pass($pipeline, $target);
+        return $color;
+    }
+
+    public function destroy() : void
+    {
+        $this->ui->destroy();
+    }
+}

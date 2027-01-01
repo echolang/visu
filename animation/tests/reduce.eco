@@ -1,0 +1,78 @@
+/**
+ * A clip with fewer keys keeps everything where it was.
+ */
+
+use std::math::{cos, sin};
+use visu::animation::{AnimInterp, AnimPath, AnimTrack, CLIP_TIP, Clip, ClipRig, clipStray, clipTimes, reduceClip};
+use visu::math::{Quat, Vec3};
+
+private function arm() : ClipRig
+{
+    return ClipRig(
+        ['shoulder', 'elbow', 'hand'], [-1, 0, 1],
+        [Vec3(0.0f, 1.4f, 0.0f), Vec3(0.3f, 0.0f, 0.0f), Vec3(0.25f, 0.0f, 0.0f)],
+        [Quat(), Quat(), Quat()], [Vec3(1.0f), Vec3(1.0f), Vec3(1.0f)], [CLIP_TIP, CLIP_TIP, CLIP_TIP]
+    );
+}
+
+/**
+ * Two seconds at 60 a second: the shoulder swings, the elbow trembles by next to nothing, the hand is moved along
+ * a straight line.
+ */
+private function wave() : Clip
+{
+    array<float32> $times = array<float32>();
+    array<float32> $swing = array<float32>();
+    array<float32> $tremble = array<float32>();
+    array<float32> $slide = array<float32>();
+    for (int32 $i = 0; $i <= 120; $i++) {
+        float32 $t = ($i as float32) / 60.0f;
+        $times[] = $t;
+        float32 $half = sin($t) * 0.2f;
+        foreach ([0.0f, 0.0f, sin($half), cos($half)] as $v) {
+            $swing[] = $v;
+        }
+        float32 $little = sin($t * 40.0f) * 0.00001f;
+        foreach ([$little, 0.0f, 0.0f, 1.0f] as $v) {
+            $tremble[] = $v;
+        }
+        foreach ([0.25f + $t * 0.01f, 0.0f, 0.0f] as $v) {
+            $slide[] = $v;
+        }
+    }
+    return Clip('wave', 2.0f, [
+        AnimTrack('shoulder', .rotation, .linear, $times, $swing),
+        AnimTrack('elbow', .rotation, .linear, $times, $tremble),
+        AnimTrack('hand', .translation, .linear, $times, $slide)
+    ]);
+}
+
+test a_rig_knows_how_far_each_joint_reaches
+{
+    ClipRig $rig = arm();
+    assert($rig->reach[0] > 0.649f && $rig->reach[0] < 0.651f, 'the shoulder has the whole arm');
+    assert($rig->reach[2] > 0.099f && $rig->reach[2] < 0.101f, 'the hand its fingers');
+    assert($rig->find('elbow') == 1 && $rig->find('knee') == -1);
+}
+
+test keys_go_where_a_line_does_as_well
+{
+    Clip $all = wave();
+    ClipRig $rig = arm();
+    Clip $few = reduceClip($all, $rig, 0.0002f);
+    assert($few->tracks[0]->keys() < 60 && $few->tracks[0]->keys() > 8, 'a swing needs some');
+    assert($few->tracks[1]->keys() == 1, 'what stands still needs one');
+    assert($few->tracks[2]->keys() == 2, 'a line needs its ends');
+    assert($few->tracks[0]->end() == 2.0f && $few->duration == 2.0f, 'the end stays');
+    float32 $off = clipStray($all, $few, $rig);
+    assert($off > 0.0f && $off < 0.0005f, 'nothing strays far');
+    assert(clipStray($all, $all, $rig) == 0.0f);
+    assert(reduceClip($all, $rig, 0.00002f)->tracks[0]->keys() > $few->tracks[0]->keys(), 'less slack, more keys');
+    assert(clipTimes($all)->count() == 121);
+}
+
+test steps_are_left_alone
+{
+    Clip $blink = Clip('blink', 1.0f, [AnimTrack('hand', .scale, .step, [0.0f, 0.5f, 1.0f], [1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f])]);
+    assert(reduceClip($blink, arm(), 0.01f)->tracks[0]->keys() == 3);
+}

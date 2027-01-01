@@ -1,0 +1,121 @@
+/**
+ * Which joint hangs on which, by name: what every body of one kind shares. Joints lie depth first, so
+ * a joint and all that hangs on it are one run, `[$j, end($j))`, and whoever turns a limb walks that run
+ * alone. One forward walk composes every joint, as a parent always comes before its children.
+ */
+
+namespace visu::animation;
+
+public class JointTree
+{
+    /**
+     * Tells this tree from every other of the process: what is worked out for one is kept under it.
+     */
+    public const int32 $id;
+    public const array<string> $names;
+
+    /**
+     * Parent joint index, or -1 for a root joint. Always lower than the joint's own index.
+     */
+    public const array<int32> $parents;
+
+    /**
+     * Behind the last joint that hangs on each, itself included.
+     */
+    public const array<int32> $ends;
+    private const map<string, int32> $rows;
+
+    public constructor(array<string> $names, array<int32> $parents)
+    {
+        $this->id = serial();
+        $this->ends = endsOf($parents);
+        $this->rows = rowsOf($names);
+        $this->names = $names;
+        $this->parents = $parents;
+    }
+
+    #[inline]
+    public const function count() : int32
+    {
+        return $this->parents->count() as int32;
+    }
+
+    /**
+     * Joint index by name, or -1.
+     */
+    public const function find(const string& $name) : int32
+    {
+        if (!$this->rows->has($name)) {
+            return -1;
+        }
+
+        return $this->rows[$name];
+    }
+
+    /**
+     * Whether `$joint` is `$top` or hangs on it.
+     */
+    #[inline]
+    public const function under(int32 $joint, int32 $top) : bool
+    {
+        return $joint >= $top && $joint < $this->ends[$top as usize];
+    }
+
+    /**
+     * True when every parent sits before its child and every joint's own lie in one run behind it.
+     * Everything that walks a run counts on it, so whoever reads joints from outside asks this first.
+     */
+    public const function nested() : bool
+    {
+        usize $n = $this->parents->count();
+        array<int32> $size = arr::room<int32>($n);
+        for (usize $j = 0; $j < $n; $j++) {
+            if ($this->parents[$j] >= $j as int32 || $this->parents[$j] < -1) {
+                return false;
+            }
+            $size[] = 1;
+        }
+        for (usize $j = $n; $j > 0; $j--) {
+            usize $k = $j - 1;
+            if ($size[$k] != $this->ends[$k] - $k as int32) {
+                return false;
+            }
+            if ($this->parents[$k] >= 0) {
+                usize $p = $this->parents[$k] as usize;
+                $size[$p] = $size[$p] + $size[$k];
+            }
+        }
+
+        return true;
+    }
+}
+
+private function endsOf(const array<int32>& $parents) : array<int32>
+{
+    usize $n = $parents->count();
+    array<int32> $ends = arr::room<int32>($n);
+    for (usize $j = 0; $j < $n; $j++) {
+        $ends[] = $j as int32 + 1;
+    }
+    for (usize $j = $n; $j > 0; $j--) {
+        int32 $p = $parents[$j - 1];
+        if ($p >= 0 && $p < $j as int32) {
+            $ends[$p as usize] = std::math::max($ends[$p as usize], $ends[$j - 1]);
+        }
+    }
+
+    return $ends;
+}
+
+private function rowsOf(const array<string>& $names) : map<string, int32>
+{
+    map<string, int32> $rows = map<string, int32>();
+    foreach ($names as $j => const &$name) {
+        // the first of two alike is the one a clip means
+        if (!$rows->has($name)) {
+            $rows[$name] = $j as int32;
+        }
+    }
+
+    return $rows;
+}

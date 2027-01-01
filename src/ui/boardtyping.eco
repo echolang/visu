@@ -1,0 +1,98 @@
+/**
+ * Text being typed on a `Board`: what it was when it was begun is taken over whole by the first letter.
+ */
+
+namespace visu::ui;
+
+use visu::math::Vec2;
+use visu::os::input::Key;
+use visu::vg::Color;
+
+internal struct BoardTyping
+{
+    public bool $on = false;
+    public string $text = '';
+    public usize $caret = 0;
+
+    /**
+     * Nothing was typed yet: the text is marked.
+     */
+    public bool $whole = false;
+}
+
+/**
+ * Type into `$b`, which has the keyboard while `Ui.focusId` is `$id`. True in the frame it ends, `$kept` false
+ * when Escape ended it.
+ */
+internal function typeOn(Ui $ui, Board $b, uint64 $id, bool& $kept) : bool
+{
+    $kept = true;
+    if (!$b->typing->on) {
+        return false;
+    }
+
+    if ($ui->focusId == $id) {
+        if ($ui->pressedKey(Key::escape)) {
+            $kept = false;
+        }
+
+        if ($b->typing->whole && $ui->io->chars->count() > 0) {
+            $b->typing->text = '';
+            $b->typing->caret = 0;
+            $b->typing->whole = false;
+        }
+
+        bool $moves = $ui->pressedKey(Key::left) || $ui->pressedKey(Key::right) || $ui->pressedKey(Key::home) || $ui->pressedKey(Key::end);
+        if ($b->typing->whole && ($ui->pressedKey(Key::backspace) || $ui->pressedKey(Key::delete))) {
+            $b->typing->text = '';
+            $b->typing->caret = 0;
+            $b->typing->whole = false;
+        } else {
+            applyFieldChars($ui, $b->typing->text, $b->typing->caret);
+        }
+
+        if ($moves) {
+            $b->typing->whole = false;
+        }
+    }
+
+    if ($ui->focusId == $id) {
+        return false;
+    }
+
+    $b->typing->on = false;
+    return true;
+}
+
+internal function beginTyping(Ui $ui, Board $b, uint64 $id, const string& $text) : void
+{
+    $ui->focusId = $id;
+    $b->typing->on = true;
+    $b->typing->whole = true;
+    $b->typing->text = $text;
+    $b->typing->caret = $text->size();
+}
+
+/**
+ * The text, its mark and its caret, from `$at` on (half way up the letters), within `$wide` points.
+ */
+internal function drawTyping(Ui $ui, Board $b, Vec2 $at, float32 $wide, float32 $size, Color $ink) : void
+{
+    $b->within($at - Vec2(1.0f, $size), Vec2($wide, $size * 2.0f));
+    float32 $long = $ui->measureText($b->typing->text, $size, false)->x;
+    float32 $before = $ui->measureTextRange($b->typing->text, 0, std::math::min($b->typing->caret, $b->typing->text->size()), $size, false)->x;
+    // the caret keeps in sight
+    float32 $slide = std::math::max($before - $wide + 4.0f, 0.0f);
+    if ($b->typing->whole) {
+        $b->box(Vec2($at->x - $slide, $at->y - $size * 0.65f), Vec2($long, $size * 1.3f), $ui->theme->accent->withAlpha(0.35f), radius: 2.0f);
+    }
+
+    string $text = $b->typing->text;
+    $b->text(Vec2($at->x - $slide, $at->y), $text, $ink, size: $size);
+    if (!$b->typing->whole) {
+        float32 $x = $at->x - $slide + $before;
+        $b->line(Vec2($x, $at->y - $size * 0.6f), Vec2($x, $at->y + $size * 0.6f), $ink);
+    }
+
+    $b->whole();
+}

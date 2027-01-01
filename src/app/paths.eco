@@ -34,9 +34,25 @@ public class Paths
     public const string $assetsData;
     public const string $pack;
 
-    public constructor(root: string $root, user: string? $user = null)
-    {
+    /**
+     * The layers the app is made of, the lowest first and the app itself last. The paths above are the
+     * app's: whatever is written goes there.
+     */
+    public const array<Mount> $mounts;
+
+    /**
+     * `$under` are the layers the app stands on, the lowest first. `$covers` are their assets it replaces.
+     */
+    public constructor(
+        root: string $root,
+        user: string? $user = null,
+        under: array<Mount> $under = array<Mount>(),
+        covers: array<string> $covers = array<string>()
+    ) {
         $ds = std::fs::DS;
+        array<Mount> $mounts = $under;
+        $mounts[] = Mount(name: 'app', root: $root, covers: $covers);
+        $this->mounts = $mounts;
         $this->root = $root;
         $this->cache = "{$root}{$ds}var{$ds}cache";
         $this->store = $user ?? "{$root}{$ds}var{$ds}storage";
@@ -46,6 +62,71 @@ public class Paths
         $this->assetsCook = "{$root}{$ds}assets{$ds}cook";
         $this->assetsData = "{$root}{$ds}assets{$ds}data";
         $this->pack = "{$root}{$ds}pack";
+    }
+
+    /**
+     * The file or folder `$rel` of `assets/data`, from the topmost layer that has it. The app's own path when
+     * none has, for the reader to say that it is missing. Looks at the disk: for constructors and load steps.
+     */
+    public const function data(const string& $rel) : string
+    {
+        $ds = std::fs::DS;
+        array<string> $found = $this->dataAll($rel);
+        if ($found->empty()) {
+            return "{$this->assetsData}{$ds}{$rel}";
+        }
+
+        return $found[$found->count() - 1];
+    }
+
+    /**
+     * `$rel` of `assets/data` in every layer that has it, the lowest first, for what adds up.
+     */
+    public const function dataAll(const string& $rel) : array<string>
+    {
+        $ds = std::fs::DS;
+        array<string> $out = array<string>();
+        foreach ($this->mounts as const &$mount) {
+            string $path = "{$mount->data}{$ds}{$rel}";
+            if (onDisk($path)) {
+                $out[] = $path;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * The font file `$name` from the topmost layer that has it, else the app's own path.
+     */
+    public const function font(const string& $name) : string
+    {
+        $ds = std::fs::DS;
+        string $path = "{$this->resourcesFont}{$ds}{$name}";
+        foreach ($this->mounts as const &$mount) {
+            string $here = "{$mount->font}{$ds}{$name}";
+            if (onDisk($here)) {
+                $path = $here;
+            }
+        }
+
+        return $path;
+    }
+
+    /**
+     * The folder with the UI's fonts, from the topmost layer that has `$name`, else the app's own.
+     */
+    public const function fontDir(with: const string& $name) : string
+    {
+        $ds = std::fs::DS;
+        string $dir = $this->resourcesFont;
+        foreach ($this->mounts as const &$mount) {
+            if (onDisk("{$mount->font}{$ds}{$name}")) {
+                $dir = $mount->font;
+            }
+        }
+
+        return $dir;
     }
 
     /**
@@ -102,6 +183,14 @@ public class Paths
         string $dir = $path->sub(0, $cut)->clone();
         return Paths::ensureDir($dir);
     }
+}
+
+/**
+ * A path that cannot be looked at is as good as none.
+ */
+internal function onDisk(const string& $path) : bool
+{
+    return std::fs::exists($path)->or(false);
 }
 
 /**

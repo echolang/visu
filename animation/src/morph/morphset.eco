@@ -1,0 +1,129 @@
+/**
+ * What expressions, or any other shapes with weights, do to the vertices of one mesh, laid out by vertex: for each
+ * one the moves that reach it. So a vertex is worked out from its rest in one go, by whoever has the time, and never
+ * moved on from where it was. Bodies that share a mesh share its set.
+ *
+ * It is one run of words, as a kernel reads it (`resources/shaders/include/visu/morph.glsl`): the rows (which vertex
+ * each is), for each row where its moves begin and one more for the end, the targets (weight index, reach) and the
+ * moves, four words each: the target, then three steps of place and three of the normal as 16 bit shares of the
+ * target's reach (of 2 for the normal).
+ *
+ * A set may also hang a mesh on points: its rows are then all of the points, in order, and `ties` say for every
+ * vertex which four it follows and how much, 8 bits each.
+ */
+
+namespace visu::animation;
+
+use visu::math::Vec3;
+
+/**
+ * Words of a target and of a move.
+ */
+public const int32 MORPH_TARGET_WORDS = 2;
+public const int32 MORPH_MOVE_WORDS = 4;
+
+/**
+ * How far one row goes, before its normal is made one long again.
+ */
+public struct MorphStep
+{
+    public Vec3 $place;
+    public Vec3 $normal;
+}
+
+public class MorphSet
+{
+    /**
+     * Its own number, never used twice.
+     */
+    public const int64 $id;
+    public const array<uint32> $words;
+
+    /**
+     * How many vertices, or points, it moves.
+     */
+    public const int32 $rows;
+    public const int32 $startsAt;
+    public const int32 $targetsAt;
+    public const int32 $movesAt;
+
+    /**
+     * Where the ties are, two words a vertex, and for how many vertices. None for a set that moves its vertices
+     * itself.
+     */
+    public const int32 $tiesAt;
+    public const int32 $tied;
+
+    internal constructor(array<uint32> $words, int32 $rows, int32 $targets, int32 $moves, int32 $tied)
+    {
+        $this->id = serial();
+        $this->words = $words;
+        $this->rows = $rows;
+        $this->startsAt = $rows;
+        $this->targetsAt = $rows * 2 + 1;
+        $this->movesAt = $rows * 2 + 1 + $targets * MORPH_TARGET_WORDS;
+        $this->tiesAt = $rows * 2 + 1 + $targets * MORPH_TARGET_WORDS + $moves * MORPH_MOVE_WORDS;
+        $this->tied = $tied;
+    }
+
+    /**
+     * How many of the rows are of the first `$held` vertices: a mesh seen from afar may hold no more of them.
+     */
+    public const function within(int32 $held) : int32
+    {
+        int32 $low = 0;
+        int32 $high = $this->rows;
+        while ($low < $high) {
+            int32 $middle = ($low + $high) / 2;
+            if (($this->words[$middle as usize] as int32) < $held) {
+                $low = $middle + 1;
+            } else {
+                $high = $middle;
+            }
+        }
+        return $low;
+    }
+
+    /**
+     * The vertex row `$row` is.
+     */
+    #[inline]
+    public const function vertex(int32 $row) : int32
+    {
+        return $this->words[$row as usize] as int32;
+    }
+
+    /**
+     * How far row `$row` goes by `$weights`. The kernel does the same.
+     */
+    public const function step(int32 $row, const array<float32>& $weights) : MorphStep
+    {
+        MorphStep $out = MorphStep(Vec3(0.0f), Vec3(0.0f));
+        uint32 $end = $this->words[($this->startsAt + $row + 1) as usize];
+        for (uint32 $k = $this->words[($this->startsAt + $row) as usize]; $k < $end; $k++) {
+            usize $at = ($this->movesAt as usize) + ($k as usize) * (MORPH_MOVE_WORDS as usize);
+            usize $target = (($this->targetsAt as usize) + ($this->words[$at] as usize) * (MORPH_TARGET_WORDS as usize));
+            float32 $w = $weights[$this->words[$target] as usize] / 32767.0f;
+            float32 $far = mem::bit_cast<float32, uint32>($this->words[$target + 1]) * $w;
+            uint32 $a = $this->words[$at + 1];
+            uint32 $b = $this->words[$at + 2];
+            uint32 $c = $this->words[$at + 3];
+            $out->place = $out->place + Vec3(morphShare($a), morphShare($a >> 16), morphShare($b)) * $far;
+            $out->normal = $out->normal + Vec3(morphShare($b >> 16), morphShare($c), morphShare($c >> 16)) * ($w * 2.0f);
+        }
+        return $out;
+    }
+}
+
+/**
+ * The signed value of the low sixteen bits.
+ */
+#[inline]
+public function morphShare(uint32 $bits) : float32
+{
+    int32 $v = ($bits & 0xFFFF) as int32;
+    if ($v >= 32768) {
+        $v = $v - 65536;
+    }
+    return $v as float32;
+}

@@ -4,18 +4,21 @@
  * palette, and samples each clip `(1 - compensation)` of a step back, so the pose trails the
  * interpolated `Transform` exactly. Preparation (skeleton lookup, pose arrays, clip bindings)
  * happens when the component arrives, never inside a displayed frame.
- * Cost: one pass over each skinned instance's tracks plus one matrix walk over its joints.
+ * Cost: one pass over each skinned instance's tracks plus one matrix walk over its joints; those far off
+ * take turns (`thinFrom`).
  */
 
 namespace visu::system;
 
-use visu::app::info;
-use visu::asset::{Clip, Skeleton};
-use visu::components::{AnimationLayers, AnimationPlayer, FootGround, LegPose, PoseGlide, SkinPose, SkinnedModel};
+use visu::animation::{
+    AnimationPlayer, ClipSet, FootGround, LegPose, PoseMixer, Skeleton, SkinPose, posePlayer
+};
+use visu::app::{flags, info};
+use visu::components::SkinnedModel;
 use visu::ecs::{Entities, Entity, EntityHook, Schedule, System};
 use visu::geo::Transform;
 use visu::graphics::{CameraData, Model, ModelBank, RenderContext, Wind};
-use visu::math::{Mat4, Vec2, Vec3, length};
+use visu::math::{Mat4, Quat, Vec2, Vec3, length};
 
 /**
  * Metres a second a full gust blows through hair and skirts at wind force 1.
@@ -26,6 +29,11 @@ private const float32 SOFT_WIND = 5.0f;
  * Metres round a body's root that hold all of it, for whether it is in the picture.
  */
 private const float32 BODY_AROUND = 2.0f;
+
+/**
+ * How many times `thinFrom` away a body is posed every fourth frame, in place of every second.
+ */
+private const float32 THIN_AGAIN = 2.5f;
 
 public class SkinSystem : System
 {
@@ -63,6 +71,19 @@ public class SkinSystem : System
     public float32 $legReach = 40.0f;
 
     /**
+     * Metres, as the lens brings them, from which on a body is posed every second frame only, and farther
+     * still every fourth, half of them in each. It still goes along every frame: only its limbs wait. 0 poses
+     * everybody every frame. Flag `anim.thin`.
+     */
+    public float32 $thinFrom = 45.0f;
+    private int32 $frame = 0;
+
+    /**
+     * Lent to every body whose clips are mixed.
+     */
+    private PoseMixer $mixer;
+
+    /**
      * Bodies whose cloth or hair moved in the last render.
      */
     public int32 $swung = 0;
@@ -74,6 +95,8 @@ public class SkinSystem : System
         $this->bank = $bank;
         $this->dt = $dt;
         $this->posed = 0;
+        $this->mixer = PoseMixer();
+        $this->thinFrom = flags()->float('anim.thin', 45.0) as float32;
         $this->attachHook = EntityHook::none();
     }
 
@@ -117,6 +140,8 @@ public class SkinSystem : System
         float32 $span = ($now - $this->softAt) as float32;
         $this->softAt = $now;
         CameraData? $view = $ctx->frame->find<CameraData>();
+        $this->frame = ($this->frame + 1) % 4;
+        int32 $turn = $this->frame;
         foreach ($entities->view<SkinnedModel>() as $id => &$skin) {
             if ($skin->hidden) {
                 continue;
@@ -125,26 +150,41 @@ public class SkinSystem : System
             SkinPose $pose = guard $skin->pose else {
                 continue;
             }
+            Mat4 $root = $entities->get<Transform>($id)->world($entities, $ctx->compensation);
+            float32 $since = $pose->waited + $span;
+            $turn++;
+            if ($turn % $this->every($root, $view) != 0 && $since < 0.5f) {
+                $pose->waited = $since;
+                continue;
+            }
+
+            $pose->waited = 0.0f;
             Entity $animator = $skin->animator;
             bool $aloft = false;
+            Quat? $nod = null;
             if ($animator != Entity::none() && $entities->has<AnimationPlayer>($animator)) {
                 AnimationPlayer& $player = $entities->get<AnimationPlayer>($animator);
-                if ($pose->binds->count() != $player->clips->count()) {
-                    // the animator's clip list was swapped; rebinding allocates, so it is logged
+                if ($pose->clips->id != $player->clips->id) {
+                    // the animator got another set; the first body to ask for it allocates, so it is logged
                     info('skin: animator clips changed, rebinding');
                     $pose->bind($player->clips);
                 }
 
-                posePlayer($pose, $player, $lag, $span);
+                posePlayer($pose, $player, $this->mixer, $lag, $since);
                 $aloft = $player->aloft;
+                $nod = $player->nod;
             }
 
             $pose->carry();
             $pose->arms?->clear($pose->world, $pose->skeleton);
-            $this->plant($entities, $id, $pose, $aloft, $ctx->compensation, $span, $view);
+            if ($nod != null) {
+                Quat $by = guard $nod;
+                $pose->head?->turn($pose->world, $by);
+            }
+            $this->plant($root, $pose, $aloft, $since, $view);
             $pose->fill();
             if (!$pose->soft->empty()) {
-                $this->swing($entities, $id, $pose, $ctx->compensation, $span, $view);
+                $this->swing($root, $pose, $since, $view);
             }
             $this->posed = $this->posed + 1;
         }
@@ -153,10 +193,31 @@ public class SkinSystem : System
     }
 
     /**
+     * One frame in how many a body at `$root` is posed.
+     */
+    private const function every(const Mat4& $root, CameraData? $view) : int32
+    {
+        if ($this->thinFrom <= 0.0f || $view == null) {
+            return 1;
+        }
+
+        CameraData $eye = guard $view;
+        float32 $far = $eye->lens->seen(Vec3($root->c3->x, $root->c3->y, $root->c3->z), BODY_AROUND);
+        if ($far < $this->thinFrom) {
+            return 1;
+        }
+        if ($far < $this->thinFrom * THIN_AGAIN) {
+            return 2;
+        }
+
+        return 4;
+    }
+
+    /**
      * Set the feet of `$pose` on the ground, when it has any and is near enough to see. Two
      * lookups of the ground a body, none while it is `$aloft`.
      */
-    private function plant(Entities $entities, Entity $id, SkinPose $pose, bool $aloft, float32 $alpha, float32 $span, CameraData? $view) : void
+    private function plant(const Mat4& $root, SkinPose $pose, bool $aloft, float32 $span, CameraData? $view) : void
     {
         LegPose $legs = guard $pose->legs else {
             return;
@@ -168,7 +229,6 @@ public class SkinSystem : System
             $legs->forget();
             return;
         }
-        Mat4 $root = $entities->get<Transform>($id)->world($entities, $alpha);
         if ($eye->lens->seen(Vec3($root->c3->x, $root->c3->y, $root->c3->z), BODY_AROUND) > $this->legReach) {
             $legs->forget();
             return;
@@ -183,13 +243,12 @@ public class SkinSystem : System
      * Move `$pose`'s cloth and hair on by `$span` seconds, or leave them to the bones when nobody is
      * near enough to see. O(soft points), and only for bodies within `softReach`.
      */
-    private function swing(Entities $entities, Entity $id, SkinPose $pose, float32 $alpha, float32 $span, CameraData? $view) : void
+    private function swing(const Mat4& $world, SkinPose $pose, float32 $span, CameraData? $view) : void
     {
         CameraData $eye = guard $view else {
             $pose->hang();
             return;
         }
-        Mat4 $world = $entities->get<Transform>($id)->world($entities, $alpha);
         Vec3 $at = Vec3($world->c3->x, $world->c3->y, $world->c3->z);
         bool $near = $this->soft && $this->swung < $this->softMost && $eye->lens->seen($at, BODY_AROUND) < $this->softReach;
         bool $moving = $near;
@@ -242,7 +301,7 @@ public class SkinSystem : System
             info("skin: '{$id}' has no skeleton");
             return;
         }
-        array<Clip> $clips = array<Clip>();
+        ClipSet $clips = ClipSet();
         if ($animator != Entity::none() && $entities->has<AnimationPlayer>($animator)) {
             $clips = $entities->get<AnimationPlayer>($animator)->clips;
         }
@@ -253,41 +312,4 @@ public class SkinSystem : System
         SkinnedModel& $again = $entities->get<SkinnedModel>($e);
         $again->pose = $pose;
     }
-}
-
-/**
- * The current clip `$lag` seconds ago onto the joints. When the clip has changed since the last
- * frame the pose glides over from where it was seen, `$span` seconds before.
- */
-internal function posePlayer(SkinPose $pose, const AnimationPlayer& $player, float32 $lag, float32 $span) : void
-{
-    PoseGlide $glide = $pose->glide;
-    if ($glide->cut != $player->cuts) {
-        $glide->cut = $player->cuts;
-        if ($player->fadeLength > 0.0f && $glide->ready($span)) {
-            // where the new clip would have been in the two frames seen last: what lies between is
-            // the way to go, and how fast it was closing
-            poseClip($pose, $player, $lag + $span * 2.0f);
-            $glide->before($pose->position, $pose->orientation);
-            poseClip($pose, $player, $lag + $span);
-            $glide->start($pose->position, $pose->orientation, $span, $player->fadeLength);
-        } else {
-            $glide->stop();
-        }
-    }
-
-    poseClip($pose, $player, $lag);
-    $glide->lay($pose->position, $pose->orientation, $span);
-    if ($player->over >= 0 && $player->overWeight > 0.0f && ($player->over as usize) < $player->clips->count()) {
-        $pose->lay($player->over, $player->clips[$player->over as usize], $player->overJoint, $player->overWeight);
-    }
-}
-
-private function poseClip(SkinPose $pose, const AnimationPlayer& $player, float32 $lag) : void
-{
-    $pose->rest();
-    AnimationLayers $layers = guard $player->layers($lag) else {
-        return;
-    }
-    $pose->apply($layers->index, $player->clips[$layers->index as usize], $layers->time, 1.0f);
 }

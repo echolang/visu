@@ -160,6 +160,7 @@ void main()
     vec3 hi = centre;
     vec3 cross = vec3(0.0);
     float nearest = 2.0;
+    float farthest = 0.0;
     ivec2 nearestPx = px;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
@@ -179,6 +180,7 @@ void main()
             gatheredWeight += near;
 #endif
             float d = texelFetch(u_depth, at, 0).r;
+            farthest = max(farthest, d);
             if (d < nearest) {
                 nearest = d;
                 nearestPx = at;
@@ -222,14 +224,35 @@ void main()
         // a surface that moved itself is not where last frame's eye measured it: trust its motion
         bool moved = dot(object, object) > 0.0;
         bool same = moved || abs(seen - expect) <= u_taa_params.w * max(expect, 1.0);
+        // a hair or a leaf thinner than a pixel is there in one frame and not in the next: a history that saw
+        // anything between the nearest and the farthest around this pixel saw this place
+        bool thin = u_taa_debug.y > 0.5;
+        if (thin && !same) {
+#ifdef TAA_UPSCALE
+            vec2 middle = (vec2(px) + 0.5) / source;
+#else
+            vec2 middle = uv;
+#endif
+            vec4 first = taa_world(middle, nearest);
+            vec4 last = taa_world(middle, farthest);
+            float from = first.w > 0.5 ? min(length(first.xyz - u_taa_prev_eye.xyz), TAA_FAR) : TAA_FAR;
+            float to = last.w > 0.5 ? min(length(last.xyz - u_taa_prev_eye.xyz), TAA_FAR) : TAA_FAR;
+            same = seen >= from * (1.0 - u_taa_params.w) && seen <= to * (1.0 + u_taa_params.w);
+        }
         if (inside && same) {
             vec3 mean = m1 / 9.0;
             vec3 sigma = sqrt(max(m2 / 9.0 - mean * mean, vec3(0.0)));
             vec3 boxLo = max(lo, mean - 1.25 * sigma);
             vec3 boxHi = min(hi, mean + 1.25 * sigma);
-            vec3 history = taa_clip(boxLo, boxHi, taa_ycocg(taa_compress(taa_history(previous))));
+            vec3 kept = taa_ycocg(taa_compress(taa_history(previous)));
+            vec3 history = taa_clip(boxLo, boxHi, kept);
             // disagreement in luma, relative, takes weight back to the current frame
             float diff = abs(current.x - history.x) / max(max(current.x, history.x), 0.2);
+            if (thin) {
+                // what its neighbours show too is no disagreement, or a hair would stay the dots it is drawn as
+                vec3 pulled = abs(kept - history) / (0.5 * (boxHi - boxLo) + 1e-3);
+                diff *= min(max(pulled.x, max(pulled.y, pulled.z)), 1.0);
+            }
             float trust = 1.0 - diff;
             float weight = u_taa_params.x - u_taa_params.y * (1.0 - trust * trust);
 #ifdef TAA_UPSCALE

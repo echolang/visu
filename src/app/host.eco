@@ -26,7 +26,6 @@ use visu::graphics::{
     TextureOptions, TextureRef
 };
 use visu::console::{DCaptureConsole, FlagConsole, GpuConsole, OverlayConsole, ProfileConsole, ShotConsole};
-use visu::cinema::MovieRecorder;
 use visu::dcapture::{DCapture, DumpQueue, Shots, StepRunner};
 #[if: os != windows && os != ios && !VISU_RELEASE]
 use visu::debugserver::{DebugContext, DebugServer};
@@ -39,7 +38,7 @@ use visu::devui::DevUi;
 use visu::runtime::{DebugConsole, EventLoop, changedLines};
 use visu::scene::Director;
 use visu::signal::Dispatcher;
-use visu::ui::Ui;
+use visu::ui::{UI_FONT, Ui};
 
 /**
  * Milliseconds a resting run sleeps before it looks for a request again.
@@ -65,6 +64,11 @@ public class Host
     private DevUi? $devUi;
 
     /**
+     * Panels round the picture (`lay`), null in every app that has none.
+     */
+    private DeskView? $desk = null;
+
+    /**
      * `--flag devui.scene=true`: draw console and panels into the scene, headless too, so a dump
      * has them. Only for looking at them.
      */
@@ -83,10 +87,7 @@ public class Host
      */
     public Shots $shots;
 
-    /**
-     * Writes a film, frame by frame, while one is recorded.
-     */
-    public MovieRecorder $movie;
+    private array<HostExtension> $extensions;
 
     /**
      * Applies dcapture steps, scripted or live: the one camera pin and click feed of the process.
@@ -147,7 +148,7 @@ public class Host
         $this->dumps = $services->get<DumpQueue>();
         $this->steps = StepRunner();
         $this->shots = Shots(shotsRoot($services));
-        $this->movie = MovieRecorder();
+        $this->extensions = array<HostExtension>();
         #[if: os != windows && os != ios && !VISU_RELEASE]
         $this->debugServer = null;
         #[end]
@@ -375,6 +376,20 @@ public class Host
     }
 
     /**
+     * Give the window to `$desk`, which leaves the scene a part of it.
+     */
+    public function lay(Desk $desk) : status<HostError>
+    {
+        Paths $paths = $this->services->get<Paths>();
+        DeskView $view = guard DeskView::load($desk, $this->device, $this->input, visu::ui::resolveFontDir($paths->fontDir(with: UI_FONT))) else ($e) {
+            return .error(.ui($e));
+        }
+        $this->desk?->destroy();
+        $this->desk = $view;
+        return .ok;
+    }
+
+    /**
      * Wait the GPU, unload the outgoing scene, reap the graph, drop the texture
      * grave, then load the incoming scene. True when a switch ran.
      */
@@ -511,7 +526,10 @@ public class Host
         bt::shutdown();
 
         $this->device->waitIdle();
-        $this->movie->stop();
+        foreach ($this->extensions as &$extension) {
+            $extension->close();
+        }
+
         // frames still waiting for GPU spans complete without them so a dcapture profile step is never lost
         Profiler $prof = profiler();
         $prof->mergeGpu();
@@ -541,6 +559,8 @@ public class Host
             $this->overlay = null;
         }
 
+        $this->desk?->destroy();
+        $this->desk = null;
         DevUi? $maybePanels = $this->devUi;
         if ($maybePanels != null) {
             DevUi $panels = guard $maybePanels;
@@ -578,8 +598,15 @@ public class Host
 
         int32 $w = $this->window->framebufferWidth();
         int32 $h = $this->window->framebufferHeight();
-        TargetRef $ref = $pipeline->createTarget($this->config->targetName, $w, $h);
         float32 $s = $this->device->contentsScale() as float32;
+        if ($this->desk != null) {
+            DeskView $desk = guard $this->desk;
+            Vec2 $part = $desk->pixels($w, $h, $s);
+            $w = $part->x as int32;
+            $h = $part->y as int32;
+        }
+
+        TargetRef $ref = $pipeline->createTarget($this->config->targetName, $w, $h);
         $ref->contentScaleX = $s;
         $ref->contentScaleY = $s;
         return $ref;
@@ -595,7 +622,7 @@ public class Host
         }
         float32 $dpi = $scene->contentScaleX;
         visu::profile::begin('ui');
-        $ui->block(($this->devUi?->hovered() ?? false) || ($this->shots->note?->open() ?? false));
+        $ui->block($this->desk != null || ($this->devUi?->hovered() ?? false) || ($this->shots->note?->open() ?? false));
         $ui->beginFrame(
             Vec2($scene->width as float32, $scene->height as float32),
             $dpi,
@@ -624,6 +651,14 @@ public class Host
         $console->attachPass($pipeline, $target);
     }
 
+    /**
+     * Let `$extension` in on every frame from now on, in the order they were added. Before the first one.
+     */
+    public function extend(HostExtension $extension) : void
+    {
+        $this->extensions[] = $extension;
+    }
+
     private function finishFrame(
         Pipeline $scenePipe,
         Frame $frame,
@@ -640,7 +675,9 @@ public class Host
             $this->instruments->noteRender((time::instant::now() - $t0)->as_nanos() as float64);
             return $this->finishPresent($frame, $exec, false);
         }
-        $this->movie->afterScene($color, $this->pool);
+        foreach ($this->extensions as &$extension) {
+            $extension->afterScene($color, $this->pool);
+        }
 
         RenderTarget $windowRt = $this->window->renderTarget();
         Pipeline $presentPipe = $this->presentPipeline($windowRt);
@@ -649,7 +686,15 @@ public class Host
             $this->instruments->noteRender((time::instant::now() - $t0)->as_nanos() as float64);
             return $this->finishPresent($frame, .error(.pool($e)), false);
         }
-        TextureRef $src = $presentPipe->importTexture($color->name, $sceneColor);
+        TextureRef $src = $color;
+        if ($this->desk != null) {
+            DeskView $desk = guard $this->desk;
+            $desk->ui->block(($this->devUi?->hovered() ?? false) || ($this->shots->note?->open() ?? false));
+            $src = $desk->compose($presentPipe, $this->blit, $sceneColor, $back->target);
+        } else {
+            $src = $presentPipe->importTexture($color->name, $sceneColor);
+        }
+
         $presentPipe->add(ClearPass($back->target, ClearPassOptions()));
         $this->blit->pass($presentPipe, $back->target, $src);
         Overlay? $maybeOverlay = $this->overlay;
@@ -690,7 +735,10 @@ public class Host
 
         bool $presented = $this->present();
         visu::profile::end();
-        $this->movie->settle();
+        foreach ($this->extensions as &$extension) {
+            $extension->settle();
+        }
+
         $this->publishProfiles();
         guard $exec else ($e) {
             if (!$this->fail->failed()) {
@@ -840,15 +888,14 @@ public class Host
 
         Ui $ui = Ui($this->device, $this->input);
         Paths $paths = $this->services->get<Paths>();
-        string $dir = visu::ui::resolveFontDir($paths->resourcesFont);
+        string $dir = visu::ui::resolveFontDir($paths->fontDir(with: UI_FONT));
         guard $ui->load($dir) else ($e) {
             $ui->destroy();
             $this->fail = .ui($e);
             return;
         }
         if (!$this->config->displayFont->empty()) {
-            string $ds = std::fs::DS;
-            status<visu::ui::UiError> $font = $ui->loadDisplay("{$paths->resourcesFont}{$ds}{$this->config->displayFont}");
+            status<visu::ui::UiError> $font = $ui->loadDisplay($paths->font($this->config->displayFont));
             if ($font->failed()) {
                 info("ui: no display font: {$font->failure()}");
             }
@@ -884,7 +931,7 @@ public class Host
         if (!$this->config->headless || $this->devUiInScene) {
             loadConsoleOverlay($console, $this->device);
             Paths $paths = $this->services->get<Paths>();
-            $this->devUi = DevUi($this->device, $this->input, visu::ui::resolveFontDir($paths->resourcesFont));
+            $this->devUi = DevUi($this->device, $this->input, visu::ui::resolveFontDir($paths->fontDir(with: UI_FONT)));
         }
 
         $console->declare(FlagConsole());
@@ -936,12 +983,25 @@ public class Host
             return .error(.shader(.scan($dir, $e->message())));
         }
 
-        if (!$here) {
-            return .ok;
+        if ($here) {
+            guard $this->shaders->scan() else ($e) {
+                return .error(.shader($e));
+            }
         }
 
-        guard $this->shaders->scan() else ($e) {
-            return .error(.shader($e));
+        Paths $paths = guard $this->services->find<Paths>() else {
+            return .ok;
+        }
+        // the app's own tree is the collection's
+        for (usize $i = 0; $i + 1 < $paths->mounts->count(); $i++) {
+            string $tree = $paths->mounts[$i]->shader;
+            if (!onDisk($tree)) {
+                continue;
+            }
+
+            guard $this->shaders->mount($tree) else ($e) {
+                return .error(.shader($e));
+            }
         }
 
         return .ok;
@@ -975,17 +1035,24 @@ public class Host
             return .ok;
         }
 
-        guard $this->mountPackDir($p->pack) else ($e) {
-            return .error($e);
+        // the uppermost layer first, and in a layer what was cooked last before a pack from some time ago
+        for (usize $i = $p->mounts->count(); $i > 0; $i--) {
+            Mount $mount = $p->mounts[$i - 1];
+            $this->assets->cover($mount->name, $mount->covers);
+            guard $this->mountCookedDir($mount) else ($e) {
+                return .error($e);
+            }
+            guard $this->mountPackDir($mount) else ($e) {
+                return .error($e);
+            }
         }
-        guard $this->mountCookedDir($p->cache) else ($e) {
-            return .error($e);
-        }
+
         return .ok;
     }
 
-    private function mountPackDir(const string& $dir) : status<HostError>
+    private function mountPackDir(const Mount& $mount) : status<HostError>
     {
+        string $dir = $mount->pack;
         bool $here = guard std::fs::exists($dir) else ($e) {
             return .error(.asset(.io($dir, $e->message())));
         }
@@ -1009,7 +1076,7 @@ public class Host
             PackStore $pack = guard PackStore::open($entry->path()->string()) else ($e) {
                 return .error(.asset($e));
             }
-            guard $this->assets->mount($pack) else ($e) {
+            guard $this->assets->mount($pack, layer: $mount->name) else ($e) {
                 return .error(.asset($e));
             }
         }
@@ -1017,10 +1084,10 @@ public class Host
         return .ok;
     }
 
-    private function mountCookedDir(const string& $cache) : status<HostError>
+    private function mountCookedDir(const Mount& $mount) : status<HostError>
     {
         string $ds = std::fs::DS;
-        string $dir = "{$cache}{$ds}asset";
+        string $dir = $mount->cooked;
         string $cat = "{$dir}{$ds}catalog.vcat";
         bool $here = guard std::fs::exists($cat) else ($e) {
             return .error(.asset(.io($cat, $e->message())));
@@ -1032,7 +1099,7 @@ public class Host
         DirectoryStore $store = guard DirectoryStore::open($dir) else ($e) {
             return .error(.asset($e));
         }
-        guard $this->assets->mount($store) else ($e) {
+        guard $this->assets->mount($store, layer: $mount->name) else ($e) {
             return .error(.asset($e));
         }
         return .ok;

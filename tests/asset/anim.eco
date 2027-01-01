@@ -5,10 +5,8 @@
 use std::env;
 use std::io;
 use json;
-use visu::asset::{
-    AnimInterp, AnimPath, AnimTrack, Clip, GltfFile, applyTrack, clipsJson, loopTime, parseClip,
-    pingpongTime, sampleQuat
-};
+use visu::animation::{AnimInterp, AnimPath, AnimTrack, Clip, ClipSet, loopTime, pingpongTime, sampleQuat};
+use visu::asset::{Assembly, GltfFile, applyTrack, clipsJson, gltfFinite, gltfInOrder, parseAssembly, parseClip, parseClips};
 use visu::geo::Transform;
 use visu::math::{Quat, Vec3, equal};
 
@@ -271,4 +269,51 @@ test gltf_parses_rotation_clip
     }
     Quat $end = Quat(angleAxis: std::math::PI_F32 / 2.0f, Vec3(0.0f, 1.0f, 0.0f));
     assert(equal($q, $end, 0.001f), 'gltf end pose');
+}
+
+test a_vmod_says_how_fast_a_clip_goes_and_the_clip_keeps_it
+{
+    string $text = '{"parts":{"body":{}},"nodes":[],"animations":["idle",{"name":"walk","speed":1.5498,"marks":{"left":0.0,"right":0.34}}]}';
+    json::Value $root = guard json::parse($text) else ($e) {
+        die($e->message());
+    }
+    Assembly $doc = guard parseAssembly('x', $root, '') else ($e) {
+        die($e->message());
+    }
+    assert($doc->animations->count() == 2 && $doc->animations[0]->name == 'idle' && $doc->animations[0]->speed == 0.0f);
+    Clip $walk = Clip('walk', 1.0f, array<AnimTrack>());
+    $walk->speed = $doc->animations[1]->speed;
+    $walk->marks = $doc->animations[1]->marks;
+
+    json::Value $back = json::object();
+    $back['clips'] = clipsJson([$walk]);
+    json::Value $again = guard json::parse(json::pretty($back)) else ($e) {
+        die($e->message());
+    }
+    ClipSet $set = guard parseClips('x', $again) else ($e) {
+        die($e->message());
+    }
+    Clip $read = guard $set->clip('walk') else {
+        die('walk');
+    }
+    assert($read->speed == 1.5498f && ($read->mark('right') ?? 0.0f) == 0.34f && ($read->mark('left') ?? 1.0f) == 0.0f);
+    assert($read->mark('hand') == null);
+
+    json::Value $wrong = guard json::parse('{"parts":{"body":{}},"nodes":[],"animations":[{"name":"walk","marks":{"left":3}}]}') else ($e) {
+        die($e->message());
+    }
+    guard parseAssembly('x', $wrong, '') else {
+        return;
+    }
+    assert(false, 'a mark past the end');
+}
+
+test keys_out_of_order_or_without_a_number_are_seen
+{
+    float32 $zero = 0.0f;
+    assert(gltfInOrder([0.0f, 0.5f, 1.0f]));
+    assert(!gltfInOrder([0.0f, 0.5f, 0.5f]), 'two at one time');
+    assert(!gltfInOrder([0.0f, 1.0f, 0.5f]), 'back in time');
+    assert(!gltfInOrder([0.0f, $zero / $zero]), 'no time at all');
+    assert(!gltfFinite([1.0f / $zero]), 'endless');
 }

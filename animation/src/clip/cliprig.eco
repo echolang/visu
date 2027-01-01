@@ -1,0 +1,98 @@
+/**
+ * What a clip is measured on: who hangs on whom and how everything stands at rest, parents before what hangs on
+ * them. It says how far a turn of one joint takes what lies at its end.
+ */
+
+namespace visu::animation;
+
+use visu::math::{Quat, Vec3, distance};
+
+/**
+ * Metres beyond a joint that a body goes on: a fingertip, the toe of a shoe.
+ */
+public const float32 CLIP_TIP = 0.1f;
+
+public class ClipRig
+{
+    public const array<string> $names;
+    public const array<int32> $parents;
+    public const array<Vec3> $position;
+    public const array<Quat> $orientation;
+    public const array<Vec3> $scale;
+
+    /**
+     * How far each goes on beyond its own origin: `CLIP_TIP` for a joint, the size of its mesh for a node.
+     */
+    public const array<float32> $tips;
+
+    /**
+     * How far off the farthest thing that hangs on each is at rest, tips included.
+     */
+    public const array<float32> $reach;
+    private const map<string, int32> $rows;
+
+    public constructor(array<string> $names, array<int32> $parents, array<Vec3> $position, array<Quat> $orientation, array<Vec3> $scale, array<float32> $tips)
+    {
+        map<string, int32> $rows = map<string, int32>();
+        foreach ($names as $i => const &$name) {
+            if (!$rows->has($name)) {
+                $rows[$name] = $i as int32;
+            }
+        }
+        $this->rows = $rows;
+        $this->reach = reachOf($parents, $position, $orientation, $scale, $tips);
+        $this->tips = $tips;
+        $this->names = $names;
+        $this->parents = $parents;
+        $this->position = $position;
+        $this->orientation = $orientation;
+        $this->scale = $scale;
+    }
+
+    #[inline]
+    public const function count() : int32
+    {
+        return $this->parents->count() as int32;
+    }
+
+    /**
+     * The row named `$name`, or -1.
+     */
+    public const function find(const string& $name) : int32
+    {
+        if (!$this->rows->has($name)) {
+            return -1;
+        }
+        return $this->rows[$name];
+    }
+}
+
+private function reachOf(const array<int32>& $parents, const array<Vec3>& $position, const array<Quat>& $orientation, const array<Vec3>& $scale, const array<float32>& $tips) : array<float32>
+{
+    usize $n = $parents->count();
+    array<Vec3> $at = arr::room<Vec3>($n);
+    array<Quat> $turn = arr::room<Quat>($n);
+    array<Vec3> $size = arr::room<Vec3>($n);
+    array<float32> $out = arr::room<float32>($n);
+    for (usize $j = 0; $j < $n; $j++) {
+        int32 $p = $parents[$j];
+        assert($p < ($j as int32), 'clip rig: a parent after its child');
+        if ($p < 0) {
+            $at[] = $position[$j];
+            $turn[] = $orientation[$j];
+            $size[] = $scale[$j];
+        } else {
+            usize $up = $p as usize;
+            $at[] = $at[$up] + $turn[$up] * ($size[$up] * $position[$j]);
+            $turn[] = $turn[$up] * $orientation[$j];
+            $size[] = $size[$up] * $scale[$j];
+        }
+        $out[] = $tips[$j];
+        while ($p >= 0) {
+            usize $up = $p as usize;
+            $out[$up] = std::math::max($out[$up], distance($at[$up], $at[$j]) + $tips[$j]);
+            $p = $parents[$up];
+        }
+    }
+    return $out;
+}

@@ -1,0 +1,66 @@
+/**
+ * What an `AnimationPlayer` plays, laid onto the joints of a `SkinPose`.
+ */
+
+namespace visu::animation;
+
+/**
+ * What plays `$lag` seconds ago onto the joints, then the layers over it. When the clip has changed since the
+ * last time the pose glides over from where it was seen, `$span` seconds before. `$mixer` is lent.
+ */
+public function posePlayer(SkinPose $pose, const AnimationPlayer& $player, PoseMixer $mixer, float32 $lag, float32 $span) : void
+{
+    PoseGlide $glide = $pose->glide;
+    if ($glide->cut != $player->cuts) {
+        $glide->cut = $player->cuts;
+        if ($player->fadeLength > 0.0f && $glide->ready($span)) {
+            // where the new clip would have been in the two frames seen last: what lies between is
+            // the way to go, and how fast it was closing
+            poseBase($pose, $player, $mixer, $lag + $span * 2.0f);
+            $glide->before($pose->position, $pose->orientation);
+            poseBase($pose, $player, $mixer, $lag + $span);
+            $glide->start($pose->position, $pose->orientation, $span, $player->fadeLength);
+        } else {
+            $glide->stop();
+        }
+    }
+
+    poseBase($pose, $player, $mixer, $lag);
+    $glide->lay($pose->position, $pose->orientation, $span);
+    for (int32 $i = 0; $i < ANIM_LAYERS; $i++) {
+        const AnimationLayer& $layer = $player->layers[$i];
+        if ($layer->weight > 0.0f && $player->clips->has($layer->clip)) {
+            $pose->lay($layer, $lag);
+        }
+    }
+}
+
+private function poseBase(SkinPose $pose, const AnimationPlayer& $player, PoseMixer $mixer, float32 $lag) : void
+{
+    $pose->rest();
+    if (!$player->clips->has($player->index)) {
+        return;
+    }
+
+    float32 $time = $player->sampleTime($lag);
+    if (!$player->blending) {
+        $pose->apply($player->index, $time, 1.0f);
+        return;
+    }
+
+    const BlendMix& $mix = $player->blend;
+    if ($mix->count == 1) {
+        $pose->apply($mix->clip[0], $mix->moment(0, $time), 1.0f);
+        return;
+    }
+
+    $mixer->begin();
+    for (int32 $i = 0; $i < $mix->count; $i++) {
+        if ($i > 0) {
+            $pose->rest();
+        }
+        $pose->apply($mix->clip[$i], $mix->moment($i, $time), 1.0f);
+        $mixer->add($pose, $mix->weight[$i]);
+    }
+    $mixer->finish($pose);
+}

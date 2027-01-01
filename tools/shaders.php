@@ -9,6 +9,11 @@
  *   php tools/shaders.php --check
  *   php tools/shaders.php --bake
  *   php tools/shaders.php --include /path/to/resources/shaders/include
+ *   php ../visu/tools/shaders.php --project .
+ *
+ * `--project` does the same for another repo that has visu below it. Its `shaders.json` says what
+ * the constants here say for visu, all of it optional: `trees` to compile, `include` folders
+ * beside visu's own, and `bakes` with the keys of BAKES (sources in its `resources/shaders/<dir>`).
  *
  * Library GLSL lives in `resources/shaders/` (`blit/`, `vg/`, `ui/`,
  * `include/visu`). `--bake` writes the Echo byte files in src/.
@@ -126,6 +131,9 @@ function main(array $argv) : int
     $bakeOnly = [];
     $dirs = [];
     $includes = [];
+    $trees = DEFAULT_TREES;
+    $bakes = BAKES;
+    $visu = $root;
 
     $n = count($args);
     for ($i = 0; $i < $n; $i++) {
@@ -154,6 +162,22 @@ function main(array $argv) : int
             return 0;
         }
 
+        if ($arg === '--project') {
+            $project = realpath($args[++$i] ?? '');
+            $sheet = $project === false ? null : json_decode((string) @file_get_contents($project . '/shaders.json'), true);
+            if (!is_array($sheet)) {
+                fwrite(STDERR, "shaders: --project needs a folder with a shaders.json\n");
+                return 1;
+            }
+            $root = $project;
+            $trees = $sheet['trees'] ?? [];
+            $bakes = $sheet['bakes'] ?? [];
+            foreach ($sheet['include'] ?? [] as $inc) {
+                $includes[] = $project . DIRECTORY_SEPARATOR . $inc;
+            }
+            continue;
+        }
+
         if ($arg === '--include') {
             if ($i + 1 >= $n) {
                 fwrite(STDERR, "shaders: --include needs a path\n");
@@ -172,7 +196,7 @@ function main(array $argv) : int
         $dirs[] = $arg;
     }
 
-    $defaultInclude = $root . DIRECTORY_SEPARATOR . 'resources' . DIRECTORY_SEPARATOR . 'shaders' . DIRECTORY_SEPARATOR . 'include';
+    $defaultInclude = $visu . DIRECTORY_SEPARATOR . 'resources' . DIRECTORY_SEPARATOR . 'shaders' . DIRECTORY_SEPARATOR . 'include';
     if (is_dir($defaultInclude)) {
         array_unshift($includes, $defaultInclude);
     }
@@ -205,7 +229,7 @@ function main(array $argv) : int
 
     // --check verifies the baked files too, so CI catches a stale bake
     if ($bake || $check) {
-        foreach (BAKES as $spec) {
+        foreach ($bakes as $spec) {
             if (!empty($bakeOnly) && !in_array($spec['dir'], $bakeOnly, true)) {
                 continue;
             }
@@ -224,7 +248,7 @@ function main(array $argv) : int
     }
 
     if (empty($dirs)) {
-        foreach (DEFAULT_TREES as $rel) {
+        foreach ($trees as $rel) {
             $dirs[] = $root . DIRECTORY_SEPARATOR . $rel;
         }
     }
@@ -266,12 +290,13 @@ function usage() : string
     return <<<TXT
 Compile Vulkan GLSL to SPIR-V and Metal.
 
-  php tools/shaders.php [dir...] [--check] [--bake] [--bake=<tree>] [--include dir]
+  php tools/shaders.php [dir...] [--check] [--bake] [--bake=<tree>] [--include dir] [--project dir]
 
 With no dirs, compiles the library, example, and test shader trees.
 --check compiles and diffs against the committed outputs.
 --bake writes one Echo file per tree in BAKES (blit, vg, ui) from resources/shaders.
 --include adds an extra -I directory (resources/shaders/include is default).
+--project works on another repo, by its shaders.json.
 
 TXT;
 }

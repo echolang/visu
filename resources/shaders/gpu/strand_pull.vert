@@ -160,9 +160,10 @@ void main()
     uint next = b < 0.5 ? v1 : r1;
     mat4 skin = bound(near, float(u_draw.x)) * (1.0 - t) + bound(next, float(u_draw.x)) * t;
     mat4 model = u_model * skin;
-    vec3 world = (model * vec4(position, 1.0)).xyz;
+    // from the eye, as in strand_root.vert
+    vec3 seen_at = mat3(u_model) * (skin * vec4(position, 1.0)).xyz + (u_model[3].xyz - u_camera_position.xyz);
     vec3 along_world = normalize(mat3(model) * way);
-    vec3 to_eye = u_camera_position.xyz - world;
+    vec3 to_eye = -seen_at;
     float away = length(to_eye);
     vec3 side = normalize(cross(along_world, to_eye) + vec3(1e-6));
     // never thinner than its share of a pixel, or it breaks into dots
@@ -175,9 +176,9 @@ void main()
     // a hair comes out of the skin as a point: a row of blunt ends would read as teeth
     half_ *= mix(1.0, mix(0.12, 1.0, smoothstep(0.0, 0.011, (s - from) * whole)), lengthy);
     float edge = (gl_VertexIndex & 1) == 0 ? -1.0 : 1.0;
-    world += side * (edge * half_);
+    seen_at += side * (edge * half_);
 
-    v_position = world;
+    v_position = u_camera_position.xyz + seen_at;
     v_normal = normalize(mat3(model) * n);
     v_along = along_world;
     vec4 shade0 = self_shade_unpack(uvec2(words[near + SCENE_WORD_CHANGE], words[near + SCENE_WORD_CHANGE + 1u]), mat3(model), v_normal);
@@ -193,10 +194,10 @@ void main()
     v_material = u_draw.z;
 #ifdef VISU_GBUFFER_MOTION
     float before = u_draw.y != 0u ? float(u_draw.y - 1u) : float(u_draw.x);
-    v_previous = (u_model_before * (bound(near, before) * (1.0 - t) + bound(next, before) * t) * vec4(position, 1.0)).xyz + side * (edge * half_);
+    v_previous = mat3(u_model_before) * ((bound(near, before) * (1.0 - t) + bound(next, before) * t) * vec4(position, 1.0)).xyz + (u_model_before[3].xyz - u_camera_position.xyz) + side * (edge * half_) - seen_at;
 #endif
     // over the clothes it hangs on, as its card is; a hair faces every way
     float layers = mix(abs(uintBitsToFloat(words[v0 + SCENE_WORD_TANGENT + 3u])), abs(uintBitsToFloat(words[v1 + SCENE_WORD_TANGENT + 3u])), t);
-    world = layer_lift(world, normalize(to_eye), layers);
-    gl_Position = u_projection_view * vec4(world, 1.0);
+    seen_at = layer_lift_seen(seen_at, layers);
+    gl_Position = u_projection_view * vec4(seen_at, 0.0) + vec4(0.0, 0.0, u_projection[3][2], 0.0);
 }
