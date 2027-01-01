@@ -132,6 +132,7 @@ fragment fs_out fs(constant TaaUniforms& _218 [[buffer(2)]], texture2d<float> u_
     float3 hi = centre;
     float3 _cross = float3(0.0);
     float nearest = 2.0;
+    float farthest = 0.0;
     int2 nearestPx = px;
     for (int y = -1; y <= 1; y++)
     {
@@ -150,6 +151,7 @@ fragment fs_out fs(constant TaaUniforms& _218 [[buffer(2)]], texture2d<float> u_
                 _cross += c;
             }
             float d = u_depth.read(uint2(at), 0).x;
+            farthest = fast::max(farthest, d);
             if (d < nearest)
             {
                 nearest = d;
@@ -163,16 +165,16 @@ fragment fs_out fs(constant TaaUniforms& _218 [[buffer(2)]], texture2d<float> u_
     float2 param_4 = uv;
     float param_5 = depth;
     float4 here = taa_world(param_4, param_5, _218);
-    float _488;
+    float _492;
     if (here.w > 0.5)
     {
-        _488 = fast::min(length(here.xyz - _218.u_taa_eye.xyz), 60000.0);
+        _492 = fast::min(length(here.xyz - _218.u_taa_eye.xyz), 60000.0);
     }
     else
     {
-        _488 = 60000.0;
+        _492 = 60000.0;
     }
-    float _distance = _488;
+    float _distance = _492;
     float3 result = current;
     float2 debugMotion = float2(0.0);
     float2 debugObject = float2(0.0);
@@ -191,53 +193,101 @@ fragment fs_out fs(constant TaaUniforms& _218 [[buffer(2)]], texture2d<float> u_
         float2 previous = uv - motion;
         debugMotion = motion;
         debugObject = object;
-        bool _561 = all(previous >= float2(0.0));
-        bool _568;
-        if (_561)
+        bool _565 = all(previous >= float2(0.0));
+        bool _572;
+        if (_565)
         {
-            _568 = all(previous <= float2(1.0));
+            _572 = all(previous <= float2(1.0));
         }
         else
         {
-            _568 = _561;
+            _572 = _565;
         }
-        bool inside = _568;
+        bool inside = _572;
         float seen = u_history.sample(u_historySmplr, previous, level(0.0)).w;
-        float _578;
+        float _582;
         if (here.w > 0.5)
         {
-            _578 = fast::min(length(here.xyz - _218.u_taa_prev_eye.xyz), 60000.0);
+            _582 = fast::min(length(here.xyz - _218.u_taa_prev_eye.xyz), 60000.0);
         }
         else
         {
-            _578 = 60000.0;
+            _582 = 60000.0;
         }
-        float expect = _578;
+        float expect = _582;
         bool moved = dot(object, object) > 0.0;
-        bool _612;
+        bool _616;
         if (!moved)
         {
-            _612 = abs(seen - expect) <= (_218.u_taa_params.w * fast::max(expect, 1.0));
+            _616 = abs(seen - expect) <= (_218.u_taa_params.w * fast::max(expect, 1.0));
         }
         else
         {
-            _612 = moved;
+            _616 = moved;
         }
-        bool same = _612;
+        bool same = _616;
+        bool thin = _218.u_taa_debug.y > 0.5;
+        if (thin && (!same))
+        {
+            float2 middle = uv;
+            float2 param_12 = middle;
+            float param_13 = nearest;
+            float4 first = taa_world(param_12, param_13, _218);
+            float2 param_14 = middle;
+            float param_15 = farthest;
+            float4 last = taa_world(param_14, param_15, _218);
+            float _646;
+            if (first.w > 0.5)
+            {
+                _646 = fast::min(length(first.xyz - _218.u_taa_prev_eye.xyz), 60000.0);
+            }
+            else
+            {
+                _646 = 60000.0;
+            }
+            float from = _646;
+            float _663;
+            if (last.w > 0.5)
+            {
+                _663 = fast::min(length(last.xyz - _218.u_taa_prev_eye.xyz), 60000.0);
+            }
+            else
+            {
+                _663 = 60000.0;
+            }
+            float to = _663;
+            bool _682 = seen >= (from * (1.0 - _218.u_taa_params.w));
+            bool _692;
+            if (_682)
+            {
+                _692 = seen <= (to * (1.0 + _218.u_taa_params.w));
+            }
+            else
+            {
+                _692 = _682;
+            }
+            same = _692;
+        }
         if (inside && same)
         {
             float3 mean = m1 / float3(9.0);
             float3 sigma = sqrt(fast::max((m2 / float3(9.0)) - (mean * mean), float3(0.0)));
             float3 boxLo = fast::max(lo, mean - (sigma * 1.25));
             float3 boxHi = fast::min(hi, mean + (sigma * 1.25));
-            float2 param_12 = previous;
-            float3 param_13 = taa_history(param_12, u_history, u_historySmplr);
-            float3 param_14 = taa_compress(param_13);
-            float3 param_15 = boxLo;
-            float3 param_16 = boxHi;
-            float3 param_17 = taa_ycocg(param_14);
-            float3 history = taa_clip(param_15, param_16, param_17);
+            float2 param_16 = previous;
+            float3 param_17 = taa_history(param_16, u_history, u_historySmplr);
+            float3 param_18 = taa_compress(param_17);
+            float3 kept = taa_ycocg(param_18);
+            float3 param_19 = boxLo;
+            float3 param_20 = boxHi;
+            float3 param_21 = kept;
+            float3 history = taa_clip(param_19, param_20, param_21);
             float diff = abs(current.x - history.x) / fast::max(fast::max(current.x, history.x), 0.20000000298023223876953125);
+            if (thin)
+            {
+                float3 pulled = abs(kept - history) / (((boxHi - boxLo) * 0.5) + float3(0.001000000047497451305389404296875));
+                diff *= fast::min(fast::max(pulled.x, fast::max(pulled.y, pulled.z)), 1.0);
+            }
             float trust = 1.0 - diff;
             float weight = _218.u_taa_params.x - (_218.u_taa_params.y * (1.0 - (trust * trust)));
             result = mix(current, history, float3(fast::clamp(weight, 0.0, 0.980000019073486328125)));
@@ -256,9 +306,9 @@ fragment fs_out fs(constant TaaUniforms& _218 [[buffer(2)]], texture2d<float> u_
         out.frag_history = float4(pixels.x / 8.0, pixels.y / 8.0, own / 4.0, _distance);
         return out;
     }
-    float3 param_18 = result;
-    float3 param_19 = taa_rgb(param_18);
-    out.frag_history = float4(taa_expand(param_19), _distance);
+    float3 param_22 = result;
+    float3 param_23 = taa_rgb(param_22);
+    out.frag_history = float4(taa_expand(param_23), _distance);
     return out;
 }
 

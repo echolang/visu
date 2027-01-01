@@ -7,6 +7,7 @@ namespace visu::asset;
 
 use json;
 use std::io;
+use visu::animation::{Clip, ClipRig, ClipSet};
 use visu::math::{Mat4, inverse};
 
 /**
@@ -59,7 +60,7 @@ public class ModelCooker : Cooker
         array<Clip> $kept = guard keptClips($src->id, $file->clips, $doc->animations) else ($e) {
             return .error($e);
         }
-        $doc->clips = $kept;
+        $doc->clips = ClipSet($kept);
         retargetClipNodes($file, $doc);
         if ($file->clips->count() > 0) {
             markAnimatedParts($doc);
@@ -67,6 +68,7 @@ public class ModelCooker : Cooker
 
         fillNodeTransforms($doc, $objects);
 
+        ClipRigBuilder $rig = ClipRigBuilder();
         array<PackItem> $items = array<PackItem>();
         map<string, bool> $baked = map<string, bool>();
         foreach ($doc->parts as $part) {
@@ -90,6 +92,7 @@ public class ModelCooker : Cooker
                     return .error(gltfAssetError($src->id, $e));
                 }
                 $skin = $build;
+                $rig->skeleton($build->skeleton);
                 $part->skinned = true;
             }
 
@@ -104,6 +107,7 @@ public class ModelCooker : Cooker
                 $part->model = sourceId($folder, $part->name);
             }
 
+            $rig->mesh($part->name, $model->bounds);
             Blob $blob = guard encodeModel($model) else ($e) {
                 return .error($e);
             }
@@ -111,9 +115,30 @@ public class ModelCooker : Cooker
             $baked[$part->name] = true;
         }
 
-        $items[] = PackItem($assemblyId, KIND_ASSEMBLY, encodeAssembly($doc));
+        $rig->nodes($doc);
+        array<string> $packed = packClips($doc, $rig->build());
+        $items[] = PackItem($assemblyId, KIND_ASSEMBLY, encodeAssembly($doc, $packed));
         return .ok($items);
     }
+}
+
+/**
+ * The clips of `$doc` in bytes, each within what its pick allows.
+ */
+private function packClips(const Assembly& $doc, const ClipRig& $rig) : array<string>
+{
+    array<string> $out = array<string>();
+    foreach ($doc->clips->all as $clip) {
+        float32 $error = CLIP_ERROR;
+        foreach ($doc->animations as const &$pick) {
+            if ($pick->name == $clip->name && $pick->error > 0.0f) {
+                $error = $pick->error;
+            }
+        }
+        $out[] = packClip($clip, $rig, $error);
+    }
+
+    return $out;
 }
 
 internal function assemblyFromSource(
@@ -197,7 +222,7 @@ internal function gltfObjectForPart(
 internal function markAnimatedParts(Assembly $doc) : void
 {
     map<string, bool> $animated = map<string, bool>();
-    foreach ($doc->clips as $clip) {
+    foreach ($doc->clips->all as $clip) {
         foreach ($clip->tracks as $track) {
             $animated[$track->node] = true;
         }
@@ -249,24 +274,28 @@ internal function markAnimatedParts(Assembly $doc) : void
 }
 
 /**
- * The clips a `.vmod` `animations` list names, in that order, or every clip when it names none.
+ * The clips a `.vmod` `animations` list picks, in that order and with the speed and marks it gives them, or
+ * every clip when it picks none.
  * A name the file does not have is a cook error, not a silent drop.
  */
 internal function keptClips(
     const string& $id,
     const array<Clip>& $clips,
-    const array<string>& $names
+    const array<ClipPick>& $picks
 ) : result<array<Clip>, AssetError>
 {
-    if ($names->count() == 0) {
+    if ($picks->empty()) {
         return .ok($clips);
     }
 
     array<Clip> $out = array<Clip>();
-    foreach ($names as $name) {
-        Clip $clip = guard clipNamed($clips, $name) else {
-            return .error(.decode($id, "animation '{$name}' is not in the file"));
+    ClipSet $all = ClipSet($clips);
+    foreach ($picks as const &$pick) {
+        Clip $clip = guard $all->clip($pick->name) else {
+            return .error(.decode($id, "animation '{$pick->name}' is not in the file"));
         }
+        $clip->speed = $pick->speed;
+        $clip->marks = $pick->marks;
         $out[] = $clip;
     }
 
@@ -290,7 +319,7 @@ internal function nodeFromWorld(const string& $name, const string& $part, const 
  */
 internal function retargetClipNodes(GltfFile $file, Assembly $doc) : void
 {
-    foreach ($doc->clips as $clip) {
+    foreach ($doc->clips->all as $clip) {
         foreach ($clip->tracks as $track) {
             if (assemblyHasNode($doc, $track->node)) {
                 continue;

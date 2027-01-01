@@ -1,0 +1,644 @@
+/**
+ * Playback state for node-TRS and skinned clips. Sit this on the assembly root next to
+ * `AssemblyInstance`. `play()` with no name runs every clip together (Blender per-object
+ * actions); `play($name)` selects one; `fadeTo($name, $seconds)` selects one and blends the
+ * outgoing clip out over `$seconds`; `drive($space, ..)` goes by several clips at once; `lay` puts
+ * another over all of that, on some of the joints.
+ */
+
+namespace visu::animation;
+
+use visu::math::Quat;
+
+/**
+ * Layers a player has. Who lays them agrees on whose is whose.
+ */
+public const int32 ANIM_LAYERS = 4;
+
+public enum AnimationWrap
+{
+    case once;
+    case loop;
+    case pingpong;
+}
+
+public struct AnimationPlayer
+{
+    public ClipSet $clips;
+    public int32 $index;
+    public float32 $time;
+    public float32 $speed;
+    public bool $playing;
+    public AnimationWrap $wrap;
+
+    /**
+     * The clip fading out, or -1. It keeps looping on its own playhead until the fade ends.
+     */
+    public int32 $fadeFrom;
+    public float32 $fadeTime;
+    public float32 $fadeElapsed;
+    public float32 $fadeLength;
+
+    /**
+     * Counts every change of clip, so whoever poses from this player can tell that one happened.
+     */
+    public int32 $cuts = 0;
+
+    /**
+     * The clip that plays now goes to its end once and stays there (`fadeTo` with `once:`), and
+     * whether the one fading out did.
+     */
+    public bool $single = false;
+    public bool $fadeSingle = false;
+
+    /**
+     * The body is off the ground: `SkinSystem` leaves its feet to the clip until it is down again.
+     */
+    public bool $aloft = false;
+
+    /**
+     * Whether it goes by `blend` in place of one clip. `time` is then the share of a round, `speed` rounds a
+     * second, and `index` the clip that weighs most.
+     */
+    public bool $blending = false;
+    public BlendMix $blend;
+    private BlendSpace? $space = null;
+
+    /**
+     * Where the playhead was before and after the last `advance`, not folded.
+     */
+    private float32 $ranFrom = 0.0f;
+    private float32 $ranTo = 0.0f;
+
+    /**
+     * How often each foot of a blend came down in the last `advance`, and whether the second has in this round. The
+     * mix moves where that is while it goes, and yet no step may be lost or told twice.
+     */
+    private int32 $firsts = 0;
+    private int32 $seconds = 0;
+    private bool $stepped = false;
+
+    /**
+     * It has just begun at its start, so what is marked there is still to come.
+     */
+    private bool $fresh = false;
+
+    /**
+     * What lies over it, the first lowest.
+     */
+    public fixed_array<AnimationLayer, 4> $layers;
+
+    /**
+     * How the head is turned on top of the clip, in the body's own frame (`HeadPose`). Null leaves it
+     * to the clip. Its owner writes it before every frame it wants it in, and takes it away.
+     */
+    public Quat? $nod = null;
+
+    public constructor(ClipSet $clips = ClipSet())
+    {
+        $this->clips = $clips;
+        $this->index = -1;
+        $this->time = 0.0f;
+        $this->speed = 1.0f;
+        $this->playing = false;
+        $this->wrap = .loop;
+        $this->fadeFrom = -1;
+        $this->fadeTime = 0.0f;
+        $this->fadeElapsed = 0.0f;
+        $this->fadeLength = 0.0f;
+        $this->blend = BlendMix();
+        for (int32 $i = 0; $i < ANIM_LAYERS; $i++) {
+            $this->layers[$i] = AnimationLayer();
+        }
+    }
+
+    /**
+     * The clip that plays, of a blend the one that weighs most.
+     */
+    public const function clip() : Clip?
+    {
+        if (!$this->clips->has($this->index)) {
+            return null;
+        }
+
+        return $this->clips->all[$this->index as usize];
+    }
+
+    /**
+     * Length of the current clip, or the longest clip when `play()` runs them together. A blend has a round,
+     * 1 long.
+     */
+    public const function duration() : float32
+    {
+        if ($this->blending) {
+            return 1.0f;
+        }
+
+        Clip $one = guard $this->clip() else {
+            float32 $d = 0.0f;
+            foreach ($this->clips->all as $clip) {
+                if ($clip->duration > $d) {
+                    $d = $clip->duration;
+                }
+            }
+
+            return $d;
+        }
+        return $one->duration;
+    }
+
+    /**
+     * Play every clip at once. Blender writes one glTF animation per object action.
+     */
+    public function play() : void
+    {
+        if ($this->clips->count() == 0) {
+            return;
+        }
+
+        $this->blending = false;
+        $this->index = -1;
+        $this->playing = true;
+    }
+
+    /**
+     * The clip fading out, or null when no fade is live.
+     */
+    public const function fadeClip() : Clip?
+    {
+        if (!$this->clips->has($this->fadeFrom)) {
+            return null;
+        }
+
+        return $this->clips->all[$this->fadeFrom as usize];
+    }
+
+    /**
+     * Weight of the current clip against the fading one, 1 when nothing fades. `$lag` seconds
+     * are taken off the fade clock, so a render between two updates can ask for its own moment.
+     */
+    public const function weight(float32 $lag = 0.0f) : float32
+    {
+        if ($this->fadeFrom < 0 || $this->fadeLength <= 0.0f) {
+            return 1.0f;
+        }
+
+        float32 $w = ($this->fadeElapsed - $lag) / $this->fadeLength;
+        if ($w < 0.0f) {
+            return 0.0f;
+        }
+
+        if ($w > 1.0f) {
+            return 1.0f;
+        }
+
+        return $w;
+    }
+
+    /**
+     * The current clip's playhead `$lag` seconds of play ago, wrapped like `advance` wraps it.
+     * The render phase samples here so the pose trails the interpolated `Transform`.
+     */
+    public const function sampleTime(float32 $lag) : float32
+    {
+        if ($this->single) {
+            return clampTime($this->time - $lag * $this->speed, $this->duration());
+        }
+
+        if (!$this->playing || $lag == 0.0f) {
+            return $this->time;
+        }
+
+        if ($this->blending) {
+            return loopTime($this->time - $lag * $this->speed, 1.0f);
+        }
+
+        return wrapTime($this->time - $lag * $this->speed, $this->duration(), $this->wrap);
+    }
+
+    /**
+     * The fading clip's playhead `$lag` seconds ago. It loops, unless it was played once.
+     */
+    public const function fadeSampleTime(float32 $lag) : float32
+    {
+        Clip $out = guard $this->fadeClip() else {
+            return 0.0f;
+        }
+        if ($this->fadeSingle) {
+            return clampTime($this->fadeTime - $lag * $this->speed, $out->duration);
+        }
+
+        return loopTime($this->fadeTime - $lag * $this->speed, $out->duration);
+    }
+
+    /**
+     * The clips to sample `$lag` seconds ago, or null when no single one is selected. A fade whose clip is
+     * gone reads as the current clip alone, and so does a blend: nodes have the clip that weighs most.
+     */
+    public const function crossfade(float32 $lag) : Crossfade?
+    {
+        if (!$this->clips->has($this->index)) {
+            return null;
+        }
+
+        if ($this->blending) {
+            return Crossfade(-1, 0.0f, $this->index, $this->blend->moment($this->blend->lead(), $this->sampleTime($lag)), 1.0f);
+        }
+
+        float32 $weight = $this->weight($lag);
+        int32 $fade = -1;
+        float32 $fadeTime = 0.0f;
+        if ($weight < 1.0f && $this->clips->has($this->fadeFrom)) {
+            $fade = $this->fadeFrom;
+            $fadeTime = $this->fadeSampleTime($lag);
+        } else {
+            $weight = 1.0f;
+        }
+
+        return Crossfade($fade, $fadeTime, $this->index, $this->sampleTime($lag), $weight);
+    }
+
+    /**
+     * Switch to `$name` and blend the current clip out over `$seconds`. Asking for the clip
+     * that already plays does nothing, so a caller may repeat it every update. Zero seconds,
+     * or nothing playing yet, is a hard cut. The new clip starts at `$at` of its length, 0 to 1:
+     * `at: $player->share()` keeps two gaits in step. With `once` it goes to its end and stays there
+     * until another clip is asked for: a jump, a turn.
+     */
+    public function fadeTo(const string& $name, float32 $seconds, at: float32 $at = 0.0f, once: bool $once = false) : void
+    {
+        int32 $i = $this->clips->find($name);
+        if ($i < 0) {
+            return;
+        }
+
+        if ($i == $this->index && $this->playing && !$this->blending) {
+            return;
+        }
+
+        $this->leave($seconds);
+        $this->index = $i;
+        $this->single = $once;
+        $this->blending = false;
+        $this->begin($at * $this->duration());
+    }
+
+    /**
+     * Go `$angle` radians to the left of straight ahead at `$speed` metres a second, by the clips of `$space`.
+     * Repeat it every update: the mix follows and the feet stay in step. Out of something else, and over a seam of
+     * the space, it takes `$seconds`, and begins at `$at` of a round. A space of another set is ignored.
+     */
+    public function drive(BlendSpace $space, float32 $speed, float32 $angle, float32 $seconds, at: float32 $at = 0.0f) : void
+    {
+        if ($space->clips->id != $this->clips->id) {
+            return;
+        }
+
+        int32 $held = -1;
+        if ($this->blending) {
+            $held = $this->blend->kind;
+        }
+        BlendMix $mix = $space->at($speed, $angle, $held);
+        if (!$this->blending) {
+            $this->leave($seconds);
+            $this->single = false;
+            $this->blending = true;
+            $this->begin($at);
+            $this->stepped = $at >= $mix->middle;
+        } else if ($mix->kind != $held) {
+            $this->glide($seconds);
+        }
+        $this->space = $space;
+        $this->blend = $mix;
+        $this->index = $mix->clip[$mix->lead()];
+        $this->speed = $speed / $mix->metres;
+    }
+
+    /**
+     * What plays is about to change by a jump: have the pose glide there from where it is seen, in `$seconds`.
+     */
+    public function glide(float32 $seconds) : void
+    {
+        $this->fadeFrom = -1;
+        $this->fadeLength = $seconds;
+        $this->cuts = $this->cuts + 1;
+    }
+
+    /**
+     * How often the moment `$name` (`Clip.marks`) of what plays came in the last `advance`, however long
+     * that was. A blend has the two of its feet. A clip begun at its start reports what is marked there.
+     */
+    public const function passed(const string& $name) : int32
+    {
+        if ($this->blending) {
+            BlendSpace $space = guard $this->space else {
+                return 0;
+            }
+            if ($name == $space->first) {
+                return $this->firsts;
+            }
+            if ($name == $space->second) {
+                return $this->seconds;
+            }
+            return 0;
+        }
+
+        float32 $share = guard $this->clip()?->mark($name) else {
+            return 0;
+        }
+
+        float32 $length = $this->duration();
+        float32 $low = std::math::min($this->ranFrom, $this->ranTo);
+        float32 $high = std::math::max($this->ranFrom, $this->ranTo);
+        if ($length <= 0.0f || $low == $high) {
+            return 0;
+        }
+        float32 $at = $share * $length;
+        if ($this->single || $this->wrap != AnimationWrap::loop) {
+            if ($at > $low && $at <= $high) {
+                return 1;
+            }
+            return 0;
+        }
+
+        return (std::math::floor(($high - $at) / $length) - std::math::floor(($low - $at) / $length)) as int32;
+    }
+
+    /**
+     * Remember the clip that ends now, for `$seconds` of fade. Zero seconds, or nothing playing, is a cut.
+     */
+    private function leave(float32 $seconds) : void
+    {
+        $this->fadeFrom = -1;
+        $this->fadeLength = 0.0f;
+        if ($seconds <= 0.0f || $this->index < 0 || !$this->playing) {
+            return;
+        }
+
+        $this->fadeLength = $seconds;
+        if ($this->blending) {
+            // several clips have no one playhead to fade out by: nodes cut, a skin glides
+            return;
+        }
+        $this->fadeFrom = $this->index;
+        $this->fadeTime = $this->time;
+        $this->fadeSingle = $this->single;
+        $this->fadeElapsed = 0.0f;
+    }
+
+    private function begin(float32 $time) : void
+    {
+        $this->time = $time;
+        $this->playing = true;
+        $this->cuts = $this->cuts + 1;
+        $this->ran($time, $time);
+        if ($time <= 0.0f) {
+            $this->fresh = true;
+        }
+    }
+
+    #[inline]
+    private function ran(float32 $from, float32 $to) : void
+    {
+        $this->ranFrom = $from;
+        $this->ranTo = $to;
+        $this->fresh = false;
+    }
+
+    /**
+     * How far through its length the current clip is, 0 to 1.
+     */
+    public const function share() : float32
+    {
+        float32 $d = $this->duration();
+        if ($d <= 0.0f) {
+            return 0.0f;
+        }
+
+        return std::math::min($this->time / $d, 1.0f);
+    }
+
+    /**
+     * Whether a clip played `once` has come to its end.
+     */
+    public const function finished() : bool
+    {
+        return $this->single && $this->time >= $this->duration();
+    }
+
+    /**
+     * Put clip `$name` into layer `$slot`, from its start, for the joints of `$mask` or all of them. The weight
+     * stays what it was: whoever lays it eases that. A name the set has not got empties the layer.
+     */
+    public function lay(
+        int32 $slot,
+        const string& $name,
+        JointMask? $mask = null,
+        speed: float32 $speed = 1.0f,
+        additive: bool $additive = false,
+        once: bool $once = false
+    ) : void
+    {
+        AnimationLayer& $layer = $this->layers[$slot];
+        $layer->clip = $this->clips->find($name);
+        $layer->mask = $mask;
+        $layer->time = 0.0f;
+        $layer->speed = $speed;
+        $layer->additive = $additive;
+        $layer->once = $once;
+    }
+
+    public function play(const string& $name) : void
+    {
+        int32 $i = $this->clips->find($name);
+        if ($i < 0) {
+            return;
+        }
+
+        $this->index = $i;
+        $this->single = false;
+        $this->blending = false;
+        $this->fadeFrom = -1;
+        $this->fadeLength = 0.0f;
+        $this->begin(0.0f);
+    }
+
+    public function pause() : void
+    {
+        $this->playing = false;
+    }
+
+    public function stop() : void
+    {
+        $this->playing = false;
+        $this->time = 0.0f;
+    }
+
+    public function reverse() : void
+    {
+        $this->speed = 0.0f - $this->speed;
+    }
+
+    public function seek(float32 $seconds) : void
+    {
+        $this->time = wrapTime($seconds, $this->duration(), $this->wrap);
+    }
+
+    /**
+     * Advance the playhead by `$dt * speed` and apply wrap; while paused it stays. Layers go on by themselves.
+     */
+    public function advance(float32 $dt) : void
+    {
+        for (int32 $i = 0; $i < ANIM_LAYERS; $i++) {
+            if ($this->clips->has($this->layers[$i]->clip)) {
+                $this->layers[$i]->advance($dt, $this->clips->all[$this->layers[$i]->clip as usize]->duration);
+            }
+        }
+
+        float32 $from = $this->time;
+        bool $begins = $this->fresh;
+        if ($begins) {
+            $from = -0.000001f;
+        }
+        $this->firsts = 0;
+        $this->seconds = 0;
+        $this->ran($this->time, $this->time);
+        if (!$this->playing) {
+            return;
+        }
+
+        $this->advanceFade($dt);
+        float32 $d = $this->duration();
+        if ($d <= 0.0f) {
+            return;
+        }
+
+        $this->time = $this->time + $dt * $this->speed;
+        $this->ran($from, $this->time);
+        if ($this->blending) {
+            $this->step($begins);
+            return;
+        }
+
+        if ($this->single) {
+            // a step past the end at most, so a moment before the last one is still the end
+            $this->time = std::math::min($this->time, $d + $dt * std::math::abs($this->speed));
+            return;
+        }
+
+        match ($this->wrap) {
+            AnimationWrap::once => {
+                if ($this->time >= $d) {
+                    $this->time = $d;
+                    $this->playing = false;
+                }
+
+                if ($this->time <= 0.0f) {
+                    $this->time = 0.0f;
+                    if ($this->speed < 0.0f) {
+                        $this->playing = false;
+                    }
+                }
+            },
+            AnimationWrap::loop => {
+                $this->time = loopTime($this->time, $d);
+            },
+            AnimationWrap::pingpong => {
+                bouncePlayhead($this, $d);
+            },
+        };
+    }
+
+    /**
+     * Fold the phase of a blend and count the feet that came down on the way.
+     */
+    private function step(bool $begins) : void
+    {
+        if ($begins) {
+            $this->firsts = 1;
+        }
+        while ($this->time >= 1.0f) {
+            if (!$this->stepped) {
+                $this->seconds = $this->seconds + 1;
+            }
+            $this->stepped = false;
+            $this->firsts = $this->firsts + 1;
+            $this->time = $this->time - 1.0f;
+        }
+        if (!$this->stepped && $this->time >= $this->blend->middle) {
+            $this->stepped = true;
+            $this->seconds = $this->seconds + 1;
+        }
+        if ($this->time < 0.0f) {
+            $this->time = loopTime($this->time, 1.0f);
+        }
+    }
+
+    private function advanceFade(float32 $dt) : void
+    {
+        Clip $out = guard $this->fadeClip() else {
+            return;
+        }
+        $this->fadeElapsed = $this->fadeElapsed + $dt;
+        if ($this->fadeElapsed >= $this->fadeLength) {
+            $this->fadeFrom = -1;
+            return;
+        }
+
+        $this->fadeTime = $this->fadeTime + $dt * $this->speed;
+        if ($this->fadeSingle) {
+            $this->fadeTime = clampTime($this->fadeTime, $out->duration);
+        } else {
+            $this->fadeTime = loopTime($this->fadeTime, $out->duration);
+        }
+    }
+}
+
+internal function wrapTime(float32 $time, float32 $duration, AnimationWrap $wrap) : float32
+{
+    if ($duration <= 0.0f) {
+        return $time;
+    }
+
+    return match ($wrap) {
+        AnimationWrap::once => clampTime($time, $duration),
+        AnimationWrap::loop => loopTime($time, $duration),
+        AnimationWrap::pingpong => pingpongTime($time, $duration),
+    };
+}
+
+internal function clampTime(float32 $time, float32 $duration) : float32
+{
+    if ($time < 0.0f) {
+        return 0.0f;
+    }
+
+    if ($time > $duration) {
+        return $duration;
+    }
+
+    return $time;
+}
+
+internal function bouncePlayhead(AnimationPlayer& $p, float32 $duration) : void
+{
+    if ($duration <= 0.0f) {
+        $p->time = 0.0f;
+        return;
+    }
+
+    int32 $guard = 0;
+    while ($guard < 8) {
+        if ($p->time > $duration) {
+            $p->time = $duration - ($p->time - $duration);
+            $p->speed = 0.0f - $p->speed;
+        } else if ($p->time < 0.0f) {
+            $p->time = 0.0f - $p->time;
+            $p->speed = 0.0f - $p->speed;
+        } else {
+            return;
+        }
+
+        $guard = $guard + 1;
+    }
+}

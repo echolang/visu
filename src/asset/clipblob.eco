@@ -1,0 +1,418 @@
+/**
+ * Clips as bytes. A packed one has fewer keys, turns in 64 bits and places in 16 an axis, and what that costs has
+ * been measured down to the fingertips; a plain one is kept to the last digit. Both read back as the same `Clip`.
+ */
+
+namespace visu::asset;
+
+use visu::animation::{AnimInterp, AnimPath, AnimTrack, Clip, ClipMark, ClipRig, ClipSet, clipStray, clipTimes, reduceClip};
+use visu::math::{Quat, dot, normalize};
+
+/**
+ * The most metres packing may move anything, unless a `.vmod` says otherwise.
+ */
+public const float32 CLIP_ERROR = 0.0002f;
+
+/**
+ * How often a clip is packed anew with less slack before all its keys stay.
+ */
+private const int32 CLIP_TRIES = 8;
+private const uint8 CLIP_PLAIN = 0;
+private const uint8 CLIP_PACKED = 1;
+
+/**
+ * Three parts of a turn that are never its largest lie within this of 0.
+ */
+private const float32 TURN_SPAN = 0.70710678f;
+private const uint64 TURN_STEPS = 1048575;
+private const float32 PLACE_STEPS = 65535.0f;
+
+/**
+ * `$clip` as small as it gets with nothing on `$rig` more than `$error` metres off at any key. What cannot be
+ * packed that well is kept plain.
+ */
+public function packClip(const Clip& $clip, const ClipRig& $rig, float32 $error) : string
+{
+    if (!packs($clip)) {
+        return plainClip($clip);
+    }
+
+    float32 $slack = $error;
+    for (int32 $try = 0; $try <= CLIP_TRIES; $try++) {
+        if ($try == CLIP_TRIES) {
+            $slack = 0.0f;
+        }
+        string $bytes = putClip(reduceClip($clip, $rig, $slack), packed: true);
+        usize $at = 0;
+        Clip $back = guard getClip($bytes, $at, $clip->name) else {
+            break;
+        }
+        float32 $off = clipStray($clip, $back, $rig);
+        if ($off <= $error) {
+            return $bytes;
+        }
+        // errors add up along a chain, so what is over the limit says by how much to come down
+        $slack = $slack * std::math::min(0.8f, $error / $off);
+    }
+
+    return plainClip($clip);
+}
+
+public function plainClip(const Clip& $clip) : string
+{
+    return putClip($clip, packed: false);
+}
+
+/**
+ * Whether the packed form can hold `$clip`: turns of length one, and no more moments than 16 bits count.
+ */
+private function packs(const Clip& $clip) : bool
+{
+    if (clipTimes($clip)->count() > 65535) {
+        return false;
+    }
+    foreach ($clip->tracks as $track) {
+        if ($track->path != AnimPath::rotation) {
+            continue;
+        }
+        for (usize $k = 0; $k + 3 < $track->values->count(); $k = $k + 4) {
+            Quat $q = quatAt($track->values, $k);
+            float32 $long = dot($q, $q);
+            if (!($long > 0.98f && $long < 1.02f)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+internal function putClips(string& $out, const array<string>& $clips) : void
+{
+    putU16($out, $clips->count() as uint16);
+    foreach ($clips as const &$clip) {
+        $out->append($clip);
+    }
+}
+
+internal function getClips(const string& $s, usize& $i, const string& $id) : result<ClipSet, AssetError>
+{
+    uint16 $count = try getU16($s, $i, $id);
+    array<Clip> $out = arr::room<Clip>($count as usize);
+    for (int32 $c = 0; $c < ($count as int32); $c++) {
+        $clip = try getClip($s, $i, $id);
+        $out[] = $clip;
+    }
+
+    return .ok(ClipSet($out));
+}
+
+private function putClip(const Clip& $clip, packed: bool $packed) : string
+{
+    string $out = '';
+    putStr($out, $clip->name);
+    putF32($out, $clip->duration);
+    putF32($out, $clip->speed);
+    putU16($out, $clip->marks->count() as uint16);
+    foreach ($clip->marks as const &$mark) {
+        putStr($out, $mark->name);
+        putF32($out, $mark->at);
+    }
+
+    array<float32> $times = array<float32>();
+    if ($packed) {
+        putU8($out, CLIP_PACKED);
+        $times = clipTimes($clip);
+        putU16($out, $times->count() as uint16);
+        foreach ($times as $t) {
+            putF32($out, $t);
+        }
+    } else {
+        putU8($out, CLIP_PLAIN);
+    }
+
+    putU16($out, $clip->tracks->count() as uint16);
+    foreach ($clip->tracks as $track) {
+        putStr($out, $track->node);
+        putU8($out, pathByte($track->path));
+        putU8($out, interpByte($track->interp));
+        putU32($out, $track->times->count() as uint32);
+        if (!$packed) {
+            foreach ($track->times as $t) {
+                putF32($out, $t);
+            }
+            foreach ($track->values as $v) {
+                putF32($out, $v);
+            }
+            continue;
+        }
+
+        usize $row = 0;
+        foreach ($track->times as $t) {
+            // both lists run forward
+            while ($times[$row] < $t) {
+                $row = $row + 1;
+            }
+            putU16($out, $row as uint16);
+        }
+        if ($track->path == AnimPath::rotation) {
+            for (usize $k = 0; $k < $track->values->count(); $k = $k + 4) {
+                putU64($out, turnBits(quatAt($track->values, $k)));
+            }
+        } else {
+            putPlaces($out, $track->values);
+        }
+    }
+
+    return $out;
+}
+
+private function getClip(const string& $s, usize& $i, const string& $id) : result<Clip, AssetError>
+{
+    string $name = try getStr($s, $i, $id);
+    float32 $duration = try getF32($s, $i, $id);
+    float32 $speed = try getF32($s, $i, $id);
+    uint16 $markCount = try getU16($s, $i, $id);
+    array<ClipMark> $marks = array<ClipMark>();
+    for (int32 $m = 0; $m < ($markCount as int32); $m++) {
+        string $word = try getStr($s, $i, $id);
+        float32 $share = try getF32($s, $i, $id);
+        $marks[] = ClipMark($word, $share);
+    }
+
+    uint8 $form = try getU8($s, $i, $id);
+    if ($form > CLIP_PACKED) {
+        return .error(.corrupt($id, "clip '{$name}' has an unknown form"));
+    }
+    array<float32> $times = array<float32>();
+    if ($form == CLIP_PACKED) {
+        uint16 $moments = try getU16($s, $i, $id);
+        array<float32> $read = try getFloats($s, $i, $id, $moments as usize);
+        $times = $read;
+    }
+
+    uint16 $trackCount = try getU16($s, $i, $id);
+    array<AnimTrack> $tracks = arr::room<AnimTrack>($trackCount as usize);
+    for (int32 $t = 0; $t < ($trackCount as int32); $t++) {
+        string $node = try getStr($s, $i, $id);
+        uint8 $pathRaw = try getU8($s, $i, $id);
+        uint8 $interpRaw = try getU8($s, $i, $id);
+        uint32 $keyCount = try getU32($s, $i, $id);
+        AnimPath $path = guard pathOf($pathRaw) else {
+            return .error(.corrupt($id, "clip '{$name}' has an unknown channel"));
+        }
+        AnimInterp $interp = .linear;
+        if ($interpRaw == 0) {
+            $interp = .step;
+        }
+        usize $keys = $keyCount as usize;
+        usize $parts = 3;
+        if ($path == AnimPath::rotation) {
+            $parts = 4;
+        }
+
+        if ($form == CLIP_PLAIN) {
+            array<float32> $at = try getFloats($s, $i, $id, $keys);
+            array<float32> $values = try getFloats($s, $i, $id, $keys * $parts);
+            $tracks[] = AnimTrack($node, $path, $interp, $at, $values);
+            continue;
+        }
+
+        if ($i + $keys * 2 > $s->size()) {
+            return .error(.corrupt($id, 'truncated clip'));
+        }
+        array<float32> $at = arr::room<float32>($keys);
+        for (usize $k = 0; $k < $keys; $k++) {
+            uint16 $row = try getU16($s, $i, $id);
+            if (($row as usize) >= $times->count()) {
+                return .error(.corrupt($id, "clip '{$name}' has a key at no time"));
+            }
+            $at[] = $times[$row as usize];
+        }
+        if ($path == AnimPath::rotation) {
+            array<float32> $values = try getTurns($s, $i, $id, $keys);
+            $tracks[] = AnimTrack($node, $path, $interp, $at, $values);
+        } else {
+            array<float32> $values = try getPlaces($s, $i, $id, $keys);
+            $tracks[] = AnimTrack($node, $path, $interp, $at, $values);
+        }
+    }
+
+    Clip $clip = Clip($name, $duration, $tracks);
+    $clip->speed = $speed;
+    $clip->marks = $marks;
+    return .ok($clip);
+}
+
+private function getFloats(const string& $s, usize& $i, const string& $id, usize $count) : result<array<float32>, AssetError>
+{
+    if ($i + $count * 4 > $s->size()) {
+        return .error(.corrupt($id, 'truncated clip'));
+    }
+    array<float32> $out = arr::room<float32>($count);
+    for (usize $k = 0; $k < $count; $k++) {
+        $v = try getF32($s, $i, $id);
+        $out[] = $v;
+    }
+
+    return .ok($out);
+}
+
+private function quatAt(const array<float32>& $values, usize $k) : Quat
+{
+    return Quat($values[$k], $values[$k + 1], $values[$k + 2], $values[$k + 3]);
+}
+
+/**
+ * Which part is largest in the top two bits, then the three others in 20 bits each. The largest is what is left of
+ * a length of one.
+ */
+private function turnBits(Quat $turn) : uint64
+{
+    Quat $q = normalize($turn);
+    fixed_array<float32, 4> $part = [$q->x, $q->y, $q->z, $q->w];
+    usize $big = 0;
+    for (usize $c = 1; $c < 4; $c++) {
+        if (std::math::abs($part[$c]) > std::math::abs($part[$big])) {
+            $big = $c;
+        }
+    }
+    float32 $sign = 1.0f;
+    if ($part[$big] < 0.0f) {
+        $sign = -1.0f;
+    }
+
+    uint64 $bits = $big as uint64;
+    for (usize $c = 0; $c < 4; $c++) {
+        if ($c == $big) {
+            continue;
+        }
+        float64 $share = (($part[$c] * $sign / TURN_SPAN) as float64) * 0.5 + 0.5;
+        float64 $step = std::math::floor(std::math::clamp($share, 0.0, 1.0) * (TURN_STEPS as float64) + 0.5);
+        $bits = ($bits << 20) | ($step as uint64);
+    }
+
+    return $bits;
+}
+
+private function turnOf(uint64 $bits) : Quat
+{
+    usize $big = (($bits >> 60) & 3) as usize;
+    fixed_array<float32, 4> $part = [0.0f, 0.0f, 0.0f, 0.0f];
+    float64 $left = 1.0;
+    uint64 $shift = 40;
+    for (usize $c = 0; $c < 4; $c++) {
+        if ($c == $big) {
+            continue;
+        }
+        float64 $v = (((($bits >> $shift) & TURN_STEPS) as float64) / (TURN_STEPS as float64) * 2.0 - 1.0) * (TURN_SPAN as float64);
+        $part[$c] = $v as float32;
+        $left = $left - $v * $v;
+        if ($shift > 0) {
+            $shift = $shift - 20;
+        }
+    }
+    $part[$big] = std::math::sqrt(std::math::max($left, 0.0)) as float32;
+    return Quat($part[0], $part[1], $part[2], $part[3]);
+}
+
+private function getTurns(const string& $s, usize& $i, const string& $id, usize $keys) : result<array<float32>, AssetError>
+{
+    if ($i + $keys * 8 > $s->size()) {
+        return .error(.corrupt($id, 'truncated clip'));
+    }
+    array<float32> $out = arr::room<float32>($keys * 4);
+    Quat $before = Quat();
+    for (usize $k = 0; $k < $keys; $k++) {
+        uint64 $bits = try getU64($s, $i, $id);
+        Quat $q = turnOf($bits);
+        // the largest part is kept above 0, which flips a turn over where another part takes over
+        if ($k > 0 && dot($q, $before) < 0.0f) {
+            $q = -$q;
+        }
+        $before = $q;
+        $out[] = $q->x;
+        $out[] = $q->y;
+        $out[] = $q->z;
+        $out[] = $q->w;
+    }
+
+    return .ok($out);
+}
+
+/**
+ * Where each axis begins and how far it goes, then every key as a share of that.
+ */
+private function putPlaces(string& $out, const array<float32>& $values) : void
+{
+    fixed_array<float32, 3> $low = [0.0f, 0.0f, 0.0f];
+    fixed_array<float32, 3> $span = [0.0f, 0.0f, 0.0f];
+    for (usize $c = 0; $c < 3; $c++) {
+        float32 $least = $values[$c];
+        float32 $most = $values[$c];
+        for (usize $k = $c; $k < $values->count(); $k = $k + 3) {
+            $least = std::math::min($least, $values[$k]);
+            $most = std::math::max($most, $values[$k]);
+        }
+        $low[$c] = $least;
+        $span[$c] = $most - $least;
+        putF32($out, $least);
+        putF32($out, $most - $least);
+    }
+    foreach ($values as $k => $v) {
+        usize $c = $k % 3;
+        float32 $share = 0.0f;
+        if ($span[$c] > 0.0f) {
+            $share = std::math::clamp(($v - $low[$c]) / $span[$c], 0.0f, 1.0f);
+        }
+        putU16($out, ($share * PLACE_STEPS + 0.5f) as uint16);
+    }
+}
+
+private function getPlaces(const string& $s, usize& $i, const string& $id, usize $keys) : result<array<float32>, AssetError>
+{
+    array<float32> $box = try getFloats($s, $i, $id, 6);
+    if ($i + $keys * 6 > $s->size()) {
+        return .error(.corrupt($id, 'truncated clip'));
+    }
+    array<float32> $out = arr::room<float32>($keys * 3);
+    for (usize $k = 0; $k < $keys * 3; $k++) {
+        uint16 $step = try getU16($s, $i, $id);
+        usize $c = ($k % 3) * 2;
+        $out[] = $box[$c] + $box[$c + 1] * (($step as float32) / PLACE_STEPS);
+    }
+
+    return .ok($out);
+}
+
+private function pathByte(AnimPath $path) : uint8
+{
+    return match ($path) {
+        AnimPath::translation => 0,
+        AnimPath::rotation => 1,
+        AnimPath::scale => 2,
+    };
+}
+
+private function pathOf(uint8 $raw) : AnimPath?
+{
+    if ($raw == 0) {
+        return .translation;
+    }
+    if ($raw == 1) {
+        return .rotation;
+    }
+    if ($raw == 2) {
+        return .scale;
+    }
+
+    return null;
+}
+
+private function interpByte(AnimInterp $interp) : uint8
+{
+    return match ($interp) {
+        AnimInterp::step => 0,
+        AnimInterp::linear => 1,
+    };
+}

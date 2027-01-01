@@ -85,16 +85,16 @@ struct fs_in
 static inline __attribute__((always_inline))
 void people_frame(thread const float3& n, thread float3& a, thread float3& b)
 {
-    float3 _177;
+    float3 _184;
     if (abs(n.y) < 0.949999988079071044921875)
     {
-        _177 = fast::normalize(cross(float3(0.0, 1.0, 0.0), n));
+        _184 = fast::normalize(cross(float3(0.0, 1.0, 0.0), n));
     }
     else
     {
-        _177 = fast::normalize(cross(float3(1.0, 0.0, 0.0), n));
+        _184 = fast::normalize(cross(float3(1.0, 0.0, 0.0), n));
     }
-    a = _177;
+    a = _184;
     b = cross(n, a);
 }
 
@@ -155,27 +155,27 @@ void gbuffer_finish(thread const float& finish, thread float4& gbuffer_out_mater
 }
 
 static inline __attribute__((always_inline))
-void gbuffer_motion(thread const float3& position, thread const float3& previous, constant CameraUniforms& _73, thread float4& gbuffer_out_velocity)
+void gbuffer_moved(thread const float3& position, thread const float3& moved, constant CameraUniforms& _73, thread float4& gbuffer_out_velocity)
 {
     float4 now = _73.u_prev_projection_view * float4(position, 1.0);
-    float4 was = _73.u_prev_projection_view * float4(previous, 1.0);
-    float2 delta = (now.xy / float2(fast::max(now.w, 9.9999999747524270787835121154785e-07))) - (was.xy / float2(fast::max(was.w, 9.9999999747524270787835121154785e-07)));
+    float4 step_ = _73.u_prev_projection_view * float4(moved, 0.0);
+    float2 delta = ((now.xy * step_.w) - (step_.xy * now.w)) / float2(fast::max(now.w * (now.w + step_.w), 9.9999999747524270787835121154785e-07));
     gbuffer_out_velocity = float4(delta * float2(0.5, -0.5), 0.0, 0.0);
 }
 
-fragment fs_out fs(fs_in in [[stage_in]], constant CameraUniforms& _73 [[buffer(3)]], const device MaterialTable& _317 [[buffer(14)]])
+fragment fs_out fs(fs_in in [[stage_in]], constant CameraUniforms& _73 [[buffer(3)]], const device MaterialTable& _324 [[buffer(14)]])
 {
     fs_out out = {};
-    ModelMaterial _324;
-    _324.base_color = _317.materials[in.v_material].base_color;
-    _324.factors = _317.materials[in.v_material].factors;
-    _324.uv_scale = _317.materials[in.v_material].uv_scale;
-    _324.emissive = _317.materials[in.v_material].emissive;
-    _324.surface = _317.materials[in.v_material].surface;
-    _324.detail = _317.materials[in.v_material].detail;
-    _324.maps0 = _317.materials[in.v_material].maps0;
-    _324.maps1 = _317.materials[in.v_material].maps1;
-    ModelMaterial mat = _324;
+    ModelMaterial _331;
+    _331.base_color = _324.materials[in.v_material].base_color;
+    _331.factors = _324.materials[in.v_material].factors;
+    _331.uv_scale = _324.materials[in.v_material].uv_scale;
+    _331.emissive = _324.materials[in.v_material].emissive;
+    _331.surface = _324.materials[in.v_material].surface;
+    _331.detail = _324.materials[in.v_material].detail;
+    _331.maps0 = _324.materials[in.v_material].maps0;
+    _331.maps1 = _324.materials[in.v_material].maps1;
+    ModelMaterial mat = _331;
     float3 along = fast::normalize(in.v_along);
     float3 n = fast::normalize(in.v_normal);
     n = fast::normalize((n - (along * dot(n, along))) + ((in.v_side * in.v_strand.x) * 0.300000011920928955078125));
@@ -185,8 +185,8 @@ fragment fs_out fs(fs_in in [[stage_in]], constant CameraUniforms& _73 [[buffer(
     float3 param_3 = in.v_side;
     float3 param_4 = -along;
     float param_5 = in.v_strand.y;
-    PersonPixel _371 = people_hair(param, param_1, param_2, param_3, param_4, param_5);
-    PersonPixel p = _371;
+    PersonPixel _378 = people_hair(param, param_1, param_2, param_3, param_4, param_5);
+    PersonPixel p = _378;
     float param_6 = in.v_over;
     float3 param_7 = p.albedo * p.albedo;
     p.ao = self_shade_hair(param_6, param_7);
@@ -203,7 +203,7 @@ fragment fs_out fs(fs_in in [[stage_in]], constant CameraUniforms& _73 [[buffer(
     gbuffer_finish(param_16, out.gbuffer_out_material);
     float3 param_17 = in.v_position;
     float3 param_18 = in.v_previous;
-    gbuffer_motion(param_17, param_18, _73, out.gbuffer_out_velocity);
+    gbuffer_moved(param_17, param_18, _73, out.gbuffer_out_velocity);
     return out;
 }
 

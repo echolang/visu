@@ -57,7 +57,7 @@ internal struct RoomCaptureParams
     public Vec4 $turn;
     public int32[4] $room;
 
-    internal constructor(Mat4 $face, Vec4 $turn, int32 $tile)
+    public constructor(Mat4 $face, Vec4 $turn, int32 $tile)
     {
         $this->face = $face;
         $this->turn = $turn;
@@ -72,7 +72,7 @@ internal struct RoomStepParams
 {
     public int32[4] $step;
 
-    internal constructor(int32 $tile, int32 $level)
+    public constructor(int32 $tile, int32 $level)
     {
         $this->step[0] = $tile;
         $this->step[1] = $level;
@@ -89,7 +89,7 @@ internal struct RoomAssignParams
     public int32[4] $batch;
     public Vec4[24] $eyes;
 
-    internal constructor() {}
+    public constructor() {}
 }
 
 public class RoomProbes
@@ -135,7 +135,7 @@ public class RoomProbes
      * Choose this frame's step, before the GPU scene is culled: a face to draw asks `$scene` for
      * its view. Whether anything is to be done after the bounced light.
      */
-    internal function plan(const array<Enclosure?>& $slots, GpuScene $scene) : void
+    internal function plan(const array<Enclosure?>& $slots, GpuScene $scene, CameraData? $eye = null) : void
     {
         $this->camera = null;
         if (!$this->enabled || !$scene->mainViews) {
@@ -143,7 +143,7 @@ public class RoomProbes
             return;
         }
 
-        Enclosure $e = guard $this->next($slots) else {
+        Enclosure $e = guard $this->next($slots, $eye) else {
             return;
         }
         RoomState $rooms = $e->rooms;
@@ -170,9 +170,10 @@ public class RoomProbes
     }
 
     /**
-     * The building to go on with, or the next one whose walls or light changed.
+     * The building to go on with, or the next one whose walls or light changed: the one the eye is in before
+     * all others, or it waits for the rooms of a whole street.
      */
-    private function next(const array<Enclosure?>& $slots) : Enclosure?
+    private function next(const array<Enclosure?>& $slots, CameraData? $view) : Enclosure?
     {
         if ($this->job != null) {
             Enclosure $on = guard $this->job;
@@ -185,11 +186,15 @@ public class RoomProbes
             $this->job = null;
         }
 
-        for (int32 $i = 0; $i < ENCLOSURE_SLOTS; $i++) {
+        for (int32 $i = 0; $i < ENCLOSURE_SLOTS * 2; $i++) {
             int32 $slot = ($this->turn + $i) % ENCLOSURE_SLOTS;
             Enclosure $e = guard $slots[$slot as usize] else {
                 continue;
             }
+            if ($i < ENCLOSURE_SLOTS && $e->nearness($view) > 0) {
+                continue;
+            }
+
             RoomState $rooms = $e->rooms;
             if ($e->pending() || $e->lit->count() == 0) {
                 continue;

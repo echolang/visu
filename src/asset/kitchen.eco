@@ -6,12 +6,22 @@ namespace visu::asset;
 
 use std::io;
 use json;
-use visu::app::slashDir;
+use visu::app::{Paths, slashDir};
 
 private struct ModelUse
 {
     public string $path;
     public string $model;
+}
+
+/**
+ * What became of one layer: how many sources were cooked and how many were up to date.
+ */
+public struct LayerCook
+{
+    public const string $layer;
+    public const int32 $cooked;
+    public const int32 $kept;
 }
 
 public class Kitchen
@@ -30,6 +40,12 @@ public class Kitchen
     private array<ModelUse> $uses;
 
     /**
+     * Ids of the layers below, which models here may use, and the layer each is of.
+     */
+    private map<string, string> $below;
+    private map<string, bool> $covers;
+
+    /**
      * What the directory being refreshed was made from, or null for a whole cook.
      */
     private Larder? $larder = null;
@@ -39,6 +55,27 @@ public class Kitchen
         $this->cookers = array<Cooker>();
         $this->seen = map<string, bool>();
         $this->uses = array<ModelUse>();
+        $this->below = map<string, string>();
+        $this->covers = map<string, bool>();
+    }
+
+    /**
+     * What a layer below has cooked already. What is cooked here may use its models, and may not write one
+     * of its ids, unless told to (`cover`).
+     */
+    public function know(Store $store, layer: string $layer) : void
+    {
+        foreach ($store->entries() as const &$entry) {
+            $this->below[$entry->id] = $layer;
+        }
+    }
+
+    /**
+     * Let what is cooked here write `$id` although a layer below has it.
+     */
+    public function cover(const string& $id) : void
+    {
+        $this->covers[$id] = true;
     }
 
     /**
@@ -99,7 +136,7 @@ public class Kitchen
         array<PackItem> $none = array<PackItem>();
         $this->seen->clear();
         $this->uses->clear();
-        Larder $larder = Larder($outRoot, $salt, $whole);
+        Larder $larder = Larder($outRoot, $sourceRoot, $salt, $whole);
         $this->larder = $larder;
         status<AssetError> $walked = $this->walk(slashDir($sourceRoot), '', json::object(), $none);
         $this->larder = null;
@@ -114,6 +151,53 @@ public class Kitchen
         }
         fixed_array<int32, 2> $counts = [$larder->cooked, $larder->kept];
         return .ok($counts);
+    }
+
+    /**
+     * Bring every layer of an app up to date, the lowest first, as the upper ones may use what lies below.
+     * Each is cooked beside its own sources. With `$pack` each also gets its `pack/main.vpack`. A layer
+     * without sources is one that came as a pack.
+     */
+    public function layers(
+        const Paths& $paths,
+        const string& $salt = '',
+        whole: bool $whole = false,
+        pack: bool $pack = false
+    ) : result<array<LayerCook>, AssetError>
+    {
+        array<LayerCook> $out = array<LayerCook>();
+        string $ds = std::fs::DS;
+        foreach ($paths->mounts as const &$mount) {
+            foreach ($mount->covers as const &$id) {
+                $this->cover($id);
+            }
+            if (!std::fs::exists($mount->cook)->or(false)) {
+                continue;
+            }
+
+            guard Paths::ensureDir($mount->cooked) else ($e) {
+                return .error(.io($mount->cooked, $e->message()));
+            }
+            $counts = guard $this->refresh($mount->cook, $mount->cooked, $salt, whole: $whole) else ($e) {
+                return .error($e);
+            }
+            $out[] = LayerCook($mount->name, $counts[0], $counts[1]);
+            if ($pack) {
+                guard Paths::ensureDir($mount->pack) else ($e) {
+                    return .error(.io($mount->pack, $e->message()));
+                }
+                guard $this->pack($mount->cook, "{$mount->pack}{$ds}main.vpack") else ($e) {
+                    return .error($e);
+                }
+            }
+
+            DirectoryStore $store = guard DirectoryStore::open($mount->cooked) else ($e) {
+                return .error($e);
+            }
+            $this->know($store, layer: $mount->name);
+        }
+
+        return .ok($out);
     }
 
     /**
@@ -318,7 +402,7 @@ public class Kitchen
     private const function settle() : status<AssetError>
     {
         foreach ($this->uses as const &$use) {
-            if (!$this->seen->has($use->model)) {
+            if (!$this->seen->has($use->model) && !$this->below->has($use->model)) {
                 return .error(.corrupt($use->path, "uses '{$use->model}', which nothing here cooks to"));
             }
         }
@@ -333,6 +417,11 @@ public class Kitchen
     {
         if ($this->seen->has($id)) {
             return .error(.corrupt($path, "cooks to '{$id}', which another source already wrote"));
+        }
+
+        if ($this->below->has($id) && !$this->covers->has($id)) {
+            string $lower = $this->below[$id];
+            return .error(.corrupt($path, "cooks to '{$id}', which '{$lower}' has already; name it in the covers if that is meant"));
         }
 
         $this->seen[$id] = true;

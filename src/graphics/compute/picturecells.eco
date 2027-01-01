@@ -1,0 +1,45 @@
+/**
+ * How bright a picture is in a grid of cells (`picture_cells.comp`), for who wants to tell on the CPU whether
+ * it still changes: read `$into` back once its frame slot comes round again.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+internal struct PictureCellParams
+{
+    public Vec4 $size;
+}
+
+public class PictureCells
+{
+    private Device $device;
+    private Sampler $point;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->point = $device->createSampler(SamplerDesc());
+    }
+
+    /**
+     * Write `$wide` x `$high` cells of `$picture` into `$into`, a storage buffer of as many `uint32`, 0 to
+     * 65535 for black to white as shown. On this frame's commands, outside a pass.
+     */
+    public function measure(Texture $picture, int32 $wide, int32 $high, Buffer $into) : void
+    {
+        ResourceState $was = $picture->state;
+        $this->device->transitionTexture($picture, .shaderRead);
+        ComputeEncoder $enc = $this->device->beginCompute();
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'picture_cells'));
+        $enc->upload(PictureCellParams(
+            Vec4($picture->desc->width as float32, $picture->desc->height as float32, $wide as float32, $high as float32)
+        ), slot: 0);
+        $enc->bindTexture(0, $picture, $this->point);
+        $enc->bindStorage(0, $into);
+        $enc->dispatch($wide as uint32, $high as uint32);
+        $enc->endCompute();
+        $this->device->transitionTexture($picture, $was);
+    }
+}

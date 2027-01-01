@@ -7,6 +7,7 @@
 namespace visu::asset;
 
 use json;
+use visu::animation::ClipSet;
 use visu::math::{Quat, Vec3};
 
 public const string KIND_ASSEMBLY = 'assembly';
@@ -132,13 +133,13 @@ public class Assembly
     public float32 $impostorDistance;
     public array<AssemblyPart> $parts;
     public array<AssemblyNode> $nodes;
-    public array<Clip> $clips;
+    public ClipSet $clips;
 
     /**
-     * Source only: the glTF animation names the cooker keeps. Empty keeps every one. A pack of
+     * Source only: the glTF animations the cooker keeps. Empty keeps every one. A pack of
      * forty clips would otherwise all ride the assembly JSON and parse at every load.
      */
-    public array<string> $animations;
+    public array<ClipPick> $animations;
     public array<AssemblySurface> $surfaces;
 
     /**
@@ -154,7 +155,7 @@ public class Assembly
         float32 $impostorDistance,
         array<AssemblyPart> $parts,
         array<AssemblyNode> $nodes,
-        array<Clip> $clips = array<Clip>()
+        ClipSet $clips = ClipSet()
     )
     {
         $this->id = $id;
@@ -164,7 +165,7 @@ public class Assembly
         $this->parts = $parts;
         $this->nodes = $nodes;
         $this->clips = $clips;
-        $this->animations = array<string>();
+        $this->animations = array<ClipPick>();
         $this->surfaces = array<AssemblySurface>();
         $this->label = AssetLabel();
     }
@@ -209,23 +210,52 @@ public class Assembly
 
         return null;
     }
-
-    public const function findClip(const string& $name) : Clip?
-    {
-        return clipNamed($this->clips, $name);
-    }
 }
+
+/**
+ * Begins a cooked assembly that has clips. One without is JSON alone.
+ */
+private const string ASSEMBLY_MAGIC = 'VASM';
+private const uint16 ASSEMBLY_VERSION = 1;
 
 public function decodeAssembly(Assets $assets, Blob $blob) : result<Assembly, AssetError>
 {
-    json::Value $root = guard json::parse($blob->bytes) else ($e) {
-        return .error(.decode($assets->loading, $e->message()));
-    }
-    if (!$root->isObject()) {
-        return .error(.decode($assets->loading, 'assembly is not a JSON object'));
+    return readAssembly($assets->loading, $blob->bytes);
+}
+
+/**
+ * A cooked assembly: its sheet as JSON, and behind it the clips as `clipblob.eco` packs them when it has any.
+ */
+public function readAssembly(const string& $id, const string& $bytes) : result<Assembly, AssetError>
+{
+    usize $at = 0;
+    string $sheet = $bytes;
+    if ($bytes->starts(ASSEMBLY_MAGIC)) {
+        $at = ASSEMBLY_MAGIC->size();
+        uint16 $version = try getU16($bytes, $at, $id);
+        if ($version != ASSEMBLY_VERSION) {
+            return .error(.corrupt($id, "assembly version {$version}: cook it again"));
+        }
+        uint32 $size = try getU32($bytes, $at, $id);
+        if ($at + ($size as usize) > $bytes->size()) {
+            return .error(.corrupt($id, 'truncated sheet'));
+        }
+        $sheet = $bytes->sub($at, $size as usize);
+        $at = $at + ($size as usize);
     }
 
-    return parseAssembly($assets->loading, $root, '');
+    json::Value $root = guard json::parse($sheet) else ($e) {
+        return .error(.decode($id, $e->message()));
+    }
+    if (!$root->isObject()) {
+        return .error(.decode($id, 'assembly is not a JSON object'));
+    }
+    Assembly $doc = try parseAssembly($id, $root, '');
+    if ($at > 0) {
+        ClipSet $clips = try getClips($bytes, $at, $id);
+        $doc->clips = $clips;
+    }
+    return .ok($doc);
 }
 
 /**
@@ -305,7 +335,7 @@ public function parseAssembly(const string& $id, json::Value $root, const string
         $nodes[] = $node;
     }
 
-    array<Clip> $clips = guard parseClips($id, $root) else ($e) {
+    ClipSet $clips = guard parseClips($id, $root) else ($e) {
         return .error($e);
     }
 
@@ -323,30 +353,53 @@ public function parseAssembly(const string& $id, json::Value $root, const string
         json::Value $list = guard $keep;
         array<json::Value>? $arr = $list->asArray();
         array<json::Value> $names = guard $arr else {
-            return .error(.decode($id, 'animations must be an array of clip names'));
+            return .error(.decode($id, 'animations must be an array of clips'));
         }
         foreach ($names as $item) {
-            string? $name = $item->asStr();
-            string $clip = guard $name else {
-                return .error(.decode($id, 'animations must be an array of clip names'));
+            ClipPick $pick = guard parsePick($id, $item) else ($e) {
+                return .error($e);
             }
-            $doc->animations[] = $clip;
+            $doc->animations[] = $pick;
         }
     }
 
     return .ok($doc);
 }
 
-public function encodeAssembly(const Assembly& $assembly) : Blob
+/**
+ * What `readAssembly` reads. `$packed` are its clips as `packClip` made them, in order; without them they are
+ * kept to the last digit.
+ */
+public function encodeAssembly(const Assembly& $assembly, array<string> $packed = []) : Blob
 {
-    return Blob(json::pretty(assemblyJson($assembly)));
+    json::Value $root = assemblyJson($assembly, clips: false);
+    if ($assembly->clips->count() == 0) {
+        return Blob(json::pretty($root));
+    }
+
+    array<string> $clips = $packed;
+    if ($clips->empty()) {
+        foreach ($assembly->clips->all as $clip) {
+            $clips[] = plainClip($clip);
+        }
+    }
+    assert($clips->count() as int32 == $assembly->clips->count() as int32, 'one packed clip each');
+
+    string $sheet = json::pretty($root);
+    string $out = '';
+    putMagic($out, ASSEMBLY_MAGIC);
+    putU16($out, ASSEMBLY_VERSION);
+    putU32($out, $sheet->size() as uint32);
+    $out->append($sheet);
+    putClips($out, $clips);
+    return Blob($out);
 }
 
 /**
  * `$assembly` as JSON, for a file that holds more than one. `parseAssembly` reads it. With `$digits` where its
  * nodes stand is rounded to so many places: what somebody may read or keep in git needs no more than 5.
  */
-public function assemblyJson(const Assembly& $assembly, digits: int32 $digits = 0) : json::Value
+public function assemblyJson(const Assembly& $assembly, digits: int32 $digits = 0, clips: bool $withClips = true) : json::Value
 {
     json::Value $root = json::object();
     labelJson($assembly->label, $root);
@@ -403,8 +456,8 @@ public function assemblyJson(const Assembly& $assembly, digits: int32 $digits = 
     }
 
     $root['nodes'] = $nodes;
-    if ($assembly->clips->count() > 0) {
-        $root['clips'] = clipsJson($assembly->clips);
+    if ($withClips && $assembly->clips->count() > 0) {
+        $root['clips'] = clipsJson($assembly->clips->all);
     }
 
     if (!$assembly->surfaces->empty()) {

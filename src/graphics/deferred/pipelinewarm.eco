@@ -7,62 +7,97 @@
 
 namespace visu::graphics;
 
+public class PipelineWarm
+{
+    private RenderContext $ctx;
+    private DeferredGpu $gpu;
+    private array<Texture> $targets = array<Texture>();
+
+    internal constructor(RenderContext $ctx, DeferredGpu $gpu)
+    {
+        $this->ctx = $ctx;
+        $this->gpu = $gpu;
+    }
+
+    /**
+     * Bind every one of `$programs`, which draw a fullscreen quad into targets of `$formats`. Never inside an encoder.
+     */
+    public function on(const array<PixelFormat>& $formats, const array<ShaderProgram>& $programs) : void
+    {
+        RenderPassDesc $desc = RenderPassDesc();
+        foreach ($formats as $format) {
+            ColorTarget $color = ColorTarget($this->target($format));
+            $color->load = .dontCare;
+            $color->store = .dontCare;
+            $desc->colors[] = $color;
+        }
+
+        RenderEncoder $enc = $this->ctx->device->beginRender($desc);
+        foreach ($programs as $program) {
+            $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        }
+
+        $enc->endRender();
+    }
+
+    /**
+     * The renderer's own, by their baked names.
+     */
+    internal function named(const array<PixelFormat>& $formats, const array<string>& $names) : status<ShaderError>
+    {
+        array<ShaderProgram> $programs = arr::room<ShaderProgram>($names->count());
+        foreach ($names as const &$name) {
+            $program = try $this->gpu->shaders->program($name);
+            $programs[] = $program;
+        }
+
+        $this->on($formats, $programs);
+        return .ok;
+    }
+
+    internal function finish() : void
+    {
+        foreach ($this->targets as $texture) {
+            $texture->destroy();
+        }
+
+        $this->targets->clear();
+    }
+
+    private function target(PixelFormat $format) : Texture
+    {
+        TextureDesc $desc = TextureDesc($format: $format, $width: 4, $height: 4);
+        $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET;
+        Texture $fresh = Texture($this->ctx->device, 'pipelines.warm', $desc);
+        $this->targets[] = $fresh;
+        return $fresh;
+    }
+}
+
 /**
- * Bind every program that waits for its first use. Once a renderer, outside any encoder.
+ * Bind every program of the renderer and of `$features` that waits for its first use. Once a renderer, outside any
+ * encoder.
  */
-internal function warmPipelines(RenderContext $ctx, DeferredGpu $gpu) : status<ShaderError>
+internal function warmPipelines(RenderContext $ctx, DeferredGpu $gpu, const array<RenderFeature>& $features) : status<ShaderError>
 {
     visu::profile::begin('pipelines');
-    $light = warmTarget($ctx->device, .rgba16f);
-    $more = warmTarget($ctx->device, .rgba16f);
-    $seen = warmTarget($ctx->device, .rgba8);
-    array<string> $shafts = ['godrays', 'godrays+clouds', 'godrays_resolve'];
+    PipelineWarm $warm = PipelineWarm($ctx, $gpu);
     array<string> $shades = ['people_shadow'];
     if ($ctx->device->limits()->rayQuery) {
         $shades[] = 'people_shadow+rtshadow';
     }
 
-    try warmOn($ctx, $gpu, [$light], $shafts);
-    try warmOn($ctx, $gpu, [$seen], $shades);
-    // the first rain, the first snow and the first flash
-    try warmOn($ctx, $gpu, [$light], ['fall_sheets', 'fall', 'lightning']);
+    try $warm->named([.rgba16f], ['godrays', 'godrays+clouds', 'godrays_resolve']);
+    try $warm->named([.rgba8], $shades);
+    try $warm->named([.rgba16f], ['hair_smooth']);
     // the first fire that comes into view
-    try warmOn($ctx, $gpu, [$light], ['particle_compose', 'particle', 'particle+plain']);
-    try warmOn($ctx, $gpu, [$seen], ['surface_mask']);
-    try warmOn($ctx, $gpu, [$light, $more], ['lightpass+people_ibl', 'lightpass+people_ibl_spot']);
-    $light->destroy();
-    $more->destroy();
-    $seen->destroy();
+    try $warm->named([.rgba16f], ['particle_compose', 'particle', 'particle+plain']);
+    try $warm->named([.rgba16f, .rgba16f], ['lightpass+people_ibl', 'lightpass+people_ibl_spot']);
+    foreach ($features as $feature) {
+        $feature->warm($warm);
+    }
+
+    $warm->finish();
     visu::profile::end();
     return .ok;
-}
-
-private function warmOn(RenderContext $ctx, DeferredGpu $gpu, array<Texture> $targets, array<string> $programs) : status<ShaderError>
-{
-    RenderPassDesc $desc = RenderPassDesc();
-    foreach ($targets as $target) {
-        ColorTarget $color = ColorTarget($target);
-        $color->load = .dontCare;
-        $color->store = .dontCare;
-        $desc->colors[] = $color;
-    }
-
-    RenderEncoder $enc = $ctx->device->beginRender($desc);
-    foreach ($programs as $name) {
-        ShaderProgram $program = guard $gpu->shaders->program($name) else ($e) {
-            $enc->endRender();
-            return .error($e);
-        }
-        $gpu->quadPass($program, Raster::none())->bind($enc);
-    }
-
-    $enc->endRender();
-    return .ok;
-}
-
-private function warmTarget(Device $device, PixelFormat $format) : Texture
-{
-    TextureDesc $desc = TextureDesc($format: $format, $width: 4, $height: 4);
-    $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET;
-    return Texture($device, 'pipelines.warm', $desc);
 }

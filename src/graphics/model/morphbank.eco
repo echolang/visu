@@ -1,0 +1,650 @@
+/**
+ * Shapes with weights on the GPU: faces that speak, blink and smile. A mesh the app adopted (`ModelBank.adopt`) gets a
+ * `MorphMesh` with its rest and the `MorphSet`s of its parts; whenever its weights change, one kernel works its
+ * vertices out from the rest and writes them into the mesh arena, before anything is culled. Passes, shadows and
+ * strands that stand on the skin read them there and know nothing of it.
+ *
+ * What the app has of such a mesh is always the rest. Whoever changes that (`ModelBank.reshape`) tells it (`again`)
+ * and, while weights are not at 0, uploads what `MorphMesh.lay` makes of it.
+ *
+ * Cost: nothing for a mesh whose weights stay; else two uploads a part and its vertices on the GPU.
+ */
+
+namespace visu::graphics;
+
+use visu::animation::{MORPH_TARGET_WORDS, MorphSet};
+use visu::math::{Vec3, Vec4, dot};
+
+/**
+ * Shapes one set may have.
+ */
+public const int32 MORPH_TARGETS = 128;
+
+/**
+ * Points of all hung parts a frame has room for. Whoever finds none waits for the next.
+ */
+private const int32 MORPH_POINTS = 16384;
+
+/**
+ * Words the two buffers begin with.
+ */
+private const int32 MORPH_SETS_ROOM = 2097152;
+private const int32 MORPH_REST_ROOM = 2097152;
+
+/**
+ * A part none of whose vertices would go farther than this, metres, from where it last was stays as it is: hair hardly
+ * follows a mouth and has a hundred thousand of them.
+ */
+private const float32 MORPH_LEAST = 0.00005f;
+
+private const uint32 MORPH_JOB_VERTICES = 0;
+private const uint32 MORPH_JOB_POINTS = 1;
+private const uint32 MORPH_JOB_HUNG = 2;
+
+/**
+ * `morph.comp`'s uniforms.
+ */
+private struct MorphParams
+{
+    public uint32[4] $job;
+    public uint32[4] $set;
+    public uint32[4] $rest;
+}
+
+private struct MorphTargets
+{
+    public Vec4[64] $all;
+}
+
+private struct MorphPart
+{
+    public MorphSet $set;
+
+    /**
+     * Its first vertex in the mesh, how many rows or hung vertices it has, and where their rest is.
+     */
+    public int32 $first;
+    public int32 $count;
+    public int32 $restAt;
+
+    /**
+     * The weights it was last worked out with, and whether it is this time.
+     */
+    public array<float32> $was;
+    public bool $goes = false;
+}
+
+public class MorphMesh
+{
+    /**
+     * A weight for each shape. Written through `weigh`.
+     */
+    private array<float32> $weights;
+    internal Model $model;
+    internal array<MorphPart> $parts = array<MorphPart>();
+    internal bool $dirty = false;
+
+    /**
+     * It has been worked out before, so what the arena has of it is not its rest.
+     */
+    internal bool $ran = false;
+
+    /**
+     * Every part of it has to be done, however little its weights changed.
+     */
+    internal bool $whole = true;
+
+    /**
+     * Its meshlets have been told that their vertices may lie elsewhere than where they were built.
+     */
+    internal bool $loose = false;
+    internal bool $gone = false;
+
+    public constructor(Model $model, int32 $weights)
+    {
+        $this->model = $model;
+        array<float32> $all = arr::room<float32>($weights as usize);
+        for (int32 $i = 0; $i < $weights; $i++) {
+            $all[] = 0.0f;
+        }
+        $this->weights = $all;
+    }
+
+    /**
+     * Give shape `$index` the weight `$w`. It shows with the next frame that is drawn.
+     */
+    public function weigh(int32 $index, float32 $w) : void
+    {
+        if ($this->weights[$index as usize] != $w) {
+            $this->weights[$index as usize] = $w;
+            $this->dirty = !$this->parts->empty();
+        }
+    }
+
+    public const function weight(int32 $index) : float32
+    {
+        return $this->weights[$index as usize];
+    }
+
+    /**
+     * How many there are.
+     */
+    public const function count() : int32
+    {
+        return $this->weights->count() as int32;
+    }
+
+    /**
+     * Whether any weight is not 0.
+     */
+    public const function live() : bool
+    {
+        foreach ($this->weights as $w) {
+            if ($w != 0.0f) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * What the kernel does, here: vertices `$first` to `$first + $count` by the weights, from `$rest` (six floats a
+     * vertex of the whole mesh) into `$words`, which has the whole mesh as the arena does. For an edit of a mesh
+     * whose weights are not at 0: it is uploaded as it is to be seen, and not at rest for a frame.
+     */
+    public const function lay(const array<float32>& $rest, array<uint32>& $words, int32 $first, int32 $count, int32 $stride) : void
+    {
+        foreach ($this->parts as const &$part) {
+            MorphSet $set = $part->set;
+            int32 $from = std::math::max($first - $part->first, 0);
+            int32 $end = $first + $count - $part->first;
+            if ($end <= 0) {
+                continue;
+            }
+            if ($set->tied == 0) {
+                int32 $last = std::math::min($set->within($end), $part->count);
+                for (int32 $row = $set->within($from); $row < $last; $row++) {
+                    int32 $v = $part->first + $set->vertex($row);
+                    $step = $set->step($row, $this->weights);
+                    morphPlace($rest, $words, $v, $stride, $step->place);
+                    morphFacing($rest, $words, $v, $stride, $step->normal);
+                }
+                continue;
+            }
+
+            array<Vec3> $points = arr::room<Vec3>($set->rows as usize);
+            for (int32 $p = 0; $p < $set->rows; $p++) {
+                $points[] = $set->step($p, $this->weights)->place;
+            }
+            int32 $last = std::math::min($end, $part->count);
+            for (int32 $v = $from; $v < $last; $v++) {
+                usize $tie = ($set->tiesAt + $v * 2) as usize;
+                Vec3 $off = Vec3(0.0f);
+                for (uint32 $k = 0; $k < 32; $k = $k + 8) {
+                    float32 $share = (($set->words[$tie + 1] >> $k) & 255) as float32 / 255.0f;
+                    $off = $off + $points[(($set->words[$tie] >> $k) & 255) as usize] * $share;
+                }
+                morphPlace($rest, $words, $part->first + $v, $stride, $off);
+            }
+        }
+    }
+
+    /**
+     * Which parts are worth working out again. At rest all are, so that nothing small stays behind.
+     */
+    internal function choose() : void
+    {
+        bool $all = $this->whole || !$this->live();
+        foreach ($this->parts as &$part) {
+            float32 $far = 0.0f;
+            for (int32 $at = $part->set->targetsAt; $at < $part->set->movesAt; $at = $at + MORPH_TARGET_WORDS) {
+                usize $which = $part->set->words[$at as usize] as usize;
+                float32 $by = std::math::abs($this->weights[$which] - $part->was[$which]);
+                $far = $far + $by * mem::bit_cast<float32, uint32>($part->set->words[($at + 1) as usize]);
+            }
+            $part->goes = $all || $far > MORPH_LEAST;
+        }
+    }
+
+    /**
+     * What was chosen is done.
+     */
+    internal function note() : void
+    {
+        foreach ($this->parts as &$part) {
+            if (!$part->goes) {
+                continue;
+            }
+            for (usize $i = 0; $i < $this->weights->count(); $i++) {
+                $part->was[$i] = $this->weights[$i];
+            }
+        }
+    }
+
+    /**
+     * Metres its weights take a vertex from its rest at most.
+     */
+    internal const function stray() : float32
+    {
+        float32 $most = 0.0f;
+        foreach ($this->parts as const &$part) {
+            float32 $far = 0.0f;
+            for (int32 $at = $part->set->targetsAt; $at < $part->set->movesAt; $at = $at + MORPH_TARGET_WORDS) {
+                float32 $w = $this->weights[$part->set->words[$at as usize] as usize];
+                $far = $far + std::math::abs($w) * mem::bit_cast<float32, uint32>($part->set->words[($at + 1) as usize]);
+            }
+            $most = std::math::max($most, $far);
+        }
+        // the reach is along each axis
+        return $most * 1.7321f;
+    }
+}
+
+private function morphPlace(const array<float32>& $rest, array<uint32>& $words, int32 $v, int32 $stride, Vec3 $off) : void
+{
+    usize $from = ($v * 6) as usize;
+    usize $to = ($v * $stride) as usize;
+    $words[$to] = mem::bit_cast<uint32, float32>($rest[$from] + $off->x);
+    $words[$to + 1] = mem::bit_cast<uint32, float32>($rest[$from + 1] + $off->y);
+    $words[$to + 2] = mem::bit_cast<uint32, float32>($rest[$from + 2] + $off->z);
+}
+
+private function morphFacing(const array<float32>& $rest, array<uint32>& $words, int32 $v, int32 $stride, Vec3 $turn) : void
+{
+    usize $from = ($v * 6 + 3) as usize;
+    usize $to = ($v * $stride + 5) as usize;
+    Vec3 $n = Vec3($rest[$from], $rest[$from + 1], $rest[$from + 2]) + $turn;
+    float32 $long = dot($n, $n);
+    if ($long > 0.0000001f) {
+        $n = $n * (1.0f / std::math::sqrt($long));
+    }
+    $words[$to] = mem::bit_cast<uint32, float32>($n->x);
+    $words[$to + 1] = mem::bit_cast<uint32, float32>($n->y);
+    $words[$to + 2] = mem::bit_cast<uint32, float32>($n->z);
+}
+
+public class MorphBank
+{
+    /**
+     * How many meshes and vertices the last frame worked out.
+     */
+    public int32 $meshes = 0;
+    public int32 $vertices = 0;
+    private Device $device;
+    private array<MorphMesh> $live = array<MorphMesh>();
+
+    /**
+     * Where each set that has been asked for begins, by its id.
+     */
+    private map<int64, int32> $placed = map<int64, int32>();
+    private ArenaRanges $setRanges = ArenaRanges();
+    private ArenaRanges $restRanges = ArenaRanges();
+    private Buffer? $sets = null;
+    private Buffer? $rests = null;
+    private Buffer? $points = null;
+
+    /**
+     * How large the arena's vertices were when the last mesh was worked out.
+     */
+    private uint64 $arenaBytes = 0;
+
+    /**
+     * Somebody's weights changed since the last `run`.
+     */
+    private bool $waiting = false;
+
+    /**
+     * The rest of a part on its way to the GPU.
+     */
+    private array<float32> $staging = array<float32>();
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+    }
+
+    /**
+     * Have `$set` on the GPU before somebody needs it in a displayed frame.
+     */
+    public function bring(MorphSet $set) : int32
+    {
+        if ($this->placed->has($set->id)) {
+            return $this->placed[$set->id];
+        }
+
+        if ($this->placed->count() == 0) {
+            $this->setRanges->reserve(MORPH_SETS_ROOM);
+        }
+        int32 $n = $set->words->count() as int32;
+        int32 $at = $this->setRanges->take($n);
+        $this->sets = arenaCarryBuffer($this->device, $this->sets, $this->setRanges, 4, 'morph.sets');
+        arenaUpload<uint32>($this->sets, $set->words, 0, $n, into: $at);
+        $this->placed[$set->id] = $at;
+        return $at;
+    }
+
+    /**
+     * Room for `$floats` more numbers of meshes at rest, so that none who comes in a displayed frame makes the buffer
+     * grow: six for each vertex a shape moves, three for each that hangs. A load step.
+     */
+    public function reserve(int32 $floats) : void
+    {
+        $this->restRanges->reserve($floats);
+        $this->rests = arenaCarryBuffer($this->device, $this->rests, $this->restRanges, 4, 'morph.rests');
+    }
+
+    /**
+     * `$model`, which is adopted, goes by `$weights` weights from now on, all at 0. Its parts follow by `part`; it
+     * ends with the model.
+     */
+    public function begin(Model $model, int32 $weights) : MorphMesh
+    {
+        if ($this->rests == null) {
+            $this->reserve(MORPH_REST_ROOM);
+        }
+        MorphMesh $mesh = MorphMesh($model, $weights);
+        $model->morph = $mesh;
+        $this->live[] = $mesh;
+        return $mesh;
+    }
+
+    /**
+     * Vertices of `$mesh` from `$first` on, `$held` of them, go by `$set`: moved by it, or hung on its points. `$rest`
+     * has six floats for each vertex of the whole mesh, its place and its normal, which need not be one long.
+     */
+    public function part(MorphMesh $mesh, MorphSet $set, const array<float32>& $rest, int32 $first, int32 $held) : void
+    {
+        int32 $count = $held;
+        if ($set->tied == 0) {
+            $count = $set->within($held);
+        } else {
+            assert($held <= $set->tied, 'morph: vertices without ties');
+        }
+        if ($count == 0) {
+            return;
+        }
+
+        assert($set->movesAt - $set->targetsAt <= MORPH_TARGETS * MORPH_TARGET_WORDS, 'morph: more shapes than the kernel has room for');
+        $this->bring($set);
+        $this->restRanges->reclaim($this->device->frameIndex());
+        array<float32> $was = arr::room<float32>($mesh->count() as usize);
+        for (int32 $i = 0; $i < $mesh->count(); $i++) {
+            $was[] = 0.0f;
+        }
+        MorphPart $part = MorphPart($set, $first, $count, 0, $was);
+        $part->restAt = $this->restRanges->take(restFloats($part));
+        $this->rests = arenaCarryBuffer($this->device, $this->rests, $this->restRanges, 4, 'morph.rests');
+        $this->stage($part, $rest);
+        $mesh->parts[] = $part;
+    }
+
+    /**
+     * `$rest` is what `$mesh` is at rest from now on. It shows once a weight changes.
+     */
+    public function again(MorphMesh $mesh, const array<float32>& $rest) : void
+    {
+        $mesh->whole = true;
+        foreach ($mesh->parts as const &$part) {
+            $this->stage($part, $rest);
+        }
+    }
+
+    private function stage(const MorphPart& $part, const array<float32>& $rest) : void
+    {
+        int32 $floats = restFloats($part);
+        arenaRoom<float32>($this->staging, $floats);
+        slice<float32> $to = $this->staging->sub();
+        slice<const float32> $from = $rest->sub();
+        slice<const uint32> $rows = $part->set->words->sub();
+        usize $n = $part->count as usize;
+        if ($part->set->tied > 0) {
+            usize $at = ($part->first * 6) as usize;
+            for (usize $i = 0; $i < $n; $i++) {
+                usize $out = $i * 3;
+                $to[$out] = $from[$at];
+                $to[$out + 1] = $from[$at + 1];
+                $to[$out + 2] = $from[$at + 2];
+                $at = $at + 6;
+            }
+        } else {
+            for (usize $i = 0; $i < $n; $i++) {
+                usize $at = (($part->first as usize) + ($rows[$i] as usize)) * 6;
+                usize $out = $i * 6;
+                for (usize $c = 0; $c < 6; $c++) {
+                    $to[$out + $c] = $from[$at + $c];
+                }
+            }
+        }
+        arenaUpload<float32>($this->rests, $this->staging, 0, $floats, into: $part->restAt);
+    }
+
+    /**
+     * `$mesh` is done with: its model goes, or its rest changed. What is drawn stays as it is.
+     */
+    public function drop(MorphMesh $mesh) : void
+    {
+        if ($mesh->gone) {
+            return;
+        }
+        $mesh->gone = true;
+        $mesh->model->morph = null;
+        foreach ($mesh->parts as const &$part) {
+            $this->restRanges->retire($part->restAt, restFloats($part), $this->device->frameIndex());
+        }
+        $mesh->parts->clear();
+        for (usize $i = 0; $i < $this->live->count(); $i++) {
+            if ($this->live[$i]->gone) {
+                $this->live->remove($i);
+                return;
+            }
+        }
+    }
+
+    /**
+     * Forget everything: the bank's arena is cleared too.
+     */
+    public function clear() : void
+    {
+        foreach ($this->live as $mesh) {
+            $mesh->gone = true;
+            $mesh->model->morph = null;
+            $mesh->parts->clear();
+        }
+        $this->live->clear();
+        $this->placed->clear();
+        $this->setRanges = ArenaRanges();
+        $this->restRanges = ArenaRanges();
+        $this->sets = dropBuffer($this->sets);
+        $this->rests = dropBuffer($this->rests);
+        $this->points = dropBuffer($this->points);
+    }
+
+    /**
+     * Before `run` and outside any encoder: see whose weights changed, and make what that needs.
+     */
+    public function ready(MeshArena $arena) : void
+    {
+        $this->meshes = 0;
+        $this->vertices = 0;
+        $this->waiting = false;
+        if ($this->live->empty() || $arena->empty()) {
+            return;
+        }
+        // a buffer that grew holds what the CPU wrote, and maybe not what a frame still under way did
+        Buffer $vertices = $arena->vertices();
+        bool $moved = $this->arenaBytes != $vertices->handle->bytes;
+        $this->arenaBytes = $vertices->handle->bytes;
+        foreach ($this->live as $mesh) {
+            if ($moved && $mesh->ran) {
+                $mesh->dirty = true;
+                $mesh->whole = true;
+            }
+            if (!$mesh->dirty) {
+                continue;
+            }
+            $this->waiting = true;
+            $mesh->choose();
+            ArenaModel? $placed = $mesh->model->arena;
+            if (!$mesh->loose && $placed != null && $mesh->stray() > SKIN_STRAY) {
+                $mesh->loose = true;
+                ArenaModel $held = guard $placed;
+                $arena->loosen($held);
+            }
+        }
+        if ($this->waiting && $this->points == null) {
+            $this->points = Buffer($this->device, BufferDesc(BUFFER_STORAGE, (MORPH_POINTS as uint64) * 16, 'morph.points'));
+        }
+    }
+
+    /**
+     * Work out every mesh whose weights changed, into `$arena`. In the encoder that prepares the scene.
+     */
+    public function run(ComputeEncoder $enc, MeshArena $arena) : void
+    {
+        if (!$this->waiting) {
+            return;
+        }
+
+        visu::profile::begin('morph');
+        $enc->barrier();
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'morph'));
+        $enc->bindStorage(0, arenaHeld($this->sets));
+        $enc->bindStorage(1, arenaHeld($this->rests));
+        $enc->bindStorage(2, arenaHeld($this->points));
+        $enc->bindStorage(3, $arena->vertices());
+        int32 $points = 0;
+        int32 $taken = 0;
+        foreach ($this->live as $mesh) {
+            if (!$mesh->dirty) {
+                continue;
+            }
+            if ($points + pointsOf($mesh) > MORPH_POINTS) {
+                break;
+            }
+            $points = $this->dispatch($enc, $mesh, $points, hung: false);
+            $taken = $taken + 1;
+        }
+        if ($points > 0) {
+            $enc->barrier();
+        }
+
+        $points = 0;
+        foreach ($this->live as $mesh) {
+            if (!$mesh->dirty) {
+                continue;
+            }
+            if ($taken == 0) {
+                break;
+            }
+            $taken = $taken - 1;
+            $points = $this->dispatch($enc, $mesh, $points, hung: true);
+            $mesh->dirty = false;
+            $this->meshes = $this->meshes + 1;
+            $mesh->ran = true;
+            $mesh->whole = false;
+            $mesh->note();
+        }
+        visu::profile::end();
+    }
+
+    /**
+     * What of `$mesh` stands by itself and the points of the rest, or `$hung` what follows those. Its points are from
+     * `$points` on; answers where the next mesh's are.
+     */
+    private function dispatch(ComputeEncoder $enc, MorphMesh $mesh, int32 $points, hung: bool $hung) : int32
+    {
+        ArenaModel $placed = guard $mesh->model->arena else {
+            return $points;
+        }
+        foreach ($mesh->parts as const &$part) {
+            MorphSet $set = $part->set;
+            uint32 $at = $this->placed[$set->id] as uint32;
+            bool $ties = $set->tied > 0;
+            if (!$part->goes || ($hung && !$ties)) {
+                continue;
+            }
+            uint32[4] $job;
+            uint32[4] $where;
+            uint32[4] $rest;
+            $job[2] = $placed->stride as uint32;
+            $job[3] = ($placed->firstWord + $part->first * $placed->stride) as uint32;
+            $where[0] = $at;
+            $where[1] = $at + ($set->startsAt as uint32);
+            $where[2] = 0;
+            $where[3] = $at + ($set->movesAt as uint32);
+            $rest[0] = $part->restAt as uint32;
+            $rest[1] = $points as uint32;
+            $rest[2] = 0;
+            $rest[3] = 0;
+            $job[0] = MORPH_JOB_VERTICES;
+            $job[1] = $part->count as uint32;
+            if ($hung) {
+                $job[0] = MORPH_JOB_HUNG;
+                $where[0] = $at + ($set->tiesAt as uint32);
+            } else if ($ties) {
+                $job[0] = MORPH_JOB_POINTS;
+                $job[1] = $set->rows as uint32;
+            }
+            if ($ties) {
+                $points = $points + $set->rows;
+            }
+            if ($job[0] != MORPH_JOB_POINTS) {
+                $this->vertices = $this->vertices + $part->count;
+            }
+            if (!$hung) {
+                $enc->upload(targetsOf($mesh, $set), slot: 1);
+            }
+            $enc->upload(MorphParams($job, $where, $rest), slot: 0);
+            $enc->dispatch($job[1]);
+        }
+        return $points;
+    }
+}
+
+/**
+ * Floats the rest of `$part` takes: a hung one keeps its normals.
+ */
+private function restFloats(const MorphPart& $part) : int32
+{
+    if ($part->set->tied > 0) {
+        return $part->count * 3;
+    }
+    return $part->count * 6;
+}
+
+/**
+ * How far each shape of `$set` takes one share of its moves by the weights of `$mesh`.
+ */
+private function targetsOf(MorphMesh $mesh, MorphSet $set) : MorphTargets
+{
+    Vec4[64] $all;
+    int32 $n = ($set->movesAt - $set->targetsAt) / MORPH_TARGET_WORDS;
+    for (int32 $i = 0; $i < 64; $i++) {
+        float32 $one = 0.0f;
+        float32 $oneFar = 0.0f;
+        float32 $two = 0.0f;
+        float32 $twoFar = 0.0f;
+        usize $at = ($set->targetsAt + $i * 2 * MORPH_TARGET_WORDS) as usize;
+        if ($i * 2 < $n) {
+            $one = $mesh->weight($set->words[$at] as int32) / 32767.0f;
+            $oneFar = $one * mem::bit_cast<float32, uint32>($set->words[$at + 1]);
+        }
+        if ($i * 2 + 1 < $n) {
+            $two = $mesh->weight($set->words[$at + 2] as int32) / 32767.0f;
+            $twoFar = $two * mem::bit_cast<float32, uint32>($set->words[$at + 3]);
+        }
+        $all[$i] = Vec4($oneFar, $one * 2.0f, $twoFar, $two * 2.0f);
+    }
+    return MorphTargets($all);
+}
+
+private function pointsOf(MorphMesh $mesh) : int32
+{
+    int32 $n = 0;
+    foreach ($mesh->parts as const &$part) {
+        if ($part->goes && $part->set->tied > 0) {
+            $n = $n + $part->set->rows;
+        }
+    }
+    return $n;
+}

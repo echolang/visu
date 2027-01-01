@@ -1,0 +1,148 @@
+/**
+ * Puts a `MorphSet` together from shapes as files have them: a list of moved vertices for each. Load-time work.
+ */
+
+namespace visu::animation;
+
+use visu::math::Vec3;
+
+public class MorphBuilder
+{
+    private array<uint32> $targets = array<uint32>();
+
+    /**
+     * Five words a move: the vertex, then the four it will have.
+     */
+    private array<uint32> $moves = array<uint32>();
+    private int32 $last = -1;
+
+    /**
+     * The next shape, which goes by weight `$weight` and moves nothing farther than `$reach` metres along an axis.
+     */
+    public function target(int32 $weight, float32 $reach) : void
+    {
+        $this->targets[] = $weight as uint32;
+        $this->targets[] = mem::bit_cast<uint32, float32>($reach);
+    }
+
+    /**
+     * It moves `$vertex` by three packed words, see `MorphSet`.
+     */
+    #[inline]
+    public function move(int32 $vertex, uint32 $a, uint32 $b, uint32 $c) : void
+    {
+        $this->moves[] = $vertex as uint32;
+        $this->moves[] = ($this->targets->count() as uint32) / (MORPH_TARGET_WORDS as uint32) - 1;
+        $this->moves[] = $a;
+        $this->moves[] = $b;
+        $this->moves[] = $c;
+        $this->last = std::math::max($this->last, $vertex);
+    }
+
+    /**
+     * A whole shape by how far it moves each vertex and its normal, one of each for every vertex. What goes less
+     * than `$least` metres and turns less than a degree is left out.
+     */
+    public function dense(int32 $weight, const array<Vec3>& $places, const array<Vec3>& $normals, float32 $least = 0.00001f) : void
+    {
+        float32 $reach = 0.0f;
+        foreach ($places as const &$p) {
+            $reach = std::math::max($reach, std::math::max(std::math::abs($p->x), std::math::max(std::math::abs($p->y), std::math::abs($p->z))));
+        }
+        $this->target($weight, $reach);
+        for (usize $v = 0; $v < $places->count(); $v++) {
+            Vec3 $p = $places[$v];
+            Vec3 $n = Vec3(0.0f);
+            if ($v < $normals->count()) {
+                $n = $normals[$v];
+            }
+            if (visu::math::length($p) < $least && visu::math::length($n) < 0.0175f) {
+                continue;
+            }
+            float32 $by = 0.0f;
+            if ($reach > 0.0f) {
+                $by = 1.0f / $reach;
+            }
+            $this->move(
+                $v as int32, packed($p->x * $by, $p->y * $by), packed($p->z * $by, $n->x * 0.5f), packed($n->y * 0.5f, $n->z * 0.5f)
+            );
+        }
+    }
+
+    public const function empty() : bool
+    {
+        return $this->moves->empty();
+    }
+
+    /**
+     * The set. With `$points` its rows are that many points, moved or not, and `$ties` hang a mesh on them.
+     */
+    public const function build(int32 $points = 0, const array<uint32>& $ties = []) : MorphSet
+    {
+        int32 $reached = std::math::max($this->last + 1, $points);
+        array<uint32> $count = arr::room<uint32>(($reached + 1) as usize);
+        for (int32 $v = 0; $v <= $reached; $v++) {
+            $count[] = 0;
+        }
+        usize $moves = $this->moves->count() / 5;
+        for (usize $k = 0; $k < $moves; $k++) {
+            usize $v = $this->moves[$k * 5] as usize;
+            $count[$v] = $count[$v] + 1;
+        }
+
+        int32 $rows = 0;
+        for (int32 $v = 0; $v < $reached; $v++) {
+            if ($count[$v as usize] > 0 || $points > 0) {
+                $rows = $rows + 1;
+            }
+        }
+
+        usize $targets = $this->targets->count();
+        usize $movesAt = ($rows as usize) * 2 + 1 + $targets;
+        array<uint32> $out = arr::room<uint32>($movesAt + $moves * 4 + $ties->count());
+        for (int32 $v = 0; $v < $reached; $v++) {
+            if ($count[$v as usize] > 0 || $points > 0) {
+                $out[] = $v as uint32;
+            }
+        }
+        // where each vertex's moves begin; `$count` goes on to say where its next one goes
+        uint32 $at = 0;
+        for (int32 $v = 0; $v < $reached; $v++) {
+            uint32 $n = $count[$v as usize];
+            if ($n > 0 || $points > 0) {
+                $out[] = $at;
+            }
+            $count[$v as usize] = $at;
+            $at = $at + $n;
+        }
+        $out[] = $at;
+        foreach ($this->targets as $word) {
+            $out[] = $word;
+        }
+        for (usize $k = 0; $k < $moves * 4; $k++) {
+            $out[] = 0;
+        }
+        for (usize $k = 0; $k < $moves; $k++) {
+            usize $v = $this->moves[$k * 5] as usize;
+            usize $to = $movesAt + ($count[$v] as usize) * 4;
+            $count[$v] = $count[$v] + 1;
+            for (usize $c = 0; $c < 4; $c++) {
+                $out[$to + $c] = $this->moves[$k * 5 + 1 + $c];
+            }
+        }
+        foreach ($ties as $word) {
+            $out[] = $word;
+        }
+        return MorphSet($out, $rows, ($targets / 2) as int32, $moves as int32, ($ties->count() / 2) as int32);
+    }
+}
+
+/**
+ * Two shares of one, -1 to 1, as 16 bits each.
+ */
+private function packed(float32 $low, float32 $high) : uint32
+{
+    int32 $a = std::math::round(std::math::clamp($low, -1.0f, 1.0f) * 32767.0f) as int32;
+    int32 $b = std::math::round(std::math::clamp($high, -1.0f, 1.0f) * 32767.0f) as int32;
+    return (($a & 0xFFFF) as uint32) | ((($b & 0xFFFF) as uint32) << 16);
+}

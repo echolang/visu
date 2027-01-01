@@ -1,0 +1,53 @@
+/**
+ * Trees of joints as runs, and what is worked out once for all bodies of a kind.
+ */
+
+use visu::animation::{AnimTrack, Clip, ClipSet, JointMask, JointTree};
+
+private function person() : JointTree
+{
+    return JointTree(
+        ['hip', 'thigh', 'foot', 'spine', 'arm', 'hand', 'head'],
+        [-1, 0, 1, 0, 3, 4, 3]
+    );
+}
+
+test a_joint_and_what_hangs_on_it_are_one_run
+{
+    JointTree $tree = person();
+    assert($tree->nested());
+    assert($tree->ends[0] == 7 && $tree->ends[1] == 3 && $tree->ends[3] == 7 && $tree->ends[4] == 6);
+    assert($tree->under(5, 3) && $tree->under(3, 3) && !$tree->under(2, 3) && !$tree->under(6, 4));
+    assert($tree->find('hand') == 5 && $tree->find('tail') == -1);
+}
+
+test joints_sorted_by_depth_are_no_runs
+{
+    // hip, thigh, spine, foot: the thigh's foot comes behind the spine
+    assert(!JointTree(['hip', 'thigh', 'spine', 'foot'], [-1, 0, 0, 1])->nested());
+    assert(!JointTree(['hip', 'thigh'], [1, -1])->nested(), 'nor a child before its parent');
+    assert(JointTree(['one', 'two'], [-1, -1])->nested(), 'two roots are fine');
+}
+
+test a_mask_takes_a_limb_and_leaves_what_was_set_after
+{
+    JointTree $tree = person();
+    JointMask $mask = JointMask(from: 'spine');
+    $mask->set('arm', 0.25f);
+    const array<float32>& $on = $mask->on($tree);
+    assert($on[0] == 0.0f && $on[2] == 0.0f && $on[3] == 1.0f && $on[6] == 1.0f);
+    assert($on[4] == 0.25f && $on[5] == 0.25f);
+}
+
+test a_set_binds_once_for_every_body_of_a_kind
+{
+    array<AnimTrack> $tracks = [
+        AnimTrack('hand', .rotation, .linear, [0.0f], [0.0f, 0.0f, 0.0f, 1.0f]),
+        AnimTrack('tail', .rotation, .linear, [0.0f], [0.0f, 0.0f, 0.0f, 1.0f]),
+    ];
+    ClipSet $set = ClipSet([Clip('wave', 1.0f, $tracks)]);
+    JointTree $tree = person();
+    int32 $first = $set->bound($tree)->joints[0][0];
+    assert($first == 5 && $set->bound($tree)->joints[0][1] == -1);
+    assert($set->find('wave') == 0 && $set->find('jump') == -1 && $set->clip('jump') == null);
+}

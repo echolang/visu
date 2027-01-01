@@ -65,6 +65,15 @@ void gbuffer_motion(vec3 position, vec3 previous)
     gbuffer_out_velocity = vec4(delta * vec2(0.5, -0.5), 0.0, 0.0);
 }
 
+// the same for what is thinner than a float's step far out on a map: `moved` is where it was less where it is
+void gbuffer_moved(vec3 position, vec3 moved)
+{
+    vec4 now = u_prev_projection_view * vec4(position, 1.0);
+    vec4 step_ = u_prev_projection_view * vec4(moved, 0.0);
+    vec2 delta = (now.xy * step_.w - step_.xy * now.w) / max(now.w * (now.w + step_.w), 1e-6);
+    gbuffer_out_velocity = vec4(delta * vec2(0.5, -0.5), 0.0, 0.0);
+}
+
 // after `gbuffer_write`: the surface's finish, plain unless a writer says so
 void gbuffer_finish(float finish)
 {

@@ -1,0 +1,259 @@
+/**
+ * Leaves out the keys of a clip nobody would miss. A key goes when the line between its neighbours passes it nearly
+ * enough: how nearly depends on how far the joint reaches, as a degree at the shoulder is centimetres at the hand.
+ * Joints add up along a chain, so that is only a first guess: `clipStray` says what came of it, and whoever wants a
+ * limit kept asks again with less slack.
+ */
+
+namespace visu::animation;
+
+use visu::math::{Quat, Vec3, distance, dot, length, mix, slerp};
+
+/**
+ * `$clip` with fewer keys. `$slack` is the most metres one track may move anything by itself. A step track stays.
+ */
+public function reduceClip(const Clip& $clip, const ClipRig& $rig, float32 $slack) : Clip
+{
+    array<AnimTrack> $tracks = arr::room<AnimTrack>($clip->tracks->count());
+    foreach ($clip->tracks as $track) {
+        float32 $reach = 1.0f;
+        int32 $joint = $rig->find($track->node);
+        if ($joint >= 0) {
+            $reach = $rig->reach[$joint as usize];
+        }
+        if ($track->path == AnimPath::translation) {
+            $reach = 1.0f;
+        }
+        $tracks[] = reduceTrack($track, $slack / $reach);
+    }
+    Clip $out = Clip($clip->name, $clip->duration, $tracks);
+    $out->speed = $clip->speed;
+    $out->marks = $clip->marks->clone();
+    return $out;
+}
+
+/**
+ * The most metres anything on `$rig` is elsewhere in `$b` than in `$a`, over every key of `$a`.
+ */
+public function clipStray(const Clip& $a, const Clip& $b, const ClipRig& $rig) : float32
+{
+    array<int32> $rowsA = tracksOf($a, $rig);
+    array<int32> $rowsB = tracksOf($b, $rig);
+    ClipPose $one = ClipPose($rig);
+    ClipPose $other = ClipPose($rig);
+    float32 $most = 0.0f;
+    foreach (clipTimes($a) as $time) {
+        $one->stand($a, $rowsA, $rig, $time);
+        $other->stand($b, $rowsB, $rig, $time);
+        $most = std::math::max($most, $one->apart($other, $rig));
+    }
+    return $most;
+}
+
+/**
+ * Every moment some track of `$clip` has a key, in order and once.
+ */
+public function clipTimes(const Clip& $clip) : array<float32>
+{
+    array<float32> $all = array<float32>();
+    foreach ($clip->tracks as $i => $track) {
+        // most tracks share their times with the one before
+        if ($i > 0 && sameTimes($track->times, $clip->tracks[$i - 1]->times)) {
+            continue;
+        }
+        foreach ($track->times as $t) {
+            $all[] = $t;
+        }
+    }
+    $all->sort();
+    array<float32> $out = arr::room<float32>($all->count());
+    foreach ($all as $t) {
+        if ($out->empty() || $out[$out->count() - 1] != $t) {
+            $out[] = $t;
+        }
+    }
+    return $out;
+}
+
+private function sameTimes(const array<float32>& $a, const array<float32>& $b) : bool
+{
+    if ($a->count() != $b->count()) {
+        return false;
+    }
+    for (usize $i = 0; $i < $a->count(); $i++) {
+        if ($a[$i] != $b[$i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+private function reduceTrack(const AnimTrack& $track, float32 $slack) : AnimTrack
+{
+    int32 $n = $track->keys();
+    if ($n < 2 || $track->interp == AnimInterp::step) {
+        return $track;
+    }
+
+    array<bool> $keep = arr::room<bool>($n as usize);
+    for (int32 $i = 0; $i < $n; $i++) {
+        $keep[] = false;
+    }
+    $keep[0] = true;
+    if (!still($track, $slack)) {
+        $keep[($n - 1) as usize] = true;
+        // the key that lies farthest off the line stays, and both halves are asked again
+        array<int32> $open = [0, $n - 1];
+        while (!$open->empty()) {
+            int32 $to = $open->pop();
+            int32 $from = $open->pop();
+            float32 $most = $slack;
+            int32 $worst = -1;
+            for (int32 $k = $from + 1; $k < $to; $k++) {
+                float32 $u = ($track->times[$k as usize] - $track->times[$from as usize]) / ($track->times[$to as usize] - $track->times[$from as usize]);
+                float32 $off = offLine($track, $from, $to, $k, $u);
+                if ($off > $most) {
+                    $most = $off;
+                    $worst = $k;
+                }
+            }
+            if ($worst >= 0) {
+                $keep[$worst as usize] = true;
+                $open->push($from);
+                $open->push($worst);
+                $open->push($worst);
+                $open->push($to);
+            }
+        }
+    }
+
+    int32 $stride = $track->stride();
+    array<float32> $times = array<float32>();
+    array<float32> $values = array<float32>();
+    for (int32 $k = 0; $k < $n; $k++) {
+        if (!$keep[$k as usize]) {
+            continue;
+        }
+        $times[] = $track->times[$k as usize];
+        for (int32 $c = 0; $c < $stride; $c++) {
+            $values[] = $track->values[($k * $stride + $c) as usize];
+        }
+    }
+    return AnimTrack($track->node, $track->path, $track->interp, $times, $values);
+}
+
+/**
+ * Whether every key is as good as the first.
+ */
+private function still(const AnimTrack& $track, float32 $slack) : bool
+{
+    for (int32 $k = 1; $k < $track->keys(); $k++) {
+        if (offLine($track, 0, 0, $k, 0.0f) > $slack) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * How far key `$k` is from the line `$from` to `$to` at `$u`: metres, shares or radians.
+ */
+private function offLine(const AnimTrack& $track, int32 $from, int32 $to, int32 $k, float32 $u) : float32
+{
+    if ($track->path == AnimPath::rotation) {
+        return turnBetween(slerp(trackQuat($track, $from), trackQuat($track, $to), $u), trackQuat($track, $k));
+    }
+    return distance(mix(trackVec3($track, $from), trackVec3($track, $to), $u), trackVec3($track, $k));
+}
+
+/**
+ * Radians between two turns. By their chord: the cosine of a small angle has no digits left.
+ */
+private function turnBetween(Quat $a, Quat $b) : float32
+{
+    Quat $to = $b;
+    if (dot($a, $b) < 0.0f) {
+        $to = -$b;
+    }
+    return length($a - $to) * 2.0f;
+}
+
+/**
+ * For each row of `$rig` its place, turn and size track in `$clip`, -1 for none.
+ */
+private function tracksOf(const Clip& $clip, const ClipRig& $rig) : array<int32>
+{
+    array<int32> $out = arr::room<int32>(($rig->count() * 3) as usize);
+    for (int32 $i = 0; $i < $rig->count() * 3; $i++) {
+        $out[] = -1;
+    }
+    foreach ($clip->tracks as $i => $track) {
+        int32 $joint = $rig->find($track->node);
+        if ($joint < 0) {
+            continue;
+        }
+        int32 $channel = match ($track->path) {
+            AnimPath::translation => 0,
+            AnimPath::rotation => 1,
+            AnimPath::scale => 2,
+        };
+        $out[($joint * 3 + $channel) as usize] = $i as int32;
+    }
+    return $out;
+}
+
+/**
+ * A rig at one moment of a clip, in its own space.
+ */
+private class ClipPose
+{
+    private array<Vec3> $at;
+    private array<Quat> $turn;
+    private array<Vec3> $size;
+
+    public constructor(const ClipRig& $rig)
+    {
+        $this->at = $rig->position->clone();
+        $this->turn = $rig->orientation->clone();
+        $this->size = $rig->scale->clone();
+    }
+
+    public function stand(const Clip& $clip, const array<int32>& $rows, const ClipRig& $rig, float32 $time) : void
+    {
+        for (usize $j = 0; $j < $this->at->count(); $j++) {
+            Vec3 $p = $rig->position[$j];
+            Quat $q = $rig->orientation[$j];
+            Vec3 $s = $rig->scale[$j];
+            for (usize $c = 0; $c < 3; $c++) {
+                int32 $row = $rows[$j * 3 + $c];
+                if ($row >= 0) {
+                    blendSample($clip->tracks[$row as usize], $time, 1.0f, $p, $q, $s);
+                }
+            }
+            int32 $parent = $rig->parents[$j];
+            if ($parent >= 0) {
+                usize $up = $parent as usize;
+                $p = $this->at[$up] + $this->turn[$up] * ($this->size[$up] * $p);
+                $q = $this->turn[$up] * $q;
+                $s = $this->size[$up] * $s;
+            }
+            $this->at[$j] = $p;
+            $this->turn[$j] = $q;
+            $this->size[$j] = $s;
+        }
+    }
+
+    /**
+     * Metres between the two where they are farthest apart, as far round each as it reaches itself.
+     */
+    public const function apart(const ClipPose& $other, const ClipRig& $rig) : float32
+    {
+        float32 $most = 0.0f;
+        for (usize $j = 0; $j < $this->at->count(); $j++) {
+            float32 $turned = turnBetween($this->turn[$j], $other->turn[$j]) * $rig->tips[$j];
+            float32 $grown = length($this->size[$j] - $other->size[$j]) * $rig->tips[$j];
+            $most = std::math::max($most, distance($this->at[$j], $other->at[$j]) + $turned + $grown);
+        }
+        return $most;
+    }
+}

@@ -1,0 +1,378 @@
+/**
+ * A region an app draws into by itself: a timeline, a curve, a plan. `Ui.board` answers it with the
+ * pointer as of this frame; what is put on it lies in points from its top left corner. Boxes, rings,
+ * lines and pictures lie in the order they were put, all words over them.
+ */
+
+namespace visu::ui;
+
+use visu::graphics::Texture;
+use visu::math::{Vec2, Vec4, length};
+use visu::os::CursorShape;
+use visu::vg::Color;
+
+/**
+ * Seconds within which a second press is a double one, and the points it may be off.
+ */
+private const float64 DOUBLE_WITHIN = 0.35;
+private const float32 DOUBLE_NEAR = 5.0f;
+
+/**
+ * Points the pointer goes before a press is a drag.
+ */
+public const float32 BOARD_DRAG_FROM = 3.0f;
+
+/**
+ * 1 a box, 2 a ring, 3 a line from `$a` to `$b`, 4 picture and 5 patch number `$wide` of the board's.
+ */
+private struct BoardMark
+{
+    public int32 $kind;
+    public Vec2 $a;
+    public Vec2 $b;
+    public float32 $wide;
+    public Color $color;
+    public Vec4 $window;
+}
+
+private struct BoardPicture
+{
+    public Texture $from;
+    public Vec4 $part;
+}
+
+private struct BoardPatch
+{
+    public Vec2 $c;
+    public Vec2 $d;
+}
+
+private struct BoardWords
+{
+    public string $text;
+    public Vec2 $at;
+    public float32 $size;
+    public Color $color;
+    public bool $bold;
+    public bool $center;
+    public Vec4 $window;
+}
+
+public class Board
+{
+    /**
+     * As it was laid out last frame, 0 on its first.
+     */
+    public Vec2 $size = Vec2(0.0f);
+
+    /**
+     * Where it lies on the `Ui` it is on.
+     */
+    public Vec2 $origin = Vec2(0.0f);
+
+    /**
+     * The pointer from its corner, beyond its edges too while held.
+     */
+    public Vec2 $pointer = Vec2(0.0f);
+    public bool $over = false;
+
+    /**
+     * The left button went down on it this frame, is held since, came up again.
+     */
+    public bool $pressed = false;
+    public bool $held = false;
+    public bool $released = false;
+
+    /**
+     * With the press: the second one in a moment. The right button went down on it.
+     */
+    public bool $doubled = false;
+    public bool $asked = false;
+
+    /**
+     * Where the last press was, and whether the pointer left that spot since. `clicked` is a press that let
+     * go on the board without having left it.
+     */
+    public Vec2 $pressedAt = Vec2(0.0f);
+    public bool $dragged = false;
+    public bool $clicked = false;
+
+    /**
+     * For whoever drags something that moves along: what it was when it was taken.
+     */
+    public float32 $taken = 0.0f;
+    internal float32 $slid = 0.0f;
+
+    /**
+     * The wheel, while the pointer is on it.
+     */
+    public Vec2 $scroll = Vec2(0.0f);
+    internal array<BoardMark> $marks = array<BoardMark>();
+    internal array<BoardWords> $words = array<BoardWords>();
+    internal array<BoardPicture> $pictures = array<BoardPicture>();
+    internal array<BoardPatch> $patches = array<BoardPatch>();
+    internal string $tipText = '';
+    internal string $tipKey = '';
+    internal CursorShape? $shape = null;
+
+    /**
+     * What is typed on it while it has the keyboard.
+     */
+    internal BoardTyping $typing = BoardTyping();
+    private Glyphs $glyphs;
+    private float64 $pressTime = -100.0;
+    private Vec4 $window = Vec4(0.0f);
+    private bool $was = false;
+
+    public constructor(Glyphs $glyphs = Glyphs())
+    {
+        $this->glyphs = $glyphs;
+    }
+
+    /**
+     * What is put on it from here on shows inside this box only.
+     */
+    public function within(Vec2 $at, Vec2 $size) : void
+    {
+        $this->window = clipBox($at, Vec2(std::math::max($size->x, 0.002f), std::math::max($size->y, 0.002f)));
+    }
+
+    /**
+     * End of `within`.
+     */
+    public function whole() : void
+    {
+        $this->window = Vec4(0.0f);
+    }
+
+    public function box(Vec2 $at, Vec2 $size, Color $color, radius: float32 $radius = 0.0f) : void
+    {
+        $this->marks[] = BoardMark(1, $at, $size, $radius, $color, $this->window);
+    }
+
+    /**
+     * The outline of a box.
+     */
+    public function ring(Vec2 $at, Vec2 $size, Color $color, radius: float32 $radius = 0.0f) : void
+    {
+        $this->marks[] = BoardMark(2, $at, $size, $radius, $color, $this->window);
+    }
+
+    public function line(Vec2 $from, Vec2 $to, Color $color, wide: float32 $wide = 1.0f) : void
+    {
+        $this->marks[] = BoardMark(3, $from, $to, $wide, $color, $this->window);
+    }
+
+    /**
+     * `$part` of a texture, left, top, right and bottom from 0 to 1.
+     */
+    public function picture(Vec2 $at, Vec2 $size, Texture $from, part: Vec4 $part = Vec4(0.0f, 0.0f, 1.0f, 1.0f), tint: Color $tint = Color(1.0f, 1.0f, 1.0f, 1.0f)) : void
+    {
+        $this->marks[] = BoardMark(4, $at, $size, $this->pictures->count() as float32, $tint, $this->window);
+        $this->pictures[] = BoardPicture($from, $part);
+    }
+
+    /**
+     * Four corners in turn, filled. Three make a triangle.
+     */
+    public function patch(Vec2 $a, Vec2 $b, Vec2 $c, Vec2? $d, Color $color) : void
+    {
+        $this->marks[] = BoardMark(5, $a, $b, $this->patches->count() as float32, $color, $this->window);
+        $this->patches[] = BoardPatch($c, $d ?? $c);
+    }
+
+    /**
+     * A square on its tip, `$reach` points from its middle to each corner.
+     */
+    public function diamond(Vec2 $middle, float32 $reach, Color $color) : void
+    {
+        $this->patch($middle - Vec2(0.0f, $reach), $middle + Vec2($reach, 0.0f), $middle + Vec2(0.0f, $reach), $middle - Vec2($reach, 0.0f), $color);
+    }
+
+    public function glyph(Glyph $which, Vec2 $middle, Color $color, size: float32 $size = 16.0f) : void
+    {
+        $this->glyphs->draw($this, $which, $middle, $size, $color);
+    }
+
+    /**
+     * What the pointer is on, told after it rested there for a moment.
+     */
+    public function tip(const string& $words, key: const string& $key = '') : void
+    {
+        $this->tipText = $words;
+        $this->tipKey = $key;
+    }
+
+    /**
+     * What the pointer looks like, while it is on the board or holds something of it.
+     */
+    public function pointed(CursorShape $shape) : void
+    {
+        $this->shape = $shape;
+    }
+
+    /**
+     * Whether the pointer is on this box of the board.
+     */
+    public const function on(Vec2 $at, Vec2 $size) : bool
+    {
+        return $this->over && $this->pointer->x >= $at->x && $this->pointer->y >= $at->y
+            && $this->pointer->x < $at->x + $size->x && $this->pointer->y < $at->y + $size->y;
+    }
+
+    /**
+     * `$at` is where it begins, or its middle with `$center`, half way up the letters.
+     */
+    public function text(Vec2 $at, const string& $text, Color $color, size: float32 $size = 12.0f, bold: bool $bold = false, center: bool $center = false) : void
+    {
+        $this->words[] = BoardWords($text, $at, $size, $color, $bold, $center, $this->window);
+    }
+
+    internal function begin(const Slot& $s, bool $held, const FrameInput& $io, bool $free) : void
+    {
+        $this->marks->clear();
+        $this->words->clear();
+        $this->pictures->clear();
+        $this->patches->clear();
+        $this->tipText = '';
+        $this->tipKey = '';
+        $this->shape = null;
+        $this->window = Vec4(0.0f);
+        $this->size = $s->size;
+        $this->origin = $s->pos;
+        $this->pointer = $io->pointer - $s->pos;
+        $this->over = $free && over($s, $io->pointer);
+        $this->pressed = $held && !$this->was;
+        $this->released = ($this->was || $held) && (!$held || $io->leftReleased);
+        $this->held = $held;
+        $this->was = $held && !$io->leftReleased;
+        $this->asked = $this->over && $io->rightPressed;
+        $this->doubled = false;
+        if ($this->pressed) {
+            float64 $now = visu::runtime::seconds();
+            $this->doubled = $now - $this->pressTime < DOUBLE_WITHIN && length($this->pointer - $this->pressedAt) < DOUBLE_NEAR;
+            $this->pressTime = $now;
+            if ($this->doubled) {
+                // a third press begins anew
+                $this->pressTime = -100.0;
+            }
+
+            $this->pressedAt = $this->pointer;
+            $this->dragged = false;
+        } else if (($held || $this->released) && length($this->pointer - $this->pressedAt) >= BOARD_DRAG_FROM) {
+            $this->dragged = true;
+        }
+
+        $this->clicked = $this->released && $this->over && !$this->dragged;
+        $this->scroll = Vec2(0.0f);
+        if ($this->over) {
+            $this->scroll = $io->scroll;
+        }
+    }
+}
+
+/**
+ * `$size` in points; 0 along an axis takes what its parent has left.
+ */
+internal function uiBoard(Ui $ui, const string& $id, Vec2 $size) : Board
+{
+    uint64 $wid = $ui->makeId($id, '');
+    if (!$ui->boards->has($wid)) {
+        $ui->boards[$wid] = Board($ui->glyphs);
+    }
+
+    Board $board = $ui->boards->get($wid);
+    bool $free = !$ui->io->consumed && $ui->disabledDepth == 0 && !$ui->covered() && $ui->io->hovering;
+    bool $held = $ui->drag($wid);
+    $board->begin($ui->slots[$wid], $held, $ui->io, $free);
+    Node $n = Node();
+    $n->kind = .board;
+    $n->payload = $ui->boardRuns->count() as int32;
+    $n->id = $wid;
+    $n->measured = $size;
+    if ($size->x <= 0.0f) {
+        $n->h = .fill;
+    }
+
+    if ($size->y <= 0.0f) {
+        $n->v = .fill;
+    }
+
+    $ui->boardRuns[] = $board;
+    $ui->push($n);
+    return $board;
+}
+
+internal function emitBoardBox(Ui $ui, const Node& $n, float32 $pad) : void
+{
+    Board $board = $ui->boardRuns[$n->payload as usize];
+    Vec4 $prev = $ui->clip;
+    Vec4 $own = meetClip($prev, clipBox($n->pos, $n->size));
+    foreach ($board->marks as const &$m) {
+        $ui->clip = boardClip($own, $m->window, $n->pos);
+        if ($m->kind == 1) {
+            fillBox($ui, $n->pos + $m->a, $m->b, $m->wide, $m->color, $pad);
+        } else if ($m->kind == 2) {
+            strokeRing($ui, $n->pos + $m->a, $m->b, $m->wide, $m->color, $pad);
+        } else if ($m->kind == 4) {
+            const BoardPicture& $p = $board->pictures[$m->wide as usize];
+            sampleable($ui, $p->from);
+            bindAtlas($ui->batch, $p->from);
+            emitImageQuad($ui->batch, $n->pos + $m->a, $m->b, Vec2($p->part->x, $p->part->y), Vec2($p->part->z, $p->part->w), $m->color, $ui->clip);
+        } else if ($m->kind == 5) {
+            const BoardPatch& $p = $board->patches[$m->wide as usize];
+            emitPatch($ui->batch, $n->pos + $m->a, $n->pos + $m->b, $n->pos + $p->c, $n->pos + $p->d, $m->color, $ui->clip, $pad);
+        } else {
+            emitLine($ui->batch, $n->pos + $m->a, $n->pos + $m->b, $m->wide, $m->color, $ui->clip, $pad);
+        }
+    }
+
+    $ui->clip = $prev;
+}
+
+internal function emitBoardWords(Ui $ui, const Node& $n) : void
+{
+    Board $board = $ui->boardRuns[$n->payload as usize];
+    Vec4 $prev = $ui->clip;
+    Vec4 $own = meetClip($prev, clipBox($n->pos, $n->size));
+    foreach ($board->words as const &$w) {
+        $ui->clip = boardClip($own, $w->window, $n->pos);
+        paintTextRange(
+            $ui, $n->pos + $w->at, $w->text, 0, $w->text->size(), $w->size, $w->color, $w->bold, $w->center, Vec4(0.0f), !$w->center
+        );
+    }
+
+    $ui->clip = $prev;
+}
+
+private function boardClip(Vec4 $own, Vec4 $window, Vec2 $at) : Vec4
+{
+    if ($window->z <= 0.0f) {
+        return $own;
+    }
+
+    return meetClip($own, Vec4($window->x + $at->x, $window->y + $at->y, $window->z, $window->w));
+}
+
+/**
+ * After the boards were drawn on: the tip and the pointer of the one the pointer is on.
+ */
+internal function settleBoards(Ui $ui) : void
+{
+    CursorShape $shape = .arrow;
+    foreach ($ui->boardRuns as $board) {
+        if (!$board->over && !$board->held) {
+            continue;
+        }
+
+        $shape = $board->shape ?? CursorShape::arrow;
+        if (!$board->tipText->empty() && !$ui->io->leftDown) {
+            restOn($ui, hash::combine(0x626f617264 as uint64, hash::of($board->tipText)), $board->tipText, $board->tipKey);
+        }
+    }
+
+    if ($shape != $ui->shape) {
+        $ui->shape = $shape;
+        $ui->input?->setCursorShape($shape);
+    }
+}

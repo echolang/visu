@@ -1,0 +1,98 @@
+/**
+ * Draws hair together along the way it runs (hair_smooth.frag), before the frames are gathered. Added only
+ * while somebody is in view (`PeopleLight.active`). dcapture: `pool:hair.attachment.color_smooth`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+internal struct HairSmoothUniforms
+{
+    public Vec4 $reach;
+    public Vec4 $shade;
+
+    public constructor(Vec4 $reach, Vec4 $shade)
+    {
+        $this->reach = $reach;
+        $this->shade = $shade;
+    }
+}
+
+internal class HairSmoothPass : Pass
+{
+    private DeferredGpu $gpu;
+    private TextureRef $source;
+    private TargetRef $target;
+    private Vec4 $reach;
+    private Vec4 $shade;
+
+    public constructor(DeferredGpu $gpu, TextureRef $source, TargetRef $target, Vec4 $reach, Vec4 $shade)
+    {
+        $this->gpu = $gpu;
+        $this->source = $source;
+        $this->target = $target;
+        $this->reach = $reach;
+        $this->shade = $shade;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.hair';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($this->source);
+        $io->reads($gbuffer->normal);
+        $io->reads($gbuffer->material);
+        $io->reads($gbuffer->id);
+        $io->reads($gbuffer->depth);
+        $io->writes($this->target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        ShaderProgram $program = guard $this->gpu->shaders->program('hair_smooth') else ($e) {
+            return .error(.shader($e));
+        }
+        RenderEncoder $enc = guard $ctx->beginRender($this->target, overwrite: true) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        $this->gpu->camera->bind($enc);
+        // the taps turn with the frame, which TAA averages
+        $this->shade->z = (($ctx->device->frameIndex() % (8 as uint64)) as float32) * 0.7853982f;
+        $enc->upload(HairSmoothUniforms($this->reach, $this->shade), slot: 0);
+        guard $this->bindInputs($ctx, $enc) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+
+    private function bindInputs(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        Sampler $point = $this->gpu->point;
+        try bindPooled($ctx, $enc, 0, $this->source, $point);
+        try bindPooled($ctx, $enc, 1, $gbuffer->normal, $point);
+        try bindPooled($ctx, $enc, 2, $gbuffer->material, $point);
+        try bindPooled($ctx, $enc, 3, $gbuffer->id, $point);
+        return bindPooled($ctx, $enc, 4, $gbuffer->depth, $point);
+    }
+}
+
+/**
+ * The pass over `$scene`; returns what it writes.
+ */
+internal function addHairSmooth(Pipeline $pipeline, DeferredGpu $gpu, TextureRef $scene, Vec4 $reach, Vec4 $shade, int32 $width, int32 $height) : TextureRef
+{
+    TargetRef $target = $pipeline->createTarget('hair', $width, $height);
+    TextureRef $output = $pipeline->createColor($target, 'smooth', TextureOptions($format: .rgba16f));
+    $pipeline->add(HairSmoothPass($gpu, $scene, $target, $reach, $shade));
+    return $output;
+}

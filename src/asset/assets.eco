@@ -12,11 +12,13 @@ internal class Mounted
 {
     public Store $store;
     public CatalogEntry $entry;
+    public string $layer;
 
-    public constructor(Store $store, CatalogEntry $entry)
+    public constructor(Store $store, CatalogEntry $entry, string $layer)
     {
         $this->store = $store;
         $this->entry = $entry;
+        $this->layer = $layer;
     }
 }
 
@@ -30,6 +32,11 @@ public class Assets
     private map<string, Mounted> $catalog;
     private map<string, AssetRef> $refs;
 
+    /**
+     * Ids a layer covers on purpose, by layer and id.
+     */
+    private map<string, bool> $covers;
+
     public constructor(Device $device)
     {
         $this->device = $device;
@@ -38,6 +45,7 @@ public class Assets
         $this->decoders = map<type_id, DecodeThunk>();
         $this->catalog = map<string, Mounted>();
         $this->refs = map<string, AssetRef>();
+        $this->covers = map<string, bool>();
     }
 
     /**
@@ -60,18 +68,34 @@ public class Assets
     }
 
     /**
-     * Add a store. First hit wins when an id is already mounted.
+     * Say which ids `$layer` takes from the layers under it. Before those are mounted.
      */
-    public function mount(Store $store) : status<AssetError>
+    public function cover(string $layer, const array<string>& $ids) : void
+    {
+        foreach ($ids as const &$id) {
+            $this->covers["{$layer}:{$id}"] = true;
+        }
+    }
+
+    /**
+     * Add a store, the uppermost layer first. First hit wins when an id is already mounted: within a layer
+     * without a word, from another layer only when that one covers it.
+     */
+    public function mount(Store $store, layer: string $layer = '') : status<AssetError>
     {
         array<CatalogEntry> $entries = $store->entries();
 
         foreach ($entries as $entry) {
             if ($this->catalog->has($entry->id)) {
+                string $upper = $this->catalog[$entry->id]->layer;
+                if ($upper != $layer && !$this->covers->has("{$upper}:{$entry->id}")) {
+                    return .error(.covered($entry->id, $upper, $layer));
+                }
+
                 continue;
             }
 
-            $this->catalog[$entry->id] = Mounted($store, $entry);
+            $this->catalog[$entry->id] = Mounted($store, $entry, $layer);
         }
 
         return .ok;

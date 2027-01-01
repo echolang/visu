@@ -1,0 +1,113 @@
+#version 450
+
+// visu::graphics::MotionBlurPass, last step: what a shutter leaves of each pixel.
+//
+// Two questions, each asked along a line of its own, so things that cross smear each their own way:
+//   - what did this pixel show of its own surface and of what lies behind it: taps along the pixel's motion;
+//   - what nearer thing passed over it: taps along the longest motion that reaches here (motion_spread.comp).
+// A tap on such a thing counts for as long as that thing covers this pixel, which is known: it came by if the
+// tap lies within its smear. So the sum is the share of the time, and no weight has to be tuned.
+// After McGuire and others 2012, Guertin and others 2014 (two directions, the jittered tile) and Jimenez 2014
+// (an alpha over the rest instead of one normalised sum).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/motion_params.glsl"
+
+layout(set = 1, binding = 0) uniform sampler2D u_scene;
+layout(set = 1, binding = 1) uniform sampler2D u_field;
+layout(set = 1, binding = 2) uniform sampler2D u_reaching;
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_out;
+
+// pixels under which nothing smears
+const float STILL = 0.5;
+// share of its distance something has to be nearer to pass in front
+const float NEARER = 0.02;
+
+float noise(vec2 p)
+{
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+// how surely `there` lies before `here`, both in metres from the eye
+float before(float here, float there)
+{
+    return clamp((here - there) / (here * NEARER) - 0.5, 0.0, 1.0);
+}
+
+// how much a smear `v` passes over a point `off` pixels away along `way`, over what one tap of a line of
+// `whole` pixels stands for
+float passes(vec2 v, vec2 way, float off, float whole)
+{
+    float own = length(v);
+    if (own < STILL) {
+        return 0.0;
+    }
+    float along = abs(dot(v, way)) / own;
+    return clamp(own * 0.5 - off + 0.5, 0.0, 1.0) * along * along * whole / own;
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(u_shutter.xy);
+    if (any(greaterThanEqual(p, size))) {
+        return;
+    }
+    vec3 here = texelFetch(u_scene, p, 0).rgb;
+    float roll = noise(vec2(p));
+    // near the edge of a tile some pixels ask the next one, so no edge shows
+    ivec2 tiles = ivec2(u_tiles.xy);
+    vec2 spot = (vec2(p) + 0.5) / u_tiles.z;
+    float other = noise(vec2(p.yx) + 17.0) - 0.5;
+    vec2 inside = fract(spot) - 0.5;
+    if (abs(inside.x) > abs(inside.y)) {
+        spot.x += other * 0.5;
+    } else {
+        spot.y += other * 0.5;
+    }
+    vec2 over = texelFetch(u_reaching, clamp(ivec2(floor(spot)), ivec2(0), tiles - 1), 0).xy;
+    vec3 mine = texelFetch(u_field, p, 0).xyz;
+    float most = length(over);
+    float own = length(mine.xy);
+    if (max(most, own) < STILL) {
+        imageStore(u_out, p, vec4(here, 1.0));
+        return;
+    }
+
+    // 0 where all that comes by goes as this pixel does: one line answers both questions then
+    float apart = smoothstep(0.05, 0.25, length(over - mine.xy) / max(most, STILL));
+
+    vec3 kept = here;
+    if (own >= STILL) {
+        vec2 way = mine.xy / own;
+        int taps = int(clamp(ceil(own), 3.0, u_tiles.w));
+        vec3 sum = vec3(0.0);
+        for (int i = 0; i < taps; i++) {
+            float off = ((float(i) + roll) / float(taps) - 0.5) * own;
+            ivec2 at = clamp(ivec2(floor(vec2(p) + 0.5 + way * off)), ivec2(0), size - 1);
+            vec3 there = texelFetch(u_field, at, 0).xyz;
+            float near = before(mine.z, there.z);
+            float share = mix(1.0, min(passes(there.xy, way, abs(off), own), 1.0) * (1.0 - apart), near);
+            sum += mix(here, texelFetch(u_scene, at, 0).rgb, share);
+        }
+        kept = sum / float(taps);
+    }
+
+    if (most >= STILL && apart > 0.0) {
+        vec2 way = over / most;
+        int taps = int(clamp(ceil(most), 3.0, u_tiles.w));
+        vec4 sum = vec4(0.0);
+        for (int i = 0; i < taps; i++) {
+            float off = ((float(i) + roll) / float(taps) - 0.5) * most;
+            ivec2 at = clamp(ivec2(floor(vec2(p) + 0.5 + way * off)), ivec2(0), size - 1);
+            vec3 there = texelFetch(u_field, at, 0).xyz;
+            float share = before(mine.z, there.z) * passes(there.xy, way, abs(off), most) * apart;
+            sum += vec4(texelFetch(u_scene, at, 0).rgb, 1.0) * share;
+        }
+        if (sum.a > 0.0) {
+            kept = mix(kept, sum.rgb / sum.a, min(sum.a / float(taps), 1.0));
+        }
+    }
+
+    imageStore(u_out, p, vec4(kept, 1.0));
+}

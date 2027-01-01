@@ -1,0 +1,99 @@
+/**
+ * The clips a `BlendSpace` picked for one speed and one way, and how much of each. They share one phase, 0 to
+ * 1 a round: at 0 every one of them sets its first foot down, at `middle` its second, wherever that is in the
+ * clip's own time. So however different two gaits are, their feet come down together.
+ */
+
+namespace visu::animation;
+
+/**
+ * Two ways by two speeds.
+ */
+public const int32 BLEND_MOST = 4;
+
+public struct BlendMix
+{
+    public int32 $count;
+    public fixed_array<int32, 4> $clip;
+    public fixed_array<float32, 4> $weight;
+
+    /**
+     * How long each takes for a round, seconds, and where in it the second foot comes down.
+     */
+    public fixed_array<float32, 4> $seconds;
+    public fixed_array<float32, 4> $half;
+
+    /**
+     * The phase at which the second foot comes down: the mean of `half`, so that one clip alone, or several that
+     * agree, go at an even pace.
+     */
+    public float32 $middle;
+
+    /**
+     * How far a round of the mix goes, metres.
+     */
+    public float32 $metres;
+
+    /**
+     * Which kind of step it is, of those the seams of the space part.
+     */
+    public int32 $kind;
+
+    public constructor()
+    {
+        $this->count = 0;
+        $this->metres = 0.0f;
+        $this->kind = 0;
+        $this->middle = 0.5f;
+        for (int32 $i = 0; $i < BLEND_MOST; $i++) {
+            $this->clip[$i] = -1;
+            $this->weight[$i] = 0.0f;
+            $this->seconds[$i] = 0.0f;
+            $this->half[$i] = 0.5f;
+        }
+    }
+
+    /**
+     * Work out `middle` once all are in it.
+     */
+    internal function settle() : void
+    {
+        float32 $sum = 0.0f;
+        float32 $all = 0.0f;
+        for (int32 $i = 0; $i < $this->count; $i++) {
+            $sum = $sum + $this->half[$i] * $this->weight[$i];
+            $all = $all + $this->weight[$i];
+        }
+        if ($all > 0.0f) {
+            $this->middle = $sum / $all;
+        }
+    }
+
+    /**
+     * The row of `clip` that weighs most.
+     */
+    public const function lead() : int32
+    {
+        int32 $most = 0;
+        for (int32 $i = 1; $i < $this->count; $i++) {
+            if ($this->weight[$i] > $this->weight[$most]) {
+                $most = $i;
+            }
+        }
+
+        return $most;
+    }
+
+    /**
+     * Where clip `$i` is at `$phase`, seconds.
+     */
+    public const function moment(int32 $i, float32 $phase) : float32
+    {
+        float32 $half = $this->half[$i];
+        if ($phase < $this->middle) {
+            return $this->seconds[$i] * $half * $phase / $this->middle;
+        }
+
+        return $this->seconds[$i] * ($half + (1.0f - $half) * ($phase - $this->middle) / (1.0f - $this->middle));
+    }
+}

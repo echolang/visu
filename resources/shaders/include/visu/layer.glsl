@@ -28,4 +28,13 @@ vec3 layer_lift(vec3 world, vec3 normal, float along)
     return world + way * min(layers * step_ * open, away * 0.1);
 }
 
+// the same for a place counted from the eye that is seen whichever way it faces
+vec3 layer_lift_seen(vec3 seen, float along)
+{
+    float layers = abs(along) - 1.0;
+    float away = length(seen);
+    float step_ = layers <= 0.0 ? LAYER_NEAR : min(LAYER_NEAR + LAYER_FAR * max(away - 1.0, 0.0), LAYER_MOST);
+    return seen - seen / max(away, 1e-4) * min(layers * step_, away * 0.1);
+}
+
 #endif

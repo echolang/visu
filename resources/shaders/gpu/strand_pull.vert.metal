@@ -11,19 +11,6 @@ struct SkinPalette
     float4 u_skin_rows[1];
 };
 
-struct CameraUniforms
-{
-    float4x4 u_projection;
-    float4x4 u_view;
-    float4x4 u_projection_view;
-    float4x4 u_inverse_projection;
-    float4x4 u_inverse_projection_view;
-    float4 u_camera_position;
-    float4 u_resolution;
-    float4x4 u_prev_projection_view;
-    float4 u_jitter;
-};
-
 struct Words
 {
     uint words[1];
@@ -41,6 +28,19 @@ struct StrandDraw
 struct Detail
 {
     uint detail[1];
+};
+
+struct CameraUniforms
+{
+    float4x4 u_projection;
+    float4x4 u_view;
+    float4x4 u_projection_view;
+    float4x4 u_inverse_projection;
+    float4x4 u_inverse_projection_view;
+    float4 u_camera_position;
+    float4 u_resolution;
+    float4x4 u_prev_projection_view;
+    float4 u_jitter;
 };
 
 struct vs_out
@@ -67,15 +67,15 @@ float number(thread uint& seed)
 }
 
 static inline __attribute__((always_inline))
-uint vertex_at(thread const uint& rows, thread const int& k, thread const uint& side, constant StrandDraw& _502, const device Detail& _510)
+uint vertex_at(thread const uint& rows, thread const int& k, thread const uint& side, constant StrandDraw& _472, const device Detail& _480)
 {
-    return _502.u_from.x + (_510.detail[(rows + (uint(k) * 2u)) + side] * _502.u_from.y);
+    return _472.u_from.x + (_480.detail[(rows + (uint(k) * 2u)) + side] * _472.u_from.y);
 }
 
 static inline __attribute__((always_inline))
-float3 word3(thread const uint& at, const device Words& _481)
+float3 word3(thread const uint& at, const device Words& _451)
 {
-    return float3(as_type<float>(_481.words[at]), as_type<float>(_481.words[at + 1u]), as_type<float>(_481.words[at + 2u]));
+    return float3(as_type<float>(_451.words[at]), as_type<float>(_451.words[at + 1u]), as_type<float>(_451.words[at + 2u]));
 }
 
 static inline __attribute__((always_inline))
@@ -94,25 +94,25 @@ float4 slope(thread const float& t)
 }
 
 static inline __attribute__((always_inline))
-float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, thread const float& base, const device SkinPalette& _89)
+float4x4 skin_matrix(thread const uint4& joints, thread const float4& weights, thread const float& base, const device SkinPalette& _88)
 {
     uint b = uint(base + 0.5);
     uint4 at = uint4(b) + (joints * uint4(3u));
-    float4 r0 = (((_89.u_skin_rows[at.x] * weights.x) + (_89.u_skin_rows[at.y] * weights.y)) + (_89.u_skin_rows[at.z] * weights.z)) + (_89.u_skin_rows[at.w] * weights.w);
-    float4 r1 = (((_89.u_skin_rows[at.x + 1u] * weights.x) + (_89.u_skin_rows[at.y + 1u] * weights.y)) + (_89.u_skin_rows[at.z + 1u] * weights.z)) + (_89.u_skin_rows[at.w + 1u] * weights.w);
-    float4 r2 = (((_89.u_skin_rows[at.x + 2u] * weights.x) + (_89.u_skin_rows[at.y + 2u] * weights.y)) + (_89.u_skin_rows[at.z + 2u] * weights.z)) + (_89.u_skin_rows[at.w + 2u] * weights.w);
+    float4 r0 = (((_88.u_skin_rows[at.x] * weights.x) + (_88.u_skin_rows[at.y] * weights.y)) + (_88.u_skin_rows[at.z] * weights.z)) + (_88.u_skin_rows[at.w] * weights.w);
+    float4 r1 = (((_88.u_skin_rows[at.x + 1u] * weights.x) + (_88.u_skin_rows[at.y + 1u] * weights.y)) + (_88.u_skin_rows[at.z + 1u] * weights.z)) + (_88.u_skin_rows[at.w + 1u] * weights.w);
+    float4 r2 = (((_88.u_skin_rows[at.x + 2u] * weights.x) + (_88.u_skin_rows[at.y + 2u] * weights.y)) + (_88.u_skin_rows[at.z + 2u] * weights.z)) + (_88.u_skin_rows[at.w + 2u] * weights.w);
     return float4x4(float4(float4(r0.x, r1.x, r2.x, 0.0)), float4(float4(r0.y, r1.y, r2.y, 0.0)), float4(float4(r0.z, r1.z, r2.z, 0.0)), float4(float4(r0.w, r1.w, r2.w, 1.0)));
 }
 
 static inline __attribute__((always_inline))
-float4x4 bound(thread const uint& at, thread const float& base, const device SkinPalette& _89, const device Words& _481)
+float4x4 bound(thread const uint& at, thread const float& base, const device SkinPalette& _88, const device Words& _451)
 {
-    uint j = _481.words[at + 12u];
+    uint j = _451.words[at + 12u];
     uint4 joints = uint4(j & 255u, (j >> 8u) & 255u, (j >> 16u) & 255u, j >> 24u);
     uint4 param = joints;
-    float4 param_1 = unpack_unorm4x8_to_float(_481.words[at + 13u]);
+    float4 param_1 = unpack_unorm4x8_to_float(_451.words[at + 13u]);
     float param_2 = base;
-    return skin_matrix(param, param_1, param_2, _89);
+    return skin_matrix(param, param_1, param_2, _88);
 }
 
 static inline __attribute__((always_inline))
@@ -126,102 +126,104 @@ float4 self_shade_unpack(thread const uint2& bits, thread const float3x3& rotati
     float3 way = float3(float(extract_bits(int(bits.x), uint(0), uint(10))), float(extract_bits(int(bits.x), uint(10), uint(10))), float(extract_bits(int(bits.x), uint(20), uint(10)))) / float3(511.0);
     float mean = float(bits.y & 65535u) / 65535.0;
     float size = length(way);
-    float3 _380;
+    float3 _350;
     if (size > 9.9999997473787516355514526367188e-05)
     {
-        _380 = fast::normalize(rotation * way) * size;
+        _350 = fast::normalize(rotation * way) * size;
     }
     else
     {
-        _380 = float3(0.0);
+        _350 = float3(0.0);
     }
-    way = _380;
-    float4 _393;
+    way = _350;
+    float4 _363;
     if (hair)
     {
-        _393 = float4(way * 12.0, (-1.0) - (mean * 16.0));
+        _363 = float4(way * 12.0, (-1.0) - (mean * 16.0));
     }
     else
     {
-        _393 = float4(way, mean);
+        _363 = float4(way, mean);
     }
-    return _393;
+    return _363;
 }
 
 static inline __attribute__((always_inline))
 float self_shade_strands(thread const float4& shade, thread const float3& n)
 {
     float3 to = n + float3(0.0, 0.5, 0.0);
-    float _425;
+    float _395;
     if (shade.w > 0.0)
     {
-        _425 = 0.0;
+        _395 = 0.0;
     }
     else
     {
-        _425 = fast::max(((-1.0) - shade.w) + dot(shade.xyz, to * rsqrt(fast::max(dot(to, to), 9.9999997473787516355514526367188e-05))), 0.0);
+        _395 = fast::max(((-1.0) - shade.w) + dot(shade.xyz, to * rsqrt(fast::max(dot(to, to), 9.9999997473787516355514526367188e-05))), 0.0);
     }
-    return _425;
+    return _395;
 }
 
 static inline __attribute__((always_inline))
-float3 layer_lift(thread const float3& world, thread const float3& normal, thread const float& along, constant CameraUniforms& _258)
+float3 layer_lift_seen(thread const float3& seen, thread const float& along)
 {
     float layers = abs(along) - 1.0;
-    float3 to_eye = _258.u_camera_position.xyz - world;
-    float away = length(to_eye);
+    float away = length(seen);
+    float _261;
     if (layers <= 0.0)
     {
-        return world + (to_eye * ((layers * 0.00200000009499490261077880859375) / fast::max(away, 9.9999997473787516355514526367188e-05)));
+        _261 = 0.00200000009499490261077880859375;
     }
-    float3 way = to_eye / float3(fast::max(away, 9.9999997473787516355514526367188e-05));
-    float open = smoothstep(-0.25, 0.0500000007450580596923828125, dot(normal, way));
-    float step_ = fast::min(0.00200000009499490261077880859375 + (0.00120000005699694156646728515625 * fast::max(away - 1.0, 0.0)), 0.01400000043213367462158203125);
-    return world + (way * fast::min((layers * step_) * open, away * 0.100000001490116119384765625));
+    else
+    {
+        _261 = fast::min(0.00200000009499490261077880859375 + (0.00120000005699694156646728515625 * fast::max(away - 1.0, 0.0)), 0.01400000043213367462158203125);
+    }
+    float step_ = _261;
+    return seen - ((seen / float3(fast::max(away, 9.9999997473787516355514526367188e-05))) * fast::min(layers * step_, away * 0.100000001490116119384765625));
 }
 
-vertex vs_out vs(const device Words& _481 [[buffer(6)]], constant StrandDraw& _502 [[buffer(2)]], constant CameraUniforms& _258 [[buffer(3)]], const device Detail& _510 [[buffer(7)]], const device SkinPalette& _89 [[buffer(15)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
+vertex vs_out vs(const device Words& _451 [[buffer(6)]], constant StrandDraw& _472 [[buffer(2)]], const device Detail& _480 [[buffer(7)]], constant CameraUniforms& _1167 [[buffer(3)]], const device SkinPalette& _88 [[buffer(15)]], uint gl_InstanceIndex [[instance_id]], uint gl_VertexIndex [[vertex_id]])
 {
     vs_out out = {};
     uint hair = uint(int(gl_InstanceIndex));
-    uint lock = hair % _502.u_from.w;
-    uint own = hair / _502.u_from.w;
+    uint lock = hair % _472.u_from.w;
+    uint own = hair / _472.u_from.w;
     uint seed = ((lock * 1009u) + (own * 9176u)) + 17u;
-    uint head = _510.detail[_502.u_from.z + lock];
-    uint rows = _502.u_from.z + (head >> 6u);
+    uint head = _480.detail[_472.u_from.z + lock];
+    uint rows = _472.u_from.z + (head >> 6u);
     int last = int(head & 63u) - 1;
     uint param = seed;
-    float _684 = number(param);
-    float a = _684;
+    float _654 = number(param);
+    float a = _654;
     uint param_1 = seed + 1u;
-    float _689 = number(param_1);
-    float b = _689;
+    float _659 = number(param_1);
+    float b = _659;
     uint param_2 = seed + 2u;
-    float _694 = number(param_2);
-    float c = _694;
+    float _664 = number(param_2);
+    float c = _664;
     uint param_3 = seed + 3u;
-    float _699 = number(param_3);
-    float d = _699;
+    float _669 = number(param_3);
+    float d = _669;
     float stray = step(0.939999997615814208984375, d);
-    float along = float(int(gl_VertexIndex) >> 1) / float(_502.u_draw.w);
+    float along = float(int(gl_VertexIndex) >> 1) / float(_472.u_draw.w);
     uint param_4 = rows;
     int param_5 = 0;
     uint param_6 = 0u;
-    uint param_7 = vertex_at(param_4, param_5, param_6, _502, _510);
-    float3 root = word3(param_7, _481);
+    uint param_7 = vertex_at(param_4, param_5, param_6, _472, _480);
+    float3 root = word3(param_7, _451);
     uint param_8 = rows;
     int param_9 = last;
     uint param_10 = 0u;
-    uint param_11 = vertex_at(param_8, param_9, param_10, _502, _510);
+    uint param_11 = vertex_at(param_8, param_9, param_10, _472, _480);
     uint param_12 = rows;
     int param_13 = last / 2;
     uint param_14 = 0u;
-    uint param_15 = vertex_at(param_12, param_13, param_14, _502, _510);
-    float whole = length(word3(param_11, _481) - root) + length(word3(param_15, _481) - root);
+    uint param_15 = vertex_at(param_12, param_13, param_14, _472, _480);
+    float whole = length(word3(param_11, _451) - root) + length(word3(param_15, _451) - root);
     float lengthy = smoothstep(0.017999999225139617919921875, 0.0599999986588954925537109375, whole);
     uint param_16 = seed + 4u;
-    float _756 = number(param_16);
-    float late = _756;
+    float _726 = number(param_16);
+    float late = _726;
     float from = (late * late) * fast::min(0.300000011920928955078125, 0.0199999995529651641845703125 / fast::max(whole, 0.001000000047497451305389404296875));
     float s = mix(from, mix(1.0, 0.800000011920928955078125, a * a), along);
     float at = s * float(last);
@@ -241,13 +243,13 @@ vertex vs_out vs(const device Words& _481 [[buffer(6)]], constant StrandDraw& _5
         uint param_19 = rows;
         int param_20 = row[i];
         uint param_21 = 0u;
-        uint param_22 = vertex_at(param_19, param_20, param_21, _502, _510);
-        float3 left = word3(param_22, _481);
+        uint param_22 = vertex_at(param_19, param_20, param_21, _472, _480);
+        float3 left = word3(param_22, _451);
         uint param_23 = rows;
         int param_24 = row[i];
         uint param_25 = 1u;
-        uint param_26 = vertex_at(param_23, param_24, param_25, _502, _510);
-        float3 right = word3(param_26, _481);
+        uint param_26 = vertex_at(param_23, param_24, param_25, _472, _480);
+        float3 right = word3(param_26, _451);
         l += (left * w[i]);
         r += (right * w[i]);
         dl += (left * dw[i]);
@@ -255,82 +257,82 @@ vertex vs_out vs(const device Words& _481 [[buffer(6)]], constant StrandDraw& _5
     }
     float place = 0.5 + ((b - 0.5) * mix(2.900000095367431640625, 1.2400000095367431640625, smoothstep(0.0, 0.2599999904632568359375, s)));
     uint param_27 = (lock * 31u) + uint(b * 3.0);
-    float _907 = number(param_27);
-    float wisp = ((floor(b * 3.0) + 0.5) / 3.0) + ((_907 - 0.5) * 0.20000000298023223876953125);
+    float _877 = number(param_27);
+    float wisp = ((floor(b * 3.0) + 0.5) / 3.0) + ((_877 - 0.5) * 0.20000000298023223876953125);
     place = mix(place, wisp, ((0.550000011920928955078125 * lengthy) * smoothstep(0.3499999940395355224609375, 1.0, s)) * (1.0 - stray));
     float3 position = mix(l, r, float3(place));
     float3 way = mix(dl, dr, float3(place));
     uint param_28 = rows;
     int param_29 = k;
     uint param_30 = 0u;
-    uint v0 = vertex_at(param_28, param_29, param_30, _502, _510);
+    uint v0 = vertex_at(param_28, param_29, param_30, _472, _480);
     uint param_31 = rows;
     int param_32 = k + 1;
     uint param_33 = 0u;
-    uint v1 = vertex_at(param_31, param_32, param_33, _502, _510);
+    uint v1 = vertex_at(param_31, param_32, param_33, _472, _480);
     uint param_34 = rows;
     int param_35 = k;
     uint param_36 = 1u;
-    uint r0 = vertex_at(param_34, param_35, param_36, _502, _510);
+    uint r0 = vertex_at(param_34, param_35, param_36, _472, _480);
     uint param_37 = rows;
     int param_38 = k + 1;
     uint param_39 = 1u;
-    uint r1 = vertex_at(param_37, param_38, param_39, _502, _510);
+    uint r1 = vertex_at(param_37, param_38, param_39, _472, _480);
     uint param_40 = v0 + 5u;
     uint param_41 = v1 + 5u;
-    float3 nl = mix(word3(param_40, _481), word3(param_41, _481), float3(t));
+    float3 nl = mix(word3(param_40, _451), word3(param_41, _451), float3(t));
     uint param_42 = r0 + 5u;
     uint param_43 = r1 + 5u;
-    float3 nr = mix(word3(param_42, _481), word3(param_43, _481), float3(t));
+    float3 nr = mix(word3(param_42, _451), word3(param_43, _451), float3(t));
     float3 n = fast::normalize(mix(nl, nr, float3(fast::clamp(place, 0.0, 1.0))));
     way = fast::normalize(way + (n * 9.9999997473787516355514526367188e-06));
     float3 across = fast::normalize(cross(way, n) + float3(9.9999999747524270787835121154785e-07));
     float grown = fast::min(s * 5.0, 1.0);
     float round_ = 1.0 - ((4.0 * (b - 0.5)) * (b - 0.5));
-    float height = (((mix(0.3499999940395355224609375, 1.0, lengthy) * (c - 0.449999988079071044921875)) * (0.5 + (0.5 * round_))) * _502.u_shape.y) * (1.0 + ((1.60000002384185791015625 * stray) * s));
+    float height = (((mix(0.3499999940395355224609375, 1.0, lengthy) * (c - 0.449999988079071044921875)) * (0.5 + (0.5 * round_))) * _472.u_shape.y) * (1.0 + ((1.60000002384185791015625 * stray) * s));
     float turn = 6.283185482025146484375 * d;
     height += ((((stray * s) * s) * mix(0.00150000001303851604461669921875, 0.0089999996125698089599609375, lengthy)) * (0.300000011920928955078125 + a));
-    float2 wander = (((float2(sin((s * (5.0 + (9.0 * a))) + turn), cos((s * (4.0 + (8.0 * c))) + (turn * 1.7000000476837158203125))) * _502.u_shape.z) * (0.3499999940395355224609375 + ((3.0 * stray) * s))) * grown) * mix(0.449999988079071044921875, 1.0, lengthy);
+    float2 wander = (((float2(sin((s * (5.0 + (9.0 * a))) + turn), cos((s * (4.0 + (8.0 * c))) + (turn * 1.7000000476837158203125))) * _472.u_shape.z) * (0.3499999940395355224609375 + ((3.0 * stray) * s))) * grown) * mix(0.449999988079071044921875, 1.0, lengthy);
     position += ((n * ((height * grown) + (wander.x * 0.60000002384185791015625))) + (across * wander.y));
     uint near = (b < 0.5) ? v0 : r0;
     uint next = (b < 0.5) ? v1 : r1;
     uint param_44 = near;
-    float param_45 = float(_502.u_draw.x);
-    float4x4 _1143 = bound(param_44, param_45, _89, _481) * (1.0 - t);
+    float param_45 = float(_472.u_draw.x);
+    float4x4 _1113 = bound(param_44, param_45, _88, _451) * (1.0 - t);
     uint param_46 = next;
-    float param_47 = float(_502.u_draw.x);
-    float4x4 _1152 = bound(param_46, param_47, _89, _481) * t;
-    float4x4 skin = float4x4(_1143[0] + _1152[0], _1143[1] + _1152[1], _1143[2] + _1152[2], _1143[3] + _1152[3]);
-    float4x4 model = _502.u_model * skin;
-    float3 world = (model * float4(position, 1.0)).xyz;
+    float param_47 = float(_472.u_draw.x);
+    float4x4 _1122 = bound(param_46, param_47, _88, _451) * t;
+    float4x4 skin = float4x4(_1113[0] + _1122[0], _1113[1] + _1122[1], _1113[2] + _1122[2], _1113[3] + _1122[3]);
+    float4x4 model = _472.u_model * skin;
+    float3 seen_at = (float3x3(_472.u_model[0].xyz, _472.u_model[1].xyz, _472.u_model[2].xyz) * (skin * float4(position, 1.0)).xyz) + (_472.u_model[3].xyz - _1167.u_camera_position.xyz);
     float3 along_world = fast::normalize(float3x3(model[0].xyz, model[1].xyz, model[2].xyz) * way);
-    float3 to_eye = _258.u_camera_position.xyz - world;
+    float3 to_eye = -seen_at;
     float away = length(to_eye);
     float3 side = fast::normalize(cross(along_world, to_eye) + float3(9.9999999747524270787835121154785e-07));
-    float pixel = (away * 2.0) / (_258.u_projection[1].y * _258.u_resolution.y);
-    float thick = (_502.u_shape.x * (0.75 + (0.5 * a))) * (1.0 - (0.699999988079071044921875 * smoothstep(0.60000002384185791015625, 1.0, along)));
-    float _1240;
-    if (any(_258.u_jitter.xy != float2(0.0)))
+    float pixel = (away * 2.0) / (_1167.u_projection[1].y * _1167.u_resolution.y);
+    float thick = (_472.u_shape.x * (0.75 + (0.5 * a))) * (1.0 - (0.699999988079071044921875 * smoothstep(0.60000002384185791015625, 1.0, along)));
+    float _1230;
+    if (any(_1167.u_jitter.xy != float2(0.0)))
     {
-        _1240 = fast::max(stray, smoothstep(0.64999997615814208984375, 1.0, along));
+        _1230 = fast::max(stray, smoothstep(0.64999997615814208984375, 1.0, along));
     }
     else
     {
-        _1240 = 0.0;
+        _1230 = 0.0;
     }
-    float alone = _1240;
-    float half_ = fast::max(thick, (((abs(pixel) * _502.u_shape.w) * mix(0.62000000476837158203125, 1.0, lengthy)) * mix(1.0, 0.4199999868869781494140625, alone)) * 0.5);
+    float alone = _1230;
+    float half_ = fast::max(thick, (((abs(pixel) * _472.u_shape.w) * mix(0.62000000476837158203125, 1.0, lengthy)) * mix(1.0, 0.4199999868869781494140625, alone)) * 0.5);
     half_ *= mix(1.0, mix(0.119999997317790985107421875, 1.0, smoothstep(0.0, 0.010999999940395355224609375, (s - from) * whole)), lengthy);
     float edge = ((int(gl_VertexIndex) & 1) == 0) ? (-1.0) : 1.0;
-    world += (side * (edge * half_));
-    out.v_position = world;
+    seen_at += (side * (edge * half_));
+    out.v_position = _1167.u_camera_position.xyz + seen_at;
     out.v_normal = fast::normalize(float3x3(model[0].xyz, model[1].xyz, model[2].xyz) * n);
     out.v_along = along_world;
-    uint2 param_48 = uint2(_481.words[near + 14u], _481.words[(near + 14u) + 1u]);
+    uint2 param_48 = uint2(_451.words[near + 14u], _451.words[(near + 14u) + 1u]);
     float3x3 param_49 = float3x3(model[0].xyz, model[1].xyz, model[2].xyz);
     float3 param_50 = out.v_normal;
     float4 shade0 = self_shade_unpack(param_48, param_49, param_50);
-    uint2 param_51 = uint2(_481.words[next + 14u], _481.words[(next + 14u) + 1u]);
+    uint2 param_51 = uint2(_451.words[next + 14u], _451.words[(next + 14u) + 1u]);
     float3x3 param_52 = float3x3(model[0].xyz, model[1].xyz, model[2].xyz);
     float3 param_53 = out.v_normal;
     float4 shade1 = self_shade_unpack(param_51, param_52, param_53);
@@ -339,18 +341,17 @@ vertex vs_out vs(const device Words& _481 [[buffer(6)]], constant StrandDraw& _5
     out.v_over = self_shade_strands(param_54, param_55);
     out.v_side = side;
     uint param_56 = (lock * 31u) + 7u;
-    float _1377 = number(param_56);
-    float own_lock = _1377 - 0.5;
+    float _1371 = number(param_56);
+    float own_lock = _1371 - 0.5;
     float open = fast::clamp(((0.37999999523162841796875 + ((c - 0.449999988079071044921875) * 0.23999999463558197021484375)) + ((d - 0.5) * 0.0599999986588954925537109375)) + (own_lock * 0.17000000178813934326171875), 0.07999999821186065673828125, 0.62000000476837158203125);
     open = mix(0.4199999868869781494140625 + ((c - 0.5) * 0.300000011920928955078125), open, lengthy);
     out.v_strand = float4(edge, s, open, fract((a * 7.0) + d));
-    out.v_material = _502.u_draw.z;
-    float layers = mix(abs(as_type<float>(_481.words[(v0 + 8u) + 3u])), abs(as_type<float>(_481.words[(v1 + 8u) + 3u])), t);
-    float3 param_57 = world;
-    float3 param_58 = fast::normalize(to_eye);
-    float param_59 = layers;
-    world = layer_lift(param_57, param_58, param_59, _258);
-    out.gl_Position = _258.u_projection_view * float4(world, 1.0);
+    out.v_material = _472.u_draw.z;
+    float layers = mix(abs(as_type<float>(_451.words[(v0 + 8u) + 3u])), abs(as_type<float>(_451.words[(v1 + 8u) + 3u])), t);
+    float3 param_57 = seen_at;
+    float param_58 = layers;
+    seen_at = layer_lift_seen(param_57, param_58);
+    out.gl_Position = (_1167.u_projection_view * float4(seen_at, 0.0)) + float4(0.0, 0.0, _1167.u_projection[3].z, 0.0);
     return out;
 }
 

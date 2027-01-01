@@ -7,7 +7,7 @@
 namespace visu::graphics;
 
 use visu::geo::AABB;
-use visu::math::Vec3;
+use visu::math::{Vec3, Vec4};
 
 /**
  * People in view whose place is kept, and the metres left round each for hair and cloth that swing.
@@ -21,6 +21,11 @@ private const float32 PEOPLE_ROOM = 0.25f;
  */
 private const float32 PEOPLE_PAGES = 8.0f;
 private const float32 PEOPLE_PAGES_SLACK = 2.0f;
+
+/**
+ * Metres, as the lens brings them, past which a hair's way is shorter than a pixel (`hair_smooth.frag`).
+ */
+private const float32 PEOPLE_SMOOTH = 6.0f;
 
 public class PeopleLight
 {
@@ -51,6 +56,18 @@ public class PeopleLight
      * 0.68 mm) over his 3.5.
      */
     public Vec3 $spread = Vec3(0.00105f, 0.00039f, 0.00019f);
+
+    /**
+     * Whether hair is drawn together along the way it runs, and how: metres along a hair, pixels of that at
+     * most, pixels across it, and metres a hair may lie behind what it is laid over.
+     */
+    public bool $hairSmooth = true;
+    public Vec4 $hairReach = Vec4(0.0008f, 2.2f, 0.65f, 0.02f);
+
+    /**
+     * The shade hair throws on the skin beside it: metres it reaches, and how dark it is where hair is all round.
+     */
+    public Vec4 $hairShade = Vec4(0.0045f, 1.0f, 0.0f, 0.0f);
 
     /**
      * Someone is in view this frame.
@@ -132,6 +149,23 @@ public class PeopleLight
 
         $this->paged = $this->lampPages && $this->active() && $this->nearest < $reach;
         return $this->paged;
+    }
+
+    /**
+     * Whether somebody stands near enough for their hair to be drawn together, and how. It lets go with
+     * the metres, so nobody sees it end.
+     */
+    internal const function smooths() : bool
+    {
+        return $this->hairSmooth && $this->active() && $this->nearest < PEOPLE_SMOOTH;
+    }
+
+    internal const function smoothing() : Vec4
+    {
+        float32 $near = std::math::clamp((PEOPLE_SMOOTH - $this->nearest) / (PEOPLE_SMOOTH * 0.5f), 0.0f, 1.0f);
+        Vec4 $reach = $this->hairReach;
+        $reach->z = 0.15f + (std::math::max($reach->z, 0.15f) - 0.15f) * $near;
+        return $reach;
     }
 
     internal const function active() : bool

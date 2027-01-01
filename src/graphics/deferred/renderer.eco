@@ -228,32 +228,14 @@ public class DeferredRenderer
     public Wind $wind;
 
     /**
-     * What falls round the eye; nothing until a weather says so.
-     */
-    public Precipitation $fall;
-
-    /**
-     * What stands under a roof, for whatever falls and what it wets.
+     * What stands over every spot round the eye, drawn in frames a `RenderFeature` asks for it.
      */
     public ShelterMap $shelter;
-
-    /**
-     * Flashes of lightning: the weather's `LightningPart` strikes them.
-     */
-    public Lightning $lightning = Lightning();
-    private FallPass? $fallPass = null;
 
     /**
      * Fires, smoke, dust, sprays: nothing until a `ParticleSystem` or a `burst` fills it.
      */
     public ParticleField $particles;
-
-    /**
-     * How wet, flooded and white everything out in the open is; nothing until a weather says so.
-     */
-    public SurfaceWeather $surfaces;
-    private SurfaceWeatherPass? $surfacePass = null;
-    private SurfaceWeatherPass? $mirrorSurfacePass = null;
 
     /**
      * Brushes and gizmos an editor lays over the ground; none until it shows some.
@@ -332,6 +314,14 @@ public class DeferredRenderer
     private array<OutlineCaster?> $outliners;
     private array<TransparentCaster?> $blenders;
     private SceneViews $views;
+
+    /**
+     * What works on the picture between the passes, in attach order, and where each of them draws, recast once at attach.
+     */
+    private array<RenderFeature> $features;
+    private array<SurfaceFeature?> $surfacers;
+    private array<PictureFeature?> $painters;
+    private FeatureFrame? $at = null;
     private OutlineData $outline;
     private OutlineStyle[4] $outlineStyles;
 
@@ -370,9 +360,7 @@ public class DeferredRenderer
         $this->atmosphere = null;
         $this->post = PostChain($device, $this->background);
         $this->veiled = VeiledSky($device);
-        $this->fall = Precipitation();
         $this->shelter = ShelterMap($device);
-        $this->surfaces = SurfaceWeather();
         $this->aa = null;
         $this->transparent = null;
         $this->sunShadows = SunShadows($device, $settings->smoothShadows, $settings->restingShadows);
@@ -383,6 +371,9 @@ public class DeferredRenderer
         $this->reflectors = arr::room<ReflectionCaster?>(8);
         $this->outliners = arr::room<OutlineCaster?>(8);
         $this->blenders = arr::room<TransparentCaster?>(8);
+        $this->features = arr::room<RenderFeature>(4);
+        $this->surfacers = arr::room<SurfaceFeature?>(4);
+        $this->painters = arr::room<PictureFeature?>(4);
         $this->views = SceneViews();
         $this->splitGeometry = $settings->splitGeometry;
         $this->scene = GpuScene($device, $settings->scene);
@@ -470,10 +461,7 @@ public class DeferredRenderer
         $this->clouds->resolution = $q->cloudResolution;
         $this->clouds->steps = $q->cloudSteps;
         $this->clouds->lightSteps = $q->cloudLightSteps;
-        $this->fall->detail = $q->fallDetail;
-        $this->fall->splashes = $q->fallSplashes;
         $this->particles->detail = $q->particleDetail;
-        $this->surfaces->ripples = $q->fallSplashes;
         Exposure $exposure = $this->exposure;
         $exposure->auto = $q->toneMapping;
         $this->exposure = $exposure;
@@ -547,6 +535,19 @@ public class DeferredRenderer
         $this->outliners->push($outliner);
         TransparentCaster? $blender = $drawer as TransparentCaster?;
         $this->blenders->push($blender);
+    }
+
+    /**
+     * Ask `$feature` in every scene frame from now on, after those attached before it. Before the first frame, or its
+     * programs are built in the middle of one.
+     */
+    public function attach(RenderFeature $feature) : void
+    {
+        $this->features->push($feature);
+        SurfaceFeature? $surfacer = $feature as SurfaceFeature?;
+        PictureFeature? $painter = $feature as PictureFeature?;
+        $this->surfacers->push($surfacer);
+        $this->painters->push($painter);
     }
 
     /**
@@ -657,7 +658,7 @@ public class DeferredRenderer
         $this->rays->settle();
         if (!$this->warmed && $this->view->isScene()) {
             $this->warmed = true;
-            guard warmPipelines($ctx, $gpu) else ($e) {
+            guard warmPipelines($ctx, $gpu, $this->features) else ($e) {
                 die($e->message());
             }
         }
@@ -699,9 +700,8 @@ public class DeferredRenderer
         CameraData? $eye = $ctx->frame->find<CameraData>();
         if ($eye != null) {
             CameraData $view = guard $eye;
-            $this->lightning->step(visu::runtime::seconds(), $view);
-            $this->sky->flash = $this->lightning->light();
             if ($scene) {
+                $this->beginFeatures($ctx, $gpu, $view, $gbuffer);
                 $this->particles->add($ctx, $view);
             }
         }
@@ -754,8 +754,11 @@ public class DeferredRenderer
             $this->addDecals($pipeline, $gpu);
         }
 
-        if ($scene && $this->surfaces->active()) {
-            $this->addSurfaces($ctx, $gpu, $gbuffer);
+        if ($scene && $eye != null) {
+            FeatureFrame $at = guard $this->at;
+            foreach ($this->surfacers as $surfacer) {
+                $surfacer?->surfaces($at);
+            }
         }
 
         if ($scene && $this->enclosures->rooms->camera != null) {
@@ -767,7 +770,7 @@ public class DeferredRenderer
         LightClusterData? $clusters = $ctx->frame->find<LightClusterData>();
         if ($scene && $clusters != null) {
             LightClusterData $lit = guard $clusters;
-            bool $everywhere = !$lamps || $this->fall->falling() || $this->lightning->active() || $this->particles->lit || waterSeen($ctx->frame);
+            bool $everywhere = !$lamps || ($this->at?->pages ?? false) || $this->particles->lit || waterSeen($ctx->frame);
             bool $faces = $lamps && $this->people->takesPages();
             $lit->atlas->wanted = $everywhere || $faces;
             $lit->atlas->people = $faces;
@@ -1105,7 +1108,6 @@ public class DeferredRenderer
         if ($waterNow != null) {
             WaterFrame $held = guard $waterNow;
             if ($held->active) {
-                $held->rings = $this->surfaces->rings();
                 $held->hazed = $this->veil->active();
                 if ($held->mirror) {
                     $this->addMirror($ctx, $gpu, $env, $held, $lighting, $fogLit, $sun, $moon);
@@ -1119,6 +1121,11 @@ public class DeferredRenderer
             }
         }
 
+        if ($this->people->smooths()) {
+            TargetRef $lit = $ctx->frame->get<LightPassData>()->target;
+            $present = addHairSmooth($pipeline, $gpu, $present, $this->people->smoothing(), $this->people->hairShade, $lit->width, $lit->height);
+        }
+
         AntiAliasStage $aa = guard $this->aa;
         $present = $aa->resolve($ctx, $this->antiAliasing, $present);
         // before the lens: a reflection is not out of focus because the camera is
@@ -1127,11 +1134,11 @@ public class DeferredRenderer
             $present = $this->particles->draw($pipeline, $gpu, $present, $fogLit, $aa->width, $aa->height);
         }
 
-        if ($this->fall->falling() || $this->lightning->active()) {
-            $present = $this->addFall($pipeline, $gpu, $present, $fogLit, $aa->width, $aa->height);
+        if (!$this->painters->empty()) {
+            $present = $this->paintFeatures($present, $fogLit, $aa->width, $aa->height);
         }
 
-        if ($this->motionBlur->shutter > 0.0f && $aa->temporal) {
+        if ($this->motionBlur->open() && $aa->temporal) {
             $present = addMotionBlur($pipeline, $gpu, $this->motionBlur, $present, $aa->width, $aa->height);
         }
 
@@ -1145,7 +1152,42 @@ public class DeferredRenderer
     }
 
     /**
-     * Lay out the map of what keeps the rain off, in a frame somebody asks it.
+     * Have every feature say what it wants of this frame.
+     */
+    private function beginFeatures(RenderContext $ctx, DeferredGpu $gpu, CameraData $camera, GBufferData $gbuffer) : void
+    {
+        if ($this->at == null) {
+            $this->at = FeatureFrame($ctx, $gpu, $camera, $gbuffer, $this->shelter);
+        }
+
+        FeatureFrame $at = guard $this->at;
+        $at->renew($ctx, $camera, $gbuffer);
+        foreach ($this->features as $feature) {
+            $feature->begin($at);
+        }
+
+        $this->sky->flash = $at->flash;
+    }
+
+    private function paintFeatures(TextureRef $present, const FogLighting& $light, int32 $width, int32 $height) : TextureRef
+    {
+        FeatureFrame $at = guard $this->at;
+        $at->light = $light;
+        $at->width = $width;
+        $at->height = $height;
+        TextureRef $shown = $present;
+        foreach ($this->painters as $painter) {
+            PictureFeature $paints = guard $painter else {
+                continue;
+            }
+            $shown = $paints->picture($at, $shown);
+        }
+
+        return $shown;
+    }
+
+    /**
+     * Lay out the map of what stands over the land, in a frame somebody asked it.
      */
     private function seekShelter(RenderContext $ctx) : void
     {
@@ -1153,55 +1195,12 @@ public class DeferredRenderer
         CameraData $camera = guard $ctx->frame->find<CameraData>() else {
             return;
         }
-        $this->fall->step(visu::runtime::seconds(), $camera->position);
-        if (!$this->shelter->enabled || (!$this->fall->falling() && !$this->surfaces->active())) {
-            $this->shelter->idle();
+        if (!$this->shelter->look($camera->position)) {
             return;
         }
 
-        $this->shelter->want($camera->position);
         $this->scene->sheltered = $this->shelter->frustum;
         $ctx->frame->set(ShelterData($ctx->pipeline->importTexture('shelter.map', $this->shelter->texture())));
-    }
-
-    private function addSurfaces(RenderContext $ctx, DeferredGpu $gpu, GBufferData $gbuffer) : void
-    {
-        CameraData $camera = guard $ctx->frame->find<CameraData>() else {
-            return;
-        }
-        if ($this->surfacePass == null) {
-            $this->surfacePass = SurfaceWeatherPass($gpu, $this->surfaces, $this->shelter, mirrored: false);
-            $this->mirrorSurfacePass = SurfaceWeatherPass($gpu, $this->surfaces, $this->shelter, mirrored: true);
-        }
-
-        SurfaceWeatherPass $pass = guard $this->surfacePass;
-        $pass->on($gbuffer, $camera);
-        $ctx->pipeline->add($pass);
-        WaterFrame $water = guard $ctx->frame->find<WaterFrame>() else {
-            return;
-        }
-        GBufferData $mirror = guard $water->gbuffer else {
-            return;
-        }
-        if ($water->active && $water->mirror && $this->surfaces->snow > 0.0f) {
-            SurfaceWeatherPass $second = guard $this->mirrorSurfacePass;
-            $second->on($mirror, $water->camera);
-            $ctx->pipeline->add($second);
-        }
-    }
-
-    private function addFall(Pipeline $pipeline, DeferredGpu $gpu, TextureRef $scene, const FogLighting& $light, int32 $width, int32 $height) : TextureRef
-    {
-        if ($this->fallPass == null) {
-            $this->fallPass = FallPass($gpu, $this->fall, $this->shelter, $this->lightning);
-        }
-
-        FallPass $pass = guard $this->fallPass;
-        TargetRef $target = $pipeline->createTarget('fall', $width, $height);
-        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .rgba16f));
-        $pass->over($scene, $target, $light);
-        $pipeline->add($pass);
-        return $output;
     }
 
     /**
@@ -1331,10 +1330,11 @@ public class DeferredRenderer
         $this->transparent = null;
         $this->veiled->destroy();
         $this->shelter->destroy();
-        $this->fallPass = null;
+        foreach ($this->features as $feature) {
+            $feature->destroy();
+        }
+
         $this->particles->destroy();
-        $this->surfacePass = null;
-        $this->mirrorSurfacePass = null;
         $this->cloudLayer?->destroy();
         $this->cloudLayer = null;
         Atmosphere? $air = $this->atmosphere;
@@ -1353,7 +1353,7 @@ public class DeferredRenderer
 
     /**
      * A drawer holds the renderer it fills, so whatever still names one would keep the whole
-     * world: the lists, the fillers that joined the last frame and the views it was drawn for.
+     * world: the lists, the features, the fillers that joined the last frame and the views it was drawn for.
      */
     private function letGo() : void
     {
@@ -1363,6 +1363,10 @@ public class DeferredRenderer
         $this->reflectors->clear();
         $this->outliners->clear();
         $this->blenders->clear();
+        $this->features->clear();
+        $this->surfacers->clear();
+        $this->painters->clear();
+        $this->at = null;
         $this->geometry->reset();
         $this->views = SceneViews();
     }

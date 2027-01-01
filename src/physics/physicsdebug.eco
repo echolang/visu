@@ -5,21 +5,19 @@
  * frame, which is fine for a debug view and nothing else. The `physics.debug` flag or the
  * `physics debug` verb switches it.
  *
- * Each `Vehicle` adds its suspension and tires (`drawVehicleDebug`) unless `debugVehicles` is
- * off (`physics debug vehicles off`, `physics.debug.vehicles`). Those draw over the scene, depth
- * test off: the springs sit inside the wheel wells, where the car's own model would hide them.
+ * Every `PhysicsDebugSource` of the world adds its own lines. Those draw over the scene, depth test
+ * off, as they mostly sit inside the models they explain.
  */
 
 namespace visu::physics;
 
 use visu::app::{Flags, flags};
-use visu::components::Vehicle;
 use visu::ecs::Entities;
 use visu::graphics::{
     DebugLines, DeferredRenderer, Device, GeometryFiller, GpuPass, PipelineError, Raster, RenderContext,
     RenderEncoder, SCENE_VIEW_GBUFFER, SceneDrawer, SceneViews, ShaderProgram, debugLineLayout, debugLinePass
 };
-use visu::math::{Vec3, Vec4, length};
+use visu::math::{Vec3, Vec4};
 
 public class PhysicsDebug : SceneDrawer, GeometryFiller
 {
@@ -30,7 +28,7 @@ public class PhysicsDebug : SceneDrawer, GeometryFiller
     private GpuPass? $pass;
 
     /**
-     * The vehicles' lines and the pass that draws them over the scene.
+     * The sources' lines and the pass that draws them over the scene.
      */
     private DebugLines $xray;
     private GpuPass? $xrayPass;
@@ -60,9 +58,6 @@ public class PhysicsDebug : SceneDrawer, GeometryFiller
             if ($bag->has('physics.debug')) {
                 $this->world->showDebug($bag->bool('physics.debug', false));
             }
-            if ($bag->has('physics.debug.vehicles')) {
-                $this->world->debugVehicles = $bag->bool('physics.debug.vehicles', true);
-            }
         }
 
         if (!$this->world->debugging) {
@@ -83,18 +78,8 @@ public class PhysicsDebug : SceneDrawer, GeometryFiller
         }
 
         $this->xray->clear();
-        if ($this->world->debugVehicles) {
-            visu::profile::begin('vehicles');
-            float32 $g = length($this->world->gravity());
-            foreach ($entities->view<Vehicle>() as $e => &$v) {
-                PhysicsBody $body = guard $this->world->body($e) else {
-                    continue;
-                }
-
-                Vehicle& $held = $v;
-                drawVehicleDebug($this->xray, $held, $body, $g);
-            }
-            visu::profile::end();
+        foreach ($this->world->debugSources as &$source) {
+            $source->drawDebug($entities, $this->world, $this->xray);
         }
 
         $this->ensurePass();

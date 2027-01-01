@@ -7,6 +7,7 @@
 namespace visu::asset;
 
 use json;
+use visu::animation::{JointTree, SKIN_MAX_JOINTS, Skeleton};
 use visu::math::{Mat4, Quat, Vec3, Vec4, inverse};
 
 internal struct GltfSkin
@@ -222,7 +223,6 @@ internal function gltfSkeleton(GltfFile $file, int32 $index, const Mat4& $origin
 
     // joint parent by skin index; a joint whose node parent is not a joint is a root
     array<int32> $skinParent = arr::room<int32>($n as usize);
-    array<int32> $depth = arr::room<int32>($n as usize);
     int32 $rootAbove = -2;
     $j = 0;
     while ($j < $n) {
@@ -242,7 +242,6 @@ internal function gltfSkeleton(GltfFile $file, int32 $index, const Mat4& $origin
         }
 
         $skinParent[] = $p;
-        $depth[] = 0;
         $j = $j + 1;
     }
 
@@ -259,24 +258,28 @@ internal function gltfSkeleton(GltfFile $file, int32 $index, const Mat4& $origin
             $walk = $skinParent[$walk as usize];
         }
 
-        $depth[$j as usize] = $d;
         $j = $j + 1;
     }
 
-    // stable order by depth: every parent lands before its children
+    // depth first, brothers in the file's order: what hangs on a joint lies in one run behind it
     array<int32> $order = arr::room<int32>($n as usize);
-    int32 $level = 0;
-    while (($order->count() as int32) < $n) {
-        $j = 0;
-        while ($j < $n) {
-            if ($depth[$j as usize] == $level) {
-                $order[] = $j;
-            }
-
-            $j = $j + 1;
+    array<int32> $open = arr::room<int32>($n as usize);
+    for (int32 $root = 0; $root < $n; $root++) {
+        if ($skinParent[$root as usize] >= 0) {
+            continue;
         }
-
-        $level = $level + 1;
+        $open[] = $root;
+        while (!$open->empty()) {
+            int32 $at = $open[$open->count() - 1];
+            $open->pop();
+            $order[] = $at;
+            // the last one in is the first one out
+            for (int32 $child = $n - 1; $child >= 0; $child--) {
+                if ($skinParent[$child as usize] == $at) {
+                    $open[] = $child;
+                }
+            }
+        }
     }
 
     array<int32> $remap = arr::room<int32>($n as usize);
@@ -320,7 +323,7 @@ internal function gltfSkeleton(GltfFile $file, int32 $index, const Mat4& $origin
     }
 
     Mat4 $rootOffset = inverse($origin) * $above;
-    Skeleton $skeleton = Skeleton($names, $parents, $positions, $orientations, $scales, $inverseBind, $rootOffset);
+    Skeleton $skeleton = Skeleton(JointTree($names, $parents), $positions, $orientations, $scales, $inverseBind, $rootOffset);
     return .ok(GltfSkinBuild($skeleton, $remap));
 }
 
