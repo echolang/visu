@@ -62,13 +62,45 @@ public class ComputeEncoder : ComputeEncoderProtocol
             die("bindTexture: '{$texture->desc->label}' is not shaderRead");
         }
         mtl::Texture $mt = guard $texture->handle->texture else {
-            die('metal: compute texture handle is empty');
+            die("metal: compute texture '{$texture->desc->label}' at slot {$slot} is destroyed");
         }
         mtl::SamplerState $ss = guard $sampler->handle->sampler else {
             die('metal: compute sampler handle is empty');
         }
         $this->enc->setTexture($mt, index: $slot);
         $this->enc->setSamplerState($ss, index: $slot);
+    }
+
+    public function bindTextureTable(TextureTable $table) : void
+    {
+        assert(!$this->ended, 'bindTextureTable after endCompute');
+        $table->refresh();
+        MetalTextureTable $t = guard $table->handle->table else {
+            die('metal: texture table handle is empty');
+        }
+        $this->enc->setBuffer($t->buffer, 0, index: METAL_TEXTURE_TABLE_SLOT);
+        $this->enc->useResources($t->resident, .read);
+    }
+
+    public function bindAccel(AccelStructure $accel) : void
+    {
+        assert(!$this->ended, 'bindAccel after endCompute');
+        assert($accel->kind == AccelKind::top, 'bindAccel takes a top level');
+        $this->enc->setAccelerationStructure(mtlAccel($accel), index: METAL_RAY_SLOT);
+    }
+
+    public function bindStorageTexture(uint32 $slot, Texture $texture) : void
+    {
+        assert(!$this->ended, 'bindStorageTexture after endCompute');
+        assert($slot < STORAGE_TEXTURE_SLOTS, 'storage texture slot');
+        assert(($texture->desc->usage & TEXTURE_STORAGE) != 0, 'bindStorageTexture: made without TEXTURE_STORAGE');
+        if ($texture->state != ResourceState::storage) {
+            die("bindStorageTexture: '{$texture->desc->label}' is not in the storage state");
+        }
+        mtl::Texture $mt = guard $texture->handle->texture else {
+            die('metal: storage texture handle is empty');
+        }
+        $this->enc->setTexture($mt, index: STORAGE_TEXTURE_BASE + $slot);
     }
 
     public function bindStorage(uint32 $slot, Buffer $buffer, uint64 $offset = 0) : void
@@ -79,6 +111,17 @@ public class ComputeEncoder : ComputeEncoderProtocol
             die('metal: storage buffer handle is empty');
         }
         $this->enc->setBuffer($buf, $offset as uint32, index: METAL_STORAGE_BASE + $slot);
+    }
+
+    public function bindStorage(uint32 $slot, transient: TransientSlice $slice) : void
+    {
+        assert(!$this->ended, 'bindStorage after endCompute');
+        assert($slot < STORAGE_SLOTS, 'storage slot');
+        assert($slice->frameSlot == $this->device->slot, 'transient from another frame');
+        mtl::Buffer $ring = guard $this->device->slots[$this->device->slot]->ring->buffer else {
+            die('metal: uniform ring is empty');
+        }
+        $this->enc->setBuffer($ring, $slice->offset as uint32, index: METAL_STORAGE_BASE + $slot);
     }
 
     public function dispatch(uint32 $x, uint32 $y = 1, uint32 $z = 1) : void
@@ -96,6 +139,29 @@ public class ComputeEncoder : ComputeEncoderProtocol
             mtl::Size($x as usize, $y as usize, $z as usize),
             mtl::Size($g->x as usize, $g->y as usize, $g->z as usize)
         );
+    }
+
+    public function dispatchIndirect(Buffer $arguments, uint64 $offset = 0) : void
+    {
+        assert(!$this->ended, 'dispatchIndirect after endCompute');
+        ComputeProgram $kernel = guard $this->kernel else {
+            die('dispatchIndirect before setKernel');
+        }
+        mtl::Buffer $args = guard $arguments->handle->buffer else {
+            die('metal: indirect buffer handle is empty');
+        }
+        WorkgroupSize $g = $kernel->group;
+        $this->enc->dispatchThreadgroups(
+            $args,
+            $offset,
+            mtl::Size($g->x as usize, $g->y as usize, $g->z as usize)
+        );
+    }
+
+    public function barrier() : void
+    {
+        assert(!$this->ended, 'barrier after endCompute');
+        // serial dispatch plus hazard tracking already orders every dispatch here
     }
 
     public function endCompute() : void

@@ -1,0 +1,57 @@
+#version 450
+
+// visu::graphics::ReceiverMask: a workgroup a cascade turns what receiver_mark left into the picture the
+// cull reads and halves it level after level
+layout(local_size_x = 64) in;
+
+#include "visu/receiver_mark.glsl"
+
+layout(set = 2, binding = 16, r32f) uniform writeonly image2D u_levels;
+
+shared float s_far[32][32];
+
+void main()
+{
+    int cascade = int(gl_WorkGroupID.x);
+    int t = int(gl_LocalInvocationID.x);
+    ivec2 at = receiver_level_at(cascade, 0);
+    int side = RECEIVER_SIDE;
+    int first = cascade * RECEIVER_SIDE * RECEIVER_SIDE;
+
+    // level 0 and, of each four cells, level 1
+    ivec2 up = receiver_level_at(cascade, 1);
+    int half_ = side / 2;
+    for (int i = t; i < half_ * half_; i += 64) {
+        ivec2 p = ivec2(i % half_, i / half_);
+        float far = -1.0;
+        for (int k = 0; k < 4; k++) {
+            ivec2 c = p * 2 + ivec2(k & 1, k >> 1);
+            uint cell = cells[first + c.y * side + c.x];
+            float v = cell == 0u ? -1.0 : uintBitsToFloat(cell) - 1.0;
+            imageStore(u_levels, at + c, vec4(v));
+            far = max(far, v);
+        }
+        s_far[p.y][p.x] = far;
+        imageStore(u_levels, up + p, vec4(far));
+    }
+    barrier();
+
+    // the coarser ones in place, a texel kept where its first child was
+    int gap = 1;
+    for (int level = 2; level < RECEIVER_LEVELS; level++) {
+        half_ /= 2;
+        up = receiver_level_at(cascade, level);
+        for (int i = t; i < half_ * half_; i += 64) {
+            ivec2 p = ivec2(i % half_, i / half_);
+            ivec2 c = p * gap * 2;
+            float far = max(
+                max(s_far[c.y][c.x], s_far[c.y][c.x + gap]),
+                max(s_far[c.y + gap][c.x], s_far[c.y + gap][c.x + gap])
+            );
+            s_far[c.y][c.x] = far;
+            imageStore(u_levels, up + p, vec4(far));
+        }
+        gap *= 2;
+        barrier();
+    }
+}

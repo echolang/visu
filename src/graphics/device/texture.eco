@@ -17,6 +17,11 @@ public class Texture : GpuObject
     public ResourceState $state;
     public const TextureDesc $desc;
     public const bool $imported;
+
+    /**
+     * The mean colour of a cooked texture, linear: its last mip. White until an upload knows.
+     */
+    public visu::math::Vec3 $mean = visu::math::Vec3(1.0f);
     private bool $dead;
 
     public constructor(Device $device, string $name, TextureDesc $desc)
@@ -96,6 +101,9 @@ public class Texture : GpuObject
     {
         $this->dead = false;
         $this->device->counts->noteTextureCreated();
+        if (!$this->imported) {
+            $this->device->ledger->add($this->desc->label, textureBytes($this->desc));
+        }
     }
 
     public const function layers() : int32
@@ -126,6 +134,7 @@ public class Texture : GpuObject
             return;
         }
 
+        $this->device->ledger->remove($this->desc->label, textureBytes($this->desc));
         $this->device->destroyTexture($this->handle);
         // Metal destroyTexture is a no-op. The handle stays in this device's grave
         // until beginFrame has waited out the slot, or the caller releaseRetired()
@@ -181,7 +190,8 @@ public class Texture : GpuObject
 
     /**
      * Write a texel rectangle of one cube face or array slice. Every other upload lands here,
-     * so the rect, face and size checks live here once and the backends only copy.
+     * so the rect, face and size checks and the in-frame upload count live here once and the
+     * backends only copy. The count is the rect's tight bytes, whatever the source's row pitch.
      */
     public function upload(
         rect: int32 $x,
@@ -203,6 +213,9 @@ public class Texture : GpuObject
             'Texture.upload: rect past the mip'
         );
         $this->device->uploadTexture($this, $x, $y, $width, $height, $mip, $face, $src, $bytes, $bytesPerRow);
+        if ($this->device->inFrame()) {
+            $this->device->draws->upload(mipByteCount($this->desc->format, $width, $height));
+        }
     }
 
     /**

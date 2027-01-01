@@ -1,0 +1,230 @@
+/**
+ * The two light cubes under a covered sky: what the environment's blended states hold, mixed towards an
+ * overcast dome of the deck's colour. Whoever is lit by the sky reads them through `IblData` like any
+ * others (surfaces, water, glass, people, the exposure meter), so none of them has a rule of its own.
+ * They are drawn again only when the blend or the veil has moved by a step nobody sees, and there are
+ * none while the sky is open.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec4};
+
+/**
+ * How far the blend, the closing and (in shares of itself) the deck's light move before the cubes are
+ * drawn again.
+ */
+internal const float32 VEIL_STEP = 0.004f;
+internal const float32 VEIL_LIGHT_STEP = 0.012f;
+
+internal struct VeiledSkyUniforms
+{
+    public Mat4 $projection;
+    public Mat4 $view;
+
+    /**
+     * The deck in rgb, how far it is closed in w.
+     */
+    public Vec4 $deck;
+
+    /**
+     * x the blend towards the second state, y the level drawn, z 1 for irradiance, w the level's
+     * roughness.
+     */
+    public Vec4 $params;
+}
+
+internal class VeiledSky
+{
+    private Device $device;
+    private Texture? $irradiance = null;
+    private Texture? $prefilter = null;
+    private bool $drawn = false;
+    private IblBlend $blend = IblBlend();
+    private Vec4 $deck = Vec4(0.0f);
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+    }
+
+    /**
+     * The cubes for `$env`, made on first use.
+     */
+    public function ensure(const IblQuality& $ibl) : void
+    {
+        if ($this->irradiance != null) {
+            return;
+        }
+
+        $this->irradiance = $this->cube('ibl.irradiance.veiled', $ibl->irradianceSize, 1);
+        $this->prefilter = $this->cube('ibl.prefilter.veiled', $ibl->prefilterSize, $ibl->prefilterMips);
+        $this->drawn = false;
+    }
+
+    private const function cube(string $name, int32 $size, int32 $mips) : Texture
+    {
+        TextureDesc $desc = TextureDesc($format: .rgba16f, $width: $size, $height: $size);
+        $desc->kind = .cube;
+        $desc->mips = $mips;
+        $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET | TEXTURE_TRANSFER_SRC | TEXTURE_TRANSFER_DST;
+        $desc->label = $name;
+        return Texture($this->device, $name, $desc);
+    }
+
+    public function irradianceCube() : Texture
+    {
+        Texture $held = guard $this->irradiance;
+        return $held;
+    }
+
+    public function prefilterCube() : Texture
+    {
+        Texture $held = guard $this->prefilter;
+        return $held;
+    }
+
+    /**
+     * Whether what is drawn no longer stands for this blend and veil.
+     */
+    public const function stale(const IblBlend& $blend, Vec4 $deck) : bool
+    {
+        if (!$this->drawn || $blend->from != $this->blend->from || $blend->to != $this->blend->to) {
+            return true;
+        }
+
+        float32 $light = $this->deck->x + $this->deck->y + $this->deck->z;
+        float32 $now = $deck->x + $deck->y + $deck->z;
+        return std::math::abs($blend->weight - $this->blend->weight) > VEIL_STEP
+            || std::math::abs($deck->w - $this->deck->w) > VEIL_STEP
+            || std::math::abs($now - $light) > VEIL_LIGHT_STEP * $light;
+    }
+
+    public function keep(IblBlend $blend, Vec4 $deck) : void
+    {
+        $this->drawn = true;
+        $this->blend = $blend;
+        $this->deck = $deck;
+    }
+
+    /**
+     * The states behind them were baked anew.
+     */
+    public function forget() : void
+    {
+        $this->drawn = false;
+    }
+
+    public function destroy() : void
+    {
+        $this->irradiance?->destroy();
+        $this->prefilter?->destroy();
+        $this->irradiance = null;
+        $this->prefilter = null;
+        $this->drawn = false;
+    }
+}
+
+/**
+ * Draws both cubes, every face and level: 42 small draws.
+ */
+internal class VeiledSkyPass : Pass
+{
+    private DeferredGpu $gpu;
+    private VeiledSky $sky;
+    private Environment $environment;
+    private Vec4 $deck = Vec4(0.0f);
+    private TextureRef? $to = null;
+    private TextureRef? $gloss = null;
+
+    /**
+     * The maps of the two blended states in this frame's graph.
+     */
+    private array<IblStateRefs> $states = array<IblStateRefs>();
+
+    public constructor(DeferredGpu $gpu, VeiledSky $sky, Environment $environment, Vec4 $deck)
+    {
+        $this->deck = $deck;
+        $this->gpu = $gpu;
+        $this->sky = $sky;
+        $this->environment = $environment;
+    }
+
+    /**
+     * The veiled cubes in this frame's graph, for the maps of the two blended states. Adds this pass when they have to be drawn again.
+     */
+    public function join(Pipeline $pipeline, IblStateRefs $from, IblStateRefs $towards) : IblStateRefs
+    {
+        $this->states->push($from);
+        $this->states->push($towards);
+        TextureRef $irradiance = $pipeline->importTexture('ibl.irradiance.veiled', $this->sky->irradianceCube());
+        TextureRef $prefilter = $pipeline->importTexture('ibl.prefilter.veiled', $this->sky->prefilterCube());
+        $this->to = $irradiance;
+        $this->gloss = $prefilter;
+        if ($this->sky->stale($this->environment->blend, $this->deck)) {
+            $pipeline->add($this);
+        }
+
+        return IblStateRefs($irradiance, $prefilter);
+    }
+
+    public function name() : string
+    {
+        return 'deferred.skyveil';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        Environment $env = $this->environment;
+        foreach ($this->states as const &$state) {
+            $io->reads($state->irradiance);
+            $io->reads($state->prefilter);
+        }
+
+        TextureRef $irradiance = guard $this->to;
+        TextureRef $prefilter = guard $this->gloss;
+        $io->writes($irradiance);
+        $io->writes($prefilter);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        ShaderProgram $program = guard $this->gpu->shaders->program('veiled_sky') else ($e) {
+            return .error(.shader($e));
+        }
+        Environment $env = $this->environment;
+        IblState $a = $env->states[$env->clampState($env->blend->from) as usize];
+        IblState $b = $env->states[$env->clampState($env->blend->to) as usize];
+        GpuPass $pass = $this->gpu->cubePass($program, captureRaster());
+        VeiledSkyUniforms $u;
+        $u->projection = captureProjection();
+        $u->view = Mat4();
+        $u->deck = $this->deck;
+        $u->params = Vec4($env->blend->weight, 0.0f, 1.0f, 1.0f);
+        $this->draw($ctx, $pass, $u, $a->irradiance, $b->irradiance, $this->sky->irradianceCube());
+        int32 $mips = $env->ibl->prefilterMips;
+        for (int32 $mip = 0; $mip < $mips; $mip++) {
+            $u->params = Vec4($env->blend->weight, $mip as float32, 0.0f, ($mip as float32) / (($mips - 1) as float32));
+            $this->draw($ctx, $pass, $u, $a->prefilter, $b->prefilter, $this->sky->prefilterCube());
+        }
+
+        $ctx->device->transitionTexture($this->sky->irradianceCube(), ResourceState::shaderRead);
+        $ctx->device->transitionTexture($this->sky->prefilterCube(), ResourceState::shaderRead);
+        $this->sky->keep($env->blend, $this->deck);
+        return .ok;
+    }
+
+    private function draw(RenderContext $ctx, GpuPass $pass, VeiledSkyUniforms $u, Texture $a, Texture $b, Texture $target) : void
+    {
+        for (int32 $face = 0; $face < CUBE_FACES; $face++) {
+            $u->view = captureView($face);
+            RenderEncoder $enc = beginFace($ctx->device, $target, $face, $u->params->y as int32);
+            $pass->bind($enc);
+            $enc->upload($u, slot: 0);
+            $enc->bindTexture(0, $a, $this->gpu->cube);
+            $enc->bindTexture(1, $b, $this->gpu->cube);
+            $this->gpu->skyCube->draw($enc);
+            $enc->endRender();
+        }
+    }
+}

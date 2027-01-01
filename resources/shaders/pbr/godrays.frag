@@ -1,5 +1,8 @@
 #version 450
 
+// a frame with clouds: their shadow over the first kilometres of the ray darkens its haze too
+#pragma visu variant clouds VISU_CLOUDS=1
+
 // Light-shaft march at shaft resolution. Each texel walks its view ray through the height
 // fog against the key light's cascades and writes (S, visible share, distance, 1): S is the
 // shadowed, transmitted optical depth of the marched part, the visible share is the lit
@@ -11,9 +14,35 @@ layout(location = 0) out vec4 frag_rays;
 
 #include "visu/godrays_uniforms.glsl"
 #include "visu/shadow.glsl"
+#include "visu/noise.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
 layout(set = 1, binding = 11) uniform sampler2DArray shadowmap;
+
+#ifdef VISU_CLOUDS
+#include "visu/cloud_shade.glsl"
+layout(std140, set = 0, binding = 2) uniform CloudShadeUniforms {
+    vec4 u_cloud_place;
+    vec4 u_cloud_light;
+};
+layout(set = 1, binding = 1) uniform sampler2D cloud_shadow;
+
+// metres of the ray the clouds' shadow is looked up along, and in how many places
+const float CLOUD_RAY_REACH = 6000.0;
+const int CLOUD_RAY_TAPS = 4;
+
+// the share of the haze along the ray that the clouds leave lit
+float clouds_along(vec3 dir, float dist, float jitter)
+{
+    float reach = min(dist, CLOUD_RAY_REACH);
+    float sum = 0.0;
+    for (int i = 0; i < CLOUD_RAY_TAPS; i++) {
+        vec3 at = u_camera_position.xyz + dir * (reach * (float(i) + jitter) / float(CLOUD_RAY_TAPS));
+        sum += at.y < u_cloud_place.w ? cloud_shade(cloud_shadow, u_cloud_place, u_cloud_light, at) : 1.0;
+    }
+    return sum / float(CLOUD_RAY_TAPS);
+}
+#endif
 
 // light-space depth slack so a lit surface does not shadow the air right above it
 #define GODRAY_BIAS 0.0015
@@ -26,12 +55,6 @@ float godrays_transmittance(float dy, float t)
     float x = max(k * dy * t, -60.0);
     float optical = abs(x) < 1e-4 ? d0 * t * (1.0 - 0.5 * x) : d0 * (1.0 - exp(-x)) / (k * dy);
     return exp(-optical);
-}
-
-// interleaved gradient noise: a per-pixel offset the frame jitter walks
-float godrays_ign(vec2 pixel)
-{
-    return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
 
 void main()
@@ -58,7 +81,7 @@ void main()
     float tStart = min(u_gr_prev_camera.w, tMax);
     int steps = int(u_gr_march.x + 0.5);
     float dt = (tMax - tStart) / float(steps);
-    float jitter = fract(godrays_ign(gl_FragCoord.xy) + u_gr_march.z);
+    float jitter = fract(interleaved_gradient_noise(gl_FragCoord.xy) + u_gr_march.z);
     float dy = dir.y;
     float d0 = u_gr_march.w;
     float k = u_gr_medium.x;
@@ -96,6 +119,12 @@ void main()
     // the step sum only estimates the share; the unshadowed integral is exact: 1 - e^{-tau}
     float share = total > 1e-12 ? lit / total : 1.0;
     float nearT = godrays_transmittance(dy, tMax);
+#ifdef VISU_CLOUDS
+    float near = share * cloud_shade(cloud_shadow, u_cloud_place, u_cloud_light, u_camera_position.xyz + dir * (tMax * 0.5));
+    float lasting = near * (godrays_transmittance(dy, tStart) - nearT);
+    frag_rays = vec4(lasting, share * clouds_along(dir, dist, jitter), dist, 1.0);
+    return;
+#endif
     float s = share * (godrays_transmittance(dy, tStart) - nearT);
     // the visible share of the marched segment, not the whole ray: a tree's shadow is a few
     // metres of a kilometre of haze, and averaged over all of it no shaft would ever read

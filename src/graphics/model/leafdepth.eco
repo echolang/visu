@@ -1,0 +1,278 @@
+/**
+ * How open each leaf of a model lies in its crown: 1 in the skin, near 0 in the heart. Worked out
+ * once when the model is built, from how much leaf stands over and beside each place, and kept in
+ * the length of the arena vertex's tangent sign (`gpu/model_pull.vert`), which held 1 before.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, cross, length, max, min};
+
+/**
+ * Cells along the longest side of a crown.
+ */
+internal const int32 LEAF_CELLS = 16;
+
+/**
+ * Share of the light a layer of cards takes: they hang at every angle and are half holes.
+ */
+internal const float32 LEAF_COVER = 0.35f;
+
+/**
+ * What counts from above and from each of the four sides.
+ */
+internal const float32 LEAF_FROM_ABOVE = 0.4f;
+internal const float32 LEAF_FROM_SIDE = 0.15f;
+
+/**
+ * How much more open than the mean leaf one has to lie to count as wholly open.
+ */
+internal const float32 LEAF_WHOLE = 1.3f;
+
+/**
+ * The least a leaf keeps, so the length never loses the sign beside it.
+ */
+internal const float32 LEAF_LEAST = 0.02f;
+
+/**
+ * A box of cells over one level's leaves.
+ */
+internal struct LeafGrid
+{
+    public Vec3 $corner;
+    public float32 $cell;
+    public int32 $x;
+    public int32 $y;
+    public int32 $z;
+
+    public const function count() : int32
+    {
+        return $this->x * $this->y * $this->z;
+    }
+
+    public const function at(int32 $x, int32 $y, int32 $z) : int32
+    {
+        return ($y * $this->z + $z) * $this->x + $x;
+    }
+}
+
+private function leafHeld(int32 $i, int32 $n) : int32
+{
+    return std::math::max(0, std::math::min($i, $n - 1));
+}
+
+/**
+ * Write how open the vertices of the `$leaf` slots lie into `$form`, level by level. O(vertices).
+ */
+internal function leafDepth(ModelForm $form, const array<bool>& $leaf) : void
+{
+    for (usize $l = 0; $l + 1 < $form->lodStart->count(); $l++) {
+        leafLevel($form, $leaf, $form->lodStart[$l], $form->lodStart[$l + 1]);
+    }
+}
+
+private function leafLevel(ModelForm $form, const array<bool>& $leaf, int32 $first, int32 $end) : void
+{
+    bool $any = false;
+    Vec3 $lo = Vec3(0.0f);
+    Vec3 $hi = Vec3(0.0f);
+    for (int32 $i = $first; $i < $end; $i++) {
+        $m = $form->meshlets[$i];
+        if (!$leaf[$m->slot]) {
+            continue;
+        }
+        for (int32 $v = 0; $v < $m->vertices; $v++) {
+            $p = formPosition($form, $form->vertexList[$m->firstVertex + $v]);
+            if (!$any) {
+                $lo = $p;
+                $hi = $p;
+                $any = true;
+            }
+            $lo = min($lo, $p);
+            $hi = max($hi, $p);
+        }
+    }
+
+    $size = $hi - $lo;
+    float32 $longest = std::math::max($size->x, std::math::max($size->y, $size->z));
+    if (!$any || $longest <= 0.0f) {
+        return;
+    }
+
+    float32 $cell = $longest / (LEAF_CELLS as float32);
+    $grid = LeafGrid(
+        $corner: $lo,
+        $cell: $cell,
+        $x: ($size->x / $cell) as int32 + 1,
+        $y: ($size->y / $cell) as int32 + 1,
+        $z: ($size->z / $cell) as int32 + 1
+    );
+    $open = leafOpen($grid, leafArea($form, $leaf, $first, $end, $grid));
+
+    float32 $sum = 0.0f;
+    float32 $leaves = 0.0f;
+    for (int32 $i = $first; $i < $end; $i++) {
+        $m = $form->meshlets[$i];
+        if (!$leaf[$m->slot]) {
+            continue;
+        }
+        for (int32 $v = 0; $v < $m->vertices; $v++) {
+            $sum = $sum + leafSample($grid, $open, formPosition($form, $form->vertexList[$m->firstVertex + $v]));
+            $leaves = $leaves + 1.0f;
+        }
+    }
+
+    // against the common leaf, not the best one: the tip of a slim tree sees more than all the rest
+    float32 $whole = std::math::max($sum / $leaves * LEAF_WHOLE, 0.0001f);
+    for (int32 $i = $first; $i < $end; $i++) {
+        $m = $form->meshlets[$i];
+        if (!$leaf[$m->slot]) {
+            continue;
+        }
+        for (int32 $v = 0; $v < $m->vertices; $v++) {
+            uint32 $vertex = $form->vertexList[$m->firstVertex + $v];
+            float32 $share = leafSample($grid, $open, formPosition($form, $vertex)) / $whole;
+            // position 3, uv 2, normal 3, tangent 3: its sign
+            usize $at = ($vertex as usize) * ($form->stride as usize) + 11;
+            float32 $signed = std::math::max(LEAF_LEAST, std::math::min($share, 1.0f));
+            if (mem::bit_cast<float32, uint32>($form->words[$at]) < 0.0f) {
+                $signed = 0.0f - $signed;
+            }
+            $form->words[$at] = mem::bit_cast<uint32, float32>($signed);
+        }
+    }
+}
+
+/**
+ * Layers of leaf in each cell: the area of the cards whose middle lies there over a cell's face.
+ */
+private function leafArea(ModelForm $form, const array<bool>& $leaf, int32 $first, int32 $end, const LeafGrid& $grid) : array<float32>
+{
+    $out = arr::room<float32>($grid->count() as usize);
+    for (int32 $c = 0; $c < $grid->count(); $c++) {
+        $out[] = 0.0f;
+    }
+
+    float32 $face = $grid->cell * $grid->cell;
+    for (int32 $i = $first; $i < $end; $i++) {
+        $m = $form->meshlets[$i];
+        if (!$leaf[$m->slot]) {
+            continue;
+        }
+        for (int32 $t = $m->firstTriangle; $t < $m->firstTriangle + $m->triangles; $t++) {
+            uint32 $word = $form->triangles[$t];
+            $a = formPosition($form, $form->vertexList[$m->firstVertex + (($word & 255) as int32)]);
+            $b = formPosition($form, $form->vertexList[$m->firstVertex + ((($word >> 8) & 255) as int32)]);
+            $c = formPosition($form, $form->vertexList[$m->firstVertex + ((($word >> 16) & 255) as int32)]);
+            float32 $layers = length(cross($b - $a, $c - $a)) * 0.5f / $face;
+            // over the eight cells round its middle, or the light slips between the cards
+            LeafPlace $place = leafPlace($grid, ($a + $b + $c) / 3.0f);
+            for (int32 $k = 0; $k < 8; $k++) {
+                int32 $at = leafCorner($grid, $place, $k);
+                $out[$at] = $out[$at] + $layers * leafWeight($place, $k);
+            }
+        }
+    }
+
+    return $out;
+}
+
+/**
+ * The share of light from above and from the four sides that gets to the middle of each cell.
+ */
+private function leafOpen(const LeafGrid& $grid, const array<float32>& $layers) : array<float32>
+{
+    $open = arr::room<float32>($grid->count() as usize);
+    for (int32 $c = 0; $c < $grid->count(); $c++) {
+        $open[] = 0.0f;
+    }
+
+    for (int32 $z = 0; $z < $grid->z; $z++) {
+        for (int32 $x = 0; $x < $grid->x; $x++) {
+            leafSweep($open, $layers, $grid->at($x, $grid->y - 1, $z), $grid->at(0, 0, 0) - $grid->at(0, 1, 0), $grid->y, LEAF_FROM_ABOVE);
+        }
+    }
+
+    for (int32 $y = 0; $y < $grid->y; $y++) {
+        for (int32 $z = 0; $z < $grid->z; $z++) {
+            leafSweep($open, $layers, $grid->at(0, $y, $z), 1, $grid->x, LEAF_FROM_SIDE);
+            leafSweep($open, $layers, $grid->at($grid->x - 1, $y, $z), -1, $grid->x, LEAF_FROM_SIDE);
+        }
+        for (int32 $x = 0; $x < $grid->x; $x++) {
+            leafSweep($open, $layers, $grid->at($x, $y, 0), $grid->x, $grid->z, LEAF_FROM_SIDE);
+            leafSweep($open, $layers, $grid->at($x, $y, $grid->z - 1), 0 - $grid->x, $grid->z, LEAF_FROM_SIDE);
+        }
+    }
+
+    return $open;
+}
+
+/**
+ * Light that comes in at cell `$at` and walks `$steps` cells `$step` apart, thinner after each.
+ */
+private function leafSweep(array<float32>& $open, const array<float32>& $layers, int32 $at, int32 $step, int32 $steps, float32 $share) : void
+{
+    float32 $passed = 0.0f;
+    int32 $c = $at;
+    for (int32 $i = 0; $i < $steps; $i++) {
+        float32 $here = $layers[$c] * LEAF_COVER;
+        $open[$c] = $open[$c] + $share * std::math::exp(0.0f - $passed - $here * 0.5f);
+        $passed = $passed + $here;
+        $c = $c + $step;
+    }
+}
+
+/**
+ * `$open` at `$p`, mixed from the eight cells round it.
+ */
+private function leafSample(const LeafGrid& $grid, const array<float32>& $open, Vec3 $p) : float32
+{
+    LeafPlace $place = leafPlace($grid, $p);
+    float32 $sum = 0.0f;
+    for (int32 $k = 0; $k < 8; $k++) {
+        $sum = $sum + $open[leafCorner($grid, $place, $k)] * leafWeight($place, $k);
+    }
+
+    return $sum;
+}
+
+/**
+ * Where a point lies among the middles of the cells: the lowest of the eight round it, and how far
+ * it is from there to the next.
+ */
+internal struct LeafPlace
+{
+    public int32 $x;
+    public int32 $y;
+    public int32 $z;
+    public Vec3 $share;
+}
+
+private function leafPlace(const LeafGrid& $grid, Vec3 $p) : LeafPlace
+{
+    $q = ($p - $grid->corner) / $grid->cell - Vec3(0.5f);
+    $low = Vec3(std::math::floor($q->x), std::math::floor($q->y), std::math::floor($q->z));
+    return LeafPlace($x: $low->x as int32, $y: $low->y as int32, $z: $low->z as int32, $share: $q - $low);
+}
+
+private function leafCorner(const LeafGrid& $grid, const LeafPlace& $place, int32 $k) : int32
+{
+    return $grid->at(
+        leafHeld($place->x + ($k & 1), $grid->x),
+        leafHeld($place->y + (($k >> 1) & 1), $grid->y),
+        leafHeld($place->z + (($k >> 2) & 1), $grid->z)
+    );
+}
+
+private function leafWeight(const LeafPlace& $place, int32 $k) : float32
+{
+    return leafShare($place->share->x, $k & 1) * leafShare($place->share->y, ($k >> 1) & 1) * leafShare($place->share->z, ($k >> 2) & 1);
+}
+
+private function leafShare(float32 $f, int32 $side) : float32
+{
+    if ($side == 1) {
+        return $f;
+    }
+    return 1.0f - $f;
+}

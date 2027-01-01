@@ -21,6 +21,16 @@ public class MusicPlayer
     private bool $switching;
     private Timer? $switchTimer;
 
+    /**
+     * Ends the track a `fadeOut` takes down.
+     */
+    private Timer? $fadeTimer = null;
+
+    /**
+     * 0 to 1 over the music, while somebody speaks.
+     */
+    private float32 $ducked = 1.0f;
+
     public constructor(ma::Engine $engine)
     {
         assert(hasMain(), 'MusicPlayer requires a main event loop');
@@ -49,7 +59,7 @@ public class MusicPlayer
 
     public function register(string $name, Track $track) : status<PlayerError>
     {
-        bool $here = guard io::exists($track->path) else ($e) {
+        bool $here = guard std::fs::exists($track->path) else ($e) {
             return .error(.missingFile($track->path));
         }
         if (!$here) {
@@ -79,8 +89,12 @@ public class MusicPlayer
         return $this->collect($directory, $exts);
     }
 
-    public function play(string $name) : status<PlayerError>
+    /**
+     * From its beginning, coming up over `$fadeIn` seconds.
+     */
+    public function play(string $name, fadeIn: float32 $fadeIn = 0.0f) : status<PlayerError>
     {
+        $this->endFade();
         if ($this->switching) {
             $this->cancelSwitch();
         }
@@ -97,6 +111,13 @@ public class MusicPlayer
         guard $this->stopCurrent() else ($e) {
             return .error($e);
         }
+        $sound->setVolume($this->ducked);
+        // a fade before this one would still hold it down
+        $sound->setFade(1.0f, 1.0f, 0);
+        if ($fadeIn > 0.0f) {
+            $sound->setFade(0.0f, 1.0f, $this->frames($fadeIn));
+        }
+
         guard $sound->start() else ($e) {
             return .error(.engine($e));
         }
@@ -105,11 +126,87 @@ public class MusicPlayer
     }
 
     /**
+     * Go to `$seconds` of the current track. Nothing without one.
+     */
+    public function seek(float32 $seconds) : status<PlayerError>
+    {
+        ma::Sound $sound = guard $this->currentTrack?->sound else {
+            return .ok;
+        }
+        guard $sound->seek(seconds: std::math::max($seconds, 0.0f)) else ($e) {
+            return .error(.engine($e));
+        }
+        return .ok;
+    }
+
+    /**
+     * Hold the current track where it is, or go on with it.
+     */
+    public function hold(bool $on) : status<PlayerError>
+    {
+        ma::Sound $sound = guard $this->currentTrack?->sound else {
+            return .ok;
+        }
+        status<ma::Error> $done = .ok;
+        if ($on) {
+            $done = $sound->stop();
+        } else {
+            $done = $sound->start();
+        }
+
+        guard $done else ($e) {
+            return .error(.engine($e));
+        }
+        return .ok;
+    }
+
+    /**
+     * Take the current track down over `$seconds`, then stop it. Whatever is played meanwhile ends it at once.
+     */
+    public function fadeOut(float32 $seconds) : void
+    {
+        ma::Sound $sound = guard $this->currentTrack?->sound else {
+            return;
+        }
+        $this->endFade();
+        $sound->setFade(-1.0f, 0.0f, $this->frames($seconds));
+        MusicPlayer $me = $this;
+        $this->fadeTimer = defer((std::math::max($seconds, 0.0f) * 1000.0f) as int64, function() : void {
+            $me->fadeTimer = null;
+            $me->stop();
+        });
+    }
+
+    /**
+     * How much of itself the music is heard at, 0 to 1.
+     */
+    public function duck(float32 $level) : void
+    {
+        if ($level == $this->ducked) {
+            return;
+        }
+
+        $this->ducked = $level;
+        $this->currentTrack?->sound?->setVolume($level);
+        $this->nextTrack?->sound?->setVolume($level);
+    }
+
+    private function endFade() : void
+    {
+        Timer $timer = guard $this->fadeTimer else {
+            return;
+        }
+        $timer->cancel();
+        $this->fadeTimer = null;
+    }
+
+    /**
      * Stop the current track, rewind it, and drop its sound. A cross-fade in flight is
      * cancelled. Nothing plays until the next play or switchTo.
      */
     public function stop() : status<PlayerError>
     {
+        $this->endFade();
         if ($this->switching) {
             $this->cancelSwitch();
         }
@@ -144,6 +241,7 @@ public class MusicPlayer
 
     public function switchTo(string $name) : status<PlayerError>
     {
+        $this->endFade();
         Track $next = guard $this->findTrack($name) else ($e) {
             return .error($e);
         }
@@ -172,6 +270,7 @@ public class MusicPlayer
         }
 
         uint64 $frames = $this->fadeFrames();
+        $nextSound->setVolume($this->ducked);
         $nextSound->setFade(0.0f, 0.0f, 0);
         guard $nextSound->start() else ($e) {
             return .error(.engine($e));
@@ -217,7 +316,7 @@ public class MusicPlayer
 
     private function collect(string $directory, const array<string>& $exts) : result<array<Track>, PlayerError>
     {
-        bool $here = guard io::exists($directory) else ($e) {
+        bool $here = guard std::fs::exists($directory) else ($e) {
             return .error(.scan($directory, $e->message()));
         }
         if (!$here) {
@@ -257,14 +356,14 @@ public class MusicPlayer
         array<string>& $paths,
     ) : status<PlayerError>
     {
-        io::dir $d = guard io::opendir($dir) else ($e) {
+        std::fs::dir $d = guard std::fs::opendir($dir) else ($e) {
             return .error(.scan($dir, $e->message()));
         }
         array<string> $subs = array<string>();
 
         foreach ($d as $entry) {
             if ($entry->is_directory()) {
-                $subs[] = $entry->path();
+                $subs[] = $entry->path()->string();
                 continue;
             }
 
@@ -272,7 +371,7 @@ public class MusicPlayer
                 continue;
             }
 
-            string $path = $entry->path();
+            string $path = $entry->path()->string();
             if (matchExt($path, $exts)) {
                 $paths[] = $path;
             }
@@ -336,18 +435,12 @@ public class MusicPlayer
 
     private function fadeFrames() : uint64
     {
-        float32 $sec = $this->fadeDuration;
-        if ($sec < 0.0f) {
-            $sec = 0.0f;
-        }
+        return $this->frames($this->fadeDuration);
+    }
 
-        float32 $rate = $this->engine->sampleRate() as float32;
-        float32 $n = $sec * $rate;
-        if ($n < 0.0f) {
-            return 0;
-        }
-
-        return $n as uint64;
+    private function frames(float32 $seconds) : uint64
+    {
+        return (std::math::max($seconds, 0.0f) * ($this->engine->sampleRate() as float32)) as uint64;
     }
 
     private function fadeDelayMs() : int64

@@ -1,12 +1,21 @@
 /**
- * Host-visible ring (uniforms, staging) and dedicated buffer memory.
+ * Host-visible uniform ring and dedicated buffer memory.
  * Each Buffer is its own VkBuffer + allocation; the ring is a bump allocator reset in beginFrame.
+ * Uploads stage through the slot's `StagingBelt`, never the ring.
  */
 
 namespace visu::graphics;
 
 internal const uint64 RING_BYTES = 16777216;
 internal const uint64 RING_SLACK = 65536;
+
+/**
+ * What the uniform ring is bound as. Nothing copies from it: uploads stage through the belt.
+ */
+internal const uint32 RING_USAGE = vk::BUFFER_USAGE_UNIFORM_BUFFER_BIT
+    | vk::BUFFER_USAGE_STORAGE_BUFFER_BIT
+    | vk::BUFFER_USAGE_VERTEX_BUFFER_BIT
+    | vk::BUFFER_USAGE_INDEX_BUFFER_BIT;
 
 internal function vkMemoryStats(Device $device) : MemoryStats
 {
@@ -57,16 +66,17 @@ internal class HostRing
         $this->bump = 0;
     }
 
-    public function allocate(Device $device, uint64 $bytes) : status<DeviceError>
+    /**
+     * Mapped, coherent host memory of `$bytes` for `$usage`: `RING_USAGE` for the uniform ring,
+     * `TRANSFER_SRC` for a staging chunk.
+     */
+    public function allocate(Device $device, uint64 $bytes, uint32 $usage) : status<DeviceError>
     {
         $this->destroy($device);
         BufferHandle $h = guard vkCreateBoundBuffer(
             $device,
             $bytes,
-            vk::BUFFER_USAGE_UNIFORM_BUFFER_BIT
-                | vk::BUFFER_USAGE_TRANSFER_SRC_BIT
-                | vk::BUFFER_USAGE_VERTEX_BUFFER_BIT
-                | vk::BUFFER_USAGE_INDEX_BUFFER_BIT,
+            $usage,
             vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT
         ) else ($e) {
             return .error($e);
@@ -135,23 +145,6 @@ internal class HostRing
         $p:$ = $this->mapped:$ + ($off as isize);
         return TransientSlice($p, $off, $bytes, $frameSlot);
     }
-
-    /**
-     * Bytes left after RING_SLACK, so a large upload cannot starve uniforms.
-     */
-    public const function remaining() : uint64
-    {
-        if ($this->bytes <= RING_SLACK) {
-            return 0;
-        }
-
-        uint64 $cap = $this->bytes - RING_SLACK;
-        if ($this->bump >= $cap) {
-            return 0;
-        }
-
-        return $cap - $this->bump;
-    }
 }
 
 internal function alignUp(uint64 $v, uint64 $a) : uint64
@@ -192,7 +185,8 @@ internal function vkFindMemoryType(Device $device, uint32 $typeBits, uint32 $fla
 internal function vkAllocMemory(
     Device $device,
     const vk::MemoryRequirements& $req,
-    uint32 $flags
+    uint32 $flags,
+    address: bool $address = false
 ) : result<vk::DeviceMemory, DeviceError>
 {
     uint32 $type = guard vkFindMemoryType($device, $req->memoryTypeBits, $flags) else ($e) {
@@ -202,6 +196,12 @@ internal function vkAllocMemory(
     vk::MemoryAllocateInfo $ai = vk::MemoryAllocateInfo();
     $ai->allocationSize = $req->size;
     $ai->memoryTypeIndex = $type;
+    // a buffer an acceleration structure build reads by address needs memory that has one
+    vk::MemoryAllocateFlagsInfo $addressed = vk::MemoryAllocateFlagsInfo();
+    $addressed->flags = vk::MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    if ($address) {
+        $ai->pNext:$ = ptr<const uint8>(&$addressed);
+    }
     vk::DeviceMemory $mem = vk::DeviceMemory::none();
     guard vkCheck(
         vk::AllocateMemory($device->logical, &$ai, null, &$mem),
@@ -217,7 +217,8 @@ internal function vkCreateBoundBuffer(
     Device $device,
     uint64 $bytes,
     uint32 $usage,
-    uint32 $memFlags
+    uint32 $memFlags,
+    address: bool $address = false
 ) : result<BufferHandle, DeviceError>
 {
     assert($bytes > 0, 'buffer size');
@@ -235,7 +236,7 @@ internal function vkCreateBoundBuffer(
 
     vk::MemoryRequirements $req = vk::MemoryRequirements();
     vk::GetBufferMemoryRequirements($device->logical, $buffer, &$req);
-    vk::DeviceMemory $mem = guard vkAllocMemory($device, $req, $memFlags) else ($e) {
+    vk::DeviceMemory $mem = guard vkAllocMemory($device, $req, $memFlags, address: $address) else ($e) {
         vk::DestroyBuffer($device->logical, $buffer, null);
         return .error($e);
     }
@@ -249,18 +250,92 @@ internal function vkCreateBoundBuffer(
         return .error($e);
     }
 
-    return .ok(BufferHandle($buffer, $mem, 0 as uint64, $bytes));
+    BufferHandle $handle = BufferHandle($buffer, $mem, 0 as uint64, $bytes);
+    if ($address) {
+        vk::BufferDeviceAddressInfo $info = vk::BufferDeviceAddressInfo();
+        $info->buffer = $buffer;
+        $handle->address = vk::GetBufferDeviceAddress($device->logical, &$info);
+    }
+
+    return .ok($handle);
 }
 
-internal function vkBufferUsage(BufferUsage $usage) : uint32
+internal function vkBufferUsage(uint32 $usage) : uint32
 {
-    uint32 $bits = vk::BUFFER_USAGE_TRANSFER_DST_BIT;
-    return match ($usage) {
-        BufferUsage::vertex => $bits | vk::BUFFER_USAGE_VERTEX_BUFFER_BIT,
-        BufferUsage::index => $bits | vk::BUFFER_USAGE_INDEX_BUFFER_BIT,
-        BufferUsage::uniform => $bits | vk::BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-        BufferUsage::storage => $bits | vk::BUFFER_USAGE_STORAGE_BUFFER_BIT,
-    };
+    // every buffer is a copy source and target: staged uploads, fill and copy
+    uint32 $bits = vk::BUFFER_USAGE_TRANSFER_DST_BIT | vk::BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (($usage & BUFFER_VERTEX) != 0) {
+        $bits = $bits | vk::BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    }
+    if (($usage & BUFFER_INDEX) != 0) {
+        $bits = $bits | vk::BUFFER_USAGE_INDEX_BUFFER_BIT;
+    }
+    if (($usage & BUFFER_UNIFORM) != 0) {
+        $bits = $bits | vk::BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    }
+    if (($usage & BUFFER_STORAGE) != 0) {
+        $bits = $bits | vk::BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    }
+    if (($usage & BUFFER_INDIRECT) != 0) {
+        $bits = $bits | vk::BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    }
+    if (($usage & BUFFER_RAY_INPUT) != 0) {
+        $bits = $bits | vk::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+            | vk::BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
+    if (($usage & BUFFER_RAY_SCRATCH) != 0) {
+        $bits = $bits | vk::BUFFER_USAGE_STORAGE_BUFFER_BIT | vk::BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
+    return $bits;
+}
+
+/**
+ * Whether a buffer of `$usage` is read by device address, so its memory needs one.
+ */
+internal function vkBufferAddressed(uint32 $usage) : bool
+{
+    return ($usage & (BUFFER_RAY_INPUT | BUFFER_RAY_SCRATCH)) != 0;
+}
+
+/**
+ * Stage `$bytes` in the slot's belt and record their copy into `$dst` at `$dstOffset` on the
+ * frame's command buffer, fenced like `copyBuffer` against the reads before and after it.
+ */
+internal function vkUploadBufferInFrame(
+    Device $device,
+    BufferHandle $dst,
+    uint64 $dstOffset,
+    ptr<const uint8> $src,
+    uint64 $bytes
+) : void
+{
+    FrameSlot $slot = $device->slots[$device->slot];
+    StagingSlice $slice = guard $slot->staging->stage($device, $bytes, 4 as uint64) else ($e) {
+        die($e->message());
+    }
+    mem::copy<uint8>($slice->data, $src, $bytes);
+    vkRecordBufferCopy($device->currentCmd(), $slice->buffer, $slice->offset, $dst->buffer, $dstOffset, $bytes);
+}
+
+/**
+ * Record one buffer copy, fenced against the transfers and reads before and after it.
+ */
+internal function vkRecordBufferCopy(
+    vk::CommandBuffer $cmd,
+    vk::Buffer $src,
+    uint64 $srcOffset,
+    vk::Buffer $dst,
+    uint64 $dstOffset,
+    uint64 $bytes
+) : void
+{
+    vkTransferOpen($cmd);
+    vk::BufferCopy $region = vk::BufferCopy();
+    $region->srcOffset = $srcOffset;
+    $region->dstOffset = $dstOffset;
+    $region->size = $bytes;
+    vk::CmdCopyBuffer($cmd, $src, $dst, 1, &$region);
+    vkTransferClose($cmd);
 }
 
 internal function vkOneShotCopy(
@@ -289,11 +364,15 @@ internal function vkOneShotCopy(
     vk::CmdCopyBuffer($cmd, $src->buffer, $dst->buffer, 1, &$region);
     vk::MemoryBarrier $mb = vk::MemoryBarrier();
     $mb->srcAccessMask = vk::ACCESS_TRANSFER_WRITE_BIT;
-    $mb->dstAccessMask = vk::ACCESS_VERTEX_ATTRIBUTE_READ_BIT | vk::ACCESS_INDEX_READ_BIT;
+    // a mesh reads it as vertices; the arena and the tables as storage, the cull as indirect args
+    $mb->dstAccessMask = vk::ACCESS_VERTEX_ATTRIBUTE_READ_BIT | vk::ACCESS_INDEX_READ_BIT
+        | vk::ACCESS_SHADER_READ_BIT | vk::ACCESS_UNIFORM_READ_BIT | vk::ACCESS_INDIRECT_COMMAND_READ_BIT;
     vk::CmdPipelineBarrier(
         $cmd,
         vk::PIPELINE_STAGE_TRANSFER_BIT,
-        vk::PIPELINE_STAGE_VERTEX_INPUT_BIT,
+        vk::PIPELINE_STAGE_VERTEX_INPUT_BIT | vk::PIPELINE_STAGE_DRAW_INDIRECT_BIT
+            | vk::PIPELINE_STAGE_VERTEX_SHADER_BIT | vk::PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+            | vk::PIPELINE_STAGE_COMPUTE_SHADER_BIT,
         0,
         1,
         &$mb,
@@ -316,6 +395,38 @@ internal function vkOneShotCopy(
     guard vkCheck(vk::QueueWaitIdle($device->queue), 'QueueWaitIdle') else ($e) {
         die($e->message());
     }
+}
+
+/**
+ * Copy `$bytes` of `$src` at `$srcOffset` into the start of host-visible `$dst` on the setup
+ * command buffer, and wait for it. The device is idle around it.
+ */
+internal function vkOneShotReadback(
+    Device $device,
+    BufferHandle $src,
+    uint64 $srcOffset,
+    BufferHandle $dst,
+    uint64 $bytes
+) : void
+{
+    vk::CommandBuffer $cmd = vkBeginSetup($device);
+    vk::BufferCopy $region = vk::BufferCopy();
+    $region->srcOffset = $srcOffset;
+    $region->dstOffset = 0 as uint64;
+    $region->size = $bytes;
+    vk::CmdCopyBuffer($cmd, $src->buffer, $dst->buffer, 1, &$region);
+    vkMemoryBarrier(
+        $cmd,
+        vk::PIPELINE_STAGE_TRANSFER_BIT,
+        vk::PIPELINE_STAGE_HOST_BIT,
+        vk::ACCESS_TRANSFER_WRITE_BIT,
+        vk::ACCESS_HOST_READ_BIT
+    );
+    guard vkCheck(vk::EndCommandBuffer($cmd), 'EndCommandBuffer') else ($e) {
+        die($e->message());
+    }
+
+    vkSubmitSetup($device);
 }
 
 internal function vkSubmitSetup(Device $device) : void
@@ -485,4 +596,33 @@ internal function vkOneShotCopyImage(Device $device, Texture $src, Texture $dst)
     }
 
     vkSubmitSetup($device);
+}
+
+/**
+ * Record the copy of the top level of `$src` into layer `$layer` of `$dst`, which is left to be sampled.
+ */
+internal function vkRecordCopyLayer(vk::CommandBuffer $cmd, Texture $src, Texture $dst, int32 $layer) : void
+{
+    uint32 $aspect = vkAspect($src->desc->format);
+    vkRecordBarrier($cmd, $src->handle->image, $src->state, .transferSrc, $aspect);
+    vkRecordBarrier($cmd, $dst->handle->image, $dst->state, .transferDst, $aspect);
+    vk::ImageCopy $region = vk::ImageCopy();
+    $region->srcSubresource->aspectMask = $aspect;
+    $region->srcSubresource->layerCount = 1;
+    $region->dstSubresource->aspectMask = $aspect;
+    $region->dstSubresource->baseArrayLayer = $layer as uint32;
+    $region->dstSubresource->layerCount = 1;
+    $region->extent->width = $src->desc->width as uint32;
+    $region->extent->height = $src->desc->height as uint32;
+    $region->extent->depth = 1;
+    vk::CmdCopyImage(
+        $cmd,
+        $src->handle->image,
+        vk::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        $dst->handle->image,
+        vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1,
+        &$region
+    );
+    vkRecordBarrier($cmd, $dst->handle->image, .transferDst, .shaderRead, $aspect);
 }

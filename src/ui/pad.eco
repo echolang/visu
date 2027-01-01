@@ -1,0 +1,80 @@
+/**
+ * Two values in one gesture: a field with a knob, each axis from 0 to 1, y up. The ground blends
+ * from corner to corner, so a field of skin tones shows them.
+ */
+
+namespace visu::ui;
+
+use visu::math::Vec2;
+use visu::vg::Color;
+
+/**
+ * Patches of the ground along x and y. Neighbours differ by less than the eye takes for an edge.
+ */
+private const int32 PAD_COLUMNS = 32;
+private const int32 PAD_ROWS = 24;
+
+internal function uiPad(
+    Ui $ui,
+    const string& $id,
+    float32& $x,
+    float32& $y,
+    Vec2 $size,
+    const PadGround& $ground
+) : bool
+{
+    uint64 $wid = $ui->makeId($id, '');
+    bool $changed = false;
+    if ($ui->drag($wid)) {
+        Slot $s = $ui->slots[$wid];
+        if ($s->size->x > 0.0f && $s->size->y > 0.0f) {
+            float32 $u = std::math::clamp(($ui->io->pointer->x - $s->pos->x) / $s->size->x, 0.0f, 1.0f);
+            float32 $v = 1.0f - std::math::clamp(($ui->io->pointer->y - $s->pos->y) / $s->size->y, 0.0f, 1.0f);
+            $changed = $u != $x || $v != $y;
+            $x = $u;
+            $y = $v;
+        }
+    }
+
+    int32 $p = $ui->pads->count() as int32;
+    $ui->pads[] = PadRun($x, $y, $ground);
+    Node $n = Node();
+    $n->kind = .pad;
+    $n->payload = $p;
+    $n->id = $wid;
+    $n->measured = $size;
+    $ui->push($n);
+    return $changed;
+}
+
+internal function emitPadBox(Ui $ui, const Node& $n, float32 $pad) : void
+{
+    PadRun $run = $ui->pads[$n->payload as usize];
+    float32 $w = $n->size->x / (PAD_COLUMNS as float32);
+    float32 $h = $n->size->y / (PAD_ROWS as float32);
+    for (int32 $row = 0; $row < PAD_ROWS; $row++) {
+        float32 $v = 1.0f - (($row as float32) + 0.5f) / (PAD_ROWS as float32);
+        for (int32 $col = 0; $col < PAD_COLUMNS; $col++) {
+            float32 $u = (($col as float32) + 0.5f) / (PAD_COLUMNS as float32);
+            // a hair wider, or the seams show the panel behind
+            fillBox(
+                $ui,
+                $n->pos + Vec2(($col as float32) * $w, ($row as float32) * $h),
+                Vec2($w + 0.5f, $h + 0.5f),
+                0.0f,
+                $run->ground->at($u, $v),
+                0.0f
+            );
+        }
+    }
+
+    float32 $r = 8.0f;
+    Vec2 $at = $n->pos + Vec2($run->x * $n->size->x, (1.0f - $run->y) * $n->size->y);
+    Vec2 $knob = Vec2(
+        std::math::clamp($at->x, $n->pos->x + $r, $n->pos->x + $n->size->x - $r),
+        std::math::clamp($at->y, $n->pos->y + $r, $n->pos->y + $n->size->y - $r)
+    );
+    fillBox($ui, $knob - Vec2($r, $r), Vec2($r * 2.0f, $r * 2.0f), $r, Color(0.05f, 0.05f, 0.05f, 0.85f), $pad);
+    fillBox($ui, $knob - Vec2($r - 1.5f, $r - 1.5f), Vec2($r * 2.0f - 3.0f, $r * 2.0f - 3.0f), $r - 1.5f, Color::white(), $pad);
+    fillBox($ui, $knob - Vec2($r - 4.0f, $r - 4.0f), Vec2($r * 2.0f - 8.0f, $r * 2.0f - 8.0f), $r - 4.0f, $run->ground->at($run->x, $run->y), $pad);
+}

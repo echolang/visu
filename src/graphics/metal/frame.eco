@@ -8,6 +8,11 @@ namespace visu::graphics;
 internal const uint64 RING_BYTES = 16777216;
 internal const uint64 RING_SLACK = 65536;
 
+/**
+ * Seconds a frame may take on the GPU.
+ */
+private const int32 SLOT_PATIENCE = 600;
+
 internal function mtlBeginFrame(Device $device, int32 $width, int32 $height) : result<FrameStatus, DeviceError>
 {
     assert($device->ready, 'Device.beginFrame before initialize');
@@ -34,12 +39,8 @@ internal function mtlBeginFrame(Device $device, int32 $width, int32 $height) : r
 
     FrameSlot $slot = $device->slots[$device->slot];
     if ($slot->epoch > 0) {
-        bool $ready = $slot->gpuDone->waitUntilSignaledValue(
-            $slot->epoch,
-            timeoutMS: 1000000000
-        );
-        if (!$ready) {
-            return .error(.metal('beginFrame', 'gpu timeline wait timed out'));
+        guard mtlAwaitSlot($slot) else ($e) {
+            return .error($e);
         }
 
         mtl::Device $gpu = guard $device->gpu else {
@@ -52,8 +53,36 @@ internal function mtlBeginFrame(Device $device, int32 $width, int32 $height) : r
     $slot->prePrev = null;
     $slot->presentPrev = null;
     $slot->preScope = -1;
-    $device->releaseRetired();
+    mtlSweepRetired($device);
     return $device->openScene();
+}
+
+/**
+ * Wait until the GPU has finished the slot's last frame. A command buffer that failed never signals,
+ * so the wait looks after it once a second instead of waiting for good.
+ */
+private function mtlAwaitSlot(FrameSlot $slot) : status<DeviceError>
+{
+    for (int32 $i = 0; $i < SLOT_PATIENCE; $i++) {
+        if ($slot->gpuDone->waitUntilSignaledValue($slot->epoch, timeoutMS: 1000)) {
+            return .ok;
+        }
+
+        if (mtlFailed($slot->prePrev) || mtlFailed($slot->prev) || mtlFailed($slot->presentPrev)) {
+            return .error(.metal('beginFrame', 'the gpu dropped a frame (a fault, see the gpuEvent report of this app)'));
+        }
+    }
+
+    return .error(.metal('beginFrame', 'gpu timeline wait timed out'));
+}
+
+private function mtlFailed(mtl::CommandBuffer? $cmd) : bool
+{
+    mtl::CommandBuffer $held = guard $cmd else {
+        return false;
+    }
+
+    return $held->status() == mtl::CommandBufferStatus::error;
 }
 
 internal class HostRing

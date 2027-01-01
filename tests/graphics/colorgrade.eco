@@ -1,0 +1,130 @@
+/**
+ * The colour grade off the GPU: `.cube` files, the knobs, what counts as neutral, the weights and
+ * the console words. Pixels are `tests/gpu/checks/grade.eco`.
+ */
+
+use visu::asset::{CubeLut, encodeLut, parseCube};
+use visu::graphics::{ColorGrade, GRADE_SIZE, ToneCurve, gradeKnobs, gradeUniforms};
+use visu::math::{Vec3, Vec4, equal};
+
+/**
+ * A two step cube that swaps red and blue, with everything a real file carries.
+ */
+function swapCube() : string
+{
+    return "TITLE \"swap\"\r\n# made by hand\r\nLUT_3D_SIZE 2\r\nDOMAIN_MIN 0.0 0.0 0.0\r\nDOMAIN_MAX 1.0 1.0 1.0\r\n\r\n"
+        ->concat("0 0 0\r\n0 0 1\r\n0 1 0\r\n0\t1  1\r\n1 0 0\r\n1 0 1\r\n1 1 0\r\n1 1 1\r\n");
+}
+
+test a_cube_reads_red_fastest_and_mixes_between
+{
+    CubeLut $cube = guard parseCube(swapCube(), 'swap');
+    assert($cube->size == 2 && $cube->rows->count() == 8);
+    assert(equal($cube->at(Vec3(1.0f, 0.0f, 0.0f)), Vec3(0.0f, 0.0f, 1.0f)), 'red comes out blue');
+    assert(equal($cube->at(Vec3(0.25f, 0.5f, 0.75f)), Vec3(0.75f, 0.5f, 0.25f)), 'and so between');
+    assert(equal($cube->at(Vec3(2.0f, -1.0f, 0.0f)), Vec3(0.0f, 0.0f, 1.0f)), 'clamped to the domain');
+}
+
+test a_cube_keeps_its_domain
+{
+    string $text = swapCube();
+    CubeLut $cube = guard parseCube($text, 'wide');
+    $cube->high = Vec3(2.0f);
+    assert(equal($cube->at(Vec3(1.0f, 1.0f, 2.0f)), Vec3(1.0f, 0.5f, 0.5f)));
+}
+
+test a_bad_cube_says_what_is_wrong
+{
+    assert(parseCube('LUT_1D_SIZE 16', 'a')->failed(), '1D');
+    assert(parseCube("LUT_3D_SIZE 2\n0 0 0", 'a')->failed(), 'rows missing');
+    assert(parseCube("LUT_3D_SIZE 66", 'a')->failed(), 'too big');
+    assert(parseCube("0 0 0", 'a')->failed(), 'no size');
+    assert(parseCube("LUT_3D_SIZE 2\nnot a row", 'a')->failed(), 'words');
+    assert(parseCube("LUT_3D_SIZE 2\n0 0 zero", 'a')->failed(), 'a word for a number');
+}
+
+test a_look_cooks_to_the_grade_strip
+{
+    CubeLut $cube = guard parseCube(swapCube(), 'swap');
+    // a 24 byte header, then four halves a texel
+    assert(encodeLut($cube)->bytes->size() == ((GRADE_SIZE * GRADE_SIZE * GRADE_SIZE * 8) as usize) + 24);
+}
+
+test a_fresh_grade_is_neutral_and_a_knob_is_not
+{
+    ColorGrade $g = ColorGrade();
+    assert(gradeUniforms($g)->neutral());
+    Vec3 $c = Vec3(0.2f, 0.5f, 0.9f);
+    assert(equal(gradeKnobs($g, $c), $c), 'and changes nothing');
+    $g->saturation = 0.0f;
+    assert(!gradeUniforms($g)->neutral());
+    Vec3 $grey = gradeKnobs($g, $c);
+    assert(equal($grey, Vec3($grey->x)), 'no colour left');
+    $g->strength = 0.0f;
+    assert(gradeUniforms($g)->neutral(), 'none of it taken');
+}
+
+test warmer_is_not_brighter_and_wheels_hold_their_ends
+{
+    ColorGrade $g = ColorGrade();
+    $g->temperature = 1.0f;
+    Vec3 $warm = gradeKnobs($g, Vec3(0.5f));
+    assert($warm->x > 0.5f && $warm->z < 0.5f);
+
+    $g->temperature = 0.0f;
+    $g->lift = Vec3(0.1f);
+    assert(equal(gradeKnobs($g, Vec3(0.0f)), Vec3(0.1f)), 'lift moves black');
+    assert(equal(gradeKnobs($g, Vec3(1.0f)), Vec3(1.0f)), 'and leaves white');
+}
+
+test a_look_without_a_table_has_no_weight
+{
+    ColorGrade $g = ColorGrade();
+    $g->looks[0]->weight = 1.0f;
+    assert(gradeUniforms($g)->weights->x == 0.0f && gradeUniforms($g)->neutral());
+}
+
+test graded_programs_are_named_like_their_variants
+{
+    assert(ToneCurve::aces->program(false) == 'tonemap');
+    assert(ToneCurve::aces->program(true) == 'tonemap+local');
+    assert(ToneCurve::aces->program(false, graded: true) == 'tonemap+grade');
+    assert(ToneCurve::filmic->program(true) == 'tonemap+filmic_local');
+    assert(ToneCurve::filmic->program(true, graded: true) == 'tonemap+filmic_local_grade');
+}
+
+/**
+ * How far a colour stands from its own grey.
+ */
+function gradeSpread(Vec3 $c) : float32
+{
+    return std::math::max($c->x, std::math::max($c->y, $c->z)) - std::math::min($c->x, std::math::min($c->y, $c->z));
+}
+
+test vibrance_lifts_dull_colours_and_leaves_grey_and_skin
+{
+    ColorGrade $g = ColorGrade();
+    $g->vibrance = 0.5f;
+    assert(!gradeUniforms($g)->neutral());
+    assert(equal(gradeKnobs($g, Vec3(0.5f)), Vec3(0.5f)), 'grey stays grey');
+
+    Vec3 $olive = Vec3(0.42f, 0.46f, 0.32f);
+    Vec3 $lawn = Vec3(0.3f, 0.9f, 0.1f);
+    Vec3 $skin = Vec3(0.78f, 0.60f, 0.47f);
+    float32 $dull = gradeSpread(gradeKnobs($g, $olive)) / gradeSpread($olive);
+    float32 $vivid = gradeSpread(gradeKnobs($g, $lawn)) / gradeSpread($lawn);
+    float32 $face = gradeSpread(gradeKnobs($g, $skin)) / gradeSpread($skin);
+    assert($dull > 1.2f, 'dull gains');
+    assert($vivid < 1.05f, 'vivid hardly');
+    assert($face > 1.0f && $face < 1.12f, 'skin a little');
+}
+
+test corners_cost_nothing_until_somebody_wants_them
+{
+    ColorGrade $g = ColorGrade();
+    assert($g->vignette->pass(0.15f, true) == Vec4(0.15f, 0.0f, 0.0f, 0.0f), 'none by default');
+    $g->vignette->strength = 0.3f;
+    assert($g->vignette->pass(0.15f, false) == Vec4(0.15f, 0.0f, 0.0f, 0.0f), 'nor with the grade off');
+    Vec4 $on = $g->vignette->pass(0.0f, true);
+    assert($on->y == 0.3f && $on->w > $on->z);
+}

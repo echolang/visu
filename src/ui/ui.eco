@@ -8,7 +8,8 @@ namespace visu::ui;
 
 use visu::graphics::{Device, Pipeline, TargetRef, Texture};
 use visu::math::{Vec2, Vec4};
-use visu::os::input::{ClaimScope, InputHub, Key};
+use visu::os::CursorShape;
+use visu::os::input::{ClaimScope, InputHub, Key, MouseButton};
 use visu::vg::{Canvas, Color, Font};
 
 public const string UI_CLAIM = 'flyui';
@@ -20,6 +21,8 @@ internal struct FrameInput
     public bool $leftReleased = false;
     public bool $leftDown = false;
     public bool $hovering = false;
+    public bool $rightPressed = false;
+    public int32 $mods = 0;
     public bool $consumed = false;
     public array<int32> $chars;
     public Vec2 $scroll = Vec2(0.0f);
@@ -50,8 +53,24 @@ public class Ui
      */
     internal array<Choice> $choicePool;
     internal array<SliderRun> $sliders;
+    internal array<SwatchRun> $swatches;
+    internal array<PadRun> $pads;
+
+    /**
+     * Every board there was, by its id, and those of this frame.
+     */
+    internal map<uint64, Board> $boards;
+    internal array<Board> $boardRuns;
+    internal Glyphs $glyphs = Glyphs();
+
+    /**
+     * What the pointer looks like by this `Ui`'s word.
+     */
+    internal CursorShape $shape = .arrow;
     internal array<ImageRun> $images;
     internal array<IconRun> $iconButtons;
+    internal array<TileRun> $tiles;
+    internal array<EntryRun> $entries;
     internal array<SlotRun> $slotRuns;
     /**
      * The slot drag in hand, across frames until the button comes up.
@@ -65,6 +84,11 @@ public class Ui
     internal int32 $disabledDepth;
     internal array<NineSlice> $skins;
     internal array<ProgressRun> $bars;
+    internal array<ArcRun> $arcs;
+    /**
+     * Opacity of the open `beginFade` scopes, innermost last, each already times the ones round it.
+     */
+    internal array<float32> $fades;
     internal array<FieldRun> $fields;
     internal array<uint64> $focusables;
     internal uint64 $focusId;
@@ -78,6 +102,17 @@ public class Ui
      * `beginFloat` layouts this frame in call order; each draws as its own layer.
      */
     internal array<int32> $floats;
+    /**
+     * Modals this frame in call order; each draws as its own layer over the main tree.
+     */
+    internal array<int32> $lifts;
+    /**
+     * How many modals the widgets being pushed stand in, and whether last frame drew one: a
+     * widget before the modal in call order has to know before the modal is pushed.
+     */
+    internal int32 $modalDepth;
+    internal bool $modalUp;
+    internal bool $drawingLift = false;
     internal array<int32> $animated;
     internal bool $open;
     internal bool $hoverAny;
@@ -88,6 +123,11 @@ public class Ui
      */
     internal bool $dragging;
     internal Vec2 $frame;
+
+    /**
+     * A dropdown stood open at the end of the last frame.
+     */
+    internal bool $dropUp = false;
     internal float32 $scale;
     internal float64 $tick;
     internal int32 $stamp;
@@ -99,10 +139,31 @@ public class Ui
      * Stroke every placed node. `--flag ui.outline=true`.
      */
     public bool $outline;
+
+    /**
+     * `Flags.version` the outline flag was last read at.
+     */
+    private int32 $outlineFlags = -1;
     private bool $dead;
 
-    public constructor(Device $device, InputHub? $input = null)
+    /**
+     * The name it claims the input under. Two `Ui` on one hub need two.
+     */
+    private string $claimName;
+
+    /**
+     * Another `Ui` lies over the pointer: hover nothing, press nothing, type nothing.
+     */
+    private bool $blocked = false;
+
+    /**
+     * Tab walks the fields. Off for panels over a game that has its own use for the key.
+     */
+    public bool $tabs = true;
+
+    public constructor(Device $device, InputHub? $input = null, claim: string $claim = UI_CLAIM)
     {
+        $this->claimName = $claim;
         $this->device = $device;
         $this->input = $input;
         $this->theme = Theme();
@@ -117,8 +178,16 @@ public class Ui
         $this->choicePool = array<Choice>();
         $this->choicePool->reserve(256);
         $this->sliders = array<SliderRun>();
+        $this->swatches = array<SwatchRun>();
+        $this->pads = array<PadRun>();
+        $this->boards = map<uint64, Board>();
+        $this->boardRuns = array<Board>();
         $this->images = array<ImageRun>();
         $this->iconButtons = array<IconRun>();
+        $this->tiles = array<TileRun>();
+        $this->tiles->reserve(64);
+        $this->entries = array<EntryRun>();
+        $this->entries->reserve(32);
         $this->slotRuns = array<SlotRun>();
         $this->carry = DragState();
         $this->tip = TooltipState();
@@ -127,6 +196,8 @@ public class Ui
         $this->disabledDepth = 0;
         $this->skins = array<NineSlice>();
         $this->bars = array<ProgressRun>();
+        $this->arcs = arr::room<ArcRun>(128);
+        $this->fades = arr::room<float32>(8);
         $this->fields = array<FieldRun>();
         $this->focusables = array<uint64>();
         $this->focusId = 0 as uint64;
@@ -138,6 +209,10 @@ public class Ui
         $this->overlays = array<int32>();
         $this->floats = array<int32>();
         $this->floats->reserve(32);
+        $this->lifts = array<int32>();
+        $this->lifts->reserve(4);
+        $this->modalDepth = 0;
+        $this->modalUp = false;
         $this->animated = array<int32>();
         $this->open = false;
         $this->hoverAny = false;
@@ -187,6 +262,31 @@ public class Ui
     }
 
     /**
+     * Take the pointer and the keys away from the next frame on, or give them back: something is
+     * drawn over this `Ui` and the pointer is on it. A drag under way lets go.
+     */
+    public function block(bool $on) : void
+    {
+        $this->blocked = $on;
+    }
+
+    /**
+     * The pointer is on a panel or a widget, or drags one. Of the last frame.
+     */
+    public const function hovered() : bool
+    {
+        return $this->hoverAny || $this->dragging;
+    }
+
+    /**
+     * A text field has the keyboard.
+     */
+    public const function typing() : bool
+    {
+        return $this->focusId != (0 as uint64);
+    }
+
+    /**
      * Test hook: inject mouse before widget calls.
      */
     public function seed(Vec2 $mouse, bool $pressed, bool $released, bool $down = false) : void
@@ -196,6 +296,19 @@ public class Ui
         $this->io->leftReleased = $released;
         $this->io->leftDown = $down;
         $this->io->hovering = true;
+    }
+
+    /**
+     * The right button goes down, and the modifier keys held from here on (`MOD_*`).
+     */
+    public function seedAsk() : void
+    {
+        $this->io->rightPressed = true;
+    }
+
+    public function seedMods(int32 $mods) : void
+    {
+        $this->io->mods = $mods;
     }
 
     public function seedChars(array<int32> $chars) : void
@@ -250,22 +363,47 @@ public class Ui
 
         $this->frame = Vec2($framebuffer->x / $dpi / $uiScale, $framebuffer->y / $dpi / $uiScale);
         $this->scale = $dpi * $uiScale;
-        $this->outline = visu::app::flags()->bool('ui.outline', false);
+        visu::app::Flags $bag = visu::app::flags();
+        if ($bag->version != $this->outlineFlags) {
+            $this->outlineFlags = $bag->version;
+            $this->outline = $bag->bool('ui.outline', false);
+        }
 
         InputHub? $maybe = $this->input;
 
         if ($maybe != null) {
             InputHub $in = guard $maybe;
             $this->io->pointer = scalePointer($in->pointer(), $uiScale);
-            $this->io->leftPressed = $in->hasBeenPressedThisFrame();
+            // a captured mouse aims at the world: it is over no widget and presses none
+            bool $free = !$in->captured();
+            if (!$free) {
+                $this->io->pointer = Vec2(-1.0f, -1.0f);
+            }
+            $this->io->leftPressed = $free && $in->hasBeenPressedThisFrame();
             $this->io->leftReleased = $in->hasBeenReleasedThisFrame();
-            $this->io->leftDown = $in->pointerDown();
-            $this->io->hovering = $in->hovering();
+            $this->io->leftDown = $free && $in->pointerDown();
+            $this->io->hovering = $free && $in->hovering();
+            $this->io->rightPressed = $free && $in->hasBeenPressedThisFrame(button: MouseButton::right);
+            $this->io->mods = $in->mods();
             $this->io->chars = $in->frameChars();
-            $this->io->scroll = $in->frameScroll();
+            $this->io->scroll = Vec2(0.0f);
+            if ($free) {
+                $this->io->scroll = $in->frameScroll();
+            }
             $this->io->key = null;
         } else if ($uiScale != 1.0f) {
             $this->io->pointer = scalePointer($this->io->pointer, $uiScale);
+        }
+
+        if ($this->blocked) {
+            $this->io->pointer = Vec2(-1.0f, -1.0f);
+            $this->io->leftPressed = false;
+            $this->io->leftDown = false;
+            $this->io->rightPressed = false;
+            $this->io->hovering = false;
+            $this->io->chars->clear();
+            $this->io->scroll = Vec2(0.0f);
+            $this->io->key = null;
         }
 
         $this->io->consumed = false;
@@ -279,8 +417,13 @@ public class Ui
         $this->groups->clear();
         $this->choicePool->clear();
         $this->sliders->clear();
+        $this->swatches->clear();
+        $this->pads->clear();
+        $this->boardRuns->clear();
         $this->images->clear();
         $this->iconButtons->clear();
+        $this->tiles->clear();
+        $this->entries->clear();
         $this->slotRuns->clear();
         $this->tip->seen = false;
         $this->tip->show = false;
@@ -288,13 +431,18 @@ public class Ui
         $this->disabledDepth = 0;
         $this->skins->clear();
         $this->bars->clear();
+        $this->arcs->clear();
+        $this->fades->clear();
         $this->fields->clear();
         $this->focusables->clear();
         $this->clip = Vec4(0.0f);
         $this->parents->clear();
         $this->ids->clear();
+        $this->dropUp = $this->overlays->count() > 0;
         $this->overlays->clear();
         $this->floats->clear();
+        $this->lifts->clear();
+        $this->modalDepth = 0;
         $this->animated->clear();
 
         Node $root = Node();
@@ -310,11 +458,20 @@ public class Ui
         $this->dragging = $this->carry->live;
     }
 
+    /**
+     * The frame in layout points: what a panel may be as tall as.
+     */
+    public const function extent() : Vec2
+    {
+        return $this->frame;
+    }
+
     public function endFrame() : void
     {
         assert($this->open, 'ui endFrame without beginFrame');
         assert($this->parents->count() == 1, 'ui endFrame with unclosed begin');
         assert($this->disabledStack->count() == 0, 'ui endFrame with unclosed beginDisabled');
+        $this->modalUp = $this->lifts->count() > 0;
         layoutTree($this->nodes, $this->frame);
         applyScroll($this);
         writeRects($this);
@@ -336,6 +493,7 @@ public class Ui
 
         $this->tick = $now;
         animatePills($this, $dt);
+        settleBoards($this);
         placeTooltip($this);
         dropUnseen($this->slots, $this->stamp, $this->stale);
         $this->settleCarry();
@@ -344,6 +502,7 @@ public class Ui
         $this->io->chars->clear();
         $this->io->scroll = Vec2(0.0f);
         $this->io->key = null;
+        $this->io->rightPressed = false;
     }
 
     public function load(string $fontDir) : status<UiError>
@@ -362,7 +521,7 @@ public class Ui
             $vg->destroy();
             return .error(.vg($e));
         }
-        string $ds = std::env::DS;
+        string $ds = std::fs::DS;
         Theme $t = $this->theme;
         Font $regular = guard $vg->createFont($t->regularFont, "{$fontDir}{$ds}Inter-Regular.ttf") else ($e) {
             $vg->destroy();
@@ -384,6 +543,27 @@ public class Ui
         // new fonts measure differently
         $this->tip->measuredScale = 0.0f;
         return .ok;
+    }
+
+    /**
+     * Load the font `text(display: true)` is set in: an app's own, for titles. After `load`.
+     */
+    public function loadDisplay(string $file) : status<UiError>
+    {
+        UiGpu $g = guard $this->gpu;
+        Font $font = guard $g->canvas->createFont('display', $file) else ($e) {
+            return .error(.vg($e));
+        }
+        $g->display = $font;
+        return .ok;
+    }
+
+    /**
+     * The frame in points, what sizes are given in.
+     */
+    public const function size() : Vec2
+    {
+        return $this->frame;
     }
 
     public function pass(Pipeline $pipeline, TargetRef $target) : void
@@ -612,7 +792,8 @@ public class Ui
         string $s,
         size: float32 $size = 0.0f,
         color: Color? $color = null,
-        bold: bool $bold = false
+        bold: bool $bold = false,
+        display: bool $display = false
     ) : void
     {
         float32 $sz = $size;
@@ -621,7 +802,9 @@ public class Ui
             $sz = $this->theme->fontSize;
         }
 
-        $this->pushText(TextRun($s, $sz, $color ?? $this->theme->textColor, $bold));
+        TextRun $run = TextRun($s, $sz, $color ?? $this->theme->textColor, $bold);
+        $run->display = $display;
+        $this->pushText(mv $run);
     }
 
     /**
@@ -737,6 +920,81 @@ public class Ui
     }
 
     /**
+     * Catalogue tile: `$icon` over a one-line `$caption`. Without an icon the caption stands alone
+     * in the same box. `$width` 0 takes `theme.tile.width`. `$id` must be stable per tile.
+     */
+    public function tile(
+        const string& $id,
+        Icon? $icon,
+        const string& $caption,
+        selected: bool $selected = false,
+        width: float32 $width = 0.0f
+    ) : bool
+    {
+        return uiTile($this, $id, $icon, $caption, $selected, $width);
+    }
+
+    /**
+     * Pick one of many short labels, in lines that break at `$width`. True when the pick changed.
+     */
+    public function chips(const array<Choice>& $choices, string& $value, id: const string& $id, width: float32 $width) : bool
+    {
+        return uiChips($this, $choices, $value, $id, $width);
+    }
+
+    /**
+     * Chips of which any number may be on, those in `$on`. True when one was put in or taken out.
+     */
+    public function tags(const array<Choice>& $choices, array<string>& $on, id: const string& $id, width: float32 $width) : bool
+    {
+        return uiTags($this, $choices, $on, $id, $width);
+    }
+
+    /**
+     * Row button across the parent: an optional icon, `$label`, and `$hint` at the right end (a
+     * hotkey, a count). `$note` is a dim line under the label and makes the row higher.
+     */
+    public function entry(
+        const string& $label,
+        id: const string& $id,
+        icon: Icon? $icon = null,
+        hint: const string& $hint = '',
+        selected: bool $selected = false,
+        note: const string& $note = ''
+    ) : bool
+    {
+        return uiEntry($this, $label, $id, $icon, $hint, $selected, .none, $note);
+    }
+
+    /**
+     * Header of a part that folds away: a click flips `$open`. Returns `$open`, so the caller
+     * writes `if ($ui->fold('More', &$more, id: 'more')) { ... }`.
+     */
+    public function fold(const string& $title, bool& $open, id: const string& $id) : bool
+    {
+        return uiFold($this, $title, $open, $id);
+    }
+
+    /**
+     * Text wrapped at spaces to `$width`, one node a line.
+     */
+    public function paragraph(
+        const string& $s,
+        width: float32 $width,
+        size: float32 $size = 0.0f,
+        color: Color? $color = null
+    ) : void
+    {
+        float32 $sz = $size;
+
+        if ($sz <= 0.0f) {
+            $sz = $this->theme->fontSize;
+        }
+
+        uiParagraph($this, $s, $width, $sz, $color ?? $this->theme->textColor);
+    }
+
+    /**
      * The payload of the live slot drag, or null while nothing is being dragged.
      */
     public const function dragging() : int32?
@@ -822,6 +1080,8 @@ public class Ui
     /**
      * `$readout` draws the value right of the label with that many decimals (-1 hides it),
      * then `$unit`. `$fill` stretches the track across the parent instead of the theme width.
+     * `$centred` fills the track from its middle, for a value that goes both ways.
+     * `$curve` over 1 gives the low end more of the track: 2 for a range of 1 to 100, 3 for more.
      */
     public function slider(
         string $label,
@@ -832,10 +1092,50 @@ public class Ui
         id: string $id = '',
         readout: int32 $readout = -1,
         unit: string $unit = '',
-        fill: bool $fill = false
+        fill: bool $fill = false,
+        curve: float32 $curve = 1.0f,
+        centred: bool $centred = false
     ) : bool
     {
-        return uiSlider($this, $label, $value, $min, $max, $step, $id, $readout, $unit, $fill);
+        return uiSlider($this, $label, $value, $min, $max, $step, $id, $readout, $unit, $fill, $curve, $centred);
+    }
+
+    /**
+     * A spot of colour to pick, `$size` across. True on a click.
+     */
+    public function swatch(const string& $id, Color $color, selected: bool $selected = false, size: float32 $size = 24.0f) : bool
+    {
+        return uiSwatch($this, $id, $color, $selected, $size);
+    }
+
+    /**
+     * A title to take a panel by. True while it is held; the caller moves the panel.
+     */
+    public function handle(const string& $title, id: const string& $id) : bool
+    {
+        return uiHandle($this, $title, $id);
+    }
+
+    public const function pointer() : Vec2
+    {
+        return $this->io->pointer;
+    }
+
+    /**
+     * The left button is down, over whatever.
+     */
+    public const function held() : bool
+    {
+        return $this->io->leftDown;
+    }
+
+    /**
+     * Two values from 0 to 1 dragged over one field, `$x` to the right and `$y` up. True while they
+     * change.
+     */
+    public function pad(const string& $id, float32& $x, float32& $y, size: Vec2 $size, ground: const PadGround& $ground) : bool
+    {
+        return uiPad($this, $id, $x, $y, $size, $ground);
     }
 
     public function slider(
@@ -876,15 +1176,24 @@ public class Ui
         string $label,
         float32& $value,
         id: string $id = '',
-        decimals: int32 $decimals = 2
+        decimals: int32 $decimals = 2,
+        width: float32 $width = 0.0f
     ) : bool
     {
-        return uiNumberField($this, $label, $value, $id, $decimals);
+        return uiNumberField($this, $label, $value, $id, $decimals, $width);
     }
 
-    public function textField(string $label, string& $value, id: string $id = '') : bool
+    /**
+     * `$placeholder` shows dimmed while the field is empty: a search field has no label.
+     */
+    public function textField(
+        string $label,
+        string& $value,
+        id: string $id = '',
+        placeholder: string $placeholder = ''
+    ) : bool
     {
-        return uiTextField($this, $label, $value, $id);
+        return uiTextField($this, $label, $value, $id, $placeholder);
     }
 
     public function beginModal(string $title, bool& $open) : bool
@@ -938,12 +1247,70 @@ public class Ui
     }
 
     /**
+     * One cell of an atlas in its own colours, `$size` points square. For a picture that is only looked
+     * at; what is pressed is `iconButton`.
+     */
+    public function icon(const Icon& $icon, float32 $size) : void
+    {
+        pushImage($this, $icon->texture, $size, $size, null, 0.0f, $icon->uv0, $icon->uv1);
+    }
+
+    /**
      * Read-only bar. `$value` is 0..1. `$width` 0 takes the theme's bar width; a small card
      * passes its own so the bar does not widen it.
      */
     public function progress(float32 $value, id: string $id = '', width: float32 $width = 0.0f) : void
     {
         uiProgress($this, $value, $id, $width);
+    }
+
+    /**
+     * Open a round layout of `$size` points whose children sit in its middle: a dial, a radial
+     * bar, a cooldown. Its arcs come first, one `arc` call each, then what it holds, then `end`.
+     */
+    public function beginRing(float32 $size) : void
+    {
+        uiBeginRing($this, $size);
+    }
+
+    /**
+     * An arc of the ring just opened, from `$from` to `$to` in parts of a turn, 0 at the top and
+     * clockwise, `$width` points wide with its outer edge `$inset` points inside the ring's. The
+     * ends are cut square, so an arc covers exactly what it says; `$round` rounds them past it.
+     * A later arc lies over an earlier one.
+     */
+    public function arc(
+        float32 $from,
+        float32 $to,
+        Color $color,
+        width: float32 $width = 4.0f,
+        inset: float32 $inset = 0.0f,
+        round: bool $round = false
+    ) : void
+    {
+        uiArc($this, ArcRun($from, $to, $color, $width, $inset, $round));
+    }
+
+    /**
+     * What is pushed until `endFade` draws at `$alpha` of its opacity: a toast on its way out.
+     * Nests. A faded widget still clicks.
+     */
+    public function beginFade(float32 $alpha) : void
+    {
+        float32 $by = std::math::clamp($alpha, 0.0f, 1.0f);
+        usize $n = $this->fades->count();
+        if ($n > 0) {
+            $by = $by * $this->fades[$n - 1];
+        }
+
+        $this->fades[] = $by;
+    }
+
+    public function endFade() : void
+    {
+        usize $n = $this->fades->count();
+        assert($n > 0, 'ui endFade without beginFade');
+        $this->fades->truncate($n - 1);
     }
 
     /**
@@ -978,13 +1345,145 @@ public class Ui
             $n->dim = true;
         }
 
+        usize $faded = $this->fades->count();
+        if ($faded > 0) {
+            $n->fade = $this->fades[$faded - 1];
+        }
+
         return appendNode($this->nodes, $this->peekParent(), $n);
+    }
+
+    /**
+     * A region the app draws into by itself (`Board`): put on it what this frame shows. `$size` in points,
+     * 0 along an axis for all there is left.
+     */
+    public function board(const string& $id, Vec2 $size = Vec2(0.0f)) : Board
+    {
+        return uiBoard($this, $id, $size);
+    }
+
+    /**
+     * A small sign to press, `$word` beside it. `$tip` and `$key` are told when the pointer rests on it, `$on`
+     * lights it up.
+     */
+    public function glyphButton(
+        Glyph $glyph,
+        id: const string& $id,
+        tip: const string& $tip = '',
+        key: const string& $key = '',
+        on: bool $on = false,
+        size: float32 $size = 24.0f,
+        word: const string& $word = ''
+    ) : bool
+    {
+        return uiGlyphButton($this, $glyph, $id, $tip, $key, $on, $size, $word);
+    }
+
+    /**
+     * A border to drag between two parts beside each other (`$upright`) or over each other. It changes `$size`,
+     * the points of the part before it, or with `$after` of the one behind it.
+     */
+    public function split(const string& $id, float32& $size, upright: bool $upright, after: bool $after, min: float32 $min, max: float32 $max) : bool
+    {
+        return uiSplit($this, $id, $size, $upright, $after, $min, $max);
+    }
+
+    /**
+     * A number in one line: drag it sideways (Shift coarser, Alt finer), click to type, double click for what is
+     * `$usual`. `$mixed` stands for several that differ: a drag then answers `by`, for each to add.
+     */
+    public function dragNumber(
+        const string& $label,
+        float32 $value,
+        id: const string& $id,
+        look: const NumberLook& $look = NumberLook(),
+        usual: float32? $usual = null,
+        mixed: bool $mixed = false
+    ) : NumberEdit
+    {
+        return uiDragNumber($this, $label, $value, $id, $look, $usual, $mixed);
+    }
+
+    /**
+     * A line to look for something by. True whenever `$value` changed.
+     */
+    public function searchField(string& $value, id: const string& $id, hint: const string& $hint = 'Search', width: float32 $width = 0.0f) : bool
+    {
+        return uiSearchField($this, $value, $id, $hint, $width);
+    }
+
+    /**
+     * An hour of the day on a band as bright as that hour is. `$rise` and `$set` are when the sun does.
+     */
+    public function dayBar(float32& $hour, id: const string& $id, rise: float32 $rise = 5.6f, set: float32 $set = 20.9f) : bool
+    {
+        return uiDayBar($this, $hour, $id, $rise, $set);
+    }
+
+    /**
+     * Show `$menu` over everything while it is open. The number of the row that was chosen in this frame.
+     */
+    public function menu(Menu $menu) : int32?
+    {
+        return uiMenu($this, $menu);
+    }
+
+    /**
+     * `MOD_SHIFT` and its like, as they are held in this frame.
+     */
+    public const function mods() : int32
+    {
+        return $this->io->mods;
+    }
+
+    /**
+     * How wide `$text` is, in points.
+     */
+    public const function textWide(const string& $text, float32 $size, bold: bool $bold = false) : float32
+    {
+        return $this->measureText($text, $size, $bold)->x;
+    }
+
+    /**
+     * Open a layer over the main tree; the caller ends it.
+     */
+    internal function lift(Node $n, const string& $id) : void
+    {
+        int32 $i = $this->push($n);
+        $this->lifts[] = $i;
+        $this->parents[] = $i;
+        $this->ids[] = hash::combine(0x6c696674 as uint64, hash::of($id));
+        $this->modalDepth = $this->modalDepth + 1;
+    }
+
+    /**
+     * A modal stands over the widget being pushed.
+     */
+    internal const function covered() : bool
+    {
+        return $this->modalUp && $this->modalDepth == 0;
+    }
+
+    /**
+     * A modal stands over a placed node, asked while drawing.
+     */
+    internal const function covered(const Node& $n) : bool
+    {
+        return $this->modalUp && !$this->drawingLift;
+    }
+
+    /**
+     * The pointer is on the part of `$n` that shows and takes it.
+     */
+    internal const function hot(const Node& $n) : bool
+    {
+        return !$n->dim && !$this->covered($n) && within($n->seen, $this->io->pointer) && contains($n, $this->io->pointer);
     }
 
     /**
      * Push a `.text` node for `$run`, measured over its own bytes or its arena range.
      */
-    private function pushText(mv TextRun $run) : void
+    internal function pushText(mv TextRun $run) : void
     {
         Node $n = Node();
         $n->kind = .text;
@@ -994,7 +1493,7 @@ public class Ui
             $n->measured = $this->measureTextRange($this->arena, $run->from, $run->to, $run->size, $run->bold);
         } else {
             $n->measured = $this->measureTextRange(
-                $run->text, 0, $run->text->size(), $run->size, $run->bold, upper: $run->upper
+                $run->text, 0, $run->text->size(), $run->size, $run->bold, upper: $run->upper, display: $run->display
             );
         }
 
@@ -1032,13 +1531,13 @@ public class Ui
 
     internal function click(uint64 $id) : bool
     {
-        if ($this->io->consumed || $this->disabledDepth > 0) {
+        if ($this->io->consumed || $this->disabledDepth > 0 || $this->covered()) {
             return false;
         }
 
         touchSlot($this->slots, $id, $this->stamp);
         Slot $s = $this->slots[$id];
-        bool $over = contains($s->pos, $s->size, $this->io->pointer);
+        bool $over = over($s, $this->io->pointer);
         bool $fire = false;
 
         // arm on the press edge only: a press that started elsewhere (a drag, a pan) never
@@ -1065,13 +1564,13 @@ public class Ui
      */
     internal function drag(uint64 $id) : bool
     {
-        if ($this->io->consumed || $this->disabledDepth > 0) {
+        if ($this->io->consumed || $this->disabledDepth > 0 || $this->covered()) {
             return false;
         }
 
         touchSlot($this->slots, $id, $this->stamp);
         Slot $s = $this->slots[$id];
-        bool $over = contains($s->pos, $s->size, $this->io->pointer);
+        bool $over = over($s, $this->io->pointer);
 
         if ($over && $this->io->leftPressed) {
             $s->pressed = true;
@@ -1104,12 +1603,12 @@ public class Ui
     {
         touchSlot($this->slots, $id, $this->stamp);
 
-        if ($this->disabledDepth > 0) {
+        if ($this->disabledDepth > 0 || $this->covered()) {
             return .none;
         }
 
         Slot $s = $this->slots[$id];
-        bool $over = contains($s->pos, $s->size, $this->io->pointer);
+        bool $over = over($s, $this->io->pointer);
 
         if ($this->carry->live) {
             if ($this->io->leftReleased && $over && $this->carry->source != $id) {
@@ -1216,10 +1715,11 @@ public class Ui
         usize $to,
         float32 $size,
         bool $bold,
-        upper: bool $upper = false
+        upper: bool $upper = false,
+        display: bool $display = false
     ) : Vec2
     {
-        Font $font = guard uiFont($this, $bold) else {
+        Font $font = guard uiFont($this, $bold, display: $display) else {
             float32 $stub = (($to - $from) as float32) * $size * 0.5f;
             return Vec2($stub, $size * 1.2f);
         }
@@ -1244,7 +1744,7 @@ public class Ui
         while (!$this->hoverAny && $pointerIn && $i < $n) {
             Node $node = $this->nodes[$i];
 
-            if ((interactive($node->kind) || $node->solid) && contains($node, $this->io->pointer)) {
+            if ((interactive($node->kind) || $node->solid) && within($node->seen, $this->io->pointer) && contains($node, $this->io->pointer)) {
                 $this->hoverAny = true;
             }
 
@@ -1271,9 +1771,9 @@ public class Ui
             $want = .all;
         }
 
-        if (!$in->holds(UI_CLAIM)) {
+        if (!$in->holds($this->claimName)) {
             // someone else (the console) holds it; retry next frame once they let go
-            guard $in->claim(UI_CLAIM, scope: $want) else {
+            guard $in->claim($this->claimName, scope: $want) else {
                 $this->holdsClaim = false;
                 return;
             }
@@ -1287,7 +1787,7 @@ public class Ui
         }
 
         if ($held != $want) {
-            guard $in->rescope(UI_CLAIM, $want) else {
+            guard $in->rescope($this->claimName, $want) else {
                 return;
             }
         }
@@ -1303,7 +1803,7 @@ public class Ui
 
         if ($maybe != null) {
             InputHub $in = guard $maybe;
-            guard $in->release(UI_CLAIM) else {
+            guard $in->release($this->claimName) else {
                 $this->holdsClaim = false;
                 return;
             }
@@ -1319,7 +1819,7 @@ public function resolveFontDir(const string& $preferred) : string
         return $preferred;
     }
 
-    string $ds = std::env::DS;
+    string $ds = std::fs::DS;
 
     if (fontHere("resources{$ds}font")) {
         return "resources{$ds}font";
@@ -1341,10 +1841,15 @@ internal function scalePointer(Vec2 $pointer, float32 $uiScale) : Vec2
     return Vec2($pointer->x / $uiScale, $pointer->y / $uiScale);
 }
 
+/**
+ * The file a folder needs to be the UI's font folder.
+ */
+public const string UI_FONT = 'Inter-Regular.ttf';
+
 internal function fontHere(string $dir) : bool
 {
-    string $ds = std::env::DS;
-    bool $ok = guard std::io::exists("{$dir}{$ds}Inter-Regular.ttf") else {
+    string $ds = std::fs::DS;
+    bool $ok = guard std::fs::exists("{$dir}{$ds}Inter-Regular.ttf") else {
         return false;
     }
 

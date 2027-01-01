@@ -1,0 +1,136 @@
+/**
+ * What a metre counts through a lens, and who gets it. GPU-free.
+ */
+
+use visu::components::ActiveCamera;
+use visu::ecs::{Entities, Entity};
+use visu::geo::{AABB, Pose};
+use visu::graphics::{Camera, CameraData, LensView, LevelRule, RenderContext};
+use visu::math::{Quat, Vec3};
+use visu::system::CameraSystem;
+
+/**
+ * From the origin down -z, 16:9, `$lines` high.
+ */
+internal function lookThrough(float32 $fov, int32 $lines = 1440, float32 $error = 1.0f, float32 $coarsest = 1.0f) : LensView
+{
+    Camera $c = Camera(.perspective);
+    $c->fov = $fov;
+    CameraData $d = $c->data(Pose(Vec3(0.0f), Quat(), Vec3(1.0f)), $lines * 16 / 9, $lines, 1.0f, 1.0f, 0.0f);
+    LevelRule $rule = LevelRule();
+    $rule->error = $error;
+    $rule->coarsest = $coarsest;
+    return LensView($d->position, $d->view, $d->projection, $lines, $rule);
+}
+
+/**
+ * The vertical degrees a lens of `$mm` shows on a picture 24 mm high.
+ */
+internal function throughLens(mm: float32 $mm) : float32
+{
+    return visu::math::degrees(std::math::atan(12.0f / $mm) * 2.0f);
+}
+
+internal function crate(float32 $x, float32 $y, float32 $z) : AABB
+{
+    return AABB(Vec3($x - 0.5f, $y - 0.5f, $z - 0.5f), Vec3($x + 0.5f, $y + 0.5f, $z + 0.5f));
+}
+
+internal function about(float32 $a, float32 $b, float32 $by) : bool
+{
+    return std::math::abs($a - $b) <= $by;
+}
+
+test the_lenses_of_play_leave_metres_as_they_are
+{
+    // to the bit: a frame of play is the one from before there was a lens
+    array<float32> $all = [45.0f, 58.0f, 65.0f, 90.0f];
+    foreach ($all as $fov) {
+        LensView $lens = lookThrough($fov);
+        assert($lens->factor == 1.0f && $lens->coarse == 1.0f, 'counts whole');
+        assert($lens->seen(crate(3.0f, 0.0f, -40.5f)) == visu::math::length(Vec3(2.5f, 0.0f, -40.0f)), 'plain metres');
+    }
+}
+
+test a_long_lens_brings_things_near
+{
+    assert(about(lookThrough(throughLens(mm: 50.0f))->factor, 0.579f, 0.002f), '50 mm');
+    assert(about(lookThrough(throughLens(mm: 100.0f))->factor, 0.290f, 0.002f), '100 mm');
+    LensView $long = lookThrough(throughLens(mm: 320.0f));
+    assert(about($long->factor, 0.0905f, 0.001f), '320 mm');
+    assert(about($long->seen(crate(0.0f, 0.0f, -30.5f)), 2.72f, 0.02f), 'thirty metres off is like not quite three');
+}
+
+test only_the_picture_and_its_rim_are_brought_near
+{
+    LensView $long = lookThrough(throughLens(mm: 320.0f));
+    assert($long->at(crate(0.0f, 0.0f, 60.0f)) == 1.0f, 'behind the eye');
+    assert($long->at(crate(60.0f, 0.0f, -60.0f)) == 1.0f, 'beside the picture');
+    assert($long->at(crate(4.0f, 0.0f, -60.0f)) == $long->factor, 'in its corner');
+    float32 $before = 0.0f;
+    for (int32 $x = 0; $x < 40; $x++) {
+        float32 $now = $long->at(crate($x as float32, 0.0f, -60.0f));
+        assert($now >= $before, 'never nearer farther out');
+        $before = $now;
+    }
+    assert($before == 1.0f, 'and it ends');
+}
+
+test more_lines_are_a_longer_lens
+{
+    assert(about(lookThrough(45.0f, 2160)->factor, 0.667f, 0.001f), 'the overview in 4K');
+    assert(lookThrough(65.0f, 2160)->factor == 1.0f, 'the eyes in 4K have the pixels of the reference');
+    assert(lookThrough(45.0f, 720)->factor == 1.0f, 'fewer lines make nothing coarser by themselves');
+    assert(about(lookThrough(throughLens(mm: 100.0f), 2160)->factor, 0.193f, 0.002f), 'both');
+    assert(about(lookThrough(throughLens(mm: 100.0f), 720)->factor, 0.290f, 0.002f), 'nor do they undo what the lens asks for');
+    // the lens alone, whatever the lines
+    assert(about(lookThrough(throughLens(mm: 100.0f), 2160)->zoom, 0.290f, 0.002f));
+    assert(lookThrough(45.0f, 2160)->zoom == 1.0f);
+}
+
+test a_small_picture_does_with_less_as_far_as_it_is_let
+{
+    LensView $low = lookThrough(45.0f, 864, 1.0f, 1.5f);
+    assert($low->coarse == 1.5f, 'no more than that');
+    assert($low->factor == 1.0f, 'and nothing is gone sooner');
+    assert(about(lookThrough(45.0f, 1200, 1.0f, 1.5f)->coarse, 1.2f, 0.001f), 'as much as there are fewer pixels');
+    assert(lookThrough(45.0f, 2160, 1.0f, 1.5f)->coarse == 1.0f, 'nor with pixels enough');
+}
+
+test half_the_error_is_twice_the_pixels
+{
+    assert(about(lookThrough(45.0f, 1440, 0.5f)->factor, 0.5f, 0.001f));
+    assert(about(lookThrough(45.0f, 2160, 0.75f)->factor, 0.5f, 0.001f), 'a film in 4K');
+    assert(about(lookThrough(45.0f, 720, 0.5f)->factor, 0.5f, 0.001f), 'and its preview');
+}
+
+test without_the_lines_only_the_lens_counts
+{
+    Camera $c = Camera(.perspective);
+    $c->fov = throughLens(mm: 100.0f);
+    CameraData $d = $c->data(Pose(Vec3(0.0f), Quat(), Vec3(1.0f)), 3840, 2160, 1.0f, 1.0f, 0.0f);
+    LevelRule $rule = LevelRule();
+    $rule->lines = false;
+    LensView $lens = LensView($d->position, $d->view, $d->projection, 2160, $rule);
+    assert(about($lens->factor, 0.290f, 0.002f) && about($lens->factor, $lens->zoom, 0.0001f));
+}
+
+test the_camera_system_publishes_its_lens
+{
+    Entities $world = Entities();
+    CameraSystem $system = CameraSystem();
+    Entity $entity = Camera::spawn($world, Vec3(0.0f, 0.0f, 9.0f));
+    ActiveCamera::activate($world, $entity);
+    $world->get<Camera>($entity)->fov = throughLens(mm: 100.0f);
+    RenderContext $ctx = headlessFrame(2560, 1440);
+    $system->render($world, $ctx);
+    CameraData $data = $ctx->frame->get<CameraData>();
+    assert(about($data->lens->factor, 0.290f, 0.002f), 'on by default');
+    assert(about($data->uniforms()->jitter->w, $data->lens->factor - 1.0f, 0.00001f), 'shaders get the same');
+    $system->levels->on = false;
+    RenderContext $next = headlessFrame(2560, 1440);
+    $system->render($world, $next);
+    LensView $off = $next->frame->get<CameraData>()->lens;
+    assert($off->factor == 1.0f, 'off');
+    assert(about($off->seen(crate(0.0f, 0.0f, -10.5f)), 19.0f, 0.001f), 'metres from the eye, not from the middle of the world');
+}

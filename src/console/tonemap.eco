@@ -1,0 +1,94 @@
+/**
+ * `tonemap`: the display end of the frame, the renderer's `ToneMap`.
+ */
+
+namespace visu::console;
+
+use visu::graphics::{DeferredRenderer, ToneMap, toneCurveNamed, toneCurves};
+use visu::math::Vec3;
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
+
+public class ToneMapConsole : VerbSource
+{
+    private DeferredRenderer $renderer;
+
+    public constructor(DeferredRenderer $renderer)
+    {
+        $this->renderer = $renderer;
+    }
+
+    public function declare(VerbSet $set) : void
+    {
+        DeferredRenderer $r = $this->renderer;
+        Verb $v = $set->verb('tonemap', 'How the scene comes onto the screen', .look);
+        array<string> $curves = array<string>();
+        foreach (toneCurves() as $curve) {
+            $curves[] = $curve->word();
+        }
+
+        $v->choice('curve', 'The curve from light to screen', $curves, () => $r->toneMap->curve->word(), function(string $word) : void {
+            $r->toneMap->curve = toneCurveNamed($word) ?? $r->toneMap->curve;
+        });
+        $v->toggle('local', 'Even out bright and dark parts, keep the detail', () => $r->toneMap->local, function(bool $on) : void {
+            $r->toneMap->local = $on;
+        });
+        $v->number('detail', 'How much of the fine contrast is kept', Span(0.0f, 3.0f), () => $r->toneMap->detail, function(float32 $x) : void {
+            $r->toneMap->detail = $x;
+        })->atLeast(0.0f)->atMost(4.0f);
+        $v->number('mix', 'Share of the edge-aware base, the rest is a wide blur', Span(0.0f, 1.0f), () => $r->toneMap->bilateral, function(float32 $x) : void {
+            $r->toneMap->bilateral = $x;
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->number('mid', 'Middle grey after exposure', Span(0.05f, 1.0f, curve: 2.0f), () => $r->toneMap->midpoint, function(float32 $x) : void {
+            $r->toneMap->midpoint = $x;
+        })->atLeast(0.001f)->atMost(10.0f);
+        $v->number('range', 'Stops the grid spans', Span(4.0f, 32.0f), () => $r->toneMap->range, function(float32 $x) : void {
+            $r->toneMap->range = $x;
+        })->atLeast(4.0f)->atMost(32.0f);
+        $v->number('spatial', 'Grid blur across the screen, cells', Span(0.25f, 8.0f), () => $r->toneMap->spatial, function(float32 $x) : void {
+            $r->toneMap->spatial = $x;
+        })->atLeast(0.25f)->atMost(8.0f);
+        $v->number('tonal', 'Grid blur across brightness, slices', Span(0.25f, 8.0f), () => $r->toneMap->tonal, function(float32 $x) : void {
+            $r->toneMap->tonal = $x;
+        })->atLeast(0.25f)->atMost(8.0f);
+        $v->number('wide', 'Radius of the wide blur, cells', Span(1.0f, 20.0f), () => $r->toneMap->wide, function(float32 $x) : void {
+            $r->toneMap->wide = $x;
+        })->atLeast(1.0f)->atMost(20.0f);
+        $v->number('contrast high', 'Contrast above the middle, under 1 calms the sky', Span(0.0f, 2.0f), () => $r->toneMap->contrastHigh, function(float32 $x) : void {
+            $r->toneMap->contrastHigh = $x;
+        })->atLeast(0.0f)->atMost(2.0f);
+        $v->number('contrast low', 'Contrast under the middle, under 1 lifts deep shade', Span(0.0f, 2.0f), () => $r->toneMap->contrastLow, function(float32 $x) : void {
+            $r->toneMap->contrastLow = $x;
+        })->atLeast(0.0f)->atMost(2.0f);
+        $v->number('preexposure', 'ACES: scale before the curve', Span(0.25f, 4.0f), () => $r->toneMap->preExposure, function(float32 $x) : void {
+            $r->toneMap->preExposure = $x;
+        })->atLeast(0.25f)->atMost(4.0f);
+        $v->number('power', 'Filmic: contrast, over 1 deepens the darks', Span(0.5f, 3.0f), () => $r->toneMap->contrast, function(float32 $x) : void {
+            $r->toneMap->contrast = $x;
+        })->atLeast(0.5f)->atMost(3.0f);
+        $v->number('shoulder', 'Filmic: how softly highlights roll off', Span(0.5f, 1.2f), () => $r->toneMap->shoulder, function(float32 $x) : void {
+            $r->toneMap->shoulder = $x;
+        })->atLeast(0.5f)->atMost(1.2f);
+        $v->number('whitepoint', 'Filmic: radiance that turns white', Span(1.0f, 128.0f, curve: 2.0f), () => $r->toneMap->whitePoint, function(float32 $x) : void {
+            $r->toneMap->whitePoint = $x;
+        })->atLeast(1.0f)->atMost(128.0f);
+        $v->number('midout', 'Filmic: what the middle grey is shown as', Span(0.01f, 0.9f), () => $r->toneMap->midOut, function(float32 $x) : void {
+            $r->toneMap->midOut = $x;
+        })->atLeast(0.01f)->atMost(0.9f);
+        $v->number('red', 'Filmic: red primary of the gamut, x', Span(0.7f, 0.8f), () => $r->toneMap->redX, function(float32 $x) : void {
+            $r->toneMap->redX = $x;
+        })->atLeast(0.7f)->atMost(0.8f);
+        $v->color('balance', 'The colour that comes out white', function() : Vec3 { return $r->toneMap->white; }, function(Vec3 $c) : void {
+            $r->toneMap->white = $c;
+        }, span: Span(0.2f, 2.0f))->atLeast(0.001f)->atMost(8.0f);
+        $v->action('balance off', 'White as it comes', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $r->toneMap->white = Vec3(1.0f, 1.0f, 1.0f);
+            $r->toneMap->kelvin = visu::graphics::TONE_DAYLIGHT;
+        });
+        $v->number('kelvin', 'The temperature of light that comes out white, 6500 is as it comes', Span(2000.0f, 12000.0f), () => $r->toneMap->kelvin, function(float32 $x) : void {
+            $r->toneMap->kelvin = $x;
+        })->atLeast(1700.0f)->atMost(20000.0f)->in('K');
+        $v->action('reset', "Back to the engine's own values", array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $r->toneMap = ToneMap();
+        });
+    }
+}

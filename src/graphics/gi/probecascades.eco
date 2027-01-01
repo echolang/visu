@@ -1,0 +1,410 @@
+/**
+ * Probes round the eye that know the light arriving at them from every side
+ * (`visu/gi_probe.glsl`): `PROBE_CASCADES` boxes of them, each twice as wide apart as the last. They
+ * stay put in the world. As the eye moves a box moves by whole cells: what goes out at one side
+ * makes room for what comes in at the other, which knows nothing until it was traced and is traced
+ * before everything else. All others take turns.
+ *
+ * The CPU knows which are new and whose turn it is, and nothing about their light. A frame costs it
+ * the probes that came in and the list of those to trace.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4};
+
+internal const int32 PROBE_CASCADES = 6;
+internal const int32 PROBE_ACROSS = 20;
+internal const int32 PROBE_HIGH = 10;
+internal const int32 PROBES_A_CASCADE = 4000;
+internal const int32 PROBES_ALL = 24000;
+
+/**
+ * Metres between two probes of the finest box.
+ */
+internal const float32 PROBE_FINEST = 1.0f;
+
+/**
+ * Most probes traced in a frame, `GI_PROBE_LIST` times four in `visu/gi_probe_list.glsl`, and rays
+ * each sends.
+ */
+internal const int32 PROBE_LIST_MOST = 2048;
+internal const int32 PROBE_RAYS = 64;
+
+/**
+ * On an entry of the list: what its place held belongs somewhere else.
+ */
+internal const uint32 PROBE_FRESH = 0x80000000;
+
+/**
+ * One box: where it stands and what waits in it.
+ */
+internal class ProbeBox
+{
+    public const int32 $first;
+    public const float32 $apart;
+
+    /**
+     * The low cell of its corner.
+     */
+    public int32 $x = 0;
+    public int32 $y = 0;
+    public int32 $z = 0;
+    public bool $placed = false;
+
+    /**
+     * Probes that came in and were not traced yet, a ring, and which are in it.
+     */
+    private array<int32> $ring;
+    private array<bool> $queued;
+    private int32 $head = 0;
+    public int32 $waiting = 0;
+
+    /**
+     * Whose turn it is among the others.
+     */
+    private int32 $turn = 0;
+
+    public constructor(int32 $first, float32 $apart)
+    {
+        $this->first = $first;
+        $this->apart = $apart;
+        $this->ring = array<int32>();
+        $this->queued = array<bool>();
+        for (int32 $i = 0; $i < PROBES_A_CASCADE; $i++) {
+            $this->ring[] = 0;
+            $this->queued[] = false;
+        }
+    }
+
+    /**
+     * Move it round `$eye` and add the rows of the probes that came in to `$came`.
+     */
+    public function follow(Vec3 $eye, array<uint32>& $came) : void
+    {
+        int32 $x = probeCorner($eye->x, $this->apart, PROBE_ACROSS);
+        int32 $y = probeCorner($eye->y, $this->apart, PROBE_HIGH);
+        int32 $z = probeCorner($eye->z, $this->apart, PROBE_ACROSS);
+        if ($this->placed && $x == $this->x && $y == $this->y && $z == $this->z) {
+            return;
+        }
+
+        for (int32 $cy = $y; $cy < $y + PROBE_HIGH; $cy++) {
+            bool $keptY = $this->placed && $cy >= $this->y && $cy < $this->y + PROBE_HIGH;
+            for (int32 $cz = $z; $cz < $z + PROBE_ACROSS; $cz++) {
+                bool $keptZ = $keptY && $cz >= $this->z && $cz < $this->z + PROBE_ACROSS;
+                int32 $cx = $x;
+                int32 $end = $x + PROBE_ACROSS;
+                if ($keptZ) {
+                    // a row of cells it keeps: only its ends are new
+                    if ($x < $this->x) {
+                        $end = std::math::min($end, $this->x);
+                    } else {
+                        $cx = std::math::max($cx, $this->x + PROBE_ACROSS);
+                    }
+                }
+
+                while ($cx < $end) {
+                    $this->enter(probeRow($cx, $cy, $cz), $came);
+                    $cx++;
+                }
+            }
+        }
+
+        $this->x = $x;
+        $this->y = $y;
+        $this->z = $z;
+        $this->placed = true;
+    }
+
+    private function enter(int32 $row, array<uint32>& $came) : void
+    {
+        $came[] = ($this->first + $row) as uint32;
+        if ($this->queued[$row as usize]) {
+            return;
+        }
+
+        $this->ring[(($this->head + $this->waiting) % PROBES_A_CASCADE) as usize] = $row;
+        $this->queued[$row as usize] = true;
+        $this->waiting++;
+    }
+
+    /**
+     * Up to `$most` of those that came in, onto `$list`; how many it took.
+     */
+    public function takeNew(int32 $most, array<uint32>& $list) : int32
+    {
+        int32 $n = std::math::min($most, $this->waiting);
+        for (int32 $i = 0; $i < $n; $i++) {
+            int32 $row = $this->ring[$this->head as usize];
+            $this->queued[$row as usize] = false;
+            $this->head = ($this->head + 1) % PROBES_A_CASCADE;
+            $list[] = (($this->first + $row) as uint32) | PROBE_FRESH;
+        }
+
+        $this->waiting = $this->waiting - $n;
+        return $n;
+    }
+
+    /**
+     * The next `$most` in turn, but for those that still wait to be traced at all. Before `takeNew`
+     * in a frame, or a probe could be on the list twice.
+     */
+    public function takeTurn(int32 $most, array<uint32>& $list) : void
+    {
+        for (int32 $i = 0; $i < $most; $i++) {
+            // far apart one after the other, so a change shows everywhere at once and not in stripes
+            $this->turn = ($this->turn + PROBE_STEP) % PROBES_A_CASCADE;
+            if (!$this->queued[$this->turn as usize]) {
+                $list[] = ($this->first + $this->turn) as uint32;
+            }
+        }
+    }
+}
+
+/**
+ * Coprime to `PROBES_A_CASCADE`, so stepping by it meets every probe.
+ */
+internal const int32 PROBE_STEP = 1237;
+
+/**
+ * The low cell of a box of `$cells` cells, `$apart` metres each, with `$at` in its middle.
+ */
+internal function probeCorner(float32 $at, float32 $apart, int32 $cells) : int32
+{
+    return (std::math::floor($at / $apart) as int32) - $cells / 2;
+}
+
+/**
+ * The row in its cascade of the probe that stands for a cell (`gi_probe_row`).
+ */
+internal function probeRow(int32 $x, int32 $y, int32 $z) : int32
+{
+    return (wrapCell($y, PROBE_HIGH) * PROBE_ACROSS + wrapCell($z, PROBE_ACROSS)) * PROBE_ACROSS + wrapCell($x, PROBE_ACROSS);
+}
+
+private function wrapCell(int32 $at, int32 $cells) : int32
+{
+    int32 $r = $at % $cells;
+    if ($r < 0) {
+        return $r + $cells;
+    }
+
+    return $r;
+}
+
+internal class ProbeCascades
+{
+    private Device $device;
+    public array<ProbeBox> $boxes;
+
+    /**
+     * This frame's: the probes to trace, and those that came in and have to forget.
+     */
+    public array<uint32> $list;
+    public array<uint32> $came;
+
+    /**
+     * Probes traced a frame.
+     */
+    public int32 $budget = 768;
+    private Texture? $lights;
+    private Texture? $depths;
+    private Buffer? $rows;
+    private Buffer? $rays;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->boxes = array<ProbeBox>();
+        $this->list = array<uint32>();
+        $this->came = array<uint32>();
+        $this->lights = null;
+        $this->depths = null;
+        $this->rows = null;
+        $this->rays = null;
+    }
+
+    public const function ready() : bool
+    {
+        return $this->lights != null;
+    }
+
+    /**
+     * Take the memory, once: 12 MB of light, 24 of distances.
+     */
+    public function ensure() : void
+    {
+        if ($this->ready()) {
+            return;
+        }
+
+        $this->list = arr::room<uint32>(PROBE_LIST_MOST as usize);
+        $this->came = arr::room<uint32>(PROBES_ALL as usize);
+        $this->makeBoxes();
+        $this->lights = probeSheet($this->device, .rgba16f, 8, 'gi.probes.light');
+        $this->depths = probeSheet($this->device, .rg16f, 16, 'gi.probes.depth');
+        $this->rows = Buffer($this->device, BufferDesc(BUFFER_STORAGE, (PROBES_ALL * 16) as uint64, 'gi.probes'));
+        $this->rays = Buffer($this->device, BufferDesc(BUFFER_STORAGE, (PROBE_LIST_MOST * (PROBE_RAYS + 1) * 16) as uint64, 'gi.probes.rays'));
+    }
+
+    /**
+     * Forget all of it: every probe is new with the next `follow`.
+     */
+    public function restart() : void
+    {
+        foreach ($this->boxes as $box) {
+            $box->placed = false;
+        }
+    }
+
+    private function makeBoxes() : void
+    {
+        $this->boxes->clear();
+        float32 $apart = PROBE_FINEST;
+        for (int32 $c = 0; $c < PROBE_CASCADES; $c++) {
+            $this->boxes[] = ProbeBox($c * PROBES_A_CASCADE, $apart);
+            $apart = $apart * 2.0f;
+        }
+    }
+
+    /**
+     * Move the boxes round `$eye` and say who is traced this frame, more of them in a `$hurry`.
+     */
+    public function follow(Vec3 $eye, bool $hurry) : void
+    {
+        $this->list->clear();
+        $this->came->clear();
+        int32 $waiting = 0;
+        foreach ($this->boxes as $box) {
+            $box->follow($eye, $this->came);
+            $waiting = $waiting + $box->waiting;
+        }
+
+        // after a cut nothing is known: twice the work until all of it is
+        int32 $budget = $this->budget;
+        if ($hurry || $waiting > PROBES_A_CASCADE) {
+            $budget = std::math::min($budget * 2, PROBE_LIST_MOST);
+        }
+
+        int32 $new = std::math::min($waiting, $budget * 3 / 4);
+        for (int32 $c = 0; $c < PROBE_CASCADES; $c++) {
+            $this->boxes[$c as usize]->takeTurn(($budget - $new) * probeShare($c) / 100, $this->list);
+        }
+
+        // the finest first: what is round the eye is right within a few frames
+        for (int32 $c = 0; $c < PROBE_CASCADES; $c++) {
+            $new = $new - $this->boxes[$c as usize]->takeNew($new, $this->list);
+        }
+    }
+
+    /**
+     * Box `$c` as the kernels take it: the low cell of its corner and the metres between two.
+     */
+    public const function box(int32 $c) : Vec4
+    {
+        if (!$this->ready()) {
+            return Vec4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
+
+        ProbeBox $b = $this->boxes[$c as usize];
+        return Vec4($b->x as float32, $b->y as float32, $b->z as float32, $b->apart);
+    }
+
+    public const function lightSheet() : Texture
+    {
+        $sheet = guard $this->lights;
+        return $sheet;
+    }
+
+    public const function depthSheet() : Texture
+    {
+        $sheet = guard $this->depths;
+        return $sheet;
+    }
+
+    public const function rowBuffer() : Buffer
+    {
+        $buffer = guard $this->rows;
+        return $buffer;
+    }
+
+    public const function rayBuffer() : Buffer
+    {
+        $buffer = guard $this->rays;
+        return $buffer;
+    }
+
+    public function destroy() : void
+    {
+        $this->lights?->destroy();
+        $this->lights = null;
+        $this->depths?->destroy();
+        $this->depths = null;
+        $this->rows = dropBuffer($this->rows);
+        $this->rays = dropBuffer($this->rays);
+        $this->boxes->clear();
+    }
+}
+
+/**
+ * Of a hundred probes that take turns, how many are of cascade `$c`.
+ */
+internal function probeShare(int32 $c) : int32
+{
+    int32[6] $shares = [32, 25, 19, 12, 8, 4];
+    return $shares[$c];
+}
+
+private function probeSheet(Device $device, PixelFormat $format, int32 $side, string $label) : Texture
+{
+    TextureDesc $desc = TextureDesc($format: $format, $width: PROBE_ACROSS * PROBE_ACROSS * $side, $height: PROBE_CASCADES * PROBE_HIGH * $side);
+    $desc->usage = TEXTURE_SAMPLED | TEXTURE_STORAGE | TEXTURE_TRANSFER_SRC;
+    $desc->label = $label;
+    return Texture($device, $label, $desc);
+}
+
+test a_box_that_moves_a_cell_lets_one_slice_in
+{
+    ProbeBox $box = ProbeBox(0, 2.0f);
+    array<uint32> $came = array<uint32>();
+    $box->follow(Vec3(0.5f, 0.5f, 0.5f), $came);
+    assert($came->count() == PROBES_A_CASCADE as usize);
+    assert($box->x == -10 && $box->y == -5);
+    $came->clear();
+    $box->follow(Vec3(1.9f, 0.5f, 0.5f), $came);
+    assert($came->empty());
+    $box->follow(Vec3(2.1f, 0.5f, 0.5f), $came);
+    assert($came->count() == (PROBE_ACROSS * PROBE_HIGH) as usize);
+    // the cell that came in takes the place of the one that went out
+    assert($came[0] == probeRow(10, -5, -10) as uint32);
+    assert(probeRow(10, -5, -10) == probeRow(-10, -5, -10));
+    $came->clear();
+    $box->follow(Vec3(2.1f, 0.5f, -1.0f), $came);
+    assert($came->count() == (PROBE_ACROSS * PROBE_HIGH) as usize);
+    // those were all waiting already
+    assert($box->waiting == PROBES_A_CASCADE);
+}
+
+test every_probe_has_its_turn_and_none_twice_in_a_frame
+{
+    ProbeBox $box = ProbeBox(4000, 1.0f);
+    array<uint32> $came = array<uint32>();
+    array<uint32> $list = array<uint32>();
+    $box->follow(Vec3(0.0f), $came);
+    $box->takeTurn(100, $list);
+    assert($list->empty());
+    assert($box->takeNew(5000, $list) == PROBES_A_CASCADE);
+    assert($list[0] == ((4000 + probeRow(-10, -5, -10)) as uint32 | PROBE_FRESH));
+    $list->clear();
+    map<int32, bool> $seen = map<int32, bool>();
+    for (int32 $i = 0; $i < 40; $i++) {
+        $box->takeTurn(100, $list);
+    }
+
+    foreach ($list as $row) {
+        $seen[$row as int32] = true;
+    }
+
+    assert($seen->count() == PROBES_A_CASCADE as usize);
+}

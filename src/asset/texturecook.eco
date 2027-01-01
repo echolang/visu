@@ -1,7 +1,10 @@
 /**
  * png → vtex. Cook knobs come from the folder `.vtex` view on `Source.$meta`.
- * `mip: "max"` keeps cutout coverage through the chain; box average is the default,
- * in linear light for an sRGB format. `premultiplied: true` divides rgb by alpha first.
+ * `format` is `compressed` unless it says `rgba8`, which is for pixel art, sheets of letters and
+ * whatever the CPU reads texel by texel, or `normal`, which keeps x and y of a tangent space normal
+ * each by itself: for a rigid model's `normal` map that carries nothing in its other channels. `mip: "max"` keeps cutout coverage through the chain; box average is the default,
+ * in linear light for an sRGB format. `mip: "coverage"` with the material's `cutoff` averages a mask
+ * and keeps as much of it over the cutoff as at full size. `premultiplied: true` divides rgb by alpha first.
  * `bleed: "self"` (own alpha) or `bleed: "<sibling png stem>"` (its red channel) marks the
  * covered texels and refills every other texel's rgb with the nearest covered colour, so a
  * cutout authored on black does not mip to black.
@@ -36,13 +39,20 @@ public class TextureCooker : Cooker
             return .error($e);
         }
         string $filter = str::lower(vmatStr($src->meta, 'mip', 'box'));
-        if (!$filter->equals('box') && !$filter->equals('max')) {
+        MipFilter $mip = .box;
+        if ($filter->equals('max')) {
+            $mip = .max;
+        } else if ($filter->equals('coverage')) {
+            if ($srgb) {
+                return .error(.decode($src->id, 'mip coverage is for a linear mask'));
+            }
+            $mip = .coverage;
+        } else if (!$filter->equals('box')) {
             return .error(.decode($src->id, "unknown mip '{$filter}'"));
         }
+        // the alphaCutoff of the material that reads it
+        float32 $cutoff = vmatF32($src->meta, 'cutoff', 0.5f);
 
-        PixelFormat $fmt = guard cookPixelFormat($src->meta, $srgb) else ($e) {
-            return .error($e);
-        }
         bool $premultiplied = guard vmatBool($src->meta, 'premultiplied', false) else ($e) {
             return .error($e);
         }
@@ -57,7 +67,11 @@ public class TextureCooker : Cooker
             bleed($px, $cover);
         }
 
-        Blob $blob = guard encodeTexture($px, $fmt, $mips, $filter->equals('max')) else ($e) {
+        PixelFormat $fmt = guard cookPixelFormat($src->meta, $srgb, $px) else ($e) {
+            return .error($e);
+        }
+
+        Blob $blob = guard encodeTexture($px, $fmt, $mips, $mip, $cutoff) else ($e) {
             return .error($e);
         }
         array<PackItem> $items = array<PackItem>();
@@ -90,10 +104,22 @@ internal function bleedCoverage(const Source& $src, const Pixels& $px, const str
     return .ok(coverageOf($mask, 0));
 }
 
-internal function cookPixelFormat(json::Value $meta, bool $srgb) : result<PixelFormat, AssetError>
+/**
+ * The format a sheet asks for by name. Without a name a linear map of greys keeps one channel, as
+ * whoever reads a mask reads its red, and everything else is `compressed`: four times the memory
+ * has to be asked for.
+ */
+internal function cookPixelFormat(json::Value $meta, bool $srgb, const Pixels& $px) : result<PixelFormat, AssetError>
 {
     string $name = str::lower(vmatStr($meta, 'format', ''));
-    if ($name->empty() || $name->equals('rgba8')) {
+    if ($name->empty()) {
+        $name = 'compressed';
+        if (!$srgb && isGrey($px)) {
+            $name = 'mask';
+        }
+    }
+
+    if ($name->equals('rgba8')) {
         if ($srgb) {
             return .ok(PixelFormat::rgba8Srgb);
         }
@@ -105,7 +131,17 @@ internal function cookPixelFormat(json::Value $meta, bool $srgb) : result<PixelF
         return .ok(PixelFormat::rgba8Srgb);
     }
 
-    if ($name->equals('compressed')) {
+    #[if: os != ios]
+    if ($name->equals('mask')) {
+        return .ok(PixelFormat::bc4);
+    }
+
+    if ($name->equals('normal')) {
+        return .ok(PixelFormat::bc5);
+    }
+    #[end]
+
+    if ($name->equals('compressed') || $name->equals('mask') || $name->equals('normal')) {
         #[if: os == ios]
         if ($srgb) {
             return .ok(PixelFormat::astc4x4Srgb);
@@ -146,4 +182,20 @@ internal function cookPixelFormat(json::Value $meta, bool $srgb) : result<PixelF
     }
 
     return .error(.decode('format', "unknown format '{$name}'"));
+}
+
+/**
+ * Whether every texel is an opaque grey.
+ */
+internal function isGrey(const Pixels& $px) : bool
+{
+    usize $n = $px->rgba->count();
+    for (usize $i = 0; $i + 3 < $n; $i = $i + 4) {
+        uint8 $r = $px->rgba[$i];
+        if ($px->rgba[$i + 1] != $r || $px->rgba[$i + 2] != $r || $px->rgba[$i + 3] != 255) {
+            return false;
+        }
+    }
+
+    return true;
 }

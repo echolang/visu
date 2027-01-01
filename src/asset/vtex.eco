@@ -1,17 +1,24 @@
 /**
- * vtex blob: GPU-ready texels, mip 0 first. CPU mipgen lives here so runtime does not generateMipmaps.
+ * vtex blob: GPU-ready texels, the smallest mip first, so what is always resident is one short read
+ * at the front of the file. CPU mipgen lives here so runtime does not generateMipmaps.
  */
 
 namespace visu::asset;
 
-use std::math;
 use visu::graphics::{
     Device, PixelFormat, Pixels, Texture, TextureDesc, compressRgba, mipByteCount, mipRowBytes,
-    mipSize, pixelCode, TEXTURE_SAMPLED, TEXTURE_TRANSFER_DST, TEXTURE_TRANSFER_SRC
+    mipSize, pixelCode, srgbByte, srgbDecodeValue, srgbToLinearRgb, TEXTURE_SAMPLED, TEXTURE_TRANSFER_DST,
+    TEXTURE_TRANSFER_SRC
 };
+use visu::math::Vec3;
 
 internal const string TEXTURE_MAGIC = 'VTEX';
-internal const uint16 TEXTURE_VERSION = 1;
+internal const uint16 TEXTURE_VERSION = 2;
+
+/**
+ * Bytes in front of the texels.
+ */
+public const uint64 TEXTURE_HEADER = 24;
 public const string KIND_TEXTURE = 'texture';
 
 public class CookedImage
@@ -20,6 +27,10 @@ public class CookedImage
     public const int32 $width;
     public const int32 $height;
     public const int32 $mips;
+
+    /**
+     * Every mip, the smallest first. `at` is where one begins.
+     */
     public const string $texels;
 
     public constructor(PixelFormat $format, int32 $width, int32 $height, int32 $mips, string $texels)
@@ -29,6 +40,14 @@ public class CookedImage
         $this->height = $height;
         $this->mips = $mips;
         $this->texels = $texels;
+    }
+
+    /**
+     * Where `$mip` begins in `texels`.
+     */
+    public const function at(int32 $mip) : usize
+    {
+        return levelOffset($this->format, $this->width, $this->height, $this->mips, $mip) as usize;
     }
 
     /**
@@ -50,23 +69,41 @@ public class CookedImage
         Texture $tex = Texture($device, $name, $desc);
         ptr<const uint8> $base = $this->texels->data();
         assert($base:$ != null, 'CookedImage: empty texels');
-        usize $off = 0;
-        int32 $mip = 0;
 
-        while ($mip < $this->mips) {
+        for (int32 $mip = 0; $mip < $this->mips; $mip++) {
             int32 $w = mipSize($this->width, $mip);
             int32 $h = mipSize($this->height, $mip);
             uint64 $bytes = mipByteCount($this->format, $w, $h);
             uint64 $row = mipRowBytes($this->format, $w);
+            usize $off = $this->at($mip);
             assert($off + ($bytes as usize) <= $this->texels->size(), 'CookedImage: truncated mip');
             ptr<const uint8> $src = $base;
             $src:$ = $base:$ + ($off as isize);
             $tex->upload($mip, $src, $bytes, $row as int32);
-            $off = $off + ($bytes as usize);
-            $mip = $mip + 1;
         }
 
+        $tex->mean = $this->mean();
         return $tex;
+    }
+
+    /**
+     * The mean colour, linear: the 1 x 1 mip the texels begin with. White for an image cooked
+     * without its mips and for a format no colour map comes in.
+     */
+    public const function mean() : Vec3
+    {
+        if (mipSize($this->width, $this->mips - 1) != 1 || mipSize($this->height, $this->mips - 1) != 1) {
+            return Vec3(1.0f);
+        }
+
+        Vec3 $rgb = guard texelColor($this->format, $this->texels) else {
+            return Vec3(1.0f);
+        }
+        if ($this->format->isSrgb()) {
+            return srgbToLinearRgb($rgb);
+        }
+
+        return $rgb;
     }
 
     /**
@@ -79,34 +116,108 @@ public class CookedImage
         assert($array->desc->format == $this->format, 'CookedImage: slice format');
         ptr<const uint8> $base = $this->texels->data();
         assert($base:$ != null, 'CookedImage: empty texels');
-        usize $off = 0;
-        int32 $mip = 0;
 
-        while ($mip < $this->mips) {
+        for (int32 $mip = 0; $mip < $this->mips; $mip++) {
             int32 $w = mipSize($this->width, $mip);
             int32 $h = mipSize($this->height, $mip);
             uint64 $bytes = mipByteCount($this->format, $w, $h);
             uint64 $row = mipRowBytes($this->format, $w);
+            usize $off = $this->at($mip);
             assert($off + ($bytes as usize) <= $this->texels->size(), 'CookedImage: truncated mip');
             ptr<const uint8> $src = $base;
             $src:$ = $base:$ + ($off as isize);
             $array->upload(face: $layer, $mip, $src, $bytes, $row as int32);
-            $off = $off + ($bytes as usize);
-            $mip = $mip + 1;
         }
     }
 }
 
-public function encodeTexture(const Pixels& $pixels, PixelFormat $fmt, bool $mips, bool $maxFilter = false) : result<Blob, AssetError>
+/**
+ * Where `$mip` begins among the texels of a chain of `$mips` levels: behind every smaller one.
+ */
+public function levelOffset(PixelFormat $fmt, int32 $width, int32 $height, int32 $mips, int32 $mip) : uint64
+{
+    uint64 $off = 0;
+    for (int32 $i = $mip + 1; $i < $mips; $i++) {
+        $off = $off + mipByteCount($fmt, mipSize($width, $i), mipSize($height, $i));
+    }
+
+    return $off;
+}
+
+/**
+ * The colour of the block or texel `$texels` begins with, as `compress.c` writes it: a block over a
+ * single texel holds one colour. Null for a format it cannot read.
+ */
+private function texelColor(PixelFormat $fmt, const string& $texels) : Vec3?
+{
+    if ($fmt == PixelFormat::rgba8 || $fmt == PixelFormat::rgba8Srgb) {
+        return Vec3($texels->byte(0) as float32, $texels->byte(1) as float32, $texels->byte(2) as float32) / 255.0f;
+    }
+
+    if ($fmt == PixelFormat::astc4x4 || $fmt == PixelFormat::astc4x4Srgb) {
+        // void extent: 16 bits a channel, the byte in the high half
+        return Vec3($texels->byte(9) as float32, $texels->byte(11) as float32, $texels->byte(13) as float32) / 255.0f;
+    }
+
+    if ($fmt == PixelFormat::bc7 || $fmt == PixelFormat::bc7Srgb) {
+        // mode 6: the first endpoint, seven bits a channel and one low bit for all of them
+        uint32 $low = blockBits($texels, 63, 1);
+        return Vec3(
+            (blockBits($texels, 7, 7) * 2 + $low) as float32,
+            (blockBits($texels, 21, 7) * 2 + $low) as float32,
+            (blockBits($texels, 35, 7) * 2 + $low) as float32
+        ) / 255.0f;
+    }
+
+    return null;
+}
+
+/**
+ * `$count` bits of the first block, from bit `$start`, lowest first.
+ */
+private function blockBits(const string& $texels, uint32 $start, uint32 $count) : uint32
+{
+    uint32 $out = 0;
+    for (uint32 $i = 0; $i < $count; $i++) {
+        uint32 $bit = $start + $i;
+        uint32 $byte = $texels->byte(($bit >> 3) as usize) as uint32;
+        $out = $out | ((($byte >> ($bit & 7)) & 1) << $i);
+    }
+
+    return $out;
+}
+
+/**
+ * What every texture blob opens with, before its texels.
+ */
+internal function putTextureHeader(string& $out, PixelFormat $fmt, int32 $width, int32 $height, int32 $levels) : void
+{
+    putMagic($out, TEXTURE_MAGIC);
+    putU16($out, TEXTURE_VERSION);
+    putU16($out, 0);
+    putU32($out, pixelCode($fmt) as uint32);
+    putU32($out, $width as uint32);
+    putU32($out, $height as uint32);
+    putU8($out, $levels as uint8);
+    putU8($out, 1);
+    putU16($out, 0);
+}
+
+public function encodeTexture(const Pixels& $pixels, PixelFormat $fmt, bool $mips, MipFilter $filter = .box, float32 $cutoff = 0.5f) : result<Blob, AssetError>
 {
     string $rgba = rgbaToBytes($pixels->rgba);
     int32 $levels = 1;
     if ($mips) {
-        $levels = appendMips($rgba, $pixels->width, $pixels->height, $maxFilter, $fmt->isSrgb());
+        $levels = appendMips($rgba, $pixels->width, $pixels->height, $filter == MipFilter::max, $fmt->isSrgb());
+        if ($filter == MipFilter::coverage) {
+            $rgba = keepCoverage($rgba, $pixels->width, $pixels->height, $levels, $cutoff);
+        }
     }
 
-    string $texels = $rgba;
-    if ($fmt->isCompressed()) {
+    string $texels = '';
+    if (!$fmt->isCompressed()) {
+        $texels = smallestFirst($fmt, $rgba, $pixels->width, $pixels->height, $levels);
+    } else {
         string $packed = guard compressLevels($fmt, $rgba, $pixels->width, $pixels->height, $levels) else ($e) {
             return .error($e);
         }
@@ -114,53 +225,41 @@ public function encodeTexture(const Pixels& $pixels, PixelFormat $fmt, bool $mip
     }
 
     string $out = '';
-    putMagic($out, TEXTURE_MAGIC);
-    putU16($out, TEXTURE_VERSION);
-    putU16($out, 0);
-    putU32($out, pixelCode($fmt) as uint32);
-    putU32($out, $pixels->width as uint32);
-    putU32($out, $pixels->height as uint32);
-    putU8($out, $levels as uint8);
-    putU8($out, 1);
-    putU16($out, 0);
+    putTextureHeader($out, $fmt, $pixels->width, $pixels->height, $levels);
     putMagic($out, $texels);
     return .ok(Blob($out));
 }
 
-public function decodeTexture(Assets $assets, Blob $blob) : result<CookedImage, AssetError>
+/**
+ * What a texture blob says of itself before its texels.
+ */
+public struct TextureHead
+{
+    public PixelFormat $format;
+    public int32 $width;
+    public int32 $height;
+    public int32 $mips;
+}
+
+/**
+ * The head of the blob that begins with `$bytes`, `TEXTURE_HEADER` of them at least.
+ */
+public function readTextureHead(const string& $bytes) : result<TextureHead, AssetError>
 {
     usize $i = 0;
-    guard getMagic($blob->bytes, $i, TEXTURE_MAGIC, 'texture') else ($e) {
-        return .error($e);
-    }
-    uint16 $ver = guard getU16($blob->bytes, $i, 'texture') else ($e) {
-        return .error($e);
-    }
+    try getMagic($bytes, $i, TEXTURE_MAGIC, 'texture');
+    uint16 $ver = try getU16($bytes, $i, 'texture');
     if ($ver != TEXTURE_VERSION) {
         return .error(.corrupt('texture', 'unsupported version'));
     }
 
-    uint16 $flags = guard getU16($blob->bytes, $i, 'texture') else ($e) {
-        return .error($e);
-    }
-    uint32 $code = guard getU32($blob->bytes, $i, 'texture') else ($e) {
-        return .error($e);
-    }
-    uint32 $w = guard getU32($blob->bytes, $i, 'texture') else ($e) {
-        return .error($e);
-    }
-    uint32 $h = guard getU32($blob->bytes, $i, 'texture') else ($e) {
-        return .error($e);
-    }
-    uint8 $mips = guard getU8($blob->bytes, $i, 'texture') else ($e) {
-        return .error($e);
-    }
-    uint8 $faces = guard getU8($blob->bytes, $i, 'texture') else ($e) {
-        return .error($e);
-    }
-    uint16 $pad = guard getU16($blob->bytes, $i, 'texture') else ($e) {
-        return .error($e);
-    }
+    uint16 $flags = try getU16($bytes, $i, 'texture');
+    uint32 $code = try getU32($bytes, $i, 'texture');
+    uint32 $w = try getU32($bytes, $i, 'texture');
+    uint32 $h = try getU32($bytes, $i, 'texture');
+    uint8 $mips = try getU8($bytes, $i, 'texture');
+    uint8 $faces = try getU8($bytes, $i, 'texture');
+    uint16 $pad = try getU16($bytes, $i, 'texture');
     if ($w == 0 || $h == 0 || $mips == 0) {
         return .error(.corrupt('texture', 'empty size'));
     }
@@ -168,8 +267,15 @@ public function decodeTexture(Assets $assets, Blob $blob) : result<CookedImage, 
     PixelFormat $fmt = guard pixelFromCode($code as int32) else {
         return .error(.corrupt('texture', 'unknown pixel format'));
     }
-    string $texels = $blob->bytes->sub($i, $blob->bytes->size() - $i)->clone();
-    return .ok(CookedImage($fmt, $w as int32, $h as int32, $mips as int32, $texels));
+    return .ok(TextureHead($fmt, $w as int32, $h as int32, $mips as int32));
+}
+
+public function decodeTexture(Assets $assets, Blob $blob) : result<CookedImage, AssetError>
+{
+    TextureHead $head = try readTextureHead($blob->bytes);
+    usize $from = TEXTURE_HEADER as usize;
+    string $texels = $blob->bytes->sub($from, $blob->bytes->size() - $from)->clone();
+    return .ok(CookedImage($head->format, $head->width, $head->height, $head->mips, $texels));
 }
 
 public function decodeGpuTexture(Assets $assets, Blob $blob) : result<Texture, AssetError>
@@ -183,6 +289,23 @@ public function decodeGpuTexture(Assets $assets, Blob $blob) : result<Texture, A
     }
 
     return .ok($img->upload($assets->device, $name));
+}
+
+/**
+ * A chain made largest first, turned round to the order of the file.
+ */
+internal function smallestFirst(PixelFormat $fmt, const string& $chain, int32 $width, int32 $height, int32 $levels) : string
+{
+    string $out = '';
+    $out->reserve($chain->size());
+    usize $end = $chain->size();
+    for (int32 $mip = $levels - 1; $mip >= 0; $mip--) {
+        usize $bytes = mipByteCount($fmt, mipSize($width, $mip), mipSize($height, $mip)) as usize;
+        $end = $end - $bytes;
+        $out->append($chain->sub($end, $bytes));
+    }
+
+    return $out;
 }
 
 internal function pixelFromCode(int32 $code) : PixelFormat?
@@ -232,10 +355,19 @@ internal function pixelFromCode(int32 $code) : PixelFormat?
     if ($code == 14) {
         return PixelFormat::astc4x4Srgb;
     }
+    if ($code == 15) {
+        return PixelFormat::bc4;
+    }
+    if ($code == 16) {
+        return PixelFormat::bc5;
+    }
 
     return null;
 }
 
+/**
+ * Every level of `$rgba` (largest first) encoded, the smallest first.
+ */
 internal function compressLevels(
     PixelFormat $fmt,
     const string& $rgba,
@@ -246,14 +378,14 @@ internal function compressLevels(
 {
     string $out = '';
     ptr<const uint8> $base = $rgba->data();
-    usize $off = 0;
-    int32 $mip = 0;
+    usize $off = $rgba->size();
 
-    while ($mip < $levels) {
+    for (int32 $mip = $levels - 1; $mip >= 0; $mip--) {
         int32 $w = mipSize($width, $mip);
         int32 $h = mipSize($height, $mip);
         uint64 $srcBytes = (($w as uint64) * ($h as uint64)) * 4;
-        assert($off + ($srcBytes as usize) <= $rgba->size(), 'compress: rgba overflow');
+        assert($srcBytes as usize <= $off, 'compress: rgba overflow');
+        $off = $off - ($srcBytes as usize);
         ptr<const uint8> $src = $base;
         $src:$ = $base:$ + ($off as isize);
         string $block = compressRgba($fmt, $src, $w, $h);
@@ -262,8 +394,6 @@ internal function compressLevels(
         }
 
         putMagic($out, $block);
-        $off = $off + ($srcBytes as usize);
-        $mip = $mip + 1;
     }
 
     return .ok($out);
@@ -272,12 +402,8 @@ internal function compressLevels(
 internal function rgbaToBytes(const array<uint8>& $rgba) : string
 {
     string $out = '';
-    usize $n = $rgba->count();
-    usize $i = 0;
-
-    while ($i < $n) {
-        $out->push($rgba[$i]);
-        $i = $i + 1;
+    if (!$rgba->empty()) {
+        $out->append(ptr<const uint8>(&$rgba[0]), $rgba->count());
     }
 
     return $out;
@@ -316,6 +442,77 @@ internal function appendMips(string& $texels, int32 $width, int32 $height, bool 
     }
 
     return $levels;
+}
+
+/**
+ * Brighten or darken every level of a mask so that as much of it stands over `$cutoff` as of the
+ * first (Castaño, 'Computing Alpha Mipmaps'). The levels were averaged from one another before, so
+ * none of this adds up down the chain. The red channel says what is covered. A level of under 64
+ * texels is too coarse to measure and takes what the last one took.
+ */
+internal function keepCoverage(const string& $texels, int32 $width, int32 $height, int32 $levels, float32 $cutoff) : string
+{
+    string $out = '';
+    $out->reserve($texels->size());
+    float32 $edge = $cutoff * 255.0f;
+    float32 $share = 0.0f;
+    float32 $scale = 1.0f;
+    int32 $w = $width;
+    int32 $h = $height;
+    usize $off = 0;
+    for (int32 $level = 0; $level < $levels; $level++) {
+        int32 $count = $w * $h;
+        fixed_array<int32, 256> $bytes = fixed_array<int32, 256>();
+        for (int32 $i = 0; $i < $count; $i++) {
+            usize $value = $texels->byte($off + ($i as usize) * 4) as usize;
+            $bytes[$value] = $bytes[$value] + 1;
+        }
+
+        if ($level == 0) {
+            int32 $over = 0;
+            for (int32 $value = 0; $value < 256; $value++) {
+                if (($value as float32) >= $edge) {
+                    $over = $over + $bytes[$value as usize];
+                }
+            }
+            $share = ($over as float32) / ($count as float32);
+        } else if ($count >= 64) {
+            $scale = coverageScale($bytes, $share * ($count as float32), $edge);
+        }
+
+        for (int32 $i = 0; $i < $count; $i++) {
+            usize $at = $off + ($i as usize) * 4;
+            for (usize $c = 0; $c < 3; $c++) {
+                float32 $value = ($texels->byte($at + $c) as float32) * $scale + 0.5f;
+                $out->push(std::math::min($value, 255.0f) as uint8);
+            }
+            $out->push($texels->byte($at + 3));
+        }
+
+        $off = $off + ($count as usize) * 4;
+        $w = std::math::max($w / 2, 1);
+        $h = std::math::max($h / 2, 1);
+    }
+    return $out;
+}
+
+/**
+ * What takes the byte with about `$want` texels at or over it to `$edge`.
+ */
+internal function coverageScale(const fixed_array<int32, 256>& $bytes, float32 $want, float32 $edge) : float32
+{
+    int32 $best = 255;
+    float32 $off = $want;
+    int32 $over = 0;
+    for (int32 $value = 255; $value > 0; $value--) {
+        $over = $over + $bytes[$value as usize];
+        float32 $miss = std::math::abs(($over as float32) - $want);
+        if ($miss < $off) {
+            $off = $miss;
+            $best = $value;
+        }
+    }
+    return $edge / (($best as float32) - 0.5f);
 }
 
 internal function boxMip(
@@ -404,9 +601,9 @@ internal function boxMip(
 
                 if ($srgb) {
                     float32 $inv = 1.0f / ($n as float32);
-                    $out->push(srgbEncode($lr * $inv));
-                    $out->push(srgbEncode($lg * $inv));
-                    $out->push(srgbEncode($lb * $inv));
+                    $out->push(srgbByte($lr * $inv));
+                    $out->push(srgbByte($lg * $inv));
+                    $out->push(srgbByte($lb * $inv));
                 } else {
                     $out->push(($r / ($n as uint32)) as uint8);
                     $out->push(($g / ($n as uint32)) as uint8);
@@ -432,34 +629,10 @@ internal function srgbDecodeTable() : array<float32>
     int32 $i = 0;
 
     while ($i < 256) {
-        float64 $c = ($i as float64) / 255.0;
-        float64 $l = $c / 12.92;
-        if ($c > 0.04045) {
-            $l = math::pow(($c + 0.055) / 1.055, 2.4);
-        }
-        $table[] = $l as float32;
+        $table[] = srgbDecodeValue(($i as float64) / 255.0) as float32;
         $i = $i + 1;
     }
 
     return $table;
 }
 
-/**
- * Nearest sRGB byte for a linear value in 0..1.
- */
-internal function srgbEncode(float32 $linear) : uint8
-{
-    float64 $l = $linear as float64;
-    if ($l <= 0.0) {
-        return 0;
-    }
-    if ($l >= 1.0) {
-        return 255;
-    }
-
-    float64 $c = $l * 12.92;
-    if ($l > 0.0031308) {
-        $c = 1.055 * math::pow($l, 1.0 / 2.4) - 0.055;
-    }
-    return math::round($c * 255.0) as uint8;
-}

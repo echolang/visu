@@ -1,11 +1,14 @@
 /**
  * A model placed once. `ModelSystem` bakes the entity's world matrix and bounds when it first sees
- * the component and keeps them in its octree; moving the entity afterwards changes nothing until
- * `ModelSystem.restatic` re-places it. PHP VISU's `LPStaticModel`.
+ * the component; moving the entity afterwards changes nothing until `Entities.changed<Transform>`
+ * (or `changedAssembly` for a prop) re-places it, and a changed tint reports `changed<StaticModel>`.
+ * One that is carried off or knocked over moves through `Entities.move` like any mover, and is
+ * placed again once an update leaves it alone. PHP VISU's `LPStaticModel`.
  */
 
 namespace visu::components;
 
+use visu::graphics::lodPin;
 use visu::math::Vec4;
 
 public struct StaticModel
@@ -25,10 +28,50 @@ public struct StaticModel
      */
     public float32 $lodBias;
 
+    /**
+     * The one level it draws, whatever the distance: the last one past the end, and never culled by
+     * distance. -1 goes by distance.
+     */
+    public int32 $level = -1;
+
+    /**
+     * Whether the camera and the water see it. Out of view it still casts its shadow, so a roof
+     * cut away to look inside leaves the light as it was. A change reports `changed<StaticModel>`.
+     */
+    public bool $shown = true;
+
+    /**
+     * Whether what stands behind it may be left out (`visu::graphics::Occlusion`). For large solid
+     * things: a wall, a floor, a roof. Glass and cut-out surfaces of it never hide anything.
+     */
+    public bool $occludes = false;
+
+    /**
+     * Its place in the whole it is part of, for materials that vary by it.
+     */
+    public SurfaceFrame $surface = SurfaceFrame();
+
+    /**
+     * The dirt and damage on it.
+     */
+    public SurfaceWear $wear = SurfaceWear();
+
     public constructor(string $model)
     {
         $this->model = $model;
         $this->tint = Vec4(1.0f);
         $this->lodBias = 1.0f;
+    }
+
+    /**
+     * The scale its scene row carries: `$lodBias`, or the pinned level (`lodPin`).
+     */
+    public const function lodScale() : float32
+    {
+        if ($this->level < 0) {
+            return $this->lodBias;
+        }
+
+        return lodPin($this->level);
     }
 }

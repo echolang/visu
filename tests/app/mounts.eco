@@ -1,0 +1,160 @@
+/**
+ * An app of layers: who answers for a file, and what two layers may share. No GPU.
+ */
+
+use std::fs;
+use visu::app::{Mount, Paths};
+use visu::asset::{Assets, Blob, DirectoryStore, KIND_BYTES, Kitchen, PackItem, writeDirectory};
+use visu::graphics::{Device, ShaderCollection};
+
+function layerRoot(const string& $name) : string
+{
+    $tmp = std::env::tmp();
+    string $root = "{$tmp}/visu-mounts-{$name}";
+    guard fs::remove_all($root);
+    return $root;
+}
+
+function lay(const string& $path, const string& $text) : void
+{
+    guard Paths::ensureParentDir($path);
+    guard fs::writefile($path, $text);
+}
+
+test the_app_is_the_only_layer_until_it_names_one
+{
+    Paths $paths = Paths(root: '/app');
+    assert($paths->mounts->count() == 1);
+    assert($paths->mounts[0]->cook == $paths->assetsCook && $paths->mounts[0]->pack == $paths->pack);
+    assert($paths->mounts[0]->shader == $paths->resourcesShader && $paths->mounts[0]->cache == $paths->cache);
+    string $ds = fs::DS;
+    assert($paths->data('people/kit.ppl') == "/app{$ds}assets{$ds}data{$ds}people/kit.ppl", 'missing is the app\'s own path');
+}
+
+test the_topmost_layer_answers_and_all_add_up
+{
+    string $engine = layerRoot('answers-engine');
+    string $app = layerRoot('answers-app');
+    lay("{$engine}/assets/data/looks/a.json", 'engine');
+    lay("{$engine}/assets/data/looks/b.json", 'engine');
+    lay("{$app}/assets/data/looks/a.json", 'app');
+    lay("{$engine}/resources/font/Text.ttf", '');
+    lay("{$app}/resources/font/Title.ttf", '');
+    Paths $paths = Paths(root: $app, under: [Mount(name: 'engine', root: $engine)]);
+    assert($paths->mounts->count() == 2 && $paths->mounts[1]->root == $app, 'the app is last');
+    assert($paths->data('looks/a.json')->starts($app), 'the app covers');
+    assert($paths->data('looks/b.json')->starts($engine), 'the engine fills in');
+    assert($paths->data('looks/c.json')->starts($app), 'nobody has it');
+    array<string> $all = $paths->dataAll('looks');
+    assert($all->count() == 2 && $all[0]->starts($engine) && $all[1]->starts($app), 'the lowest first');
+    assert($paths->font('Text.ttf')->starts($engine) && $paths->font('Title.ttf')->starts($app));
+    assert($paths->fontDir(with: 'Text.ttf')->starts($engine));
+    assert($paths->store->starts($app), 'what is written is the app\'s');
+}
+
+test each_layer_is_cooked_beside_itself_and_none_twice
+{
+    string $engine = layerRoot('cook-engine');
+    string $app = layerRoot('cook-app');
+    lay("{$engine}/assets/cook/stone.vmat", '{"roughnessFactor": 0.5}');
+    lay("{$app}/assets/cook/wood.vmat", '{"roughnessFactor": 0.6}');
+    Paths $paths = Paths(root: $app, under: [Mount(name: 'engine', root: $engine)]);
+    $first = guard Kitchen::defaults()->layers($paths);
+    assert($first->count() == 2 && $first[0]->layer == 'engine' && $first[1]->layer == 'app');
+    assert($first[0]->cooked == 1 && $first[1]->cooked == 1);
+    assert(fs::exists("{$engine}/var/cache/asset/catalog.vcat")->or(false), 'the engine\'s lies with the engine');
+    $again = guard Kitchen::defaults()->layers($paths);
+    assert($again[0]->cooked == 0 && $again[0]->kept == 1 && $again[1]->kept == 1);
+}
+
+test an_id_of_a_lower_layer_is_covered_on_purpose_only
+{
+    string $engine = layerRoot('cover-engine');
+    string $app = layerRoot('cover-app');
+    lay("{$engine}/assets/cook/stone.vmat", '{"roughnessFactor": 0.5}');
+    lay("{$app}/assets/cook/stone.vmat", '{"roughnessFactor": 0.9}');
+    array<Mount> $under = [Mount(name: 'engine', root: $engine)];
+    $refused = Kitchen::defaults()->layers(Paths(root: $app, under: $under));
+    assert($refused->failed() && $refused->failure()->message()->contains("'engine' has already"));
+    $meant = Kitchen::defaults()->layers(Paths(root: $app, under: $under, covers: ['stone']));
+    assert(!$meant->failed(), 'named, so meant');
+}
+
+test a_model_may_use_one_of_a_lower_layer
+{
+    string $engine = layerRoot('use-engine');
+    string $app = layerRoot('use-app');
+    lay("{$app}/assets/cook/shelf.vmod", '{"parts": {"jar": {"use": "ware/jar"}}, "nodes": [{"name": "a", "part": "jar"}]}');
+    Kitchen $alone = Kitchen::defaults();
+    $lost = $alone->layers(Paths(root: $app));
+    assert($lost->failed() && $lost->failure()->message()->contains('which nothing here cooks to'));
+    // any id of the store below counts, whatever kind it is
+    array<PackItem> $items = [PackItem('ware/jar', KIND_BYTES, Blob('jar'))];
+    guard Paths::ensureDir("{$engine}/var/cache/asset");
+    guard writeDirectory("{$engine}/var/cache/asset", $items);
+    Kitchen $kitchen = Kitchen::defaults();
+    $store = guard DirectoryStore::open("{$engine}/var/cache/asset");
+    $kitchen->know($store, layer: 'engine');
+    $cooked = $kitchen->layers(Paths(root: $app));
+    if ($cooked->failed()) {
+        die($cooked->failure()->message());
+    }
+    assert($cooked->unwrap()[0]->cooked == 1, 'the engine has it');
+}
+
+function stored(const string& $name, const array<string>& $ids) : DirectoryStore
+{
+    string $dir = layerRoot($name);
+    guard Paths::ensureDir($dir);
+    array<PackItem> $items = array<PackItem>();
+    foreach ($ids as const &$id) {
+        $items[] = PackItem($id, KIND_BYTES, Blob($name));
+    }
+    guard writeDirectory($dir, $items);
+    $store = guard DirectoryStore::open($dir);
+    return $store;
+}
+
+test two_layers_share_an_id_only_when_the_upper_one_says_so
+{
+    Assets $assets = Assets(Device());
+    guard $assets->mount(stored('share-app', ['a', 'both']), layer: 'app');
+    guard $assets->mount(stored('share-pack', ['a', 'old']), layer: 'app');
+    $clash = $assets->mount(stored('share-engine', ['both', 'b']), layer: 'engine');
+    assert($clash->failed() && $clash->failure()->message()->contains("'both' of 'app' covers that of 'engine'"));
+
+    Assets $meant = Assets(Device());
+    $meant->cover('app', ['both']);
+    guard $meant->mount(stored('share-app', ['a', 'both']), layer: 'app');
+    guard $meant->mount(stored('share-engine', ['both', 'b']), layer: 'engine');
+    $blob = guard $meant->blob('both');
+    assert($blob->bytes == 'share-app', 'the upper one answers');
+    assert($meant->blob('b')->has_value(), 'the lower one adds its own');
+}
+
+test a_program_lives_in_one_tree_with_all_its_variants
+{
+    string $app = layerRoot('shade-app');
+    string $engine = layerRoot('shade-engine');
+    foreach (['spv', 'metal'] as const &$kind) {
+        foreach (['vert', 'frag'] as const &$stage) {
+            lay("{$app}/hut.{$stage}.{$kind}", '');
+            lay("{$engine}/ground.{$stage}.{$kind}", '');
+            lay("{$engine}/ground+wet.{$stage}.{$kind}", '');
+        }
+    }
+    lay("{$app}/shaders.manifest", "hut+old AGE=9\n");
+    lay("{$engine}/shaders.manifest", "ground+wet WET=1\n");
+    ShaderCollection $shaders = ShaderCollection(Device(), $app);
+    guard $shaders->scan();
+    guard $shaders->mount($engine);
+    assert($shaders->shader('hut')->has_value() && $shaders->shader('ground')->has_value());
+    assert($shaders->permutations('ground')->count() == 1);
+    assert($shaders->loader->variantDefines('ground', 'wet') != null && $shaders->loader->variantDefines('hut', 'old') != null, 'both manifests');
+
+    // a variant alone is enough to clash
+    string $third = layerRoot('shade-third');
+    lay("{$third}/hut+snow.vert.spv", '');
+    lay("{$third}/hut+snow.vert.metal", '');
+    assert($shaders->mount($third)->failed(), 'hut is the app\'s');
+}

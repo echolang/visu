@@ -1,0 +1,68 @@
+/**
+ * Moves every particle that is awake, in one dispatch (particle_step.comp): `update` for all of them, and
+ * the only place that writes them.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * ParticleStepUniforms of particle_step.comp.
+ */
+internal struct ParticleStepUniforms
+{
+    /**
+     * x the seconds.
+     */
+    public Vec4 $now;
+}
+
+internal class ParticleStepPass : Pass
+{
+    private ParticleField $field;
+
+    public constructor(ParticleField $field)
+    {
+        $this->field = $field;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.particles.step';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        ParticleField $field = $this->field;
+        Device $device = $ctx->device;
+        ComputeProgram $scatter = guard $device->gpuShaders->kernel($device, 'scene_scatter') else ($e) {
+            return .error(.shader($e));
+        }
+        ComputeProgram $step = guard $device->gpuShaders->kernel($device, 'particle_step') else ($e) {
+            return .error(.shader($e));
+        }
+        $field->wind->load($device);
+        $field->wind->step($device->frameIndex());
+        Buffer $pool = $field->grow($ctx);
+        $field->layers->grow($ctx);
+        TransientSlice $rows = transientRows<ParticleSourceGpu>($device, $field->rows, 1);
+        $field->rowSlice = $rows;
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $field->layers->scatter($enc, $scatter);
+        $enc->setKernel($step);
+        $enc->upload(ParticleStepUniforms(Vec4(visu::runtime::seconds() as float32, 0.0f, 0.0f, 0.0f)), slot: 0);
+        $field->wind->bind($enc, 1, 6);
+        $enc->bindStorage(0, $pool);
+        $enc->bindStorage(1, transient: $rows);
+        $enc->bindStorage(2, $field->layers->buffer());
+        $enc->bindStorage(3, transient: transientRows<ParticleBlock>($device, $field->blocks, 1));
+        $enc->dispatch(($field->blocks->count() as uint32) * (PARTICLE_BLOCK as uint32));
+        $enc->endCompute();
+        return .ok;
+    }
+}

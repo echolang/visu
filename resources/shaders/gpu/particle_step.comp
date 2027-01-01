@@ -1,0 +1,187 @@
+#version 450
+
+// visu::graphics::ParticleField: one step of every particle that is awake, a workgroup a block of slots. An
+// emitter's slots are a ring: those whose turn it is are born, the others go on. Nothing is counted or
+// handed out here, so two runs are the same
+layout(local_size_x = 64) in;
+
+#include "visu/particle.glsl"
+#include "visu/wind.glsl"
+
+layout(std430, set = 2, binding = 0) buffer Particles {
+    Particle particles[];
+};
+
+layout(std430, set = 2, binding = 1) readonly buffer Sources {
+    ParticleSource sources[];
+};
+
+layout(std430, set = 2, binding = 2) readonly buffer Layers {
+    ParticleLayer layers[];
+};
+
+layout(std430, set = 2, binding = 3) readonly buffer Blocks {
+    // the source, the first slot
+    uvec2 blocks[];
+};
+
+layout(std140, set = 0, binding = 0) uniform ParticleStepUniforms {
+    // x the seconds
+    vec4 u_now;
+};
+
+// WIND_SPEED
+const float WIND_METRES = 3.0;
+// steps something that wakes is run through its life in
+const int WAKE_STEPS = 20;
+const float TAU = 6.28318530718;
+
+// eddies without a source or a sink, so they stir and never gather: two octaves of an ABC flow
+vec3 eddies(vec3 p, float t)
+{
+    vec3 a = p + vec3(t, t * 0.7, -t * 0.8);
+    vec3 v = vec3(sin(a.z) + cos(a.y), sin(a.x) + cos(a.z), sin(a.y) + cos(a.x));
+    vec3 b = p.yzx * 2.17 + vec3(-t * 1.3, t, t * 1.9) + 11.0;
+    v += 0.5 * vec3(sin(b.y) + cos(b.x), sin(b.z) + cos(b.y), sin(b.x) + cos(b.z)).zxy;
+    return v * 0.5;
+}
+
+// what leaves the box round the emitter on one side comes in on the other: there is as much of it however
+// fast the emitter goes
+void keep_round(inout Particle p, ParticleLayer l, vec3 middle)
+{
+    if (l.place.x < PARTICLE_AIR - 0.5) {
+        return;
+    }
+    vec3 side = vec3(l.place.y, l.place.z, l.place.y) * 2.0;
+    vec3 off = p.at - middle;
+    p.at -= side * floor(off / side + 0.5);
+}
+
+void move(inout Particle p, ParticleLayer l, ParticleSource s, float dt, float now)
+{
+    vec3 air = vec3(0.0);
+    if (l.force.z > 0.0 && u_wind.z > 0.0) {
+        float blows = WIND_METRES * u_wind.z * (0.3 + 0.9 * wind_field(p.at.xz).r);
+        air.xz = u_wind.xy * (blows * l.force.z);
+    }
+    if (l.force.w > 0.0) {
+        air += eddies(p.at * l.eddy.x + particle_number(p.seed, 9u) * 0.7, now * l.eddy.y) * l.force.w;
+    }
+
+    p.way.y += l.force.x * dt;
+    p.way = air + (p.way - air) * exp(-l.force.y * dt);
+    if (l.look.z > 0.5 && l.look.w > 0.5) {
+        // it stands on its foot and only leans the way the air goes
+        return;
+    }
+    p.at += p.way * dt;
+    if (l.ground.z > 0.5 && p.at.y < s.up.w) {
+        p.at.y = s.up.w + (s.up.w - p.at.y) * l.ground.x;
+        p.way = vec3(p.way.x * l.ground.y, abs(p.way.y) * l.ground.x, p.way.z * l.ground.y);
+    }
+}
+
+// somewhere in the shape `l` is born in, and the way out of there
+Particle born(ParticleSource s, ParticleLayer l, uint seed, vec3 origin)
+{
+    float a = particle_number(seed, 2u) * TAU;
+    float r = particle_number(seed, 3u);
+    float h = particle_number(seed, 4u);
+    float free = l.place.w;
+    vec3 at = vec3(0.0);
+    vec3 way = vec3(0.0, 1.0, 0.0);
+    if (l.place.x > PARTICLE_AIR - 0.5) {
+        // anywhere in the box
+        at = (vec3(particle_number(seed, 2u), h, r) * 2.0 - 1.0) * vec3(l.place.y, l.place.z, l.place.y);
+    } else if (l.place.x > 1.5) {
+        // a ball
+        float y = h * 2.0 - 1.0;
+        float flat_part = sqrt(max(1.0 - y * y, 0.0));
+        way = vec3(cos(a) * flat_part, y, sin(a) * flat_part);
+        at = way * mix(free, l.place.y, pow(r, 1.0 / 3.0));
+    } else if (l.place.x > 0.5) {
+        // a disc, and what stands on it
+        float wide = sqrt(mix(free * free, l.place.y * l.place.y, r));
+        at = vec3(cos(a) * wide, h * l.place.z, sin(a) * wide);
+    }
+
+    // a cone round that way
+    float c = mix(cos(l.throwing.z), 1.0, particle_number(seed, 5u));
+    float round_part = sqrt(max(1.0 - c * c, 0.0));
+    float turn = particle_number(seed, 6u) * TAU;
+    vec3 side = normalize(abs(way.y) < 0.99 ? cross(way, vec3(0.0, 1.0, 0.0)) : vec3(1.0, 0.0, 0.0));
+    vec3 other = cross(side, way);
+    vec3 go = way * c + (side * cos(turn) + other * sin(turn)) * round_part;
+    go *= mix(l.throwing.x, l.throwing.y, particle_number(seed, 7u));
+
+    mat3 frame = mat3(s.across.xyz, s.up.xyz, s.along.xyz);
+    Particle p;
+    p.at = origin + frame * at;
+    p.way = frame * go;
+    if (s.at.w > 0.0) {
+        p.way += (s.at.xyz - s.before.xyz) / s.at.w * l.throwing.w;
+    }
+    p.age = 0.0;
+    p.seed = seed;
+    return p;
+}
+
+void main()
+{
+    uvec2 block = blocks[gl_WorkGroupID.x];
+    uint slot = block.y + gl_LocalInvocationID.x;
+    ParticleSource s = sources[block.x];
+    ParticleLayer l = layers[uint(s.across.w + 0.5)];
+    uint cap = s.ring.y;
+    uint mode = s.more.y;
+    float dt = s.at.w;
+    // how many births after the first of this step it is this slot's turn
+    uint turn = (slot - s.ring.x + cap - s.ring.z) % cap;
+    float last = s.late.x;
+    Particle p;
+    if (turn < s.ring.w) {
+        float age = last + float(s.ring.w - 1u - turn) * s.before.w;
+        float share = dt > 0.0 ? clamp(age / dt, 0.0, 1.0) : 0.0;
+        p = born(s, l, particle_hash(s.more.x + turn), mix(s.at.xyz, s.before.xyz, share));
+        if (age > 0.0) {
+            move(p, l, s, age, u_now.x);
+        }
+        keep_round(p, l, s.at.xyz);
+        p.age = age;
+    } else if (mode == PARTICLE_STEP) {
+        p = particles[slot];
+        if (p.age < 0.0) {
+            return;
+        }
+        p.age += dt;
+        if (p.age >= particle_life(l.life, p.seed)) {
+            p.age = -1.0;
+        } else {
+            move(p, l, s, dt, u_now.x);
+            keep_round(p, l, s.at.xyz);
+        }
+    } else {
+        p.at = vec3(0.0);
+        p.way = vec3(0.0);
+        p.seed = 0u;
+        p.age = -1.0;
+        if (mode == PARTICLE_WAKE) {
+            // born before this step, the youngest right behind the ring's head
+            uint back = cap - turn;
+            float age = last + float(s.ring.w + back - 1u) * s.before.w;
+            uint seed = particle_hash(s.more.x - back);
+            if (age < particle_life(l.life, seed)) {
+                p = born(s, l, seed, s.at.xyz);
+                float bit = age / float(WAKE_STEPS);
+                for (int i = 0; i < WAKE_STEPS; i++) {
+                    move(p, l, s, bit, u_now.x - age + bit * float(i));
+                }
+                keep_round(p, l, s.at.xyz);
+                p.age = age;
+            }
+        }
+    }
+
+    particles[slot] = p;
+}

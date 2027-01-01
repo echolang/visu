@@ -1,0 +1,126 @@
+/**
+ * Sun through a leaf (`LeafLight`): one between the eye and the sun lets light through, more the
+ * thinner it is, none with the sun shut out by a wall that stands beyond its own crown, and the
+ * switch puts the plain wrapped light back.
+ */
+
+use visu::asset::Assets;
+use visu::components::StaticModel;
+use visu::ecs::{Entities, Entity};
+use visu::geo::{AABB, Pose, Transform};
+use visu::graphics::{
+    Camera, DeferredRenderer, DirectionalLight, Material, Model, ModelBank, Pipeline, Projection,
+    RenderContext, ShadowQuality, TargetRef, buildModel
+};
+use visu::math::{Quat, Vec3};
+use visu::system::ModelSystem;
+
+internal class LeafStage
+{
+    public GpuContext $gpu;
+    public Entities $world;
+    public Assets $assets;
+    public DeferredRenderer $renderer;
+    public ModelBank $bank;
+    public ModelSystem $models;
+    public Camera $camera;
+
+    public constructor(GpuContext $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->world = Entities();
+        $this->assets = Assets($gpu->device);
+        $this->renderer = DeferredRenderer($gpu->device);
+        $this->bank = ModelBank($gpu->device, $this->assets);
+        $this->camera = Camera(Projection::perspective);
+        guard $this->renderer->load() else ($e) {
+            die($e->message());
+        }
+        // from behind the leaf toward the eye, a little downward
+        $this->renderer->sun = DirectionalLight(Vec3(0.0f, -0.2f, 1.0f), Vec3(1.0f), 2.0f);
+        $this->renderer->renderSkybox = false;
+        $this->renderer->shadows = ShadowQuality::medium();
+        $this->models = ModelSystem($this->bank, $this->renderer, AABB(Vec3(-60.0f), Vec3(60.0f)));
+        $this->renderer->attach($this->models);
+        $leaf = AABB(Vec3(-1.0f, -1.0f, -0.02f), Vec3(1.0f, 1.0f, 0.02f));
+        $this->stock('thin', $leaf, 1.0f);
+        $this->stock('thick', $leaf, 0.0f);
+        $this->stock('wall', AABB(Vec3(-20.0f, -20.0f, -0.5f), Vec3(20.0f, 20.0f, 0.5f)), null);
+        $this->models->register($this->world);
+    }
+
+    private function stock(string $id, const AABB& $box, float32? $translucency) : void
+    {
+        Model $model = buildModel($this->assets, $id, boxModel('all', $box->min, $box->max));
+        Material $m = Material(id: $id);
+        $m->diffuseColor = Vec3(0.2f, 0.4f, 0.1f);
+        if ($translucency != null) {
+            $m->leaf = true;
+            $m->translucency = $translucency ?? 0.0f;
+        }
+        $model->materials[0] = $m;
+        $this->bank->adopt($model);
+    }
+
+    public function stand(string $id, Vec3 $at) : Entity
+    {
+        Entity $e = $this->world->create();
+        Transform $t = Transform();
+        $t->position = $at;
+        $this->world->attach($e, $t);
+        $this->world->attach($e, StaticModel($id));
+        return $e;
+    }
+
+    /**
+     * The green in the middle of the picture, once what stands there has settled.
+     */
+    public function green() : int32
+    {
+        array<uint8> $pixels = array<uint8>();
+        for (int32 $i = 0; $i < 4; $i++) {
+            drawLeaves($this);
+            $this->world->roll();
+            $pixels = $this->gpu->readOffscreen('leaves');
+        }
+        return $pixels[(32 * 64 + 32) * 4 + 1] as int32;
+    }
+}
+
+private function drawLeaves(LeafStage $stage) : void
+{
+    $stage->gpu->runFrame(function(Pipeline $p, RenderContext $ctx) : void {
+        TargetRef $out = offscreen64($p, 'leaves');
+        $eye = Pose(Vec3(0.0f, 0.0f, 4.0f), Quat(), Vec3(1.0f));
+        $ctx->frame->set($stage->camera->data($eye, 64, 64, 1.0f, 1.0f, 0.0f));
+        $stage->renderer->render($ctx, $out);
+    });
+}
+
+public function checkLeaves(GpuContext $gpu) : void
+{
+    LeafStage $stage = LeafStage($gpu);
+    Entity $leaf = $stage->stand('thin', Vec3(0.0f));
+    int32 $thin = $stage->green();
+    Entity $wall = $stage->stand('wall', Vec3(0.0f, 0.0f, -20.0f));
+    int32 $shut = $stage->green();
+    $stage->world->destroy($wall);
+    assert($stage->green() == $thin, 'the wall gone, the light is back');
+    $stage->world->destroy($leaf);
+
+    $leaf = $stage->stand('thick', Vec3(0.0f));
+    int32 $thick = $stage->green();
+    $stage->world->destroy($leaf);
+
+    echo "leaves: thin {$thin}, thick {$thick}, behind a wall {$shut}";
+    assert($thin > $thick + 40, 'a thin leaf glows against the sun, a thick one does not');
+    assert($shut < $thick + 10, 'a wall beyond the crown shuts the sun out');
+
+    $stage->renderer->leaves->enabled = false;
+    $leaf = $stage->stand('thick', Vec3(0.0f));
+    int32 $plain = $stage->green();
+    $stage->world->destroy($leaf);
+    $leaf = $stage->stand('thin', Vec3(0.0f));
+    assert($stage->green() == $plain, 'off, a material has no say');
+    $stage->bank->destroy();
+}

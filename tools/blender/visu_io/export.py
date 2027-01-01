@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from . import names, png, vmat as vmat_mod, vmod as vmod_mod
+from . import levelerror, names, png, vmat as vmat_mod, vmod as vmod_mod
 
 LINEAR_ROLES = ("normal", "rough", "metal", "ao", "height", "alpha")
 
@@ -45,13 +45,14 @@ def assembly_for_parts(
         for mat_name, stem in (spec.get("slots") or {}).items():
             slots[mat_name] = names.catalog_id(folder, stem)
         rec: dict[str, Any] = {
-            "lod": list(spec.get("lod") or []),
-            "lodBias": float(spec.get("lodBias") or 1),
+            "error": list(spec.get("error") or []),
             "cullDistance": float(spec.get("cullDistance") or 0),
             "dynamic": bool(spec.get("dynamic") or False),
             "impostor": bool(spec.get("impostor") or False),
             "slots": slots,
         }
+        if spec.get("sway"):
+            rec["sway"] = float(spec["sway"])
         model = spec.get("model")
         if model:
             rec["model"] = model
@@ -106,7 +107,8 @@ def write_asset(
     folder.mkdir(parents=True, exist_ok=True)
     vmod_mod.dump(glb_path.with_suffix(".vmod"), assembly)
     for stem, data in materials.items():
-        vmat_mod.dump(folder / f"{stem}.vmat", data)
+        path = folder / f"{stem}.vmat"
+        vmat_mod.dump(path, vmat_mod.merge(path, data))
     for stem, data in vtex.items():
         (folder / f"{stem}.vtex").write_text(json.dumps(data, indent=4) + "\n")
 
@@ -185,6 +187,23 @@ def select_only(context, objects: list) -> None:
         obj.select_set(True)
     if objects:
         context.view_layer.objects.active = objects[0]
+
+
+def write_glb(context, objects: list, path: Path) -> None:
+    """The mesh file. Tangents go along: a baked normal map only fits the ones it was baked
+    with, and the cooker's own differ along UV seams."""
+    select_only(context, objects)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(path),
+        export_format="GLB",
+        use_selection=True,
+        export_tangents=True,
+        export_animations=True,
+        export_skins=True,
+        export_nla_strips=True,
+        export_force_sampling=True,
+    )
 
 
 def dump_from_blender(objects: list, glb_path: Path) -> tuple[dict, dict, dict]:
@@ -271,9 +290,9 @@ def _parts_from_objects(objects: list, folder: str, glb_stem: str) -> list[dict[
                 name,
                 {
                     "name": name,
-                    "lod": _parse_lods(getattr(coll_part, "visu_lod_distances", "")),
-                    "lodBias": float(getattr(coll_part, "visu_lod_bias", 1) or 1),
+                    "error": [levelerror.error_at(m) for m in _parse_lods(getattr(coll_part, "visu_lod_distances", ""))],
                     "cullDistance": float(getattr(coll_part, "visu_cull_distance", 0) or 0),
+                    "sway": round(float(getattr(coll_part, "visu_sway", 0) or 0), 4),
                     "dynamic": bool(getattr(coll_part, "visu_dynamic", False) or _object_animated(obj)),
                     "impostor": bool(getattr(coll_part, "visu_impostor", False)),
                     "mat_names": [],
@@ -285,8 +304,7 @@ def _parts_from_objects(objects: list, folder: str, glb_stem: str) -> list[dict[
                 name,
                 {
                     "name": name,
-                    "lod": [],
-                    "lodBias": 1.0,
+                    "error": [],
                     "cullDistance": 0.0,
                     "dynamic": bool(_object_animated(obj)),
                     "impostor": False,
@@ -368,6 +386,13 @@ def _extract_material(
             if img is not None:
                 maps["alpha"] = _save_map(img, dest, stem, "alpha", used_files, channel)
                 vtex[maps["alpha"]] = {"srgb": False}
+        # occlusion has no Principled socket: the glTF exporter's own group carries it
+        for node in mat.node_tree.nodes:
+            if node.type == "GROUP" and "Occlusion" in node.inputs:
+                img, channel = _follow_image(node.inputs["Occlusion"])
+                if img is not None:
+                    maps["ao"] = _save_map(img, dest, stem, "ao", used_files, channel)
+                    vtex[maps["ao"]] = {"srgb": False}
         emit = _socket(bsdf, _SOCKETS["emissive"])
         if emit is not None:
             img, channel = _follow_image(emit)

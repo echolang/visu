@@ -90,7 +90,7 @@ class VISU_PT_asset(bpy.types.Panel if bpy else object):
             col.prop(obj, "visu_part_name")
             col.prop(obj, "visu_lod")
             layout.operator("export_scene.visu_model", text="Export to folder…", icon="EXPORT")
-            layout.label(text="Save into resources/source/<folder>/name.glb")
+            layout.label(text="Save into assets/cook/<folder>/name.glb")
             layout.label(text="Textures are taken from Principled BSDF.")
 
         layout.separator()
@@ -137,8 +137,8 @@ class VISU_PT_part(bpy.types.Panel if bpy else object):
             return
         col = layout.column(align=True)
         col.prop(coll, "visu_dynamic")
-        col.prop(coll, "visu_lod_bias")
         col.prop(coll, "visu_cull_distance")
+        col.prop(coll, "visu_sway")
         col.prop(coll, "visu_lod_distances")
         col.prop(coll, "visu_impostor")
         layout.label(text="Name extra detail meshes _L1_name, _L2_name, …")

@@ -1,0 +1,301 @@
+/**
+ * Clips over clips, clips that make up one gait, and moments that are never missed.
+ */
+
+use visu::animation::{
+    AnimTrack, AnimationPlayer, BlendMix, BlendRing, BlendSpace, Clip, ClipMark, ClipSet, JointMask, JointTree, PoseMixer, Skeleton,
+    SkinPose, TwoBone, aim, posePlayer
+};
+use visu::math::{Mat4, Quat, Vec3, equal, length, normalize};
+
+private function body() : Skeleton
+{
+    return Skeleton(
+        JointTree(['hip', 'arm', 'hand', 'leg'], [-1, 0, 1, 0]),
+        [Vec3(0.0f), Vec3(0.0f), Vec3(0.0f), Vec3(0.0f)],
+        [Quat(), Quat(), Quat(), Quat()],
+        [Vec3(1.0f), Vec3(1.0f), Vec3(1.0f), Vec3(1.0f)],
+        [Mat4(), Mat4(), Mat4(), Mat4()],
+        Mat4()
+    );
+}
+
+private function yaw(float32 $degrees) : Quat
+{
+    return Quat(angleAxis: $degrees * std::math::PI_F32 / 180.0f, Vec3(0.0f, 1.0f, 0.0f));
+}
+
+/**
+ * How far `$q` is turned about y, degrees.
+ */
+private function degrees(Quat $q) : float32
+{
+    return 2.0f * std::math::atan2($q->y, $q->w) * 180.0f / std::math::PI_F32;
+}
+
+/**
+ * `$seconds` in which every joint turns from `$from` to `$to` degrees.
+ */
+private function turning(const string& $name, float32 $seconds, float32 $from, float32 $to) : Clip
+{
+    Quat $a = yaw($from);
+    Quat $b = yaw($to);
+    array<AnimTrack> $tracks = array<AnimTrack>();
+    foreach (['hip', 'arm', 'hand', 'leg'] as const &$joint) {
+        $tracks[] = AnimTrack(
+            $joint, .rotation, .linear, [0.0f, $seconds], [$a->x, $a->y, $a->z, $a->w, $b->x, $b->y, $b->z, $b->w]
+        );
+    }
+    return Clip($name, $seconds, $tracks);
+}
+
+private function gait(const string& $name, float32 $seconds, float32 $speed, float32 $right, float32 $turn) : Clip
+{
+    Clip $clip = turning($name, $seconds, $turn, $turn);
+    $clip->speed = $speed;
+    $clip->marks = [ClipMark('left', 0.0f), ClipMark('right', $right)];
+    return $clip;
+}
+
+private function gaits() : ClipSet
+{
+    return ClipSet([
+        turning('stand', 1.0f, 0.0f, 0.0f), gait('walk', 1.0f, 1.0f, 0.5f, 10.0f), gait('left', 0.8f, 1.0f, 0.3f, 30.0f),
+        gait('back', 1.0f, 1.0f, 0.5f, 50.0f), gait('right', 0.8f, 1.0f, 0.3f, 70.0f), gait('run', 0.5f, 4.0f, 0.5f, 90.0f)
+    ]);
+}
+
+private function space(ClipSet $set) : BlendSpace
+{
+    BlendSpace $out = guard BlendSpace::make($set, [
+        BlendRing(0.0f, 1.0f, ['walk', 'left', 'back', 'right']), BlendRing(3.0f, 9.0f, ['run'])
+    ]) else {
+        die('no space');
+    }
+    return $out;
+}
+
+test a_layer_plays_on_its_joints_alone
+{
+    ClipSet $set = ClipSet([turning('stand', 1.0f, 10.0f, 10.0f), turning('wave', 1.0f, 0.0f, 80.0f)]);
+    SkinPose $pose = SkinPose(body(), $set);
+    PoseMixer $mixer = PoseMixer();
+    AnimationPlayer $p = AnimationPlayer($set);
+    $p->play('stand');
+    $p->lay(1, 'wave', JointMask(from: 'arm'));
+    posePlayer($pose, $p, $mixer, 0.0f, 0.0f);
+    assert(equal(degrees($pose->orientation[1]), 10.0f, 0.01f), 'without weight nothing');
+
+    $p->layers[1]->weight = 1.0f;
+    $p->advance(0.5f);
+    posePlayer($pose, $p, $mixer, 0.0f, 0.0f);
+    assert(equal(degrees($pose->orientation[1]), 40.0f, 0.5f) && equal(degrees($pose->orientation[2]), 40.0f, 0.5f), 'the arm goes on');
+    assert(equal(degrees($pose->orientation[0]), 10.0f, 0.01f) && equal(degrees($pose->orientation[3]), 10.0f, 0.01f), 'the rest stays');
+
+    // held at its start
+    $p->lay(1, 'wave', JointMask(from: 'arm'), speed: 0.0f);
+    $p->advance(0.5f);
+    posePlayer($pose, $p, $mixer, 0.0f, 0.0f);
+    assert(equal(degrees($pose->orientation[1]), 0.0f, 0.01f));
+}
+
+test an_additive_layer_goes_on_top
+{
+    ClipSet $set = ClipSet([turning('stand', 1.0f, 10.0f, 10.0f), turning('nod', 1.0f, 30.0f, 50.0f)]);
+    SkinPose $pose = SkinPose(body(), $set);
+    AnimationPlayer $p = AnimationPlayer($set);
+    $p->play('stand');
+    $p->lay(0, 'nod', additive: true, once: true);
+    $p->layers[0]->weight = 0.5f;
+    $p->advance(2.0f);
+    posePlayer($pose, $p, PoseMixer(), 0.0f, 0.0f);
+    assert(equal(degrees($pose->orientation[3]), 20.0f, 0.1f), 'half of the 20 degrees it turns');
+}
+
+test weights_that_do_not_fill_leave_the_rest_pose
+{
+    ClipSet $set = ClipSet([turning('a', 1.0f, 40.0f, 40.0f), turning('b', 1.0f, 40.0f, 40.0f)]);
+    SkinPose $pose = SkinPose(body(), $set);
+    PoseMixer $mixer = PoseMixer();
+    $mixer->begin();
+    $pose->rest();
+    $pose->apply(0, 0.0f, 1.0f);
+    $mixer->add($pose, 0.25f);
+    $pose->rest();
+    $pose->apply(1, 0.0f, 1.0f);
+    $mixer->add($pose, 0.25f);
+    $mixer->finish($pose);
+    assert(equal(degrees($pose->orientation[0]), 20.0f, 0.2f));
+    assert(equal($pose->scale[0]->x, 1.0f, 0.0001f));
+}
+
+test a_blend_space_picks_ways_and_speeds
+{
+    BlendSpace $s = space(gaits());
+    assert($s->at(0.8f, 0.0f)->count == 1 && $s->at(0.8f, 0.0f)->clip[0] == 1, 'ahead at a walk');
+    $side = $s->at(0.8f, std::math::PI_F32 * 0.25f);
+    assert($side->count == 2 && equal($side->weight[0], 0.5f, 0.001f) && $side->clip[1] == 2, 'between ahead and left');
+    assert($s->at(0.8f, -std::math::PI_F32 * 0.5f)->clip[0] == 4, 'to the right');
+    $between = $s->at(2.0f, 0.0f);
+    assert($between->count == 2 && equal($between->weight[1], 0.5f, 0.001f) && $between->clip[1] == 5, 'half way to a run');
+    assert(equal($between->metres, 1.5f, 0.001f), 'a round of it is between theirs');
+    assert($s->at(5.0f, std::math::PI_F32)->clip[0] == 3 && $s->at(5.0f, std::math::PI_F32)->count == 1, 'nobody runs back');
+    assert($s->at(5.0f, 0.0f)->clip[0] == 5 && $s->at(5.0f, std::math::PI_F32 * 2.0f)->clip[0] == 5);
+}
+
+test half_way_between_two_ways_a_round_is_shorter
+{
+    BlendMix $mix = space(gaits())->at(1.0f, std::math::PI_F32 * 0.25f);
+    // 1 m ahead and 0.8 m to the left, half of each: what is left of it along the way between
+    assert(equal($mix->metres, 0.9f * std::math::cos(std::math::PI_F32 * 0.25f), 0.001f));
+}
+
+test over_a_seam_there_is_one_clip_and_no_going_to_and_fro
+{
+    ClipSet $set = gaits();
+    BlendSpace $s = guard BlendSpace::make($set, [BlendRing(0.0f, 1.0f, ['walk', 'left', 'back', 'right'])], seams: [1, 2]) else {
+        die('no space');
+    }
+    float32 $middle = std::math::PI_F32 * 0.75f;
+    assert($s->at(1.0f, std::math::PI_F32 * 0.25f)->count == 2, 'this side they mix');
+    assert($s->at(1.0f, -std::math::PI_F32 * 0.25f)->count == 2, 'and round the front');
+    assert($s->at(1.0f, $middle - 0.02f)->clip[0] == 2 && $s->at(1.0f, $middle + 0.02f)->clip[0] == 3);
+    assert($s->at(1.0f, $middle + 0.02f)->count == 1, 'the nearer one alone');
+    assert($s->at(1.0f, $middle + 0.02f, $s->at(1.0f, 0.5f)->kind)->clip[0] == 2, 'who comes from the side goes on by it');
+    assert($s->at(1.0f, $middle + 0.4f, $s->at(1.0f, 0.5f)->kind)->clip[0] == 3, 'not for ever');
+
+    AnimationPlayer $p = AnimationPlayer($set);
+    $p->drive($s, 1.0f, 0.5f, 0.3f);
+    int32 $cuts = $p->cuts;
+    $p->drive($s, 1.0f, 1.0f, 0.3f);
+    assert($p->cuts == $cuts, 'the mix follows');
+    $p->drive($s, 1.0f, std::math::PI_F32, 0.3f);
+    assert($p->cuts == $cuts + 1, 'over a seam it glides');
+}
+
+test a_run_that_begins_where_the_walk_ends_is_glided_into
+{
+    ClipSet $set = gaits();
+    BlendSpace $s = guard BlendSpace::make($set, [
+        BlendRing(0.0f, 2.0f, ['walk', 'left', 'back', 'right']), BlendRing(2.0f, 9.0f, ['run'])
+    ]) else {
+        die('no space');
+    }
+    assert($s->at(1.99f, 0.0f)->clip[0] == 1 && $s->at(1.99f, 0.0f)->count == 1);
+    assert($s->at(2.01f, 0.0f)->clip[0] == 5 && $s->at(2.01f, 0.0f)->count == 1, 'no mix of the two');
+    int32 $walks = $s->at(1.0f, 0.0f)->kind;
+    int32 $runs = $s->at(4.0f, 0.0f)->kind;
+    assert($walks != $runs);
+    assert($s->at(2.05f, 0.0f, $walks)->clip[0] == 1 && $s->at(1.95f, 0.0f, $runs)->clip[0] == 5, 'at the seam one stays by what one has');
+    assert($s->at(2.2f, 0.0f, $walks)->clip[0] == 5 && $s->at(1.8f, 0.0f, $runs)->clip[0] == 1);
+}
+
+test a_space_refuses_a_clip_that_goes_nowhere
+{
+    ClipSet $set = gaits();
+    result<BlendSpace, visu::animation::BlendError> $made = BlendSpace::make($set, [BlendRing(0.0f, 1.0f, ['stand'])]);
+    guard $made else ($e) {
+        assert(match ($e) { .still($clip) => $clip == 'stand', else => false });
+        return;
+    }
+    assert(false, 'made of nothing');
+}
+
+test feet_of_a_blend_come_down_together_and_none_is_missed
+{
+    ClipSet $set = gaits();
+    BlendSpace $s = space($set);
+    AnimationPlayer $p = AnimationPlayer($set);
+    int32 $left = 0;
+    int32 $right = 0;
+    float32 $dt = 1.0f / 60.0f;
+    for (int32 $i = 0; $i < 600; $i++) {
+        // from a walk ahead round to the side and into a run
+        $p->drive($s, 0.8f + ($i as float32) * 0.005f, std::math::sin($i as float32 * 0.02f), 0.2f, at: 0.25f);
+        $p->advance($dt);
+        int32 $l = $p->passed('left');
+        int32 $r = $p->passed('right');
+        assert($l + $r <= 1, 'one at a time');
+        $left = $left + $l;
+        $right = $right + $r;
+        assert(std::math::abs($left - $right) <= 1, 'one after the other');
+    }
+    assert($left > 8);
+
+    // a frame as long as several rounds
+    $p->drive($s, 1.0f, 0.0f, 0.2f);
+    float32 $was = $p->time;
+    $p->advance(3.0f);
+    assert($p->passed('left') == 3 && $p->passed('right') == 3 && equal($p->time, $was, 0.001f));
+    $p->pause();
+    $p->advance(1.0f);
+    assert($p->passed('left') == 0, 'reported once');
+}
+
+test a_clip_begun_at_its_start_reports_what_is_marked_there
+{
+    AnimationPlayer $p = AnimationPlayer(gaits());
+    $p->play('walk');
+    $p->advance(0.1f);
+    assert($p->passed('left') == 1 && $p->passed('right') == 0);
+    $p->advance(0.1f);
+    assert($p->passed('left') == 0);
+    $p->advance(0.35f);
+    assert($p->passed('right') == 1 && $p->passed('hand') == 0);
+}
+
+test a_mix_poses_between_its_clips_and_glides_in_and_out
+{
+    ClipSet $set = gaits();
+    BlendSpace $s = space($set);
+    SkinPose $pose = SkinPose(body(), $set);
+    PoseMixer $mixer = PoseMixer();
+    AnimationPlayer $p = AnimationPlayer($set);
+    float32 $dt = 1.0f / 60.0f;
+    $p->play('stand');
+    float32 $was = 0.0f;
+    float32 $most = 0.0f;
+    for (int32 $i = 0; $i < 120; $i++) {
+        if ($i > 10 && $i < 70) {
+            $p->drive($s, 2.0f, 0.0f, 0.3f);
+        } else if ($i == 70) {
+            assert(equal($was, 50.0f, 0.6f), 'half a walk and half a run');
+            $p->fadeTo('stand', 0.3f);
+        }
+        $p->advance($dt);
+        posePlayer($pose, $p, $mixer, 0.0f, $dt);
+        float32 $now = degrees($pose->orientation[0]);
+        $most = std::math::max($most, std::math::abs($now - $was));
+        $was = $now;
+    }
+    assert($most < 10.0f, 'no jump on the way in or out');
+    assert(equal($was, 0.0f, 0.01f) && !$p->blending);
+}
+
+test two_bones_reach_and_never_overstretch
+{
+    TwoBone $leg = TwoBone(
+        Vec3(0.0f, 1.0f, 0.0f), Vec3(0.0f, 0.5f, 0.1f), Vec3(0.0f, 0.0f, 0.0f), Vec3(0.0f, 1.0f, 0.0f), Vec3(0.1f, 0.2f, 0.2f), Vec3(0.0f, 0.0f, 1.0f)
+    );
+    float32 $bone = length(Vec3(0.0f, 0.5f, 0.1f));
+    assert(equal(length($leg->middle - Vec3(0.0f, 1.0f, 0.0f)), $bone, 0.0005f) && equal(length($leg->tip - $leg->middle), $bone, 0.0005f));
+    assert(equal(length($leg->tip - Vec3(0.1f, 0.2f, 0.2f)), 0.0f, 0.0001f));
+    Vec3 $knee = $leg->upper * Vec3(0.0f, -0.5f, 0.1f) + Vec3(0.0f, 1.0f, 0.0f);
+    assert(equal(length($knee - $leg->middle), 0.0f, 0.0005f), 'the turn takes the bone there');
+
+    TwoBone $far = TwoBone(
+        Vec3(0.0f, 1.0f, 0.0f), Vec3(0.0f, 0.5f, 0.0f), Vec3(0.0f, 0.0f, 0.0f), Vec3(0.0f, 1.0f, 0.0f), Vec3(0.0f, -2.0f, 0.0f), Vec3(0.0f, 0.0f, 1.0f)
+    );
+    assert(equal($far->tip->y, 0.0015f, 0.0005f) && $far->middle->z > 0.0f, 'short of it, the knee ahead');
+}
+
+test aiming_goes_as_far_as_it_may
+{
+    Vec3 $ahead = Vec3(0.0f, 0.0f, 1.0f);
+    Quat $q = aim($ahead, Vec3(3.0f, 0.0f, 3.0f), 1.5f);
+    assert(equal(degrees($q), 45.0f, 0.1f));
+    assert(equal(degrees(aim($ahead, Vec3(3.0f, 0.0f, 0.0f), 0.5f)), 28.648f, 0.1f));
+    Vec3 $round = aim(Vec3(1.0f, 0.0f, 0.0f), Vec3(-1.0f, 0.0f, 0.0f), 4.0f) * Vec3(1.0f, 0.0f, 0.0f);
+    assert(equal($round->x, -1.0f, 0.001f), 'straight behind too');
+    assert(equal(degrees(aim($ahead, Vec3(0.0f), 1.0f)), 0.0f));
+}

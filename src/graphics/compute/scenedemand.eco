@@ -1,0 +1,335 @@
+/**
+ * Asks the GPU scene how sharp the maps of every material have to be (`stream_demand.comp`). A round walks
+ * all rows, a slice a frame; its answer comes back two frames after it, without a wait. The eye that jumps
+ * starts a round that is through in one frame.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4, length, radians};
+
+/**
+ * Frames a round over a large scene takes, and rows a frame walks at least.
+ */
+internal const int32 DEMAND_FRAMES = 8;
+internal const int32 DEMAND_ROWS = 16384;
+
+/**
+ * Seconds the eye's way is looked ahead, and the metres at most.
+ */
+internal const float32 DEMAND_AHEAD = 2.0f;
+internal const float32 DEMAND_AHEAD_MOST = 80.0f;
+
+/**
+ * Metres in one frame that are a jump.
+ */
+internal const float32 DEMAND_JUMP = 8.0f;
+
+/**
+ * Of `stream_demand.comp`.
+ */
+internal const float32 DEMAND_OFFSET = 8.0f;
+internal const float32 DEMAND_STEPS = 1024.0f;
+internal const int32 DEMAND_WORDS = 4;
+
+internal struct SceneDemandParams
+{
+    public Vec4 $eye;
+    public Vec4 $ahead;
+    public Vec4 $look;
+    public Vec4[6] $planes;
+    public Vec4 $scale;
+    public uint32 $first;
+    public uint32 $count;
+    public uint32 $materials;
+    public uint32 $pad = 0;
+}
+
+public class SceneDemand
+{
+    private Device $device;
+    private Buffer? $counts = null;
+    private array<Buffer> $answers;
+
+    /**
+     * The round each frame slot's answer is of, 0 for none.
+     */
+    private array<int32> $asked;
+    private int32 $room = 0;
+
+    /**
+     * The first row of the next slice.
+     */
+    private int32 $next = 0;
+    private int32 $rounds = 0;
+    private Vec3? $eye = null;
+    private Vec3 $speed = Vec3(0.0f);
+    private float64 $seconds = 0.0;
+
+    /**
+     * What the last whole round said, `DEMAND_WORDS` a material.
+     */
+    private array<uint32> $words;
+
+    /**
+     * Rounds that came back.
+     */
+    public int32 $answered = 0;
+
+    /**
+     * Somewhere the eye will be, and the lens there in degrees; w 0 for nowhere (`look`).
+     */
+    private Vec4 $look = Vec4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->answers = array<Buffer>();
+        $this->asked = array<int32>();
+        $this->words = array<uint32>();
+    }
+
+    /**
+     * The eye will be at `$eye` in a moment, with a lens of `$fov` degrees from top to bottom: a cut
+     * that comes, where somebody goes. A `$fov` of 0 says nothing any more.
+     */
+    public function look(Vec3 $eye, float32 $fov) : void
+    {
+        $this->look = Vec4($eye, $fov);
+    }
+
+    /**
+     * Start over with all rows at once: what was loaded or where one looks is another now.
+     */
+    public function restart() : void
+    {
+        $this->eye = null;
+    }
+
+    /**
+     * Record this frame's slice. Outside any encoder, after the scene's tables were scattered.
+     */
+    public function ask(GpuScene $scene, ModelUses $uses, int32 $materials, CameraData $camera) : void
+    {
+        $this->take();
+        int32 $rows = $scene->instances->rows;
+        if ($rows == 0 || $materials == 0 || !$uses->table->ready()) {
+            return;
+        }
+
+        bool $jumped = $this->follow($camera);
+        if ($jumped) {
+            $this->next = 0;
+        }
+
+        Buffer $counts = $this->countsFor($materials);
+        if ($this->next == 0) {
+            $this->device->fillBuffer($counts, 0, ($this->room as uint64) * (DEMAND_WORDS as uint64) * 4, 0);
+        }
+
+        int32 $count = std::math::max(DEMAND_ROWS, $rows / DEMAND_FRAMES + 1);
+        if ($jumped) {
+            $count = $rows;
+        }
+        $count = std::math::min($count, $rows - $this->next);
+
+        if ($count > 0) {
+            $this->record($scene, $uses, $counts, $camera, $count);
+        }
+
+        $this->next = $this->next + $count;
+        if ($this->next < $rows) {
+            return;
+        }
+
+        $this->next = 0;
+        $this->rounds = $this->rounds + 1;
+        usize $slot = $this->device->frameSlot() as usize;
+        $this->device->copyBuffer($counts, 0, $this->answers[$slot], 0, ($this->room as uint64) * (DEMAND_WORDS as uint64) * 4);
+        $this->asked[$slot] = $this->rounds;
+    }
+
+    /**
+     * Pixels a unit of uv of `$material` covers, as log2, in what is seen (`soon` false) or may be soon;
+     * null when nothing asked.
+     */
+    public const function pixels(int32 $material, soon: bool $soon) : float32?
+    {
+        uint32 $code = $this->word($material, $soon, 0);
+        if ($code == 0) {
+            return null;
+        }
+
+        return (($code - 1) as float32) / DEMAND_STEPS - DEMAND_OFFSET;
+    }
+
+    /**
+     * Pixels all it is on covers, roughly.
+     */
+    public const function covered(int32 $material, soon: bool $soon) : float32
+    {
+        return ($this->word($material, $soon, 2) as float32) * 256.0f;
+    }
+
+    public function clear() : void
+    {
+        $this->counts = dropBuffer($this->counts);
+        $this->dropAnswers();
+        $this->room = 0;
+        $this->next = 0;
+        $this->eye = null;
+        $this->answered = 0;
+        $this->words->clear();
+    }
+
+    private const function word(int32 $material, bool $soon, int32 $at) : uint32
+    {
+        int32 $i = $material * DEMAND_WORDS + $at;
+        if ($soon) {
+            $i = $i + 1;
+        }
+        if (($i as usize) >= $this->words->count()) {
+            return 0;
+        }
+
+        return $this->words[$i as usize];
+    }
+
+    private function record(GpuScene $scene, ModelUses $uses, Buffer $counts, CameraData $camera, int32 $count) : void
+    {
+        float32 $focal = demandFocal($camera->projection, $camera->renderHeight);
+        Vec4 $look = $this->look;
+        if ($look->w > 0.0f) {
+            $look->w = ($camera->renderHeight as float32) * 0.5f / std::math::tan(radians($look->w) * 0.5f);
+        }
+
+        SceneDemandParams $p = SceneDemandParams(
+            $eye: Vec4($camera->position, $focal),
+            $ahead: Vec4($camera->position + $this->lead(), $focal),
+            $look: $look,
+            $planes: scenePlanes($camera->frustum),
+            $scale: Vec4($scene->lodBias, (($camera->renderWidth * $camera->renderHeight) as float32), $scene->lens->whole, 1.0f),
+            $first: $this->next as uint32,
+            $count: $count as uint32,
+            $materials: $this->room as uint32
+        );
+        if (length($this->speed) < 0.5f) {
+            $p->ahead->w = 0.0f;
+        }
+
+        ComputeEncoder $enc = $this->device->beginCompute();
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'stream_demand'));
+        $enc->upload($p, slot: 0);
+        $enc->bindStorage(0, $uses->table->buffer());
+        $enc->bindStorage(1, $counts);
+        $enc->bindStorage(2, $scene->instances->buffer());
+        $enc->bindStorage(3, $scene->poses->buffer());
+        $enc->bindStorage(4, $scene->models->buffer());
+        $enc->dispatch($count as uint32);
+        $enc->endCompute();
+    }
+
+    /**
+     * Where the eye goes: whether it jumped.
+     */
+    private function follow(CameraData $camera) : bool
+    {
+        float64 $now = visu::runtime::seconds();
+        float32 $passed = ($now - $this->seconds) as float32;
+        $this->seconds = $now;
+        Vec3? $was = $this->eye;
+        $this->eye = $camera->position;
+        if ($was == null || $camera->cut) {
+            $this->speed = Vec3(0.0f);
+            return true;
+        }
+
+        Vec3 $before = guard $was;
+        Vec3 $way = $camera->position - $before;
+        if (length($way) > DEMAND_JUMP) {
+            $this->speed = Vec3(0.0f);
+            return true;
+        }
+        if ($passed > 0.0001f) {
+            $this->speed = $this->speed + ($way / $passed - $this->speed) * std::math::min($passed * 4.0f, 1.0f);
+        }
+
+        return false;
+    }
+
+    private const function lead() : Vec3
+    {
+        Vec3 $way = $this->speed * DEMAND_AHEAD;
+        float32 $far = length($way);
+        if ($far > DEMAND_AHEAD_MOST) {
+            return $way * (DEMAND_AHEAD_MOST / $far);
+        }
+
+        return $way;
+    }
+
+    /**
+     * Read what this frame slot asked for the last time round.
+     */
+    private function take() : void
+    {
+        usize $slot = $this->device->frameSlot() as usize;
+        if ($slot >= $this->asked->count() || $this->asked[$slot] == 0) {
+            return;
+        }
+
+        $this->asked[$slot] = 0;
+        uint64 $bytes = ($this->words->count() as uint64) * 4;
+        $this->device->readMapped($this->answers[$slot], ptr<uint8>(&$this->words[0]), $bytes);
+        $this->answered = $this->answered + 1;
+    }
+
+    /**
+     * The counters, with room for `$materials`. Only grown between two rounds.
+     */
+    private function countsFor(int32 $materials) : Buffer
+    {
+        if ($this->counts != null && ($this->next != 0 || $this->room >= $materials)) {
+            Buffer $have = guard $this->counts;
+            return $have;
+        }
+
+        int32 $room = 1024;
+        while ($room < $materials) {
+            $room = $room * 2;
+        }
+
+        uint64 $bytes = ($room as uint64) * (DEMAND_WORDS as uint64) * 4;
+        $this->room = $room;
+        dropBuffer($this->counts);
+        $this->dropAnswers();
+        for (uint32 $i = 0; $i < FRAMES_IN_FLIGHT; $i++) {
+            $this->answers[] = Buffer($this->device, BufferDesc(BUFFER_READBACK, $bytes, 'scene.demand.answer'));
+            $this->asked[] = 0;
+        }
+        while ($this->words->count() < (($room * DEMAND_WORDS) as usize)) {
+            $this->words[] = 0;
+        }
+
+        Buffer $fresh = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $bytes, 'scene.demand'));
+        $this->counts = $fresh;
+        return $fresh;
+    }
+
+    private function dropAnswers() : void
+    {
+        foreach ($this->answers as $buffer) {
+            $buffer->destroy();
+        }
+        $this->answers->clear();
+        $this->asked->clear();
+    }
+}
+
+/**
+ * The pixels a metre covers a metre before the eye.
+ */
+public function demandFocal(const visu::math::Mat4& $projection, int32 $height) : float32
+{
+    return std::math::abs($projection->c1->y) * ($height as float32) * 0.5f;
+}

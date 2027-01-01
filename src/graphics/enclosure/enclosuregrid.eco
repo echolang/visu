@@ -1,0 +1,524 @@
+/**
+ * What stands in a building, as voxels in the building's own frame: a count per voxel, so taking
+ * a piece away leaves what overlapped it, and a bit per voxel for the GPU. A piece is a handful
+ * of boxes under a key. A put or a drop costs the voxels of that piece, nothing walks the volume.
+ *
+ * Voxels are 0.1875 x 0.2 x 0.1875 m and a probe stands every four of them, so walls centred on
+ * multiples of 1.5 m and floors at multiples of 3.2 m lie midway between probes. The volume is 36 m
+ * wide and 16 m high; what stands past it is left out. Beside the bits a cell of 2 x 2 x 2 voxels
+ * holds the mean tone of what stands in it, for the light that bounces off it. No GPU here. Sizes match
+ * `visu/enclosure.glsl`.
+ */
+
+namespace visu::graphics;
+
+use visu::geo::AABB;
+use visu::math::Vec3;
+
+public const int32 ENCLOSURE_WIDE = 192;
+public const int32 ENCLOSURE_HIGH = 80;
+public const int32 ENCLOSURE_STEP = 4;
+public const float32 ENCLOSURE_VOXEL = 0.1875f;
+public const float32 ENCLOSURE_VOXEL_HIGH = 0.2f;
+
+/**
+ * Metres the volume reaches under the building's floor datum: its paving. Matches
+ * `ENCLOSURE_GROUND` voxels.
+ */
+internal const float32 ENCLOSURE_SUNK = 0.8f;
+
+/**
+ * Rows of 192 voxels along x in one volume, and the 32 bit words of one.
+ */
+internal const int32 ENCLOSURE_ROWS = 15360;
+internal const int32 ENCLOSURE_ROW_WORDS = 6;
+
+/**
+ * Rows of 96 tone cells along x in one volume, two cells a word.
+ */
+internal const int32 TONE_ROWS = 3840;
+private const int32 TONE_WIDE = 96;
+private const int32 TONE_HIGH = 40;
+
+/**
+ * One row of tones as the GPU's table holds it: 5, 6 and 5 bits, square roots.
+ */
+internal struct ToneRow
+{
+    public uint32[48] $words;
+
+    public constructor() {}
+}
+
+/**
+ * The sums behind a cell's mean tone, in whole steps, so what is taken away leaves exactly what
+ * was there before.
+ */
+private struct ToneCell
+{
+    public uint16 $r = 0;
+    public uint16 $g = 0;
+    public uint16 $b = 0;
+    public uint16 $voxels = 0;
+}
+
+/**
+ * A piece as it stands: its boxes, and the square root of its tone in 255 steps.
+ */
+private struct EnclosurePiece
+{
+    public array<AABB> $boxes;
+    public uint16 $r;
+    public uint16 $g;
+    public uint16 $b;
+}
+
+/**
+ * What the volume's corner snaps to: the lattice that keeps walls between probes.
+ */
+private const float32 ENCLOSURE_SNAP = 1.5f;
+
+/**
+ * One row as the GPU's table holds it.
+ */
+internal struct EnclosureRow
+{
+    public uint32[6] $words;
+
+    public constructor() {}
+}
+
+/**
+ * A run of voxels, `lo` to `hi` inclusive. Empty when it misses the volume.
+ */
+private struct EnclosureSpan
+{
+    public int32 $x0 = 0;
+    public int32 $y0 = 0;
+    public int32 $z0 = 0;
+    public int32 $x1 = 0;
+    public int32 $y1 = 0;
+    public int32 $z1 = 0;
+}
+
+public class EnclosureGrid
+{
+    /**
+     * The volume's low corner in the building's frame, metres.
+     */
+    public Vec3 $corner;
+
+    /**
+     * Rows whose bits changed since the last `flushed`, each once.
+     */
+    internal array<int32> $dirty;
+    private array<bool> $marked;
+    private array<uint8> $counts;
+    private array<uint32> $bits;
+
+    /**
+     * The bits as of the last `settle`, and how many voxels differ from them now.
+     */
+    private array<uint32> $settled;
+    private int32 $differs = 0;
+    private bool $moved = false;
+    private map<int32, EnclosurePiece> $pieces;
+
+    /**
+     * The tones, the rows of them that changed since the last `toned`, each once, and whether one
+     * did since the last `settle`.
+     */
+    internal array<int32> $toneDirty;
+    private array<bool> $toneMarked;
+    private array<ToneCell> $tones;
+    private bool $repainted = false;
+
+    public constructor()
+    {
+        $wide = ENCLOSURE_WIDE as usize;
+        $words = (ENCLOSURE_ROWS * ENCLOSURE_ROW_WORDS) as usize;
+        $this->corner = Vec3(-18.0f, -ENCLOSURE_SUNK, -18.0f);
+        $this->dirty = arr::room<int32>(ENCLOSURE_ROWS as usize);
+        $this->marked = unmarked(ENCLOSURE_ROWS as usize);
+        $this->counts = zeroed<uint8>($wide * $wide * (ENCLOSURE_HIGH as usize));
+        $this->bits = zeroed<uint32>($words);
+        $this->settled = zeroed<uint32>($words);
+        $this->pieces = map<int32, EnclosurePiece>();
+        $this->toneDirty = arr::room<int32>(TONE_ROWS as usize);
+        $this->toneMarked = unmarked(TONE_ROWS as usize);
+        $this->tones = zeroed<ToneCell>((TONE_ROWS * TONE_WIDE) as usize);
+    }
+
+    /**
+     * Stand piece `$key` as `$boxes`, in the building's frame, over whatever it was. `$tone` is
+     * its mean colour, linear.
+     */
+    public function put(int32 $key, array<AABB> $boxes, Vec3 $tone = Vec3(0.5f)) : void
+    {
+        $this->drop($key);
+        if ($boxes->count() == 0) {
+            return;
+        }
+
+        $piece = EnclosurePiece($boxes, toneStep($tone->x), toneStep($tone->y), toneStep($tone->z));
+        $this->stamp($piece, true);
+        $this->pieces[$key] = $piece;
+    }
+
+    /**
+     * Give piece `$key` another tone where it stands.
+     */
+    public function paint(int32 $key, Vec3 $tone) : void
+    {
+        if (!$this->pieces->has($key)) {
+            return;
+        }
+
+        array<AABB> $boxes = $this->pieces[$key]->boxes;
+        $this->put($key, $boxes, $tone);
+    }
+
+    public function drop(int32 $key) : void
+    {
+        if (!$this->pieces->has($key)) {
+            return;
+        }
+
+        $piece = $this->pieces[$key];
+        $this->stamp($piece, false);
+        $this->pieces->remove($key);
+    }
+
+    /**
+     * Take the pieces as they stand now for settled. Whether that differs from the last time.
+     * Moves the volume over a building that grew out of it, which stamps every piece again.
+     */
+    public function settle() : bool
+    {
+        $this->follow();
+        if ($this->differs == 0 && !$this->moved) {
+            return false;
+        }
+
+        foreach ($this->dirty as $row) {
+            $this->keep($row);
+        }
+
+        $this->differs = 0;
+        $this->moved = false;
+        return true;
+    }
+
+    /**
+     * Whether a piece was put, taken or painted since the last time this was asked.
+     */
+    public function repainted() : bool
+    {
+        bool $was = $this->repainted;
+        $this->repainted = false;
+        return $was;
+    }
+
+    /**
+     * The mean tone of the cell round `$at`, in the building's frame, black where nothing stands.
+     */
+    public const function tone(Vec3 $at) : Vec3
+    {
+        if (!$this->solid($at)) {
+            return Vec3(0.0f);
+        }
+
+        $rel = $at - $this->corner;
+        int32 $x = std::math::floor($rel->x / ENCLOSURE_VOXEL) as int32;
+        int32 $y = std::math::floor($rel->y / ENCLOSURE_VOXEL_HIGH) as int32;
+        int32 $z = std::math::floor($rel->z / ENCLOSURE_VOXEL) as int32;
+        $cell = $this->tones[(($z / 2 * TONE_HIGH + $y / 2) * TONE_WIDE + $x / 2) as usize];
+        $root = Vec3($cell->r as float32, $cell->g as float32, $cell->b as float32) / (255.0f * ($cell->voxels as float32));
+        return $root * $root;
+    }
+
+    /**
+     * The box round every piece, null when nothing stands.
+     */
+    public const function box() : AABB?
+    {
+        AABB? $all = null;
+        foreach ($this->pieces as $key => const &$piece) {
+            foreach ($piece->boxes as const &$box) {
+                AABB $have = guard $all else {
+                    $all = $box;
+                    continue;
+                }
+                $all = $have->union($box);
+            }
+        }
+
+        return $all;
+    }
+
+    /**
+     * Whether the voxel at `$at`, in the building's frame, is solid.
+     */
+    public const function solid(Vec3 $at) : bool
+    {
+        int32 $x = std::math::floor(($at->x - $this->corner->x) / ENCLOSURE_VOXEL) as int32;
+        int32 $y = std::math::floor(($at->y - $this->corner->y) / ENCLOSURE_VOXEL_HIGH) as int32;
+        int32 $z = std::math::floor(($at->z - $this->corner->z) / ENCLOSURE_VOXEL) as int32;
+        if ($x < 0 || $y < 0 || $z < 0 || $x >= ENCLOSURE_WIDE || $y >= ENCLOSURE_HIGH || $z >= ENCLOSURE_WIDE) {
+            return false;
+        }
+
+        uint32 $word = $this->bits[(($z * ENCLOSURE_HIGH + $y) * ENCLOSURE_ROW_WORDS + ($x >> 5)) as usize];
+        return (($word >> (($x & 31) as uint32)) & 1) != 0;
+    }
+
+    internal const function row(int32 $row) : EnclosureRow
+    {
+        $out = EnclosureRow();
+        for (int32 $i = 0; $i < ENCLOSURE_ROW_WORDS; $i++) {
+            $out->words[$i] = $this->bits[($row * ENCLOSURE_ROW_WORDS + $i) as usize];
+        }
+
+        return $out;
+    }
+
+    internal const function toneRow(int32 $row) : ToneRow
+    {
+        $out = ToneRow();
+        for (int32 $x = 0; $x < TONE_WIDE; $x++) {
+            $cell = $this->tones[($row * TONE_WIDE + $x) as usize];
+            uint32 $n = $cell->voxels as uint32;
+            uint32 $bits = 0;
+            if ($n > 0) {
+                uint32 $full = $n * 255;
+                $bits = (($cell->r as uint32) * 31 + $full / 2) / $full;
+                $bits = $bits | (((($cell->g as uint32) * 63 + $full / 2) / $full) << 5);
+                $bits = $bits | (((($cell->b as uint32) * 31 + $full / 2) / $full) << 11);
+            }
+
+            int32 $at = $x / 2;
+            if (($x & 1) == 0) {
+                $out->words[$at] = $bits;
+            } else {
+                $out->words[$at] = $out->words[$at] | ($bits << 16);
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * The tones that changed are on their way to the GPU.
+     */
+    internal function toned() : void
+    {
+        foreach ($this->toneDirty as $row) {
+            $this->toneMarked[$row as usize] = false;
+        }
+
+        $this->toneDirty->clear();
+    }
+
+    /**
+     * The dirty rows are on their way to the GPU.
+     */
+    internal function flushed() : void
+    {
+        // a row that waits for a `settle` has to be there for it
+        assert($this->differs == 0, 'enclosure: flushed before settle');
+        foreach ($this->dirty as $row) {
+            $this->marked[$row as usize] = false;
+        }
+
+        $this->dirty->clear();
+    }
+
+    private function keep(int32 $row) : void
+    {
+        for (int32 $i = 0; $i < ENCLOSURE_ROW_WORDS; $i++) {
+            $at = ($row * ENCLOSURE_ROW_WORDS + $i) as usize;
+            $this->settled[$at] = $this->bits[$at];
+        }
+    }
+
+    /**
+     * Centre the volume on a building that no longer fits where it stands.
+     */
+    private function follow() : void
+    {
+        AABB $box = guard $this->box() else {
+            return;
+        }
+        $wide = (ENCLOSURE_WIDE as float32) * ENCLOSURE_VOXEL;
+        if ($box->min->x >= $this->corner->x && $box->min->z >= $this->corner->z
+            && $box->max->x <= $this->corner->x + $wide && $box->max->z <= $this->corner->z + $wide
+        ) {
+            return;
+        }
+
+        $mid = $box->center();
+        $to = Vec3(
+            std::math::round($mid->x / ENCLOSURE_SNAP) * ENCLOSURE_SNAP - $wide * 0.5f,
+            $this->corner->y,
+            std::math::round($mid->z / ENCLOSURE_SNAP) * ENCLOSURE_SNAP - $wide * 0.5f
+        );
+        if ($to == $this->corner) {
+            return;
+        }
+
+        visu::profile::begin('enclosure/follow');
+        $this->stampAll(false);
+        $this->corner = $to;
+        $this->stampAll(true);
+        $this->moved = true;
+        visu::profile::end();
+    }
+
+    private function stampAll(bool $stands) : void
+    {
+        foreach ($this->pieces as $key => const &$piece) {
+            $this->stamp($piece, $stands);
+        }
+    }
+
+    private function stamp(const EnclosurePiece& $piece, bool $stands) : void
+    {
+        $this->repainted = true;
+        foreach ($piece->boxes as const &$box) {
+            $this->stampBox($box, $stands);
+            $this->tint($piece, $box, $stands);
+        }
+    }
+
+    /**
+     * Add `$piece`'s tone to the cells its box `$box` fills, once a voxel, or take it back.
+     */
+    private function tint(const EnclosurePiece& $piece, const AABB& $box, bool $stands) : void
+    {
+        $s = $this->span($box);
+        for (int32 $z = $s->z0; $z <= $s->z1; $z++) {
+            for (int32 $y = $s->y0; $y <= $s->y1; $y++) {
+                int32 $row = $z / 2 * TONE_HIGH + $y / 2;
+                for (int32 $x = $s->x0; $x <= $s->x1; $x++) {
+                    ToneCell& $cell = $this->tones[($row * TONE_WIDE + $x / 2) as usize];
+                    if ($stands) {
+                        $cell->r = $cell->r + $piece->r;
+                        $cell->g = $cell->g + $piece->g;
+                        $cell->b = $cell->b + $piece->b;
+                        $cell->voxels = $cell->voxels + 1;
+                    } else {
+                        $cell->r = $cell->r - $piece->r;
+                        $cell->g = $cell->g - $piece->g;
+                        $cell->b = $cell->b - $piece->b;
+                        $cell->voxels = $cell->voxels - 1;
+                    }
+                }
+
+                if (!$this->toneMarked[$row as usize]) {
+                    $this->toneMarked[$row as usize] = true;
+                    $this->toneDirty[] = $row;
+                }
+            }
+        }
+    }
+
+    private function stampBox(const AABB& $box, bool $stands) : void
+    {
+        $s = $this->span($box);
+        for (int32 $z = $s->z0; $z <= $s->z1; $z++) {
+            for (int32 $y = $s->y0; $y <= $s->y1; $y++) {
+                int32 $row = $z * ENCLOSURE_HIGH + $y;
+                for (int32 $x = $s->x0; $x <= $s->x1; $x++) {
+                    $at = ($row * ENCLOSURE_WIDE + $x) as usize;
+                    uint8 $n = $this->counts[$at];
+                    if ($stands) {
+                        $this->counts[$at] = $n + 1;
+                        if ($n == 0) {
+                            $this->flip($row, $x);
+                        }
+                        continue;
+                    }
+
+                    $this->counts[$at] = $n - 1;
+                    if ($n == 1) {
+                        $this->flip($row, $x);
+                    }
+                }
+            }
+        }
+    }
+
+    private function flip(int32 $row, int32 $x) : void
+    {
+        $at = ($row * ENCLOSURE_ROW_WORDS + ($x >> 5)) as usize;
+        uint32 $bit = (1 as uint32) << (($x & 31) as uint32);
+        $this->bits[$at] = $this->bits[$at] ^ $bit;
+        if ((($this->bits[$at] ^ $this->settled[$at]) & $bit) != 0) {
+            $this->differs++;
+        } else {
+            $this->differs--;
+        }
+
+        if (!$this->marked[$row as usize]) {
+            $this->marked[$row as usize] = true;
+            $this->dirty[] = $row;
+        }
+    }
+
+    private const function span(const AABB& $box) : EnclosureSpan
+    {
+        $s = EnclosureSpan();
+        axis($box->min->x - $this->corner->x, $box->max->x - $this->corner->x, ENCLOSURE_VOXEL, ENCLOSURE_WIDE, $s->x0, $s->x1);
+        axis($box->min->y - $this->corner->y, $box->max->y - $this->corner->y, ENCLOSURE_VOXEL_HIGH, ENCLOSURE_HIGH, $s->y0, $s->y1);
+        axis($box->min->z - $this->corner->z, $box->max->z - $this->corner->z, ENCLOSURE_VOXEL, ENCLOSURE_WIDE, $s->z0, $s->z1);
+        return $s;
+    }
+}
+
+/**
+ * The voxels whose centre lies between two places on one axis, at least the one a thin board
+ * runs through, cut to the volume.
+ */
+private function axis(float32 $from, float32 $to, float32 $size, int32 $count, int32& $lo, int32& $hi) : void
+{
+    // boxes meet at a face: the bias gives a centre on it to one of them only
+    $bias = 0.0005f;
+    int32 $a = std::math::ceil($from / $size - 0.5f + $bias) as int32;
+    int32 $b = std::math::floor($to / $size - 0.5f + $bias) as int32;
+    if ($b < $a) {
+        $a = std::math::floor(($from + $to) * 0.5f / $size) as int32;
+        $b = $a;
+    }
+
+    $lo = std::math::max($a, 0);
+    $hi = std::math::min($b, $count - 1);
+}
+
+private function toneStep(float32 $linear) : uint16
+{
+    return std::math::round(std::math::sqrt(std::math::clamp($linear, 0.0f, 1.0f)) * 255.0f) as uint16;
+}
+
+/**
+ * `$count` rows, none of them marked. A `bool` is no plain value: not every byte is one.
+ */
+private function unmarked(usize $count) : array<bool>
+{
+    $out = arr::room<bool>($count);
+    for (usize $i = 0; $i < $count; $i++) {
+        $out->push(false);
+    }
+    return $out;
+}
+
+/**
+ * `$count` plain values, all bits zero.
+ */
+private function zeroed<T>(usize $count) : array<T>
+{
+    $out = arr::room<T>($count);
+    $out->spare();
+    $out->commit($count);
+    mem::zero<T>(ptr<T>(&$out[0]), $count);
+    return $out;
+}

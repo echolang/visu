@@ -1,0 +1,139 @@
+/**
+ * Full-width row button: an icon, a label and a right-aligned hint (a hotkey, a count), with a
+ * selected state. Tool rails, list rows and foldout headers. Construct, emit.
+ */
+
+namespace visu::ui;
+
+use visu::math::Vec2;
+use visu::vg::Color;
+
+/**
+ * What sits at the right end of a row.
+ */
+internal enum EntryMark
+{
+    case none;
+    case closed;
+    case open;
+}
+
+internal function uiEntry(
+    Ui $ui,
+    const string& $label,
+    const string& $id,
+    Icon? $icon,
+    const string& $hint,
+    bool $selected,
+    EntryMark $mark,
+    const string& $note = ''
+) : bool
+{
+    uint64 $wid = $ui->makeId($id, $label);
+    bool $hit = $ui->click($wid);
+    const EntryStyle& $st = &$ui->theme->entry;
+    Vec2 $text = $ui->measureText($label, $st->fontSize, true);
+    float32 $hintW = 0.0f;
+
+    if (!$hint->empty()) {
+        $hintW = $ui->measureText($hint, $st->hintFontSize, false)->x;
+    }
+
+    float32 $w = $st->pad * 2.0f + $text->x;
+
+    if ($icon != null) {
+        $w = $w + $st->iconSize + $st->gap;
+    }
+
+    if ($hintW > 0.0f || $mark != EntryMark::none) {
+        $w = $w + $st->gap * 2.0f + std::math::max($hintW, 8.0f);
+    }
+
+    int32 $p = $ui->entries->count() as int32;
+    $ui->entries[] = EntryRun($label, $icon, $hint, $hintW, $selected, $mark, $note);
+    Node $n = Node();
+    $n->kind = .entry;
+    $n->payload = $p;
+    $n->id = $wid;
+    $n->radius = $st->radius;
+    $n->h = .fill;
+    float32 $h = $st->height;
+    if (!$note->empty()) {
+        $h = $st->notedHeight;
+    }
+
+    $n->measured = Vec2($w, $h);
+    $ui->push($n);
+    return $hit;
+}
+
+internal function uiFold(Ui $ui, const string& $title, bool& $open, const string& $id) : bool
+{
+    EntryMark $mark = .closed;
+
+    if ($open) {
+        $mark = .open;
+    }
+
+    if (uiEntry($ui, $title, $id, null, '', false, $mark)) {
+        $open = !$open;
+    }
+
+    return $open;
+}
+
+internal function emitEntryBox(Ui $ui, const Node& $n, float32 $pad) : void
+{
+    EntryRun $run = $ui->entries[$n->payload as usize];
+    const EntryStyle& $st = &$ui->theme->entry;
+
+    if ($run->selected) {
+        fillBox($ui, $n->pos, $n->size, $st->radius, $st->selectedBg, $pad);
+    } else if ($ui->hot($n)) {
+        fillBox($ui, $n->pos, $n->size, $st->radius, $st->hoverBg, $pad);
+    }
+
+    if ($run->mark != EntryMark::none) {
+        Vec2 $at = Vec2($n->pos->x + $n->size->x - $st->pad - 4.0f, $n->pos->y + $n->size->y * 0.5f);
+        emitChevron($ui, $at, $run->mark == EntryMark::open, $st->hint, $pad);
+    }
+}
+
+internal function emitEntry(Ui $ui, const Node& $n) : void
+{
+    EntryRun $run = $ui->entries[$n->payload as usize];
+    const EntryStyle& $st = &$ui->theme->entry;
+    Color $ink = $st->text;
+    Color $dim = $st->hint;
+    Color $tint = $st->iconTint;
+
+    if ($run->selected) {
+        $ink = $st->selectedText;
+        $dim = $ink->withAlpha(0.7f);
+        $tint = $st->selectedIconTint;
+    }
+
+    float32 $x = $n->pos->x + $st->pad;
+    float32 $mid = $n->pos->y + $n->size->y * 0.5f;
+    Icon? $maybe = $run->icon;
+
+    if ($maybe != null) {
+        Icon $icon = guard $maybe;
+        emitSlotIcon($ui, $icon, Vec2($x, $mid - $st->iconSize * 0.5f), Vec2($st->iconSize, $st->iconSize), $tint);
+        $x = $x + $st->iconSize + $st->gap;
+    }
+
+    float32 $line = $mid;
+    if (!$run->note->empty()) {
+        $line = $mid - $st->fontSize * 0.55f;
+        Vec2 $under = Vec2($x, $mid + $st->fontSize * 0.65f);
+        paintText($ui, $under, $run->note, $st->hintFontSize, $dim, false, false, clipBox($n->pos, $n->size), true);
+    }
+
+    paintText($ui, Vec2($x, $line), $run->label, $st->fontSize, $ink, true, false, clipBox($n->pos, $n->size), true);
+
+    if ($run->hintW > 0.0f) {
+        Vec2 $at = Vec2($n->pos->x + $n->size->x - $st->pad - $run->hintW, $line);
+        paintText($ui, $at, $run->hint, $st->hintFontSize, $dim, false, false, clipBox($n->pos, $n->size), true);
+    }
+}

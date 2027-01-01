@@ -4,9 +4,42 @@
 
 namespace visu::asset;
 
+/**
+ * Every read opens its file by itself, so several threads may read one store.
+ */
 public interface Store
 {
     function find(string $id) : CatalogEntry?;
     function read(const CatalogEntry& $entry) : result<Blob, AssetError>;
+
+    /**
+     * `$count` bytes of an entry from `$from` on, without the rest of it.
+     */
+    function range(const CatalogEntry& $entry, uint64 $from, usize $count) : result<string, AssetError>;
     function entries() : array<CatalogEntry>;
+}
+
+/**
+ * `$count` bytes of the file at `$path` from `$from` on.
+ */
+internal function readRange(const string& $path, uint64 $from, usize $count) : result<string, AssetError>
+{
+    std::io::file $in = guard std::fs::open($path, .read) else ($e) {
+        return .error(.io($path, $e->message()));
+    }
+    guard $in->seek($from as int64, .start) else ($e) {
+        return .error(.io($path, $e->message()));
+    }
+
+    string $out = '';
+    $out->reserve($count);
+    usize $got = guard $in->read($out->spare(), $count) else ($e) {
+        return .error(.io($path, $e->message()));
+    }
+    if ($got != $count) {
+        return .error(.corrupt($path, 'range past the end'));
+    }
+
+    $out->commit($got);
+    return .ok($out);
 }

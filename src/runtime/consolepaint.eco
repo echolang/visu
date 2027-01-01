@@ -20,6 +20,11 @@ internal enum ConsoleLogKind
     case input;
     case output;
     case error;
+
+    /**
+     * Headings and hints.
+     */
+    case note;
 }
 
 internal struct ConsoleLogLine
@@ -28,18 +33,14 @@ internal struct ConsoleLogLine
     public ConsoleLogKind $kind;
 }
 
-internal struct ConsolePaint
-{
-    public array<ConsoleLogLine> $log;
-    public string $line;
-    public usize $caret;
-    public bool $caretOn;
-    public int32 $offset;
-}
-
 internal function consoleAccent() : Color
 {
     return Color(1.0f, 0.494f, 0.459f, 1.0f);
+}
+
+internal function consoleGold() : Color
+{
+    return Color(0.93f, 0.78f, 0.45f, 1.0f);
 }
 
 internal function consoleInputColor() : Color
@@ -53,6 +54,7 @@ internal function consoleKindColor(ConsoleLogKind $kind) : Color
         ConsoleLogKind::input => consoleInputColor(),
         ConsoleLogKind::output => Color::white(),
         ConsoleLogKind::error => consoleAccent(),
+        ConsoleLogKind::note => consoleGold(),
     };
 }
 
@@ -92,7 +94,12 @@ internal function consoleCols(Canvas $vg, float32 $w) : int32
     return $cols;
 }
 
-internal function paintConsole(Canvas $vg, const ConsolePaint& $paint) : void
+/**
+ * Rows of suggestions shown at once.
+ */
+internal const int32 CONSOLE_OFFERS = 10;
+
+internal function paintConsole(Canvas $vg, DebugConsole $console, bool $caretOn) : void
 {
     guard $vg->fontFace('debug') else {
         return;
@@ -101,100 +108,151 @@ internal function paintConsole(Canvas $vg, const ConsolePaint& $paint) : void
     $vg->textAlign(TextAlign(.left, .top));
     float32 $w = $vg->width;
     float32 $h = $vg->height;
-    int32 $cols = consoleCols($vg, $w);
+    ConsoleLog $log = $console->log;
+    $log->fit(consoleCols($vg, $w));
     int32 $budget = consoleRowBudget($h);
-    array<ConsoleLogLine> $visual = array<ConsoleLogLine>();
-    foreach ($paint->log as $entry) {
-        array<string> $rows = wrapPlain($entry->text, $cols);
-        foreach ($rows as $row) {
-            ConsoleLogLine $piece = ConsoleLogLine($row, $entry->kind);
-            $visual[] = $piece;
-        }
+    int32 $n = $log->rowCount();
+    int32 $offset = $log->scrolled();
+    if ($offset > $n - $budget) {
+        $offset = std::math::max($n - $budget, 0);
     }
 
-    int32 $n = $visual->count() as int32;
-    int32 $offset = $paint->offset;
-    int32 $maxOff = $n - $budget;
-    if ($maxOff < 0) {
-        $maxOff = 0;
-    }
-
-    if ($offset > $maxOff) {
-        $offset = $maxOff;
-    }
-
-    if ($offset < 0) {
-        $offset = 0;
-    }
-
-    int32 $hint = 0;
-    if ($offset > 0) {
-        $hint = 1;
-    }
-
-    int32 $take = $budget;
-    if ($take > $n) {
-        $take = $n;
-    }
-
-    int32 $start = $n - $take - $offset;
-    if ($start < 0) {
-        $start = 0;
-    }
-
-    int32 $shown = $take;
-    if ($start + $shown > $n) {
-        $shown = $n - $start;
-    }
-
-    float32 $block = CONSOLE_PAD * 2.0f + CONSOLE_LINE_HEIGHT * (($shown + $hint + 1) as float32);
-    if ($block < CONSOLE_MIN_HEIGHT) {
-        $block = CONSOLE_MIN_HEIGHT;
-    }
-
-    float32 $top = $h - $block;
-    if ($top < 0.0f) {
-        $top = 0.0f;
-    }
-
-    $vg->fillColor(Color(0.0f, 0.0f, 0.0f, 0.72f));
+    int32 $shown = std::math::min($budget, $n);
+    int32 $start = $n - $shown - $offset;
+    float32 $block = CONSOLE_PAD * 2.0f + CONSOLE_LINE_HEIGHT * (($shown + 2) as float32);
+    float32 $top = std::math::max($h - $block, 0.0f);
+    $vg->fillColor(Color(0.03f, 0.03f, 0.035f, 0.86f));
     $vg->fillRect(Vec2(0.0f, $top), Vec2($w, $h - $top));
     $vg->fillColor(consoleAccent());
     $vg->fillRect(Vec2(0.0f, $top), Vec2($w, 1.0f));
     $vg->scissor(Vec2(0.0f, $top), Vec2($w, $h - $top));
     float32 $y = $top + CONSOLE_PAD;
-    if ($hint == 1) {
-        $vg->fillColor(consoleInputColor());
-        $vg->text(Vec2(CONSOLE_PAD, $y), "^{$offset} more");
-        $y = $y + CONSOLE_LINE_HEIGHT;
-    }
-
-    int32 $i = $start;
-    int32 $end = $start + $shown;
-    while ($i < $end) {
-        ConsoleLogLine $row = $visual[$i as usize];
+    for (int32 $i = $start; $i < $start + $shown; $i = $i + 1) {
+        ConsoleLogLine $row = $log->row($i);
         $vg->fillColor(consoleKindColor($row->kind));
         $vg->text(Vec2(CONSOLE_PAD, $y), $row->text);
         $y = $y + CONSOLE_LINE_HEIGHT;
-        $i = $i + 1;
     }
 
+    if ($n > $budget) {
+        paintConsoleBar($vg, Vec2($w - 6.0f, $top + CONSOLE_PAD), CONSOLE_LINE_HEIGHT * ($shown as float32), $n, $budget, $offset);
+    }
+
+    paintConsoleLine($vg, $console, $y, $caretOn);
+    $vg->fillColor(consoleInputColor());
+    $vg->text(Vec2(CONSOLE_PAD, $y + CONSOLE_LINE_HEIGHT), $console->hint);
+    $vg->resetScissor();
+    paintOffers($vg, $console, $y - 4.0f, $w);
+}
+
+/**
+ * Where in the log the shown rows lie.
+ */
+private function paintConsoleBar(Canvas $vg, Vec2 $at, float32 $height, int32 $rows, int32 $budget, int32 $offset) : void
+{
+    float32 $all = $rows as float32;
+    float32 $thumb = std::math::max($height * ($budget as float32) / $all, 12.0f);
+    float32 $most = ($rows - $budget) as float32;
+    float32 $y = $at->y + ($height - $thumb) * (1.0f - ($offset as float32) / $most);
+    $vg->fillColor(Color(1.0f, 1.0f, 1.0f, 0.12f));
+    $vg->fillRect($at, Vec2(3.0f, $height));
+    $vg->fillColor(consoleGold());
+    $vg->fillRect(Vec2($at->x, $y), Vec2(3.0f, $thumb));
+}
+
+private function paintConsoleLine(Canvas $vg, DebugConsole $console, float32 $y, bool $caretOn) : void
+{
     string $prompt = CONSOLE_PROMPT;
-    $prompt->append($paint->line);
+    string $text = $console->input->text();
+    usize $caret = $console->input->caret();
+    string? $finding = $console->finding;
+    if ($finding != null) {
+        $prompt = 'find: ';
+        $text = $finding ?? '';
+        $caret = $text->size();
+    }
+
     $vg->fillColor(consoleAccent());
+    float32 $x = CONSOLE_PAD + $vg->textAdvance(Vec2(CONSOLE_PAD, $y), $prompt);
     $vg->text(Vec2(CONSOLE_PAD, $y), $prompt);
-    if ($paint->caretOn) {
-        string $left = CONSOLE_PROMPT;
-        usize $nLine = $paint->line->size();
-        usize $caret = $paint->caret;
-        if ($caret > $nLine) {
-            $caret = $nLine;
+    $vg->fillColor(Color::white());
+    $vg->text(Vec2($x, $y), $text);
+    if (!$caretOn) {
+        return;
+    }
+
+    float32 $cx = $x + $vg->textAdvance(Vec2($x, $y), $text->sub(0, $caret));
+    $vg->fillColor(consoleAccent());
+    $vg->fillRect(Vec2($cx, $y + 1.0f), Vec2(2.0f, CONSOLE_LINE_HEIGHT - 3.0f));
+}
+
+/**
+ * The list over the line, its best at the bottom next to what is typed. Columns are cut, not
+ * wrapped: the hint under the line has the whole of the one being typed.
+ */
+private function paintOffers(Canvas $vg, DebugConsole $console, float32 $bottom, float32 $w) : void
+{
+    int32 $n = $console->offers->count() as int32;
+    if ($n == 0) {
+        return;
+    }
+
+    int32 $first = 0;
+    if ($console->pick >= CONSOLE_OFFERS) {
+        $first = $console->pick - CONSOLE_OFFERS + 1;
+    }
+
+    int32 $shown = std::math::min($n - $first, CONSOLE_OFFERS);
+    float32 $em = $vg->textAdvance(Vec2(0.0f), 'M');
+    float32 $wide = std::math::min($w - CONSOLE_PAD * 2.0f, 860.0f);
+    float32 $rows = $shown as float32;
+    if ($n > CONSOLE_OFFERS) {
+        $rows = $rows + 1.0f;
+    }
+
+    float32 $high = $rows * CONSOLE_LINE_HEIGHT + 8.0f;
+    Vec2 $at = Vec2(CONSOLE_PAD, $bottom - $high);
+    $vg->fillColor(Color(0.11f, 0.115f, 0.125f, 0.98f));
+    $vg->fillRounded($at, Vec2($wide, $high), 4.0f);
+    $vg->scissor($at, Vec2($wide, $high));
+    float32 $labels = 12.0f;
+    float32 $values = 6.0f;
+    for (int32 $i = $first; $i < $first + $shown; $i = $i + 1) {
+        $labels = std::math::max($labels, $console->offers[$i as usize]->label->count() as float32);
+        $values = std::math::max($values, $console->offers[$i as usize]->value->count() as float32);
+    }
+
+    $values = std::math::min($values, 34.0f);
+    float32 $x1 = $at->x + 8.0f;
+    float32 $x2 = $x1 + ($labels + 2.0f) * $em;
+    float32 $x3 = $x2 + ($values + 2.0f) * $em;
+    float32 $y = $bottom - 4.0f - CONSOLE_LINE_HEIGHT;
+    for (int32 $i = $first; $i < $first + $shown; $i = $i + 1) {
+        if ($i == $console->pick) {
+            $vg->fillColor(Color(1.0f, 0.494f, 0.459f, 0.28f));
+            $vg->fillRect(Vec2($at->x, $y - 1.0f), Vec2($wide, CONSOLE_LINE_HEIGHT));
         }
 
-        $left->append($paint->line->sub(0, $caret));
-        float32 $cx = CONSOLE_PAD + $vg->textAdvance(Vec2(CONSOLE_PAD, $y), $left);
-        $vg->fillColor(consoleAccent());
-        $vg->fillRect(Vec2($cx, $y + 1.0f), Vec2(1.0f, CONSOLE_LINE_HEIGHT - 3.0f));
+        $vg->fillColor(Color::white());
+        $vg->text(Vec2($x1, $y), $console->offers[$i as usize]->label);
+        $vg->scissor(Vec2($x2, $at->y), Vec2($x3 - $x2 - $em, $high));
+        $vg->fillColor(consoleGold());
+        $vg->text(Vec2($x2, $y), $console->offers[$i as usize]->value);
+        $vg->scissor($at, Vec2($wide, $high));
+        $vg->fillColor(consoleInputColor());
+        $vg->text(Vec2($x3, $y), $console->offers[$i as usize]->help);
+        $y = $y - CONSOLE_LINE_HEIGHT;
+    }
+
+    if ($n > CONSOLE_OFFERS) {
+        int32 $more = $n - $first - $shown;
+        $vg->fillColor(consoleInputColor());
+        string $plus = '';
+        if ($n >= SUGGEST_LIMIT) {
+            $plus = '+';
+        }
+
+        $vg->text(Vec2($x1, $y), "{$more}{$plus} more");
     }
 
     $vg->resetScissor();

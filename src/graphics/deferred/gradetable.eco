@@ -1,0 +1,104 @@
+/**
+ * The colour grade folded into one table: the looks, their weights and the knobs of a
+ * `ColorGrade`, evaluated by `grade_lut.comp` once per texel and read by the tone map's resolve.
+ * It is refilled only when the grade moved, so a still look costs its two fetches a pixel and
+ * nothing else. dcapture: `pool:grade.table`.
+ */
+
+namespace visu::graphics;
+
+internal class GradeTable : Pass
+{
+    private DeferredGpu $gpu;
+    private Texture $texture;
+    private TextureRef? $ref;
+
+    /**
+     * What the table was last filled from. It starts neutral, which never gets here (the chain
+     * reads no table then), so the first `prepare` always fills.
+     */
+    private GradeUniforms $built;
+    private GradeLook[4] $looks;
+
+    public constructor(Device $device, DeferredGpu $gpu)
+    {
+        TextureDesc $desc = TextureDesc($format: .rgba16f, $width: GRADE_SIZE * GRADE_SIZE, $height: GRADE_SIZE);
+        // transfer so dcapture can read it back; the play path never copies it
+        $desc->usage = TEXTURE_SAMPLED | TEXTURE_STORAGE | TEXTURE_TRANSFER_SRC;
+        $desc->label = 'grade.table';
+        $plain = ColorGrade();
+        $this->gpu = $gpu;
+        $this->texture = Texture($device, 'grade.table', $desc);
+        $this->ref = null;
+        $this->built = gradeUniforms($plain);
+        $this->looks = $plain->looks;
+    }
+
+    /**
+     * The table for `$grade` in this frame's graph. When a knob, a weight or a look moved, this
+     * joins the frame as the pass that refills it.
+     */
+    public function prepare(Pipeline $pipeline, const ColorGrade& $grade, const GradeUniforms& $uniforms) : TextureRef
+    {
+        TextureRef $ref = $pipeline->importTexture('grade.table', $this->texture);
+        if ($uniforms == $this->built && !$this->looksMoved($grade)) {
+            return $ref;
+        }
+
+        $this->ref = $ref;
+        $this->built = $uniforms;
+        $this->looks = $grade->looks;
+        $pipeline->add($this);
+        return $ref;
+    }
+
+    /**
+     * Whether `$grade` names other tables than the last fill read.
+     */
+    private const function looksMoved(const ColorGrade& $grade) : bool
+    {
+        for (int32 $i = 0; $i < GRADE_LOOKS; $i++) {
+            if ($grade->looks[$i]->table != $this->looks[$i]->table) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public function destroy() : void
+    {
+        $this->texture->destroy();
+    }
+
+    public function name() : string
+    {
+        return 'deferred.grade';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        TextureRef $ref = guard $this->ref;
+        $io->writes($ref);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        $device = $ctx->device;
+        $device->transitionTexture($this->texture, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(sceneKernel($device, $device->gpuShaders, 'grade_lut'));
+        $enc->upload($this->built, slot: 0);
+        for (int32 $i = 0; $i < GRADE_LOOKS; $i++) {
+            // an empty slot has no weight and is never read
+            Texture $table = $this->looks[$i]->table ?? $this->gpu->white;
+            $enc->bindTexture($i as uint32, $table, $this->gpu->linear);
+        }
+
+        $enc->bindStorageTexture(0, $this->texture);
+        $enc->dispatch((GRADE_SIZE * GRADE_SIZE) as uint32, GRADE_SIZE as uint32);
+        $enc->endCompute();
+        $device->transitionTexture($this->texture, .shaderRead);
+        return .ok;
+    }
+}

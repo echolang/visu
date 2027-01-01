@@ -1,0 +1,249 @@
+/**
+ * What the scene drawers blend over the lit opaque scene (`TransparentCaster`): one encoder on
+ * the linear HDR target, tested against the opaque depth, before the water samples the scene and
+ * before exposure. The renderer keeps one, refills it as the drawers answer and adds it only in a
+ * frame someone does.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec4};
+
+/**
+ * `pane.glsl`'s uniform (std140): the lights of `LightUniforms` glass shades with, and `Glazing`.
+ */
+internal struct GlazingUniforms
+{
+    public Vec4 $sunDirection;
+    public Vec4 $sunColor;
+    public Vec4 $moonDirection;
+    public Vec4 $moonColor;
+    public Vec4 $nightAmbient;
+    public Vec4 $glazing;
+    public Mat4[5] $lightSpace;
+    public Vec4 $splits;
+    public Vec4 $shadow;
+    public CloudShadeUniforms $clouds;
+
+    public constructor(const LightUniforms& $lights, float32 $lamps, Vec4 $glazing)
+    {
+        $this->sunDirection = $lights->sunDirection;
+        $this->sunColor = Vec4($lights->sunColor->x, $lights->sunColor->y, $lights->sunColor->z, $lamps);
+        $this->moonDirection = $lights->moonDirection;
+        $this->moonColor = $lights->moonColor;
+        $this->nightAmbient = $lights->nightAmbient;
+        $this->glazing = $glazing;
+        $this->lightSpace = $lights->lightSpace;
+        $this->splits = $lights->splits;
+        $this->shadow = $lights->shadow;
+        $this->clouds = $lights->clouds;
+    }
+}
+
+internal class TransparentPass : Pass
+{
+    private DeferredGpu $gpu;
+    private Enclosures $enclosures;
+    private array<TransparentCaster> $casters;
+    private Glazing $glazing;
+
+    /**
+     * The frame's light pass, whose sun, moon and probe the glass takes. Set before it is added.
+     */
+    public LightPass? $lighting = null;
+
+    /**
+     * A caster reads the blurred scene behind its glass (`SCENE_VIEW_BEHIND`).
+     */
+    public bool $behind = false;
+
+    public constructor(DeferredGpu $gpu, Enclosures $enclosures)
+    {
+        $this->gpu = $gpu;
+        $this->enclosures = $enclosures;
+        $this->casters = arr::room<TransparentCaster>(8);
+        $this->glazing = Glazing();
+    }
+
+    /**
+     * Start a frame with nothing to blend.
+     */
+    public function reset(const Glazing& $glazing) : void
+    {
+        $this->casters->clear();
+        $this->behind = false;
+        $this->glazing = $glazing;
+    }
+
+    public function join(TransparentCaster $caster) : void
+    {
+        $this->casters->push($caster);
+    }
+
+    /**
+     * Where all of it is (`GlassFormPass`), into an encoder with the camera bound.
+     */
+    internal function form(RenderContext $ctx, RenderEncoder $enc) : void
+    {
+        foreach ($this->casters as $caster) {
+            $caster->form($ctx, $enc);
+        }
+    }
+
+    public const function empty() : bool
+    {
+        return $this->casters->count() == 0;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.transparent';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        $io->reads($frame->get<GBufferData>()->depth);
+        $this->readSurroundings($frame, $io);
+        $io->writes($frame->get<LightPassData>()->target);
+    }
+
+    private function readSurroundings(Frame $frame, IoSink $io) : void
+    {
+        IblData? $ibl = $frame->find<IblData>();
+        if ($ibl != null) {
+            IblData $maps = guard $ibl;
+            $io->reads($maps->prefilter);
+            $io->reads($maps->prefilterB);
+        }
+
+        readCloudShade($io, $frame);
+        ShadowMapData? $shadows = $frame->find<ShadowMapData>();
+        if ($shadows != null) {
+            ShadowMapData $held = guard $shadows;
+            $io->reads($held->map);
+        }
+
+        GlassFoundData? $traced = $frame->find<GlassFoundData>();
+        if ($traced != null) {
+            GlassFoundData $held = guard $traced;
+            $io->reads($held->found);
+            $io->reads($frame->get<GlassFormData>()->form);
+        }
+
+        BehindGlassData? $behind = $frame->find<BehindGlassData>();
+        if ($behind != null) {
+            BehindGlassData $held = guard $behind;
+            $io->reads($held->output);
+        }
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        // the 1x1 depth clear opens its own encoder, so it has to run before this pass
+        if ($ctx->frame->find<ShadowMapData>() == null) {
+            ensureShadowDummy($ctx->device, $this->gpu->shadowDummy);
+        }
+
+        RenderEncoder $enc = guard openLitScene($ctx, sceneDepthRead($ctx->frame)) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->camera->bind($enc);
+        guard $this->light($ctx, $enc) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        foreach ($this->casters as $caster) {
+            $caster->blend($ctx, $enc);
+        }
+
+        $enc->endRender();
+        return .ok;
+    }
+
+    /**
+     * What the glass shades with.
+     */
+    private function light(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    {
+        LightPass $lighting = guard $this->lighting;
+        float32 $lamps = 0.0f;
+        if (lampsLit($lighting->sun)) {
+            $lamps = 1.0f;
+        }
+
+        LightUniforms $lights = lightUniforms(
+            $lighting->sun,
+            $lighting->moon,
+            $lighting->sky,
+            $lighting->environment,
+            $ctx->frame->find<ShadowMapData>()
+        );
+        Vec4 $glazing = Vec4(0.0f, $lights->ibl->z, 0.0f, $this->glazing->roughness);
+        guard $this->probe($ctx, $enc, $glazing, $lights->ibl->x) else ($e) {
+            return .error($e);
+        }
+        guard $this->scene($ctx, $enc, $glazing) else ($e) {
+            return .error($e);
+        }
+        guard $this->traced($ctx, $enc) else ($e) {
+            return .error($e);
+        }
+        $lights->clouds = bindCloudShade($ctx, $enc, $this->gpu, GLASS_CLOUD_SLOT);
+        $enc->upload(GlazingUniforms($lights, $lamps, $glazing), slot: 3);
+        $this->enclosures->bind($enc, $this->gpu, views: 0, blocks: 6, shown: 7);
+        return bindShadowOrDummy($ctx, $enc, $this->gpu);
+    }
+
+    /**
+     * What rays off the nearest pane found, in a frame that traced them.
+     */
+    private function traced(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    {
+        GlassFoundData $data = guard $ctx->frame->find<GlassFoundData>() else {
+            return .ok;
+        }
+        try bindPooled($ctx, $enc, GLASS_TRACED_SLOT, $data->found, $this->gpu->point);
+        return bindPooled($ctx, $enc, GLASS_FORM_SLOT, $ctx->frame->get<GlassFormData>()->form, $this->gpu->point);
+    }
+
+    /**
+     * The probe's two prefiltered states, black cubes without one.
+     */
+    private function probe(RenderContext $ctx, RenderEncoder $enc, Vec4& $glazing, float32 $mips) : status<PipelineError>
+    {
+        IblData $maps = guard $ctx->frame->find<IblData>() else {
+            $enc->bindTexture(GLASS_PROBE_SLOT, $this->gpu->noCube, $this->gpu->cube);
+            $enc->bindTexture(GLASS_PROBE_NEXT_SLOT, $this->gpu->noCube, $this->gpu->cube);
+            return .ok;
+        }
+        $glazing->x = $mips;
+        guard bindPooled($ctx, $enc, GLASS_PROBE_SLOT, $maps->prefilter, $this->gpu->cube) else ($e) {
+            return .error($e);
+        }
+        return bindPooled($ctx, $enc, GLASS_PROBE_NEXT_SLOT, $maps->prefilterB, $this->gpu->cube);
+    }
+
+    /**
+     * The blurred scene behind rough glass, white and unread without one.
+     */
+    private function scene(RenderContext $ctx, RenderEncoder $enc, Vec4& $glazing) : status<PipelineError>
+    {
+        BehindGlassData $behind = guard $ctx->frame->find<BehindGlassData>() else {
+            $enc->bindTexture(GLASS_BEHIND_SLOT, $this->gpu->white, $this->gpu->cube);
+            return .ok;
+        }
+        $glazing->z = $behind->mips as float32;
+        // the cube sampler is the trilinear one that clamps
+        return bindPooled($ctx, $enc, GLASS_BEHIND_SLOT, $behind->output, $this->gpu->cube);
+    }
+}
+
+/**
+ * Glass's texture slots (pane.glsl).
+ */
+private const uint32 GLASS_BEHIND_SLOT = 0;
+private const uint32 GLASS_CLOUD_SLOT = 1;
+private const uint32 GLASS_PROBE_SLOT = 7;
+private const uint32 GLASS_PROBE_NEXT_SLOT = 10;
+private const uint32 GLASS_TRACED_SLOT = 12;
+private const uint32 GLASS_FORM_SLOT = 13;

@@ -15,7 +15,43 @@ public class LightPass : Pass
     internal Sky $sky;
     internal Moon $moon;
     internal HeightFog $fog;
-    internal Vec4 $background;
+
+    /**
+     * The clear colour in scene radiance: the renderer's background already mapped back through
+     * the curve (`sceneBackground`), so the pass never solves it per frame.
+     */
+    internal Vec4 $clear;
+
+    /**
+     * This frame's fog lighting (`fogLighting`), which the sky and the water pack too.
+     */
+    internal FogLighting $fogLighting;
+
+    /**
+     * This frame's aerial table (`AerialLut`), bound whether or not it is read.
+     */
+    internal TextureRef $aerial;
+
+    /**
+     * Occlusion dims the sun, the moon and the lamps too, not just the ambient light.
+     */
+    internal bool $occludeDirect = false;
+
+    /**
+     * Ambient reflections take their own share of the occlusion, from the view and the gloss.
+     */
+    internal bool $occludeSpecular = false;
+
+    /**
+     * How much light leaves let through (0: the plain wrap), and how far their own crown reaches.
+     */
+    internal float32 $leafThrough = 0.0f;
+    internal float32 $leafCrown = 0.0f;
+
+    /**
+     * `PeopleLight.word`, for the people programs.
+     */
+    internal float32 $skin = 0.0f;
 
     public constructor(
         DeferredGpu $gpu,
@@ -24,7 +60,9 @@ public class LightPass : Pass
         Sky $sky,
         Moon $moon,
         HeightFog $fog,
-        Vec4 $background
+        Vec4 $clear,
+        FogLighting $fogLighting,
+        TextureRef $aerial
     )
     {
         $this->gpu = $gpu;
@@ -33,7 +71,9 @@ public class LightPass : Pass
         $this->sky = $sky;
         $this->moon = $moon;
         $this->fog = $fog;
-        $this->background = $background;
+        $this->clear = $clear;
+        $this->fogLighting = $fogLighting;
+        $this->aerial = $aerial;
     }
 
     public function name() : string
@@ -43,10 +83,29 @@ public class LightPass : Pass
 
     public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
     {
+        $this->reads($frame, $io);
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        TargetRef $target = $pipeline->createTarget(
+            'lightpass',
+            $gbuffer->target->width,
+            $gbuffer->target->height
+        );
+        // linear radiance: the tone-map pass at the end of the frame is the one display encode
+        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .rgba16f));
+        $frame->set(LightPassData($target, $output));
+        $io->writes($target);
+    }
+
+    /**
+     * Everything `shade` binds for the main view.
+     */
+    internal function reads(Frame $frame, IoSink $io) : void
+    {
         GBufferData $gbuffer = $frame->get<GBufferData>();
         readGBuffer($io, $gbuffer);
         readSsao($io, $frame);
         readGodRays($io, $frame);
+        readAerial($io, $this->aerial);
 
         EnvironmentData? $environment = $frame->find<EnvironmentData>();
 
@@ -72,20 +131,17 @@ public class LightPass : Pass
             $io->reads($found->map);
         }
 
-        PointShadowData? $points = $frame->find<PointShadowData>();
-        if ($points != null) {
-            PointShadowData $found = guard $points;
-            $io->reads($found->map);
+        GiAmbientData? $around = $frame->find<GiAmbientData>();
+        if ($around != null) {
+            GiAmbientData $found = guard $around;
+            $io->reads($found->light);
         }
 
-        TargetRef $target = $pipeline->createTarget(
-            'lightpass',
-            $gbuffer->target->width,
-            $gbuffer->target->height
-        );
-        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions());
-        $frame->set(LightPassData($target, $output));
-        $io->writes($target);
+        RayShadowData? $traced = $frame->find<RayShadowData>();
+        if ($traced != null) {
+            RayShadowData $found = guard $traced;
+            $io->reads($found->visibility);
+        }
     }
 
     public function execute(RenderContext $ctx) : status<PipelineError>
@@ -93,17 +149,16 @@ public class LightPass : Pass
         LightPassData $data = $ctx->frame->get<LightPassData>();
         GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
         CameraData $camera = $ctx->frame->get<CameraData>();
-        return $this->shade($ctx, $data->target, $gbuffer, $camera, $this->fog, false, null, 0, 0, true, $this->background, $godRays: true);
+        return $this->shade($ctx, $data->target, $gbuffer, $camera, $this->fog, $this->fogLighting, $this->clear);
     }
 
     /**
-     * Shade `$gbuffer` into `$target` with the light-pass program.
-     * `$uploadCamera` writes `$camera` at slot 1. Otherwise the shared camera buffer is bound,
-     * which the G-buffer pass already pushed for the main view.
-     * `$tiles` replaces the main point-light grid. `$tileW` is that grid's width.
-     * `$sampleSsao` is the play-view occlusion. A mirror leaves it off and binds white.
-     * `$worldCascades` picks the sun cascade from the receiver's place in each map.
-     * `$godRays` composites this frame's light shafts; only the main view has them.
+     * Clear `$target` to `$clear` and shade `$gbuffer` into it with the light-pass program.
+     * The main view takes the camera the G-buffer pass already pushed, the occlusion, the light
+     * shafts and the key light's traced shadow where the frame has them. A `mirror` has none of
+     * those: it uploads `$camera` at slot 1 and picks the sun cascade from the receiver's place
+     * in each map. `$cull` is the view's cull of the light table; the main view's when null.
+     * `people` shades only skin, hair and eyes, into the two textures of `PeopleData`.
      */
     public function shade(
         RenderContext $ctx,
@@ -111,58 +166,85 @@ public class LightPass : Pass
         GBufferData $gbuffer,
         CameraData $camera,
         HeightFog $fog,
-        bool $uploadCamera,
-        Texture? $tiles,
-        int32 $tileW,
-        int32 $tileH,
-        bool $doClear,
+        FogLighting $fogLighting,
         Vec4 $clear,
-        bool $sampleSsao = true,
-        bool $worldCascades = false,
-        bool $godRays = false
+        mirror: bool $mirror = false,
+        cull: LightCull? $cull = null,
+        args: Buffer? $args = null,
+        people: bool $people = false
     ) : status<PipelineError>
     {
-        if ($doClear) {
-            $ctx->pipeline->requestClear($target, ClearPassOptions(color: $clear));
-        }
-
+        $ctx->pipeline->requestClear($target, ClearPassOptions(color: $clear));
         Lighting $mode = lightingOf($this->environment);
-        ShaderProgram $program = guard lightProgram($this->gpu, $mode) else ($e) {
+        RayShadowData? $rayShadow = null;
+        if (!$mirror && !$people) {
+            $rayShadow = $ctx->frame->find<RayShadowData>();
+        }
+        GiAmbientData? $around = null;
+        if (!$mirror && $mode == Lighting::ibl) {
+            $around = $ctx->frame->find<GiAmbientData>();
+        }
+        LampShareData? $lamps = null;
+        if (!$mirror && $mode == Lighting::ibl) {
+            $lamps = $ctx->frame->find<LampShareData>();
+        }
+        // the traced shares know nobody's hat: near ones take their shadows from the pages
+        LightClusterData? $lit = $ctx->frame->find<LightClusterData>();
+        if ($people && $lit != null) {
+            LightClusterData $found = guard $lit;
+            if ($found->atlas->forPeople()) {
+                $lamps = null;
+            }
+        }
+        bool $spots = frameSpots($ctx->frame->find<LightClusterData>());
+        ShaderProgram $program = guard lightProgram($this->gpu, $mode, $spots, $rayShadow != null, $people, $around != null, $lamps != null) else ($e) {
             return .error(.shader($e));
         }
 
-        PointLightFrame? $points = $ctx->frame->find<PointLightFrame>();
-        bool $pointShadow = false;
-        if ($points != null) {
-            PointLightFrame $packed = guard $points;
-            if ($ctx->frame->find<PointShadowData>() != null && $packed->shadowMap != null) {
-                $pointShadow = true;
-            }
-        }
-
         // the 1x1 depth clear opens its own encoder, so it has to run before this pass
-        if ($ctx->frame->find<ShadowMapData>() == null || !$pointShadow) {
+        if ($ctx->frame->find<ShadowMapData>() == null) {
             ensureShadowDummy($ctx->device, $this->gpu->shadowDummy);
         }
 
         RenderEncoder $enc = guard $ctx->beginRender($target) else ($e) {
             return .error($e);
         }
-        Device $device = $ctx->device;
-        Mesh $mesh = $ctx->pool->cache<Mesh>('quad', function() : Mesh {
-            return .quad($device);
-        });
-        GpuPass $pass = GpuPass($program, VertexLayout::pos3uv2(), Raster::none());
+        Mesh $mesh = $this->gpu->quad;
+        // bound for its pipeline alone, while the scene is new
+        if ($this->gpu->firstLight($program)) {
+            ShaderProgram $twin = guard lightProgram($this->gpu, $mode, !$spots, $rayShadow != null, $people, $around != null, $lamps != null) else ($e) {
+                $enc->endRender();
+                return .error(.shader($e));
+            }
+            $this->gpu->quadPass($twin, Raster::none())->bind($enc);
+        }
+
+        GpuPass $pass = $this->gpu->quadPass($program, Raster::none());
         $pass->bind($enc);
-        if ($uploadCamera) {
+        if ($mirror) {
             $enc->upload($camera->uniforms(), slot: 1);
         } else {
             $this->gpu->camera->bind($enc);
         }
 
-        $enc->upload(skyUniforms($this->sky, $camera->position, false, FOG_VIEW_SAMPLES, FOG_LIGHT_SAMPLES, $this->moon), slot: 0);
         LightUniforms $lights = lightUniforms($this->sun, $this->moon, $this->sky, $this->environment, $ctx->frame->find<ShadowMapData>());
-        if ($worldCascades) {
+        // the occlusion bound below carries the enclosures' light
+        if (!$mirror && $ctx->frame->find<EnclosureData>() != null) {
+            $lights->ibl->w = 1.0f;
+        }
+
+        if (!$this->occludeDirect) {
+            $lights->shade->x = 1.0f;
+        }
+
+        $lights->shade->z = $this->leafThrough;
+        $lights->shade->w = $this->leafCrown;
+        $lights->traced = Vec4($around?->creases ?? 0.0f, 0.0f, 0.0f, 0.0f);
+        if ($this->occludeSpecular && !$mirror) {
+            $lights->shade->y = 1.0f;
+        }
+
+        if ($mirror) {
             $lights->shadow = Vec4(
                 $lights->shadow->x,
                 $lights->shadow->y,
@@ -171,41 +253,36 @@ public class LightPass : Pass
             );
         }
 
-        if ($points != null) {
-            PointLightFrame $packed = guard $points;
-            packPointUniforms($lights, $packed);
-            if ($tiles != null && $tileW > 0) {
-                $lights->pointsHead = Vec4(
-                    $lights->pointsHead->x,
-                    POINT_TILE as float32,
-                    $tileW as float32,
-                    POINT_TILE_STRIDE as float32
-                );
-            }
+        if ($people) {
+            // nobody else reads it in these programs
+            $lights->sunColor->w = $this->skin;
+        }
+
+        bindClusters($enc, $this->gpu, $ctx->frame->find<LightClusterData>(), $cull, $lights);
+        if ($lamps != null) {
+            LampShareData $share = guard $lamps;
+            // these programs look no shadow page up, and take the share in the slot of the page table
+            $enc->bindStorage(4, $share->words);
         }
 
         $enc->upload($lights, slot: 2);
-        FogUniforms $fogUniforms = fogUniforms(
-            $fog,
-            $camera->position,
-            fogSunTint($this->sun, $this->sky),
-            FOG_VIEW_SAMPLES,
-            FOG_LIGHT_SAMPLES,
-            fogMoonTint($this->moon, $this->sky),
-            fogLight($this->moon, $this->sky)
-        );
-        guard bindGodRays($ctx, $enc, $this->gpu, $fogUniforms, $godRays) else ($e) {
+        FogUniforms $fogUniforms = fogUniforms($fog, $camera->position, $fogLighting);
+        guard bindGodRays($ctx, $enc, $this->gpu, $fogUniforms, !$mirror) else ($e) {
             $enc->endRender();
             return .error($e);
         }
         $enc->upload($fogUniforms, slot: 3);
+        guard bindAerial($ctx, $enc, $this->gpu, AERIAL_LIGHT_SLOT, $this->aerial) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
         Sampler $point = $this->gpu->point;
 
         guard bindGBuffer($ctx, $enc, $gbuffer, $point) else ($e) {
             $enc->endRender();
             return .error($e);
         }
-        if ($sampleSsao) {
+        if (!$mirror) {
             guard bindSsaoOrWhite($ctx, $enc, $this->gpu, $point) else ($e) {
                 $enc->endRender();
                 return .error($e);
@@ -213,80 +290,77 @@ public class LightPass : Pass
         } else {
             $enc->bindTexture(LIGHT_SSAO_SLOT, $this->gpu->white, $point);
         }
-        guard $this->bindEnvironment($ctx, $enc, $mode) else ($e) {
+        guard $this->bindEnvironment($ctx, $enc, $mode, $around) else ($e) {
             $enc->endRender();
             return .error($e);
         }
-        guard bindShadowOrDummy($ctx, $enc, $this->gpu) else ($e) {
+        guard $this->bindKeyShadow($ctx, $enc, $people) else ($e) {
             $enc->endRender();
             return .error($e);
         }
-        guard $this->bindPoints($ctx, $enc, $tiles) else ($e) {
-            $enc->endRender();
-            return .error($e);
+        if ($rayShadow != null) {
+            RayShadowData $found = guard $rayShadow;
+            guard bindPooled($ctx, $enc, LIGHT_RAY_SHADOW_SLOT, $found->visibility, $point) else ($e) {
+                $enc->endRender();
+                return .error($e);
+            }
+        }
+        if ($args != null) {
+            Buffer $asked = guard $args;
+            $mesh->drawIndirect($enc, $asked);
+        } else {
+            $mesh->draw($enc);
         }
 
-        $mesh->draw($enc);
         $enc->endRender();
         return .ok;
     }
 
     /**
-     * Slot 13 is the tile index, slot 14 the point-shadow array. Count zero still
-     * binds the 1x1 dummies so the shader's samplers are valid.
+     * The cascades, or for people what `PeopleShadowPass` found; white without a key light.
      */
-    internal function bindPoints(RenderContext $ctx, RenderEncoder $enc, Texture? $override) : status<PipelineError>
+    private function bindKeyShadow(RenderContext $ctx, RenderEncoder $enc, bool $people) : status<PipelineError>
     {
-        Texture $tiles = $this->gpu->pointTileDummy;
-        Texture $shadow = $this->gpu->shadowDummy;
-        if ($override != null) {
-            Texture $held = guard $override;
-            $tiles = $held;
+        if (!$people) {
+            return bindShadowOrDummy($ctx, $enc, $this->gpu);
         }
 
-        PointLightFrame? $points = $ctx->frame->find<PointLightFrame>();
-        if ($points != null) {
-            PointLightFrame $packed = guard $points;
-            if ($override == null) {
-                Texture? $tileTex = $packed->tiles;
-                if ($tileTex != null) {
-                    Texture $held = guard $tileTex;
-                    $tiles = $held;
-                }
-            }
-
-            if ($ctx->frame->find<PointShadowData>() != null && $packed->shadowMap != null) {
-                Texture? $map = $packed->shadowMap;
-                Texture $held = guard $map;
-                $shadow = $held;
-            }
+        PeopleShadowData $found = guard $ctx->frame->find<PeopleShadowData>() else {
+            $enc->bindTexture(11, $this->gpu->white, $this->gpu->point);
+            return .ok;
         }
-
-        $enc->bindTexture(POINT_TILE_SLOT, $tiles, $this->gpu->point);
-        $enc->bindTexture(POINT_SHADOW_SLOT, $shadow, $this->gpu->shadow);
-        return .ok;
+        return bindPooled($ctx, $enc, 11, $found->seen, $this->gpu->point);
     }
 
     /**
      * Binds slots 6..10. IBL: irradiance, prefiltered specular, BRDF LUT, then the second state's
-     * irradiance and prefiltered specular. Environment cube at slot 6.
+     * irradiance and prefiltered specular. Environment cube at slot 6. With traced light `$around`
+     * that is at slot 6, and no irradiance is bound.
      */
-    private function bindEnvironment(RenderContext $ctx, RenderEncoder $enc, Lighting $mode) : status<PipelineError>
+    private function bindEnvironment(RenderContext $ctx, RenderEncoder $enc, Lighting $mode, GiAmbientData? $around) : status<PipelineError>
     {
         if ($mode == Lighting::sun) {
             return .ok;
         }
 
         if ($mode == Lighting::ibl) {
-            return $this->bindIbl($ctx, $enc);
+            return $this->bindIbl($ctx, $enc, $around);
         }
 
         return $this->bindCube($ctx, $enc);
     }
 
-    private function bindIbl(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    private function bindIbl(RenderContext $ctx, RenderEncoder $enc, GiAmbientData? $around) : status<PipelineError>
     {
         IblData $maps = $ctx->frame->get<IblData>();
+        if ($around != null) {
+            GiAmbientData $traced = guard $around;
+            try bindPooled($ctx, $enc, 6, $traced->light, $this->gpu->point);
+            try bindPooled($ctx, $enc, 7, $maps->prefilter, $this->gpu->cube);
+            try bindPooled($ctx, $enc, 8, $maps->brdfLut, $this->gpu->linear);
+            return bindPooled($ctx, $enc, 10, $maps->prefilterB, $this->gpu->cube);
+        }
+
         // irradiance is a single mip; a mip-linear cube sampler reads
         // garbage on iOS when lod > 0
         guard bindPooled($ctx, $enc, 6, $maps->irradiance, $this->gpu->linear) else ($e) {

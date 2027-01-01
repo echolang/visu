@@ -6,30 +6,21 @@
 
 using namespace metal;
 
-struct SkyUniforms
-{
-    float4 u_sky_sun;
-    float4 u_sky_origin;
-    float4 u_sky_rayleigh;
-    float4 u_sky_mie;
-    float4 u_sky_ground;
-    float4 u_sky_params;
-    float4 u_sky_moon;
-    float4 u_sky_moon_params;
-    float4 u_sky_moon_color;
-};
-
 struct FogUniforms
 {
     float4 u_fog_density;
-    float4 u_fog_color;
     float4 u_fog_params;
-    float4 u_fog_sun;
-    float4 u_fog_samples;
-    float4 u_fog_moon;
     float4 u_fog_shafts;
     float4 u_fog_shaft_light;
     float4 u_fog_shaft_phase;
+    float4 u_fog_model;
+    float4 u_fog_to_moon;
+    float4 u_fog_sun_light;
+    float4 u_fog_moon_light;
+    float4 u_fog_ambient;
+    float4 u_fog_albedo;
+    float4 u_fog_aerial;
+    float4 u_fog_aerial_extinction;
 };
 
 struct CameraUniforms
@@ -54,10 +45,10 @@ struct fs_in
 };
 
 static inline __attribute__((always_inline))
-float fog_integral(thread const float& dy, thread const float& len, constant FogUniforms& _582)
+float fog_integral(thread const float& dy, thread const float& len, constant FogUniforms& _102)
 {
-    float k = _582.u_fog_density.y;
-    float d0 = _582.u_fog_density.x;
+    float k = _102.u_fog_density.y;
+    float d0 = _102.u_fog_density.x;
     float x = fast::max((k * dy) * len, -60.0);
     if (abs(x) < 9.9999997473787516355514526367188e-05)
     {
@@ -67,235 +58,72 @@ float fog_integral(thread const float& dy, thread const float& len, constant Fog
 }
 
 static inline __attribute__((always_inline))
-float3 fog_horizon_dir(thread const float3& dir, constant SkyUniforms& _143)
+float phase_hg(thread const float& g, thread const float& mu)
 {
-    float2 xz = dir.xz;
-    float horiz = length(xz);
-    if (horiz < 9.9999997473787516355514526367188e-05)
-    {
-        xz = _143.u_sky_sun.xz;
-        horiz = length(xz);
-        if (horiz < 9.9999997473787516355514526367188e-05)
-        {
-            xz = float2(1.0, 0.0);
-            horiz = 1.0;
-        }
-    }
-    xz /= float2(horiz);
-    return fast::normalize(float3(xz.x, fast::max(dir.y, 0.0199999995529651641845703125), xz.y));
-}
-
-static inline __attribute__((always_inline))
-float3 sky_observer(constant SkyUniforms& _143)
-{
-    return float3(0.0, _143.u_sky_params.z + fast::max(_143.u_sky_origin.y, 1.0), 0.0);
-}
-
-static inline __attribute__((always_inline))
-float2 sky_ray_sphere(thread const float3& o, thread const float3& d, thread const float& r)
-{
-    float b = dot(o, d);
-    float c = dot(o, o) - (r * r);
-    float disc = (b * b) - c;
-    if (disc < 0.0)
-    {
-        return float2(-1.0);
-    }
-    float s = sqrt(disc);
-    return float2((-b) - s, (-b) + s);
-}
-
-static inline __attribute__((always_inline))
-float2 sky_optical_depth(thread const float3& p, thread const float3& d, thread const float& len, thread const int& samples, constant SkyUniforms& _143)
-{
-    float step_len = len / float(samples);
-    float2 depth = float2(0.0);
-    float2 scale = float2(_143.u_sky_rayleigh.w, _143.u_sky_mie.w);
-    for (int i = 0; i < samples; i++)
-    {
-        float3 s = p + (d * ((float(i) + 0.5) * step_len));
-        float h = fast::max(length(s) - _143.u_sky_params.z, 0.0);
-        depth += (exp(float2(-h) / scale) * step_len);
-    }
-    return depth;
-}
-
-static inline __attribute__((always_inline))
-float3 sky_extinction(thread const float2& depth, constant SkyUniforms& _143)
-{
-    return exp(-((_143.u_sky_rayleigh.xyz * depth.x) + (float3(_143.u_sky_mie.y) * depth.y)));
-}
-
-static inline __attribute__((always_inline))
-float3 sky_inscatter_n(thread const float3& dir, thread const int& view_samples, thread const int& light_samples, thread float3& transmittance, thread float& t_ground, constant SkyUniforms& _143)
-{
-    float3 o = sky_observer(_143);
-    float rg = _143.u_sky_params.z;
-    float rt = _143.u_sky_params.w;
-    float3 param = o;
-    float3 param_1 = dir;
-    float param_2 = rt;
-    float2 atmo = sky_ray_sphere(param, param_1, param_2);
-    float t_max = fast::max(atmo.y, 0.0);
-    float3 param_3 = o;
-    float3 param_4 = dir;
-    float param_5 = rg;
-    float2 ground = sky_ray_sphere(param_3, param_4, param_5);
-    t_ground = -1.0;
-    if (ground.x > 0.0)
-    {
-        t_ground = ground.x;
-        t_max = ground.x;
-    }
-    float step_len = t_max / float(view_samples);
-    float3 to_sun = _143.u_sky_sun.xyz;
-    float mu = dot(dir, to_sun);
-    float g = _143.u_sky_mie.z;
     float gg = g * g;
-    float phase_r = 0.0596831031143665313720703125 * (1.0 + (mu * mu));
-    float phase_m = (0.119366206228733062744140625 * ((1.0 - gg) * (1.0 + (mu * mu)))) / ((2.0 + gg) * powr((1.0 + gg) - ((2.0 * g) * mu), 1.5));
-    float2 scale = float2(_143.u_sky_rayleigh.w, _143.u_sky_mie.w);
-    float3 sum_r = float3(0.0);
-    float3 sum_m = float3(0.0);
-    float2 depth_view = float2(0.0);
-    bool moon_on = _143.u_sky_moon.w > 0.0;
-    float3 to_moon = _143.u_sky_moon.xyz;
-    float3 moon_r = float3(0.0);
-    float3 moon_m = float3(0.0);
-    for (int i = 0; i < view_samples; i++)
-    {
-        float3 p = o + (dir * ((float(i) + 0.5) * step_len));
-        float h = fast::max(length(p) - rg, 0.0);
-        float2 dens = exp(float2(-h) / scale) * step_len;
-        depth_view += dens;
-        bool _397;
-        if (moon_on)
-        {
-            float3 param_6 = p;
-            float3 param_7 = to_moon;
-            float param_8 = rg;
-            _397 = sky_ray_sphere(param_6, param_7, param_8).x <= 0.0;
-        }
-        else
-        {
-            _397 = moon_on;
-        }
-        if (_397)
-        {
-            float3 param_9 = p;
-            float3 param_10 = to_moon;
-            float param_11 = rt;
-            float2 moon_atmo = sky_ray_sphere(param_9, param_10, param_11);
-            float3 param_12 = p;
-            float3 param_13 = to_moon;
-            float param_14 = fast::max(moon_atmo.y, 0.0);
-            int param_15 = light_samples;
-            float2 moon_depth = sky_optical_depth(param_12, param_13, param_14, param_15, _143);
-            float2 param_16 = depth_view + moon_depth;
-            float3 tm = sky_extinction(param_16, _143);
-            moon_r += (tm * dens.x);
-            moon_m += (tm * dens.y);
-        }
-        float3 param_17 = p;
-        float3 param_18 = to_sun;
-        float param_19 = rg;
-        float2 sun_ground = sky_ray_sphere(param_17, param_18, param_19);
-        if (sun_ground.x > 0.0)
-        {
-            continue;
-        }
-        float3 param_20 = p;
-        float3 param_21 = to_sun;
-        float param_22 = rt;
-        float2 sun_atmo = sky_ray_sphere(param_20, param_21, param_22);
-        float3 param_23 = p;
-        float3 param_24 = to_sun;
-        float param_25 = fast::max(sun_atmo.y, 0.0);
-        int param_26 = light_samples;
-        float2 depth_light = sky_optical_depth(param_23, param_24, param_25, param_26, _143);
-        float2 param_27 = depth_view + depth_light;
-        float3 t = sky_extinction(param_27, _143);
-        sum_r += (t * dens.x);
-        sum_m += (t * dens.y);
-    }
-    float2 param_28 = depth_view;
-    transmittance = sky_extinction(param_28, _143);
-    float3 color = (((sum_r * _143.u_sky_rayleigh.xyz) * phase_r) + ((sum_m * float3(_143.u_sky_mie.x)) * phase_m)) * (_143.u_sky_sun.w * 4.0);
-    if (moon_on)
-    {
-        float mu_m = dot(dir, to_moon);
-        float moon_phase_r = 0.0596831031143665313720703125 * (1.0 + (mu_m * mu_m));
-        float moon_phase_m = (0.119366206228733062744140625 * ((1.0 - gg) * (1.0 + (mu_m * mu_m)))) / ((2.0 + gg) * powr((1.0 + gg) - ((2.0 * g) * mu_m), 1.5));
-        color += ((_143.u_sky_moon_color.xyz * (_143.u_sky_moon.w * 4.0)) * (((moon_r * _143.u_sky_rayleigh.xyz) * moon_phase_r) + ((moon_m * float3(_143.u_sky_mie.x)) * moon_phase_m)));
-    }
-    return color;
+    float base = fast::max((1.0 + gg) - ((2.0 * g) * mu), 9.9999997473787516355514526367188e-05);
+    return (1.0 - gg) / ((12.56637096405029296875 * base) * sqrt(base));
 }
 
 static inline __attribute__((always_inline))
-float3 fog_color(thread const float3& dir, constant SkyUniforms& _143, constant FogUniforms& _582)
+float fog_phase(thread const float& mu, constant FogUniforms& _102)
 {
-    float3 tint = _582.u_fog_color.xyz;
-    if (_582.u_fog_color.w < 0.5)
-    {
-        return tint;
-    }
-    float3 param = dir;
-    float3 param_1 = fog_horizon_dir(param, _143);
-    int param_2 = int(_582.u_fog_samples.x);
-    int param_3 = int(_582.u_fog_samples.y);
-    float3 param_4;
-    float param_5;
-    float3 _687 = sky_inscatter_n(param_1, param_2, param_3, param_4, param_5, _143);
-    float3 transmittance = param_4;
-    float t_ground = param_5;
-    float3 radiance = _687;
-    return (tint * _143.u_sky_ground.w) * radiance;
+    float param = _102.u_fog_sun_light.w;
+    float param_1 = mu;
+    float forward = phase_hg(param, param_1);
+    return mix(0.079577468335628509521484375, forward, _102.u_fog_to_moon.w);
 }
 
 static inline __attribute__((always_inline))
-float3 fog_apply(thread const float3& color, thread const float3& relative, constant SkyUniforms& _143, constant FogUniforms& _582)
+float3 fog_medium(thread const float3& dir, thread const float& lit_sun, thread const float& lit_moon, constant FogUniforms& _102)
 {
-    if (_582.u_fog_density.w < 0.5)
+    float param = dot(dir, _102.u_fog_model.xyz);
+    float3 light = _102.u_fog_ambient.xyz + (_102.u_fog_sun_light.xyz * (fog_phase(param, _102) * lit_sun));
+    if (_102.u_fog_moon_light.w > 0.5)
+    {
+        float param_1 = dot(dir, _102.u_fog_to_moon.xyz);
+        light += (_102.u_fog_moon_light.xyz * (fog_phase(param_1, _102) * lit_moon));
+    }
+    return _102.u_fog_albedo.xyz * (light * _102.u_fog_albedo.w);
+}
+
+static inline __attribute__((always_inline))
+float3 fog_height(thread const float3& color, thread const float3& dir, thread const float& len, thread const float& lit_sun, thread const float& lit_moon, thread const float3& rays, constant FogUniforms& _102)
+{
+    if (_102.u_fog_density.w < 0.5)
     {
         return color;
     }
-    float len = length(relative);
-    if (len < 0.001000000047497451305389404296875)
-    {
-        return color;
-    }
-    float cutoff = _582.u_fog_params.y;
+    float cutoff = _102.u_fog_params.y;
     if ((cutoff > 0.0) && (len > cutoff))
     {
         return color;
     }
-    float3 dir = relative / float3(len);
     float dy = dir.y;
-    float start = _582.u_fog_params.x;
+    float start = _102.u_fog_params.x;
     float param = dy;
     float param_1 = len;
-    float optical = fog_integral(param, param_1, _582);
+    float optical = fog_integral(param, param_1, _102);
     float param_2 = dy;
     float param_3 = fast::min(len, start);
-    float t = fast::max(exp(-(optical - fog_integral(param_2, param_3, _582))), 1.0 - _582.u_fog_density.z);
-    float param_4 = dy;
-    float param_5 = fast::min(len, start + _582.u_fog_params.w);
-    float td = exp(-(optical - fog_integral(param_4, param_5, _582)));
-    float sun = powr(fast::max(dot(dir, _143.u_sky_sun.xyz), 0.0), _582.u_fog_sun.w);
-    float moon = powr(fast::max(dot(dir, _143.u_sky_moon.xyz), 0.0), fast::max(_582.u_fog_moon.w, 1.0));
-    float3 glow = (_582.u_fog_sun.xyz * sun) + (_582.u_fog_moon.xyz * moon);
-    float3 param_6 = dir;
-    float3 fog = (fog_color(param_6, _143, _582) * (1.0 - t)) + (glow * (1.0 - td));
-    return (color * t) + fog;
+    float t = fast::max(exp(-(optical - fog_integral(param_2, param_3, _102))), 1.0 - _102.u_fog_density.z);
+    float3 param_4 = dir;
+    float param_5 = lit_sun;
+    float param_6 = lit_moon;
+    return ((color * t) + (fog_medium(param_4, param_5, param_6, _102) * (1.0 - t))) + rays;
 }
 
 static inline __attribute__((always_inline))
-float3 fog_apply_sky(thread const float3& color, thread const float3& dir, constant SkyUniforms& _143, constant FogUniforms& _582)
+float3 fog_apply_sky(thread const float3& color, thread const float3& dir, constant FogUniforms& _102)
 {
     float3 d = fast::normalize(dir);
     float3 param = color;
-    float3 param_1 = d * _582.u_fog_params.z;
-    return fog_apply(param, param_1, _143, _582);
+    float3 param_1 = d;
+    float param_2 = _102.u_fog_params.z;
+    float param_3 = 1.0;
+    float param_4 = 1.0;
+    float3 param_5 = float3(0.0);
+    return fog_height(param, param_1, param_2, param_3, param_4, param_5, _102);
 }
 
 static inline __attribute__((always_inline))
@@ -310,8 +138,8 @@ float2 godrays_fetch(thread const float2& uv, thread const float& dist, texture2
     float d = fast::min(dist, 60000.0);
     float2 sum = float2(0.0);
     float weight = 0.0;
-    float _911;
-    float _924;
+    float _378;
+    float _391;
     for (int j = 0; j < 2; j++)
     {
         for (int i = 0; i < 2; i++)
@@ -319,22 +147,22 @@ float2 godrays_fetch(thread const float2& uv, thread const float& dist, texture2
             float4 s = godrays_resolved.read(uint2(clamp(base + int2(i, j), int2(0), top)), 0);
             if (i == 0)
             {
-                _911 = 1.0 - f.x;
+                _378 = 1.0 - f.x;
             }
             else
             {
-                _911 = f.x;
+                _378 = f.x;
             }
-            float bx = _911;
+            float bx = _378;
             if (j == 0)
             {
-                _924 = 1.0 - f.y;
+                _391 = 1.0 - f.y;
             }
             else
             {
-                _924 = f.y;
+                _391 = f.y;
             }
-            float by = _924;
+            float by = _391;
             float rel = abs(s.z - d) / fast::max(d, 1.0);
             float w = ((bx * by) / (0.001000000047497451305389404296875 + rel)) + 9.9999999747524270787835121154785e-07;
             sum += (s.xy * w);
@@ -363,130 +191,81 @@ float godrays_phase2(thread const float& cosTheta, thread const float3& lobes)
 }
 
 static inline __attribute__((always_inline))
-float3 fog_apply_rays_at(thread const float3& color, thread const float3& relative, thread const float2& uv, thread const float& fetchDist, constant SkyUniforms& _143, constant FogUniforms& _582, texture2d<float> godrays_resolved, sampler godrays_resolvedSmplr)
+float4 fog_shafts(thread const float3& dir, thread const float2& uv, thread const float& fetchDist, constant FogUniforms& _102, texture2d<float> godrays_resolved, sampler godrays_resolvedSmplr)
 {
-    if (_582.u_fog_density.w < 0.5)
+    float2 param = uv;
+    float param_1 = fetchDist;
+    float2 shaft = godrays_fetch(param, param_1, godrays_resolved, godrays_resolvedSmplr);
+    float lit = mix(1.0, shaft.y, _102.u_fog_shafts.y);
+    float3 _497;
+    if (_102.u_fog_shaft_light.w > 0.5)
     {
-        return color;
-    }
-    float len = length(relative);
-    if (len < 0.001000000047497451305389404296875)
-    {
-        return color;
-    }
-    float cutoff = _582.u_fog_params.y;
-    if ((cutoff > 0.0) && (len > cutoff))
-    {
-        return color;
-    }
-    float3 dir = relative / float3(len);
-    float dy = dir.y;
-    float start = _582.u_fog_params.x;
-    float param = dy;
-    float param_1 = len;
-    float optical = fog_integral(param, param_1, _582);
-    float param_2 = dy;
-    float param_3 = fast::min(len, start);
-    float t = fast::max(exp(-(optical - fog_integral(param_2, param_3, _582))), 1.0 - _582.u_fog_density.z);
-    float param_4 = dy;
-    float param_5 = fast::min(len, start + _582.u_fog_params.w);
-    float td = exp(-(optical - fog_integral(param_4, param_5, _582)));
-    float2 param_6 = uv;
-    float param_7 = fetchDist;
-    float2 shaft = godrays_fetch(param_6, param_7, godrays_resolved, godrays_resolvedSmplr);
-    float occlude = mix(1.0, shaft.y, _582.u_fog_shafts.y);
-    float sun = powr(fast::max(dot(dir, _143.u_sky_sun.xyz), 0.0), _582.u_fog_sun.w);
-    float moon = powr(fast::max(dot(dir, _143.u_sky_moon.xyz), 0.0), fast::max(_582.u_fog_moon.w, 1.0));
-    float3 glow = ((_582.u_fog_sun.xyz * sun) + (_582.u_fog_moon.xyz * moon)) * occlude;
-    float3 param_8 = dir;
-    float3 fog = (fog_color(param_8, _143, _582) * (1.0 - t)) + (glow * (1.0 - td));
-    float3 _1154;
-    if (_582.u_fog_shaft_light.w > 0.5)
-    {
-        _1154 = _143.u_sky_moon.xyz;
+        _497 = _102.u_fog_to_moon.xyz;
     }
     else
     {
-        _1154 = _143.u_sky_sun.xyz;
+        _497 = _102.u_fog_model.xyz;
     }
-    float3 toLight = _1154;
-    float param_9 = dot(dir, toLight);
-    float3 param_10 = _582.u_fog_shaft_phase.xyz;
-    float phase = godrays_phase2(param_9, param_10);
-    float3 rays = _582.u_fog_shaft_light.xyz * ((phase * shaft.x) * _582.u_fog_shafts.x);
-    return ((color * t) + fog) + rays;
+    float3 toLight = _497;
+    float param_2 = dot(dir, toLight);
+    float3 param_3 = _102.u_fog_shaft_phase.xyz;
+    float phase = godrays_phase2(param_2, param_3);
+    return float4(lit, _102.u_fog_shaft_light.xyz * ((phase * shaft.x) * _102.u_fog_shafts.x));
 }
 
 static inline __attribute__((always_inline))
-float3 fog_apply_sky_rays(thread const float3& color, thread const float3& dir, thread const float2& uv, constant SkyUniforms& _143, constant FogUniforms& _582, texture2d<float> godrays_resolved, sampler godrays_resolvedSmplr)
+float3 fog_apply_sky_rays(thread const float3& color, thread const float3& dir, thread const float2& uv, constant FogUniforms& _102, texture2d<float> godrays_resolved, sampler godrays_resolvedSmplr)
 {
-    if (_582.u_fog_shafts.w < 0.5)
+    if (_102.u_fog_shafts.w < 0.5)
     {
         float3 param = color;
         float3 param_1 = dir;
-        return fog_apply_sky(param, param_1, _143, _582);
+        return fog_apply_sky(param, param_1, _102);
     }
     float3 d = fast::normalize(dir);
-    float3 param_2 = color;
-    float3 param_3 = d * _582.u_fog_params.z;
-    float2 param_4 = uv;
-    float param_5 = 60000.0;
-    return fog_apply_rays_at(param_2, param_3, param_4, param_5, _143, _582, godrays_resolved, godrays_resolvedSmplr);
-}
-
-static inline __attribute__((always_inline))
-float3 tonemap_neutral(thread float3& color)
-{
-    float x = fast::min(color.x, fast::min(color.y, color.z));
-    float _1236;
-    if (x < 0.07999999821186065673828125)
+    float3 param_2 = d;
+    float2 param_3 = uv;
+    float param_4 = 60000.0;
+    float4 shafts = fog_shafts(param_2, param_3, param_4, _102, godrays_resolved, godrays_resolvedSmplr);
+    bool moonKey = _102.u_fog_shaft_light.w > 0.5;
+    float _565;
+    if (moonKey)
     {
-        _1236 = x - ((6.25 * x) * x);
+        _565 = 1.0;
     }
     else
     {
-        _1236 = 0.039999999105930328369140625;
+        _565 = shafts.x;
     }
-    float offset = _1236;
-    color -= float3(offset);
-    float peak = fast::max(color.x, fast::max(color.y, color.z));
-    if (peak < 0.7599999904632568359375)
+    float lit_sun = _565;
+    float _574;
+    if (moonKey)
     {
-        return color;
+        _574 = shafts.x;
     }
-    float newPeak = 1.0 - (0.057599999010562896728515625 / ((peak + 0.23999999463558197021484375) - 0.7599999904632568359375));
-    color *= (newPeak / peak);
-    float g = 1.0 - (1.0 / ((0.1500000059604644775390625 * (peak - newPeak)) + 1.0));
-    return mix(color, float3(newPeak), float3(g));
+    else
+    {
+        _574 = 1.0;
+    }
+    float lit_moon = _574;
+    float3 param_5 = color;
+    float3 param_6 = d;
+    float param_7 = _102.u_fog_params.z;
+    float param_8 = lit_sun;
+    float param_9 = lit_moon;
+    float3 param_10 = shafts.yzw;
+    return fog_height(param_5, param_6, param_7, param_8, param_9, param_10, _102);
 }
 
-static inline __attribute__((always_inline))
-float3 apply_tonemap(thread const float3& color)
-{
-    float3 param = color;
-    float3 _1301 = tonemap_neutral(param);
-    return _1301;
-}
-
-static inline __attribute__((always_inline))
-float3 gamma_correct(thread const float3& color)
-{
-    return powr(color, float3(0.4545454680919647216796875));
-}
-
-fragment fs_out fs(fs_in in [[stage_in]], constant CameraUniforms& _1331 [[buffer(3)]], constant SkyUniforms& _143 [[buffer(4)]], constant FogUniforms& _582 [[buffer(5)]], texturecube<float> u_skybox [[texture(0)]], texture2d<float> godrays_resolved [[texture(15)]], sampler u_skyboxSmplr [[sampler(0)]], sampler godrays_resolvedSmplr [[sampler(15)]], float4 gl_FragCoord [[position]])
+fragment fs_out fs(fs_in in [[stage_in]], constant CameraUniforms& _619 [[buffer(3)]], constant FogUniforms& _102 [[buffer(5)]], texturecube<float> u_skybox [[texture(0)]], texture2d<float> godrays_resolved [[texture(15)]], sampler u_skyboxSmplr [[sampler(0)]], sampler godrays_resolvedSmplr [[sampler(15)]], float4 gl_FragCoord [[position]])
 {
     fs_out out = {};
     float3 dir = fast::normalize(in.v_direction);
     float3 color = u_skybox.sample(u_skyboxSmplr, dir).xyz;
     float3 param = color;
     float3 param_1 = dir;
-    float2 param_2 = gl_FragCoord.xy * _1331.u_resolution.zw;
-    color = fog_apply_sky_rays(param, param_1, param_2, _143, _582, godrays_resolved, godrays_resolvedSmplr);
-    float3 param_3 = color;
-    color = apply_tonemap(param_3);
-    float3 param_4 = color;
-    color = gamma_correct(param_4);
+    float2 param_2 = gl_FragCoord.xy * _619.u_resolution.zw;
+    color = fog_apply_sky_rays(param, param_1, param_2, _102, godrays_resolved, godrays_resolvedSmplr);
     out.frag_color = float4(color, 1.0);
     return out;
 }

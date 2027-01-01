@@ -9,8 +9,9 @@
 namespace visu::graphics;
 
 use visu::app::info;
-use visu::asset::{AssetError, AssetRef, Assets};
+use visu::asset::{AssetError, AssetRef, Assets, Vmat};
 use visu::math::{Vec2, Vec3, Vec4};
+use visu::stream::TextureStream;
 
 /**
  * One material's textures on the GPU plus its slot 0 payload. `$index` is the dense key the
@@ -45,6 +46,13 @@ public class MaterialGpu
      */
     public bool $parallax;
 
+    /**
+     * Which depth-only bucket the GPU-driven views draw this material's meshlets in: -1 casts no
+     * shadow, `SCENE_BUCKET_OPAQUE` every caster without an alpha cutoff, `SCENE_BUCKET_ALPHA`
+     * every cut-out one (its cutoff read from the material table). Set by the bank.
+     */
+    public int32 $shadowBucket;
+
     public constructor(
         int32 $index,
         Material $material,
@@ -75,6 +83,7 @@ public class MaterialGpu
         $this->sampler = $sampler;
         $this->params = $params;
         $this->doubleSided = !$material->backfaceCull;
+        $this->shadowBucket = -1;
     }
 
     /**
@@ -98,6 +107,16 @@ public class MaterialGpu
     }
 }
 
+/**
+ * Metres a tile of folds covers (`visu/cloth.glsl`).
+ */
+internal const float32 FOLD_METRES = 0.48f;
+
+/**
+ * Megabytes for streamed maps where nobody says otherwise.
+ */
+public const int64 STREAM_BUDGET_MB = 1280;
+
 public class ModelBank
 {
     public Device $device;
@@ -109,11 +128,97 @@ public class ModelBank
      * them without asking the catalog to forget them.
      */
     private map<string, bool> $adopted;
+
+    /**
+     * The model each finished id (`finish`) shares its vertices with.
+     */
+    private map<string, string> $finished;
     private map<string, MaterialGpu> $materials;
     private array<MaterialGpu> $byIndex;
     private Texture? $white;
     private Texture? $flatNormal;
     private Sampler? $sampler;
+
+    /**
+     * Every loaded model's depth form, for the GPU-driven views.
+     */
+    public MeshArena $arena;
+
+    /**
+     * The adopted skins that change their shape by weights.
+     */
+    public MorphBank $morphs;
+
+    /**
+     * Every model's ray tracing bottom levels while ray tracing is on (`enableRays`); null while
+     * it is off, so a bank that never traces builds nothing.
+     */
+    public RayBank? $rays;
+
+    /**
+     * How finely each model lays its maps on, for the stream.
+     */
+    public ModelUses $uses;
+
+    /**
+     * Keeps the materials' maps as sharp as the picture needs and the budget allows. Null until the first
+     * map, on a device without bindless textures, and with `--flag stream=false`, which loads all of them
+     * whole.
+     */
+    public TextureStream? $stream = null;
+
+    /**
+     * Bytes the stream may take (`streamBudget`).
+     */
+    private uint64 $budget;
+
+    /**
+     * False once `dropClassicMeshes` ran: every model's classic mesh is freed as its form reaches
+     * the arena.
+     */
+    private bool $classic = true;
+
+    /**
+     * Ids first decoded inside a displayed frame: each read its model and uploaded its maps there,
+     * a hitch a load step (`ModelSystem`'s arrivals outside a frame, a `previewForm`) spares.
+     * Logged once each.
+     */
+    public int32 $lateModels = 0;
+
+    /**
+     * The bindless side of the materials, on a device that has it: every map in a `TextureTable`
+     * slot (one slot per distinct texture, by label), every material a row of the material
+     * table at its dense index. Made with the first material; null on a device without
+     * bindless textures, where nothing GPU-driven draws the main views.
+     */
+    private TextureTable? $table;
+    private map<string, int32> $tableSlots;
+    private array<ModelMaterialGpu> $materialRows;
+
+    /**
+     * What the ray scene knows of each material, by the same index.
+     */
+    private MaterialTones $tones;
+    private Buffer? $materialBuffer;
+
+    /**
+     * The G-buffer classes models drew in so far, in the order they first appeared.
+     */
+    private array<SceneClass> $classes;
+    private bool $classesWarned;
+
+    /**
+     * The class each class dissolves in, four bits a class: itself where its fragments may discard
+     * anyway, else its twin with a depth pre-pass. `fades` has a bit per class that has one; the
+     * rest (glass, skins) change level in one frame.
+     */
+    public uint32[2] $fadeClasses;
+    public uint32 $fades = 0;
+
+    /**
+     * The roughest see-through material a model brought so far.
+     */
+    public float32 $roughestGlass = 0.0f;
 
     public constructor(Device $device, Assets $assets)
     {
@@ -121,11 +226,28 @@ public class ModelBank
         $this->assets = $assets;
         $this->models = map<string, Model>();
         $this->adopted = map<string, bool>();
+        $this->finished = map<string, string>();
         $this->materials = map<string, MaterialGpu>();
         $this->byIndex = array<MaterialGpu>();
         $this->white = null;
         $this->flatNormal = null;
         $this->sampler = null;
+        $this->arena = MeshArena($device);
+        $this->morphs = MorphBank($device);
+        $this->uses = ModelUses($device);
+        $this->budget = visu::app::flags()->int('stream.budget', STREAM_BUDGET_MB) as uint64 * 1048576;
+        $this->rays = null;
+        $this->table = null;
+        $this->tableSlots = map<string, int32>();
+        $this->materialRows = array<ModelMaterialGpu>();
+        $this->tones = MaterialTones();
+        $this->materialBuffer = null;
+        $this->classes = arr::room<SceneClass>(SCENE_CLASSES_MAX as usize);
+        $this->classesWarned = false;
+        uint32[2] $none;
+        $none[0] = 0;
+        $none[1] = 0;
+        $this->fadeClasses = $none;
     }
 
     /**
@@ -140,10 +262,16 @@ public class ModelBank
         Model $model = guard $this->assets->load<Model>($id) else ($e) {
             return .error($e);
         }
+        if ($this->device->inFrame()) {
+            $this->lateModels = $this->lateModels + 1;
+            info("model: '{$id}' decoded in the displayed frame; warm it at load");
+        }
+
         foreach ($model->materials as $material) {
             $this->materialGpu($material);
         }
 
+        $this->arenaAdd($model);
         $this->models[$id] = $model;
         return .ok($model);
     }
@@ -163,10 +291,65 @@ public class ModelBank
     }
 
     /**
+     * The id of `$model` in `$finish`: a model of its own for every consumer, over the vertices
+     * of `$model`, made the first time it is asked for. Put it on a `StaticModel` or a
+     * `DynamicModel` and report `changed` on that component to repaint what already stands.
+     * Costs 64 bytes a meshlet and no vertex; with ray tracing on, a row a level and one a material. The
+     * first call loads the finish's textures, so make what an edit may ask for at a load step.
+     */
+    public function finish(const string& $model, Finish $finish) : result<string, FinishError>
+    {
+        string $id = "{$model}@{$finish->id}";
+        if ($this->models->has($id)) {
+            return .ok($id);
+        }
+
+        Model $base = guard $this->acquire($model) else ($e) {
+            return .error(.model($e));
+        }
+        bool $skinned = $base->skinned();
+        array<Material> $materials = $base->materials;
+        map<int32, ArenaSlot> $swaps = map<int32, ArenaSlot>();
+        foreach ($base->slots as $i => const &$slot) {
+            Material $with = guard $finish->of($slot) else {
+                continue;
+            }
+            $materials[$i] = $with;
+            $swaps[$this->materialOf($base, $i as int32)->index] = $this->arenaSlot($this->materialGpu($with), $skinned);
+        }
+
+        if ($swaps->count() == 0) {
+            return .error(.noSlot($model, $finish->id));
+        }
+
+        visu::profile::begin('model/finish');
+        Model $fresh = Model(refinish: $base, $id, $materials);
+        $fresh->tone = $this->toneOf($fresh);
+        ArenaModel? $placed = $base->arena;
+        if ($placed != null) {
+            ArenaModel $held = guard $placed;
+            $fresh->arena = $this->arena->refinish($held, $swaps);
+        }
+
+        $this->tellUses($fresh, $base->densities);
+        $this->models[$id] = $fresh;
+        $this->finished[$id] = $model;
+        RayBank? $rays = $this->rays;
+        if ($rays != null) {
+            RayBank $bank = guard $rays;
+            $bank->borrow($fresh, $this->arena, $base, $swaps);
+        }
+
+        visu::profile::end();
+        return .ok($id);
+    }
+
+    /**
      * Take a model built at runtime (`buildModel`) under its own id, so `acquire` hands it out
      * like a catalog model. Its materials are the cooked ones, shared by id with every other
-     * model. The id must be new: an edit adopts a fresh id and drops the old one, so a mesh a
-     * frame in flight reads is never rewritten.
+     * model. The id must be new: an edit adopts a fresh id and drops the old one, and the arena
+     * holds the dropped model's ranges until the frames in flight that drew it have finished, so
+     * a mesh a frame in flight reads is never rewritten.
      */
     public function adopt(Model $model) : void
     {
@@ -175,24 +358,154 @@ public class ModelBank
             $this->materialGpu($material);
         }
 
+        $this->arenaAdd($model);
         $this->models[$model->id] = $model;
         $this->adopted[$model->id] = true;
     }
 
     /**
-     * Destroy an adopted model's mesh. Its materials stay: other models share them. Evict the id
+     * Room in the arena for skins of so many vertices and triangles that will be adopted while the
+     * game runs. A load step.
+     */
+    public function reserve(int32 $vertices, int32 $triangles) : void
+    {
+        $this->arena->reserve($vertices, $triangles);
+    }
+
+    /**
+     * Move vertices `$first` to `$first + $count` of an adopted skin to where `$words` has them
+     * (the whole model's, `SkinMesh.words`). Costs those vertices only, so an edit or a blink may
+     * call it in a frame. `$words` stays the app's. `$stray` is the most metres any of them now lies
+     * from where the model was built with it: within `SKIN_STRAY` views still leave out what of the
+     * skin lies outside them, past it they draw all of it.
+     */
+    public function reshape(Model $model, const array<uint32>& $words, int32 $first, int32 $count, float32 $stray = 1000.0f) : void
+    {
+        assert($this->adopted->has($model->id), 'bank: only an adopted model is reshaped');
+        ArenaModel $placed = guard $model->arena else {
+            return;
+        }
+        $this->arena->rewrite($placed, $words, $first, $count, $stray);
+    }
+
+    /**
+     * Read `$material` again after its values or maps changed; every model that draws with its id
+     * shows it. What sorts it into a pipeline (its cutoff, its sides, whether it is glass) must
+     * stay as it was.
+     */
+    public function repaint(Material $material) : void
+    {
+        if (!$this->materials->has($material->id)) {
+            $this->materialGpu($material);
+            return;
+        }
+
+        int32 $index = $this->materials[$material->id]->index;
+        MaterialGpu $gpu = $this->mint($material, $index);
+        $this->materials[$material->id] = $gpu;
+        $this->byIndex[$index as usize] = $gpu;
+        $this->tableRow($gpu);
+    }
+
+    /**
+     * Destroy an adopted model's mesh, or what a finished one added; an adopted model's finishes
+     * go before it. Its materials stay: other models share them. Evict the id
      * from every `ModelSystem` first; the device keeps the buffers until no frame reads them.
      */
     public function drop(const string& $id) : void
     {
-        if (!$this->adopted->has($id)) {
+        if (!$this->adopted->has($id) && !$this->finished->has($id)) {
             return;
+        }
+
+        foreach ($this->finished as $of => const &$base) {
+            assert($base != $id, 'bank: drop the finishes of a model before it');
         }
 
         Model $model = $this->models[$id];
         $this->models->remove($id);
         $this->adopted->remove($id);
+        $this->finished->remove($id);
+        RayBank? $rays = $this->rays;
+        if ($rays != null) {
+            RayBank $bank = guard $rays;
+            $bank->remove($model);
+        }
+
+        MorphMesh? $morph = $model->morph;
+        if ($morph != null) {
+            MorphMesh $shapes = guard $morph;
+            $this->morphs->drop($shapes);
+        }
+        ArenaModel? $placed = $model->arena;
+        if ($placed != null) {
+            ArenaModel $held = guard $placed;
+            $this->arena->remove($held);
+            $model->arena = null;
+        }
+        $this->uses->remove($model->firstUse, $model->densities->count() as int32, $this->device->frameIndex());
+
         $model->destroy();
+    }
+
+    /**
+     * Switch the ray tracing bottom levels on or off. On builds every model already in the arena
+     * (a one-off at the apply that turns it on) and every model that reaches it later; off frees
+     * them all. Needs `limits.rayQuery`.
+     */
+    public function enableRays(bool $on) : void
+    {
+        if ($on == ($this->rays != null)) {
+            return;
+        }
+
+        if (!$on) {
+            $this->dropRays();
+            return;
+        }
+
+        assert($this->device->limits()->rayQuery, 'bank: enableRays on a device without ray queries');
+        RayBank $bank = RayBank($this->device, $this->tones);
+        $this->rays = $bank;
+        visu::profile::begin('ray/enable');
+        foreach ($this->models as $id => $model) {
+            if ($this->finished->has($id)) {
+                Model $base = $this->models[$this->finished[$id]];
+                $bank->borrow($model, $this->arena, $base, $this->swapsOf($base, $model));
+            } else {
+                $bank->add($model, $this->arena);
+            }
+        }
+        visu::profile::end();
+    }
+
+    /**
+     * What became of each material of `$base` in `$model`, a finish of it, by dense index.
+     */
+    private function swapsOf(Model $base, Model $model) : map<int32, ArenaSlot>
+    {
+        map<int32, ArenaSlot> $swaps = map<int32, ArenaSlot>();
+        for (int32 $i = 0; $i < $base->materials->count() as int32; $i++) {
+            int32 $was = $this->materialOf($base, $i)->index;
+            if ($this->materialOf($model, $i)->index != $was) {
+                $swaps[$was] = $this->arenaSlot($this->materialOf($model, $i), $base->skinned());
+            }
+        }
+
+        return $swaps;
+    }
+
+    private function dropRays() : void
+    {
+        RayBank $bank = guard $this->rays else {
+            return;
+        }
+        foreach ($this->models as $model) {
+            $bank->remove($model);
+        }
+
+        $bank->destroy();
+        $this->rays = null;
     }
 
     public const function adoptedCount() : int32
@@ -211,6 +524,30 @@ public class ModelBank
     }
 
     /**
+     * The table row of the material `$id` of the catalog, for what draws one without a model (a
+     * decal). Loads it the first time; -1 when there is none. Its maps stay whole, for the scene cannot
+     * tell how near such a thing is.
+     */
+    public function materialIndex(const string& $id) : int32
+    {
+        if ($this->materials->has($id)) {
+            int32 $known = $this->materials[$id]->index;
+            $this->stream?->pin($known);
+            return $known;
+        }
+
+        Vmat $sheet = guard $this->assets->load<Vmat>($id) else ($e) {
+            info("material: no '{$id}' ({$e->message()})");
+            return -1;
+        }
+        Material $material = Material($sheet);
+        $material->bind($this->assets);
+        int32 $index = $this->materialGpu($material)->index;
+        $this->stream?->pin($index);
+        return $index;
+    }
+
+    /**
      * By the dense index the assembler sorted on.
      */
     public const function material(int32 $index) : MaterialGpu
@@ -222,6 +559,139 @@ public class ModelBank
     public const function materialCount() : int32
     {
         return $this->byIndex->count() as int32;
+    }
+
+    /**
+     * Whether the materials have their bindless side: the GPU-driven programs need it.
+     */
+    public const function bindless() : bool
+    {
+        return $this->table != null && $this->materialBuffer != null;
+    }
+
+    /**
+     * The texture table every material map sits in. Only when `bindless`.
+     */
+    public function textureTable() : TextureTable
+    {
+        TextureTable $t = guard $this->table else {
+            die('bank: no texture table on this device');
+        }
+        return $t;
+    }
+
+    /**
+     * The material table, one `ModelMaterialGpu` row per material index. Only when `bindless`.
+     */
+    public function materialTable() : Buffer
+    {
+        Buffer $b = guard $this->materialBuffer else {
+            die('bank: no material table yet');
+        }
+        return $b;
+    }
+
+    /**
+     * Distinct textures in the table, for the `scene` verb.
+     */
+    public const function tableTextures() : int32
+    {
+        return $this->tableSlots->count() as int32;
+    }
+
+    /**
+     * The G-buffer class `$m` draws in on a model that is (or is not) skinned, registered the
+     * first time it is asked for. At a load step: the arena asks while it takes a model.
+     */
+    public function gbufferClass(MaterialGpu $m, bool $skinned) : int32
+    {
+        if ($m->material->shadowOnly) {
+            return SCENE_CLASS_NONE;
+        }
+
+        if ($m->material->opacity < 1.0f) {
+            $this->roughestGlass = std::math::max($this->roughestGlass, $m->material->roughnessFactor);
+        }
+
+        SceneClass $want = SceneClass(
+            $skinned: $skinned,
+            $doubleSided: $m->doubleSided,
+            $parallax: $m->parallax,
+            $cutout: $m->material->alphaCutoff > 0.0f && $m->material->impostor == 0,
+            $glass: $m->material->opacity < 1.0f,
+            $impostor: $m->material->impostor > 0,
+            $depthBias: $m->material->depthBias,
+            $depthSlope: $m->material->depthSlope
+        );
+        int32 $i = 0;
+        int32 $n = $this->classes->count() as int32;
+        while ($i < $n) {
+            if ($this->classes[$i as usize]->same($want)) {
+                return $i;
+            }
+
+            $i = $i + 1;
+        }
+
+        if ($n >= SCENE_CLASSES_MAX) {
+            if (!$this->classesWarned) {
+                int32 $cap = SCENE_CLASSES_MAX;
+                info("model: more than {$cap} G-buffer classes; further ones draw as class 0");
+                $this->classesWarned = true;
+            }
+
+            return 0;
+        }
+
+        $this->classes[] = $want;
+        if ($want->glass || $want->skinned) {
+            return $n;
+        }
+
+        if ($want->cutout || $want->impostor) {
+            $this->fadeIn($n, $n);
+            return $n;
+        }
+
+        $want->cutout = true;
+        int32 $twin = 0;
+        while ($twin <= $n && !$this->classes[$twin as usize]->same($want)) {
+            $twin = $twin + 1;
+        }
+
+        if ($twin > $n) {
+            if ($twin >= SCENE_CLASSES_MAX) {
+                info('model: no G-buffer class left to fade in; some models change level in one frame');
+                return $n;
+            }
+
+            $this->classes[] = $want;
+            $this->fadeIn($twin, $twin);
+        }
+
+        $this->fadeIn($n, $twin);
+        return $n;
+    }
+
+    /**
+     * Class `$class` dissolves in class `$twin`.
+     */
+    private function fadeIn(int32 $class, int32 $twin) : void
+    {
+        int32 $word = $class / 8;
+        uint32 $at = (($class % 8) * 4) as uint32;
+        $this->fadeClasses[$word] = $this->fadeClasses[$word] | (($twin as uint32) << $at);
+        $this->fades = $this->fades | ((1 as uint32) << ($class as uint32));
+    }
+
+    public const function classCount() : int32
+    {
+        return $this->classes->count() as int32;
+    }
+
+    public const function gclass(int32 $index) : SceneClass
+    {
+        return $this->classes[$index as usize];
     }
 
     public const function modelCount() : int32
@@ -243,7 +713,9 @@ public class ModelBank
      */
     public function destroy() : void
     {
+        $this->dropRays();
         $this->dropAcquired();
+        $this->dropTable();
         Texture? $white = $this->white;
         if ($white != null) {
             Texture $w = guard $white;
@@ -267,7 +739,7 @@ public class ModelBank
         array<string> $ids = array<string>();
         array<string> $modelIds = $this->models->keys();
         foreach ($modelIds as $id) {
-            if (!$this->adopted->has($id)) {
+            if (!$this->adopted->has($id) && !$this->finished->has($id)) {
                 $ids[] = $id;
             }
         }
@@ -281,6 +753,10 @@ public class ModelBank
             rememberMap($ids, $gpu->material->ao);
             rememberMap($ids, $gpu->material->emissive);
             rememberMap($ids, $gpu->material->alpha);
+            rememberMap($ids, $gpu->material->detail);
+            rememberMap($ids, $gpu->material->mask);
+            rememberMap($ids, $gpu->material->marks);
+            rememberMap($ids, $gpu->material->form);
         }
 
         array<Model> $live = array<Model>();
@@ -288,14 +764,34 @@ public class ModelBank
             $live[] = $model;
         }
 
+        // the bottom levels go with the models; the bank stays on for the next scene's models
+        RayBank? $rays = $this->rays;
+        if ($rays != null) {
+            RayBank $bank = guard $rays;
+            foreach ($live as $model) {
+                $bank->remove($model);
+            }
+        }
+
         $this->models->clear();
         $this->adopted->clear();
+        $this->finished->clear();
         foreach ($live as $model) {
             $model->destroy();
         }
 
         $this->materials->clear();
         $this->byIndex->clear();
+        TextureStream? $stream = $this->stream;
+        $stream?->clear();
+        $this->dropTable();
+        $this->classes->clear();
+        $this->fadeClasses[0] = 0;
+        $this->fadeClasses[1] = 0;
+        $this->fades = 0;
+        $this->morphs->clear();
+        $this->arena->clear();
+        $this->uses->clear();
         foreach ($ids as $id) {
             $this->assets->forget($id);
         }
@@ -307,6 +803,18 @@ public class ModelBank
             return $this->materials[$material->id];
         }
 
+        MaterialGpu $gpu = $this->mint($material, $this->byIndex->count() as int32);
+        $this->materials[$material->id] = $gpu;
+        $this->byIndex[] = $gpu;
+        $this->tableRow($gpu);
+        return $gpu;
+    }
+
+    /**
+     * The GPU side of `$material` at dense index `$index`, its textures loaded.
+     */
+    private function mint(Material $material, int32 $index) : MaterialGpu
+    {
         Texture $white = $this->whiteTexture();
         Texture $flat = $this->flatNormalTexture();
         int32 $flags = 0;
@@ -316,8 +824,17 @@ public class ModelBank
         Texture $metallic = $this->mapOr($material->metal, $white, MODEL_MAP_METALLIC, $flags);
         Texture $ao = $this->mapOr($material->ao, $white, MODEL_MAP_AO, $flags);
         Texture $alpha = $this->mapOr($material->alpha, $white, MODEL_MAP_ALPHA, $flags);
-        Texture $emissive = $this->mapOr($material->emissive, $white, 0, $flags);
+        Texture $emissive = $material->live ?? $this->mapOr($material->emissive, $white, 0, $flags);
         Vec3 $glow = $material->emissiveFactor;
+        if ($material->duskEmission) {
+            $flags = $flags | MODEL_DUSK_EMISSION;
+        }
+        if ($material->leaf) {
+            $flags = $flags | MODEL_LEAF;
+        }
+        if ($material->peels) {
+            $flags = $flags | MODEL_PEELS;
+        }
         // the height map is only loaded for a surface that marches it
         Texture $height = $white;
         float32 $depth = 0.0f;
@@ -328,14 +845,24 @@ public class ModelBank
             }
         }
 
+        // an impostor marches no relief, so its row says there how many pictures the atlas has
+        if ($material->impostor > 0) {
+            $depth = $material->impostor as float32;
+        }
+
+        // glass never marches, so a surface that does keeps the share of its shadows where a pane has its opacity
+        float32 $cover = $material->opacity;
+        if ($depth > 0.0f && $material->impostor == 0 && $material->opacity >= 1.0f) {
+            $cover = $material->parallaxShadow;
+        }
+
         Vec2 $scale = $material->textureScale;
         ModelMaterialData $params = ModelMaterialData(
             Vec4($material->diffuseColor->x, $material->diffuseColor->y, $material->diffuseColor->z, $material->alphaCutoff),
             Vec4($material->roughnessFactor, $material->metallicFactor, $flags as float32, $depth),
-            Vec4($scale->x, $scale->y, $material->parallaxSteps, $material->parallaxFade),
-            Vec4($glow->x, $glow->y, $glow->z, 0.0f)
+            Vec4($scale->x, $scale->y, marchSteps($material), $material->parallaxFade),
+            Vec4($glow->x, $glow->y, $glow->z, $cover)
         );
-        int32 $index = $this->byIndex->count() as int32;
         MaterialGpu $gpu = MaterialGpu(
             $index,
             $material,
@@ -347,13 +874,508 @@ public class ModelBank
             $alpha,
             $emissive,
             $height,
-            $depth > 0.0f,
+            $depth > 0.0f && $material->impostor == 0,
             $this->modelSampler(),
             $params
         );
-        $this->materials[$material->id] = $gpu;
-        $this->byIndex[] = $gpu;
+        if ($material->castShadow && $material->opacity >= 1.0f) {
+            // the depth programs only discard with a cutoff, so every other caster is opaque
+            $gpu->shadowBucket = SCENE_BUCKET_OPAQUE as int32;
+            if ($material->alphaCutoff > 0.0f) {
+                $gpu->shadowBucket = SCENE_BUCKET_ALPHA as int32;
+            }
+        }
+
         return $gpu;
+    }
+
+    /**
+     * Give `$gpu` its material table row (and its maps their table slots), at a load step. The
+     * table buffer grows by doubling from the CPU rows, so a frame in flight keeps the rows it
+     * saw. Nothing on a device without bindless textures.
+     */
+    private function tableRow(MaterialGpu $gpu) : void
+    {
+        $this->writeRow($gpu);
+        $this->layMaps($gpu);
+    }
+
+    private function writeRow(MaterialGpu $gpu) : void
+    {
+        if (!$this->device->limits()->bindless) {
+            return;
+        }
+
+        if ($this->table == null) {
+            TextureTable $fresh = TextureTable($this->device);
+            $fresh->setSampler(0, $this->modelSampler());
+            $this->table = $fresh;
+        }
+
+        ModelMaterialData $p = $gpu->params;
+        Vec4 $surface = $gpu->material->surfaceRow();
+        Vec4 $detail = Vec4($gpu->material->detailScale, 0.0f, 0.0f, $gpu->material->finish());
+        if ($gpu->material->detail != null) {
+            int32 $found = 0;
+            Texture $fine = $this->mapOr($gpu->material->detail, $this->whiteTexture(), 1, $found);
+            // a map that failed to load leaves the strength at zero
+            if ($found != 0) {
+                $surface->w = $this->tableSlot($fine) as float32;
+                $detail->y = $gpu->material->detailStrength;
+                $detail->z = $gpu->material->grainMetres;
+            }
+        }
+
+        ModelMaterialGpu $row = ModelMaterialGpu(
+            $baseColor: $p->baseColor,
+            $factors: $p->factors,
+            $uvScale: $p->uvScale,
+            $emissive: $p->emissive,
+            $surface: $surface,
+            $detail: $detail,
+            $albedo: $this->tableSlot($gpu->albedo),
+            $normal: $this->tableSlot($gpu->normal),
+            $roughness: $this->tableSlot($gpu->roughness),
+            $metallic: $this->tableSlot($gpu->metallic),
+            $ao: $this->tableSlot($gpu->ao),
+            $alpha: $this->tableSlot($gpu->alpha),
+            $emissiveMap: $this->tableSlot($gpu->emissive),
+            $height: $this->tableSlot($gpu->height)
+        );
+        if ($gpu->material->people != PeopleSurface::none) {
+            $row = $this->peopleRow($row, $gpu->material);
+        }
+        Vec3 $tone = $gpu->material->diffuseColor;
+        if ($gpu->material->albedo != null) {
+            $tone = $gpu->albedo->mean;
+        }
+
+        $this->tones->set($gpu->index, $tone, 1.0f, bothSides: $gpu->doubleSided, leaf: $gpu->material->leaf, card: $gpu->material->impostor > 0);
+        assert(($gpu->index as usize) <= $this->materialRows->count(), 'bank: material rows follow the dense index');
+        if (($gpu->index as usize) == $this->materialRows->count()) {
+            $this->materialRows[] = $row;
+        } else {
+            $this->materialRows[$gpu->index as usize] = $row;
+        }
+        uint64 $rowBytes = mem::size<ModelMaterialGpu>() as uint64;
+        uint64 $need = ($this->materialRows->count() as uint64) * $rowBytes;
+        Buffer? $have = $this->materialBuffer;
+        bool $grow = true;
+        if ($have != null) {
+            Buffer $held = guard $have;
+            $grow = $held->handle->bytes < $need;
+        }
+
+        if ($grow) {
+            uint64 $cap = 64 as uint64;
+            while ($cap * $rowBytes < $need) {
+                $cap = $cap * 2;
+            }
+
+            dropBuffer($this->materialBuffer);
+            Buffer $fresh = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $cap * $rowBytes, 'bank.materials'));
+            ptr<const ModelMaterialGpu> $all = ptr<const ModelMaterialGpu>(&$this->materialRows[0]);
+            $fresh->upload(ptr<const uint8>($all:$), $need, 0 as uint64);
+            $this->materialBuffer = $fresh;
+            return;
+        }
+
+        Buffer $buffer = guard $this->materialBuffer;
+        ptr<const ModelMaterialGpu> $src = ptr<const ModelMaterialGpu>(&$this->materialRows[$gpu->index as usize]);
+        $buffer->upload(ptr<const uint8>($src:$), $rowBytes, ($gpu->index as uint64) * $rowBytes);
+    }
+
+    /**
+     * `$row` for a person's surface: what plain materials keep in it (parallax, glow, crop, the
+     * maps a skin has none of) holds the look instead. `visu/people.glsl` names each field.
+     */
+    private function peopleRow(ModelMaterialGpu $row, Material $m) : ModelMaterialGpu
+    {
+        PeopleLook $look = $m->look;
+        ModelMaterialGpu $out = $row;
+        $out->baseColor = Vec4($look->tint->x, $look->tint->y, $look->tint->z, $row->baseColor->w);
+        $out->factors->z = (($row->factors->z as int32) | $m->people->flag()) as float32;
+        if ($m->people == PeopleSurface::cloth) {
+            if ($m->folds != null && $m->clothMetres > 0.0f) {
+                int32 $creased = 0;
+                $out->alpha = $this->tableSlot($this->mapOr($m->folds, $this->whiteTexture(), PEOPLE_MARKS, $creased));
+                $out->factors->z = $out->factors->z + ($creased as float32);
+                $out->factors->w = $m->foldStrength;
+                $out->uvScale->z = $m->clothMetres;
+            }
+
+            if ($m->stitches != null) {
+                int32 $sewn = 0;
+                $out->metallic = $this->tableSlot($this->mapOr($m->stitches, $this->whiteTexture(), PEOPLE_STITCHES, $sewn));
+                $out->factors->z = $out->factors->z + ($sewn as float32);
+                $out->roughness = 0 as uint32;
+                Vec3? $own = $m->thread;
+                if ($own != null) {
+                    Vec3 $thread = guard $own;
+                    $out->roughness = packPaint(Vec4($thread, 1.0f));
+                }
+            }
+
+            if ($m->pattern == null || $look->repeat <= 0.0f || $m->clothMetres <= 0.0f) {
+                return $out;
+            }
+
+            int32 $drawn = 0;
+            $out->emissiveMap = $this->tableSlot($this->mapOr($m->pattern, $this->whiteTexture(), PEOPLE_MASK, $drawn));
+            $out->factors->z = $out->factors->z + ($drawn as float32);
+            $out->emissive = Vec4($look->second->x, $look->second->y, $look->second->z, $row->emissive->w);
+            $out->surface->x = $m->clothMetres / $look->repeat;
+            $out->height = packPaint(Vec4($look->third * 0.5f, 1.0f));
+            return $out;
+        }
+
+        $out->factors->y = $look->marks->x;
+        $out->factors->w = $look->marks->y;
+        $out->uvScale->z = $look->marks->z;
+        $out->uvScale->w = $look->marks->w;
+        $out->emissive = Vec4($look->second->x, $look->second->y, $look->second->z, $row->emissive->w);
+        $out->surface->x = $look->gloss->x;
+        $out->surface->y = $look->gloss->y;
+        $out->surface->z = $look->gloss->z;
+        int32 $found = 0;
+        $out->ao = $this->tableSlot($this->mapOr($m->mask, $this->whiteTexture(), PEOPLE_MASK, $found));
+        $out->roughness = $this->tableSlot($this->mapOr($m->marks, $this->whiteTexture(), PEOPLE_MARKS, $found));
+        $out->factors->z = $out->factors->z + ($found as float32);
+        if ($m->people != PeopleSurface::skin) {
+            return $out;
+        }
+
+        $out->emissive = Vec4($look->weather->x, $look->weather->y, $look->weather->z, $row->emissive->w);
+        // where a stone has its grain's metres; slot 0 is the white fallback, so nothing is none
+        int32 $formed = 0;
+        Texture $form = $this->mapOr($m->form, $this->whiteTexture(), 1, $formed);
+        $out->detail->z = 0.0f;
+        if ($formed != 0) {
+            $out->detail->z = $this->tableSlot($form) as float32;
+        }
+        $out->detail->w = $look->liner;
+        $out->metallic = packPaint($look->lips);
+        $out->alpha = packPaint($look->lids);
+        $out->emissiveMap = packPaint($look->cheeks);
+        $out->height = packPaint($look->brows);
+        return $out;
+    }
+
+    /**
+     * `$texture`'s slot in the table, added on first use. A full table hands out the white
+     * fallback's slot, which is never full: it was the first texture in.
+     */
+    private function tableSlot(Texture $texture) : uint32
+    {
+        string $key = $texture->desc->label;
+        if ($this->tableSlots->has($key)) {
+            return $this->tableSlots[$key] as uint32;
+        }
+
+        TextureTable $table = guard $this->table;
+        int32 $slot = $table->add($texture);
+        if ($slot == TEXTURE_TABLE_FULL) {
+            info("model: texture table full; '{$key}' samples white");
+            return $this->tableSlot($this->whiteTexture());
+        }
+
+        $this->tableSlots[$key] = $slot;
+        return $slot as uint32;
+    }
+
+    private function dropTable() : void
+    {
+        TextureTable? $table = $this->table;
+        if ($table != null) {
+            TextureTable $held = guard $table;
+            $held->destroy();
+        }
+
+        $this->table = null;
+        $this->tableSlots->clear();
+        $this->materialRows->clear();
+        $this->materialBuffer = dropBuffer($this->materialBuffer);
+    }
+
+    /**
+     * Move a model's arena form into the arena, each meshlet tagged with its slot's shadow
+     * bucket, material and G-buffer class.
+     */
+    private function arenaAdd(Model $model) : void
+    {
+        ModelForm $form = guard $model->form else {
+            return;
+        }
+        $model->cover = formCover($form, $model->materials->count());
+        $model->tone = $this->toneOf($model);
+        bool $skinned = $model->skinned();
+        array<ArenaSlot> $slots = array<ArenaSlot>();
+        int32 $slot = 0;
+        while (($slot as usize) < $model->materials->count()) {
+            $slots[] = $this->arenaSlot($this->materialOf($model, $slot), $skinned);
+            $slot = $slot + 1;
+        }
+
+        $model->arena = $this->arena->add($form, $slots, $skinned);
+        $this->tellUses($model, formDensities($form, $model->materials->count()));
+        $model->form = null;
+        RayBank? $rays = $this->rays;
+        if ($rays != null) {
+            RayBank $bank = guard $rays;
+            $bank->add($model, $this->arena);
+        }
+        if (!$this->classic) {
+            $model->dropMesh();
+        }
+    }
+
+    /**
+     * Tell the stream how finely `$model` lays its maps on.
+     */
+    private function tellUses(Model $model, array<float32> $densities) : void
+    {
+        array<int32> $materials = arr::room<int32>($model->materials->count());
+        foreach ($model->materials as $material) {
+            $materials[] = $this->materialGpu($material)->index;
+        }
+
+        $model->densities = $densities;
+        $model->firstUse = $this->uses->add($densities, $materials, $this->device->frameIndex());
+    }
+
+    /**
+     * Let everything the maps are `$bytes`. Takes effect over the next frames.
+     */
+    public function streamBudget(uint64 $bytes) : void
+    {
+        if ($bytes == $this->budget) {
+            return;
+        }
+
+        $this->budget = $bytes;
+        TextureStream? $stream = $this->stream;
+        if ($stream != null) {
+            TextureStream $held = guard $stream;
+            $held->budget = $bytes;
+            $held->refresh();
+        }
+    }
+
+    public const function streamBytes() : uint64
+    {
+        return $this->budget;
+    }
+
+    /**
+     * The eye will be at `$eye` in a moment, with a lens of `$fov` degrees: have what is seen from there
+     * ready, as well as there is room. A `$fov` of 0 says nothing any more.
+     */
+    public function lookAhead(Vec3 $eye, float32 $fov) : void
+    {
+        $this->stream?->demand->look($eye, $fov);
+    }
+
+    /**
+     * Whether the maps are as sharp as the picture and the budget let them be.
+     */
+    public const function streamSettled() : bool
+    {
+        return $this->stream?->settled() ?? true;
+    }
+
+    /**
+     * Nobody looks closely now, as behind a loading screen: bring maps in faster than play could bear.
+     */
+    public function streamHurry(bool $on) : void
+    {
+        TextureStream $stream = guard $this->stream else {
+            return;
+        }
+        $stream->hurry = $on;
+    }
+
+    /**
+     * Once a frame, after the scene's tables were scattered and outside any encoder: ask what the
+     * picture needs and move the maps toward it.
+     */
+    internal function streamFrame(GpuScene $scene, CameraData $camera) : void
+    {
+        TextureStream $stream = guard $this->stream else {
+            return;
+        }
+        $stream->demand->ask($scene, $this->uses, $this->byIndex->count() as int32, $camera);
+        $stream->step($this);
+    }
+
+    /**
+     * Whether a material's row has table slot `$slot`. Walks them all: for asserts. A person's row keeps
+     * colours where others have maps, so those are not looked at.
+     */
+    internal const function names(int32 $slot) : bool
+    {
+        uint32 $s = $slot as uint32;
+        foreach ($this->materialRows as $i => const &$row) {
+            if ($this->byIndex[$i]->material->people != PeopleSurface::none) {
+                continue;
+            }
+
+            if ($row->albedo == $s || $row->normal == $s || $row->roughness == $s || $row->metallic == $s
+                || $row->ao == $s || $row->alpha == $s || $row->emissiveMap == $s || $row->height == $s
+                || ($row->detail->y > 0.0f && ($row->surface->w as int32) == $slot)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The map `$id` is in table slot `$slot` from now on, for all `$users`: the slot it had before. Every frame in flight
+     * has to know the new slot already.
+     */
+    internal function show(const string& $id, int32 $slot, const array<int32>& $users) : int32
+    {
+        int32 $was = -1;
+        if ($this->tableSlots->has($id)) {
+            $was = $this->tableSlots[$id];
+        }
+
+        $this->tableSlots[$id] = $slot;
+        foreach ($users as $index) {
+            MaterialGpu $gpu = $this->byIndex[$index];
+            MaterialGpu $now = $this->mint($gpu->material, $index);
+            $gpu->albedo = $now->albedo;
+            $gpu->normal = $now->normal;
+            $gpu->roughness = $now->roughness;
+            $gpu->metallic = $now->metallic;
+            $gpu->ao = $now->ao;
+            $gpu->alpha = $now->alpha;
+            $gpu->emissive = $now->emissive;
+            $gpu->height = $now->height;
+            $this->writeRow($gpu);
+        }
+
+        return $was;
+    }
+
+    /**
+     * Tell the stream which maps `$gpu` lays, and how finely against its uv.
+     */
+    private function layMaps(MaterialGpu $gpu) : void
+    {
+        TextureStream $stream = guard $this->stream else {
+            return;
+        }
+        Material $m = $gpu->material;
+        int32 $index = $gpu->index;
+        float32 $tiles = std::math::log2(std::math::max(std::math::max($m->textureScale->x, $m->textureScale->y), 0.001f));
+        if ($m->impostor > 1) {
+            // a card shows one picture of the atlas
+            $tiles = $tiles - std::math::log2($m->impostor as float32);
+        }
+
+        $stream->bare($index);
+        $stream->lay($index, $m->albedo, $tiles);
+        $stream->lay($index, $m->normal, $tiles);
+        $stream->lay($index, $m->roughness, $tiles);
+        $stream->lay($index, $m->metal, $tiles);
+        $stream->lay($index, $m->ao, $tiles);
+        $stream->lay($index, $m->alpha, $tiles);
+        if ($m->live == null) {
+            $stream->lay($index, $m->emissive, $tiles);
+        }
+        if ($gpu->parallax) {
+            $stream->lay($index, $m->height, $tiles);
+        }
+
+        if ($m->people == PeopleSurface::cloth) {
+            // cloth never has a detail, so its own maps have the room
+            if ($m->clothMetres > 0.0f) {
+                $stream->lay($index, $m->folds, std::math::log2($m->clothMetres / FOLD_METRES));
+                if ($m->look->repeat > 0.0f) {
+                    $stream->lay($index, $m->pattern, std::math::log2($m->clothMetres / $m->look->repeat));
+                }
+            }
+            $stream->lay($index, $m->stitches, $tiles);
+            return;
+        }
+
+        if ($m->people != PeopleSurface::none) {
+            $stream->lay($index, $m->mask, $tiles);
+            $stream->lay($index, $m->marks, $tiles);
+            $stream->lay($index, $m->form, $tiles);
+            return;
+        }
+
+        if ($m->grainMetres > 0.0f) {
+            // laid by the metre, whatever the uv does
+            $stream->pin($index, map: $m->detail);
+            return;
+        }
+        $stream->lay($index, $m->detail, $tiles + std::math::log2(std::math::max($m->detailScale, 0.001f)));
+    }
+
+    /**
+     * The mean colour of `$model` over what it covers, see-through slots left out.
+     */
+    private function toneOf(Model $model) : Vec3
+    {
+        Vec3 $sum = Vec3(0.0f);
+        float32 $area = 0.0f;
+        foreach ($model->cover as $i => $cover) {
+            $m = $this->materialOf($model, $i as int32);
+            if ($m->material->opacity < 1.0f) {
+                continue;
+            }
+
+            Vec3 $color = $m->material->diffuseColor;
+            if ($m->material->albedo != null) {
+                $color = $m->albedo->mean;
+            }
+
+            $sum = $sum + $color * $cover;
+            $area = $area + $cover;
+        }
+
+        if ($area <= 0.0f) {
+            return Vec3(0.5f);
+        }
+
+        return $sum / $area;
+    }
+
+    private function arenaSlot(MaterialGpu $m, bool $skinned) : ArenaSlot
+    {
+        uint32 $bucket = SCENE_BUCKET_NONE;
+        if ($m->shadowBucket >= 0) {
+            $bucket = $m->shadowBucket as uint32;
+        }
+
+        // an impostor's square turns to the eye, so the way it was cut must not cull it
+        bool $bothSides = $m->doubleSided || $m->material->impostor > 0;
+        return ArenaSlot($bucket, $m->index, $this->gbufferClass($m, $skinned), $bothSides, $m->material->leaf && $m->material->impostor == 0);
+    }
+
+    /**
+     * Free the classic mesh of every model held and of every model loaded from now on: the main
+     * views draw from the GPU scene, which reads only the arena, so the second copy of each
+     * model's vertices is VRAM nobody reads. Call it before the scene's first frame; a CPU main
+     * view cannot be built on this bank afterwards.
+     */
+    public function dropClassicMeshes() : void
+    {
+        $this->classic = false;
+        foreach ($this->models as $id => $model) {
+            $model->dropMesh();
+        }
+    }
+
+    /**
+     * The bank still keeps classic meshes for the CPU main views.
+     */
+    public const function keepsClassicMeshes() : bool
+    {
+        return $this->classic;
     }
 
     /**
@@ -377,6 +1399,15 @@ public class ModelBank
         AssetRef $ref = guard $slot else {
             return null;
         }
+        TextureStream? $stream = $this->streamOfMaps();
+        if ($stream != null) {
+            TextureStream $maps = guard $stream;
+            Texture? $held = $maps->open($this->assets, $ref);
+            if ($held != null) {
+                return $held;
+            }
+        }
+
         result<Texture, AssetError> $r = $ref->load<Texture>();
         if ($r->failed()) {
             string $why = $r->failure()->message();
@@ -385,6 +1416,15 @@ public class ModelBank
         }
 
         return $r->or($this->whiteTexture());
+    }
+
+    private function streamOfMaps() : TextureStream?
+    {
+        if ($this->stream == null && $this->device->limits()->bindless && visu::app::flags()->bool('stream', true)) {
+            $this->stream = TextureStream($this->device, $this->budget);
+        }
+
+        return $this->stream;
     }
 
     private function whiteTexture() : Texture
@@ -446,4 +1486,12 @@ internal function onePixel(Device $device, string $name, uint8 $r, uint8 $g, uin
     $rgba[] = $b;
     $rgba[] = $a;
     return Texture($device, $name, Pixels(1, 1, $rgba));
+}
+
+/**
+ * A material's march in one number: its most steps, and as the fraction the height that lies on the mesh.
+ */
+internal function marchSteps(Material $material) : float32
+{
+    return std::math::floor($material->parallaxSteps) + std::math::min($material->parallaxMiddle, 0.99f);
 }

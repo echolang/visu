@@ -1,0 +1,169 @@
+/**
+ * How near a camera brings what it looks at. A level of detail is good enough while its error covers less
+ * than a pixel, and a `.vmod` gives that error for the reference: 45 degrees over 1440 lines
+ * (`visu::asset::metresAt`). Through a longer lens, or on more lines, the same thing covers more pixels, as
+ * if it stood nearer. `seen` says how near.
+ *
+ * Where it covers fewer, `coarse` says how much sooner a coarser level will do. That is for levels alone:
+ * nothing is gone sooner, and nothing fades sooner, because the picture is small.
+ *
+ * Only what is in the picture, and a rim round it, is brought nearer: shadows and rays are drawn from
+ * all round the eye, and nobody looks closer at what lies behind it. visu/lens.glsl is the same rule:
+ * change both.
+ */
+
+namespace visu::graphics;
+
+use visu::asset::{LEVEL_FOCAL, LEVEL_LINES};
+use visu::geo::AABB;
+use visu::math::{Mat4, Vec3, Vec4, dot, length};
+
+/**
+ * Where the rim begins and where it has ended, in half diagonals of the picture from its middle. Wide
+ * enough for a turn: a level has changed before it comes into the picture.
+ */
+internal const float32 LENS_RIM_FROM = 1.5f;
+internal const float32 LENS_RIM_TO = 3.0f;
+
+public struct LensView
+{
+    public Vec3 $eye;
+
+    /**
+     * Where it looks, of length one.
+     */
+    public Vec3 $along;
+
+    /**
+     * What a metre counts in the middle of the picture: 1 at the reference and wherever there are fewer pixels,
+     * 0.1 where there are ten times as many.
+     */
+    public float32 $factor;
+
+    /**
+     * What it counts by the lens alone, however many lines there are: 1 at 45 degrees and wider.
+     */
+    public float32 $zoom;
+
+    /**
+     * How many times as far a thing counts for its level where there are fewer pixels than at the reference, 1
+     * otherwise (`LevelRule.coarsest`).
+     */
+    public float32 $coarse;
+
+    /**
+     * The tangents of the rim's two angles off the middle.
+     */
+    public float32 $inner;
+    public float32 $outer;
+
+    /**
+     * Pixels a metre a metre away has to cover to count whole, 0 when metres count as they are.
+     */
+    public float32 $whole;
+
+    /**
+     * Metres from `$eye` as they are.
+     */
+    public constructor(Vec3 $eye = Vec3(0.0f))
+    {
+        $this->eye = $eye;
+        $this->along = Vec3(0.0f, 0.0f, -1.0f);
+        $this->factor = 1.0f;
+        $this->zoom = 1.0f;
+        $this->coarse = 1.0f;
+        $this->inner = 1.0f;
+        $this->outer = 2.0f;
+        $this->whole = 0.0f;
+    }
+
+    /**
+     * The lens of a perspective `$projection` that looks out of `$eye` by `$view` at a picture `$height` pixels
+     * high, by `$rule`.
+     */
+    public constructor(Vec3 $eye, const Mat4& $view, const Mat4& $projection, int32 $height, const LevelRule& $rule)
+    {
+        float32 $high = 1.0f / std::math::max(std::math::abs($projection->c1->y), 0.000001f);
+        float32 $wide = 1.0f / std::math::max(std::math::abs($projection->c0->x), 0.000001f);
+        float32 $corner = std::math::sqrt($high * $high + $wide * $wide);
+        $this->eye = $eye;
+        $this->along = Vec3(-$view->c0->z, -$view->c1->z, -$view->c2->z);
+        float32 $lines = std::math::max($height, 1) as float32;
+        $this->whole = $rule->focal($lines);
+        float32 $raw = $this->whole * $high * 2.0f / $lines;
+        $this->factor = wholeNear($raw);
+        $this->zoom = wholeNear(LEVEL_FOCAL * $high * 2.0f / LEVEL_LINES);
+        $this->coarse = 1.0f;
+        // by the pixels there really are
+        float32 $fewer = LEVEL_FOCAL * $rule->error * $high * 2.0f / $lines;
+        if ($rule->lines && $fewer > 1.001f) {
+            $this->coarse = std::math::min($fewer, $rule->coarsest);
+        }
+        $this->inner = $corner * LENS_RIM_FROM;
+        $this->outer = $corner * LENS_RIM_TO;
+    }
+
+    /**
+     * What a metre to `$box` counts.
+     */
+    public const function at(const AABB& $box) : float32
+    {
+        if ($this->factor >= 1.0f) {
+            return 1.0f;
+        }
+
+        Vec3 $to = ($box->min + $box->max) * 0.5f - $this->eye;
+        float32 $radius = length($box->max - $box->min) * 0.5f;
+        float32 $ahead = dot($to, $this->along);
+        float32 $aside = std::math::max(length($to - $this->along * $ahead) - $radius, 0.0f);
+        float32 $reach = $ahead + $radius;
+        if ($reach <= 0.0f) {
+            return 1.0f;
+        }
+
+        float32 $t = std::math::clamp(($aside / $reach - $this->inner) / ($this->outer - $this->inner), 0.0f, 1.0f);
+        return $this->factor + (1.0f - $this->factor) * $t * $t * (3.0f - 2.0f * $t);
+    }
+
+    /**
+     * Metres from the eye to `$box`, 0 inside it, as near as the lens brings them.
+     */
+    public const function seen(const AABB& $box) : float32
+    {
+        return length($box->closest($this->eye) - $this->eye) * $this->at($box);
+    }
+
+    /**
+     * Metres to what stands round `$at`, about `$radius` large.
+     */
+    public const function seen(Vec3 $at, float32 $radius) : float32
+    {
+        return length($at - $this->eye) * $this->at(AABB($at - Vec3($radius), $at + Vec3($radius)));
+    }
+
+    internal const function gpu() : LensGpu
+    {
+        return LensGpu(Vec4($this->along, $this->factor), Vec4($this->inner, $this->outer, 0.0f, 0.0f));
+    }
+}
+
+/**
+ * The two vectors visu/lens.glsl takes.
+ */
+internal struct LensGpu
+{
+    public Vec4 $along = Vec4(0.0f, 0.0f, -1.0f, 1.0f);
+    public Vec4 $rim = Vec4(1.0f, 2.0f, 0.0f, 0.0f);
+}
+
+/**
+ * Never more than 1, and exactly 1 from a thousandth under it on: the reference is then plain metres to the bit.
+ */
+private function wholeNear(float32 $raw) : float32
+{
+    if ($raw > 0.999f) {
+        return 1.0f;
+    }
+
+    return $raw;
+}

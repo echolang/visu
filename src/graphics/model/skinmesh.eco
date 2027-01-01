@@ -1,0 +1,112 @@
+/**
+ * A skinned model an app puts together itself: vertices it computed, the triangles of every level
+ * and a skeleton of its own. `buildSkin` turns one into a `Model` for `ModelBank.adopt`, and
+ * `ModelBank.reshape` moves its vertices afterwards without building it again.
+ */
+
+namespace visu::graphics;
+
+use visu::animation::Skeleton;
+use visu::asset::ModelLodDesc;
+use visu::geo::AABB;
+use visu::math::Vec3;
+
+public class SkinMesh
+{
+    /**
+     * `ARENA_SKINNED_WORDS` words a vertex, as raw bits: position, uv, normal, tangent with its
+     * sign, the four joint bytes, the four weight bytes and two words of how cloth's weights change
+     * (0 for anything else): signed ten bits each for the second, third and fourth joint, 511 for
+     * `SKIN_CHANGE_MOST` a metre, along the tangent and across it.
+     */
+    public array<uint32> $words;
+
+    /**
+     * Three vertex indices a triangle. The levels' primitives index into it.
+     */
+    public array<uint32> $indices;
+    public array<ModelLodDesc> $lods;
+
+    /**
+     * One per slot the primitives name.
+     */
+    public array<Material> $materials;
+    public Skeleton $skeleton;
+
+    /**
+     * Locks of hair to grow strands in, and the words they are described with.
+     */
+    public array<StrandSet> $strandSets;
+    public array<uint32> $strands;
+
+    public constructor(Skeleton $skeleton)
+    {
+        $this->words = array<uint32>();
+        $this->indices = array<uint32>();
+        $this->lods = array<ModelLodDesc>();
+        $this->materials = array<Material>();
+        $this->skeleton = $skeleton;
+        $this->strandSets = array<StrandSet>();
+        $this->strands = array<uint32>();
+    }
+
+    public const function vertices() : int32
+    {
+        return ($this->words->count() as int32) / ARENA_SKINNED_WORDS;
+    }
+}
+
+/**
+ * `$mesh` as a model named `$id`, O(vertices + indices), at a load step. `$mesh`
+ * keeps its words, which is what a later `ModelBank.reshape` edits. It has no classic mesh: only GPU-driven views draw it.
+ */
+public function buildSkin(string $id, SkinMesh $mesh) : Model
+{
+    visu::profile::begin('model/skin');
+    SkinBuild $build = SkinBuild($mesh);
+    while (!$build->step()) {
+    }
+    $model = $build->model($id);
+    visu::profile::end();
+    return $model;
+}
+
+/**
+ * A box for each of `$joints` joints that holds nothing yet.
+ */
+internal function emptyReach(int32 $joints) : array<AABB>
+{
+    array<AABB> $reach = arr::room<AABB>($joints as usize);
+    for (int32 $j = 0; $j < $joints; $j++) {
+        $reach[] = AABB(Vec3(1000000000.0f), Vec3(-1000000000.0f));
+    }
+    return $reach;
+}
+
+/**
+ * `skinReach` for the vertices `$from` to `$to` of `$form`, in arena order: each joint's box grows
+ * by those it moves.
+ */
+internal function extendReach(const ModelForm& $form, array<AABB>& $reach, int32 $from, int32 $to) : void
+{
+    int32 $joints = $reach->count() as int32;
+    usize $stride = $form->stride as usize;
+    usize $end = ($to as usize) * $stride;
+    for (usize $at = ($from as usize) * $stride; $at < $end; $at = $at + $stride) {
+        $p = Vec3(
+            mem::bit_cast<float32, uint32>($form->words[$at]),
+            mem::bit_cast<float32, uint32>($form->words[$at + 1]),
+            mem::bit_cast<float32, uint32>($form->words[$at + 2])
+        );
+        uint32 $moved = $form->words[$at + 12];
+        uint32 $weights = $form->words[$at + 13];
+        for (int32 $i = 0; $i < 4; $i++) {
+            int32 $shift = $i * 8;
+            int32 $joint = (($moved >> $shift) & 255) as int32;
+            if ((($weights >> $shift) & 255) == 0 || $joint >= $joints) {
+                continue;
+            }
+            $reach->at($joint as usize)->extend(AABB($p, $p));
+        }
+    }
+}

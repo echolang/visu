@@ -1,0 +1,275 @@
+/**
+ * What stands under a roof: the height of the highest thing over every spot round the eye, drawn from
+ * straight above. Falling rain ends at it, its splashes stand on it, and what lies deeper stays dry.
+ * Only what rests is in it, and nothing cut out of a card: rain comes through a crown.
+ *
+ * It is drawn again when the eye has moved on, and every `SHELTER_FRAMES` frames for what was built or
+ * moved since. A `RenderFeature` asks for it (`ask`); a frame nobody asks draws nothing, and who never
+ * asks never makes the map at all.
+ * dcapture: `pool:shelter.map`.
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::geo::Frustum;
+use visu::math::{Mat4, Vec3, Vec4};
+
+/**
+ * Texels a side, and half the side in metres.
+ */
+internal const int32 SHELTER_SIZE = 768;
+internal const float32 SHELTER_HALF = 64.0f;
+
+/**
+ * Metres over the eye it looks down from, and how deep it looks.
+ */
+internal const float32 SHELTER_OVER = 60.0f;
+internal const float32 SHELTER_DEEP = 220.0f;
+
+/**
+ * Metres the eye moves before it is drawn anew, and the frames after which it is in any case.
+ */
+internal const float32 SHELTER_STEP = 8.0f;
+internal const uint64 SHELTER_FRAMES = 90;
+
+/**
+ * A ground of heights the map is laid on: the terrain's own height texture and how the world lies on it,
+ * as `RayHeightDesc` has it.
+ */
+public struct ShelterGround
+{
+    public Texture $height;
+
+    /**
+     * The world on the texture: size in metres in xy, offset in zw.
+     */
+    public Vec4 $map;
+    public Vec3 $origin;
+}
+
+/**
+ * Mirrors ShelterGroundUniforms in shelter_ground.frag.
+ */
+internal struct ShelterGroundUniforms
+{
+    /**
+     * xz the world middle of the map, y its top, w half its side.
+     */
+    public Vec4 $place;
+    public Vec4 $map;
+
+    /**
+     * xyz the ground's origin, w how deep the map looks.
+     */
+    public Vec4 $origin;
+}
+
+/**
+ * This frame's map, for the passes that ask it.
+ */
+public class ShelterData
+{
+    public const TextureRef $map;
+
+    public constructor(TextureRef $map)
+    {
+        $this->map = $map;
+    }
+}
+
+public class ShelterMap
+{
+    /**
+     * Off leaves everything out in the open.
+     */
+    public bool $enabled = true;
+    private Device $device;
+    private Texture? $map = null;
+    private array<ShelterGround> $grounds;
+    private Vec3 $centre = Vec3(0.0f, 0.0f, 0.0f);
+    private bool $drawn = false;
+    private uint64 $drawnAt = 0;
+    private bool $asked = false;
+
+    /**
+     * It is drawn this frame, and what the GPU scene culls for it.
+     */
+    internal bool $due = false;
+    internal Frustum? $frustum = null;
+    internal CameraUniforms? $camera = null;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->grounds = arr::room<ShelterGround>(4);
+    }
+
+    /**
+     * Have it in this frame.
+     */
+    public function ask() : void
+    {
+        $this->asked = true;
+    }
+
+    /**
+     * Whether somebody asked it for this frame, seen from `$eye`. The next frame has to be asked for anew.
+     */
+    internal function look(Vec3 $eye) : bool
+    {
+        bool $asked = $this->asked && $this->enabled;
+        $this->asked = false;
+        if (!$asked) {
+            $this->idle();
+            return false;
+        }
+
+        $this->want($eye);
+        return true;
+    }
+
+    private function want(Vec3 $eye) : void
+    {
+        $this->due = false;
+        $this->frustum = null;
+        $this->grounds->clear();
+        uint64 $frame = $this->device->frameIndex();
+        if ($this->drawn && $frame - $this->drawnAt < SHELTER_FRAMES && !shelterMoved($this->centre, $eye)) {
+            return;
+        }
+
+        if (!$this->drawn || shelterMoved($this->centre, $eye)) {
+            $this->centre = shelterCentre($eye);
+        }
+
+        $this->due = true;
+        $this->drawn = true;
+        $this->drawnAt = $frame;
+        Mat4 $space = shelterSpace($this->centre);
+        $this->camera = shadowUniforms($space, Mat4(), $space, $this->centre, SHELTER_SIZE);
+        $this->frustum = Frustum(zeroOne: $space);
+    }
+
+    /**
+     * Nobody asks: the next one who does gets a fresh map.
+     */
+    private function idle() : void
+    {
+        $this->due = false;
+        $this->frustum = null;
+        $this->drawn = false;
+    }
+
+    /**
+     * Lay it on `$ground`, for a drawer to call in `prepare` while `due`.
+     */
+    public function ground(ShelterGround $ground) : void
+    {
+        if ($this->due) {
+            $this->grounds[] = $ground;
+        }
+    }
+
+    internal const function groundCount() : usize
+    {
+        return $this->grounds->count();
+    }
+
+    internal const function groundAt(usize $i) : ShelterGround
+    {
+        return $this->grounds[$i];
+    }
+
+    internal function texture() : Texture
+    {
+        Texture $have = guard $this->map else {
+            TextureDesc $desc = TextureDesc($format: .depth32f, $width: SHELTER_SIZE, $height: SHELTER_SIZE);
+            $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET;
+            Texture $fresh = Texture($this->device, 'deferred.shelter', $desc);
+            $this->map = $fresh;
+            return $fresh;
+        }
+        return $have;
+    }
+
+    /**
+     * The map for a pass that reads it, asked for before it opens its encoder: it is bound even in a
+     * frame that never drew one.
+     */
+    public function readable() : Texture
+    {
+        Texture $map = $this->texture();
+        if ($map->state == ResourceState::undefined) {
+            $this->device->transitionTexture($map, .shaderRead);
+        }
+
+        return $map;
+    }
+
+    /**
+     * Where the map lies, seen from `$eye` (`u_shelter` in visu/shelter.glsl): xz its middle, y its
+     * top, w one over half its side. All zero in the open.
+     */
+    public const function place(Vec3 $eye) : Vec4
+    {
+        if (!$this->enabled || !$this->drawn) {
+            return Vec4(0.0f);
+        }
+
+        return Vec4($this->centre->x - $eye->x, $this->centre->y + SHELTER_OVER - $eye->y, $this->centre->z - $eye->z, 1.0f / SHELTER_HALF);
+    }
+
+    internal const function world() : Vec4
+    {
+        return Vec4($this->centre->x, $this->centre->y + SHELTER_OVER, $this->centre->z, SHELTER_HALF);
+    }
+
+    internal function destroy() : void
+    {
+        $this->map = dropTexture($this->map);
+        $this->drawn = false;
+    }
+}
+
+/**
+ * The middle of a map for somebody at `$eye`, on whole metres, so its texels stay where they were.
+ */
+internal function shelterCentre(Vec3 $eye) : Vec3
+{
+    return Vec3(math::floor($eye->x), math::floor($eye->y), math::floor($eye->z));
+}
+
+internal function shelterMoved(Vec3 $centre, Vec3 $eye) : bool
+{
+    return math::abs($eye->x - $centre->x) > SHELTER_STEP
+        || math::abs($eye->z - $centre->z) > SHELTER_STEP
+        || math::abs($eye->y - $centre->y) > SHELTER_STEP * 2.0f;
+}
+
+/**
+ * World to clip from straight above: x east, y (the map's v downward) along -z, depth down.
+ */
+internal function shelterSpace(Vec3 $centre) : Mat4
+{
+    float32 $s = 1.0f / SHELTER_HALF;
+    float32 $d = 1.0f / SHELTER_DEEP;
+    return Mat4(
+        Vec4($s, 0.0f, 0.0f, 0.0f),
+        Vec4(0.0f, 0.0f, -$d, 0.0f),
+        Vec4(0.0f, -$s, 0.0f, 0.0f),
+        Vec4(-$centre->x * $s, $centre->z * $s, ($centre->y + SHELTER_OVER) * $d, 1.0f)
+    );
+}
+
+test the_shelter_map_looks_straight_down
+{
+    Vec3 $eye = Vec3(100.4f, 20.0f, -30.0f);
+    Vec3 $c = shelterCentre($eye);
+    Mat4 $m = shelterSpace($c);
+    Vec4 $top = $m * Vec4($c->x, $c->y + SHELTER_OVER, $c->z, 1.0f);
+    Vec4 $corner = $m * Vec4($c->x + SHELTER_HALF, $c->y + SHELTER_OVER - SHELTER_DEEP, $c->z + SHELTER_HALF, 1.0f);
+    assert(math::abs($top->x) < 0.0001f && math::abs($top->y) < 0.0001f && math::abs($top->z) < 0.0001f);
+    assert(math::abs($corner->x - 1.0f) < 0.0001f && math::abs($corner->y + 1.0f) < 0.0001f && math::abs($corner->z - 1.0f) < 0.0001f);
+    assert(!shelterMoved($c, $eye) && shelterMoved($c, Vec3(110.0f, 20.0f, -30.0f)));
+}

@@ -1,0 +1,434 @@
+/**
+ * Finds the way through a `WalkGrid`: A* over its standing places, then the corners only. Either
+ * end may lie in the open ground outside the grid; the way enters or leaves over whichever edge is
+ * shortest. Loose things in the way, which the grid does not know, come along as boxes.
+ *
+ * One search serves every grid. It holds a few numbers a node (1.9 MB) and allocates nothing after
+ * its first long way. Cost: O(places looked at), at most a few milliseconds for a way there is none
+ * of; run it on a click or an edit, never every frame.
+ */
+
+namespace visu::nav;
+
+use visu::geo::AABB;
+use visu::math::Vec3;
+
+/**
+ * Metres round an end that is not a free place itself in which one is looked for.
+ */
+public const float32 WALK_SETTLE = 1.2f;
+
+private const int32 WALK_NODES = WALK_WIDE * WALK_WIDE * WALK_LEVELS;
+
+/**
+ * Metres between two looks along a straight way.
+ */
+private const float32 WALK_LOOK = 0.05f;
+
+private struct WalkOpen
+{
+    public float32 $cost;
+    public int32 $node;
+}
+
+public class WalkSearch
+{
+    private array<float32> $far;
+    private array<int32> $from;
+
+    /**
+     * The search a node was last reached in, so nothing is cleared between two.
+     */
+    private array<uint32> $seen;
+
+    /**
+     * The search something loose last stood near each cell in: only there it is asked what.
+     */
+    private array<uint32> $close;
+    private uint32 $turn = 0;
+    private array<WalkOpen> $open;
+    private array<int32> $way;
+
+    /**
+     * Places looked at by all searches so far: what they cost, for whoever spreads them over frames.
+     */
+    public int64 $looked = 0;
+
+    public constructor()
+    {
+        // one more than the grid has: an end outside it
+        $n = (WALK_NODES + 1) as usize;
+        $this->far = arr::room<float32>($n);
+        $this->from = arr::room<int32>($n);
+        $this->seen = arr::room<uint32>($n);
+        for (usize $i = 0; $i < $n; $i++) {
+            $this->far[] = 0.0f;
+            $this->from[] = -1;
+            $this->seen[] = 0;
+        }
+
+        $cells = (WALK_WIDE * WALK_WIDE) as usize;
+        $this->close = arr::room<uint32>($cells);
+        for (usize $i = 0; $i < $cells; $i++) {
+            $this->close[] = 0;
+        }
+
+        $this->open = arr::room<WalkOpen>(16384);
+        $this->way = arr::room<int32>(1024);
+    }
+
+    /**
+     * Fill `$out` with the corners from `$a` to `$b`, the last one where the way ends: `$b`, or the
+     * free place nearest it within `$within` metres. False, and nothing in `$out`, when there is no
+     * way.
+     */
+    public function route(
+        WalkGrid $grid,
+        Vec3 $a,
+        Vec3 $b,
+        const array<AABB>& $blocks,
+        array<Vec3>& $out,
+        float32 $within = WALK_SETTLE
+    ) : bool
+    {
+        $out->clear();
+        $this->turn++;
+        $this->open->clear();
+        $grid->join();
+        $this->mark($grid, $blocks);
+        bool $leaves = !$grid->covers($b->x, $b->z);
+        int32 $goal = WALK_NODES;
+        if (!$leaves) {
+            $goal = $grid->nodeNear($b, $within, $blocks);
+            if ($goal < 0) {
+                return false;
+            }
+        }
+
+        Vec3 $end = $b;
+        if (!$leaves) {
+            $end = $grid->place($goal);
+        }
+
+        if ($grid->covers($a->x, $a->z)) {
+            int32 $start = $grid->nodeNear($a, WALK_SETTLE, $blocks);
+            if ($start < 0 || ($goal != WALK_NODES && $grid->area($start) != $grid->area($goal))) {
+                return false;
+            }
+            $this->reach($start, -1, flat($a, $grid->place($start)), flat($grid->place($start), $end));
+        } else {
+            int32 $area = -1;
+            if (!$leaves) {
+                $area = $grid->area($goal);
+            }
+            $this->enter($grid, $a, $end, $area, $blocks);
+        }
+
+        if (!$this->walk($grid, $end, $goal, $blocks)) {
+            return false;
+        }
+
+        $this->corners($grid, $goal, $a, $b, $blocks, $out);
+        return true;
+    }
+
+    /**
+     * Remember which cells one of `$blocks` is near.
+     */
+    private function mark(const WalkGrid& $grid, const array<AABB>& $blocks) : void
+    {
+        $r = $grid->used;
+        float32 $wide = $grid->body->radius + WALK_CELL;
+        foreach ($blocks as const &$box) {
+            int32 $x0 = std::math::max($grid->cellX($box->min->x - $wide), $r->x0);
+            int32 $x1 = std::math::min($grid->cellX($box->max->x + $wide), $r->x1);
+            int32 $z0 = std::math::max($grid->cellZ($box->min->z - $wide), $r->z0);
+            int32 $z1 = std::math::min($grid->cellZ($box->max->z + $wide), $r->z1);
+            for (int32 $z = $z0; $z <= $z1; $z++) {
+                for (int32 $x = $x0; $x <= $x1; $x++) {
+                    $this->close[($z * WALK_WIDE + $x) as usize] = $this->turn;
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether something loose stands at `$node`, which is at `$at`.
+     */
+    private const function shut(const WalkGrid& $grid, int32 $node, Vec3 $at, const array<AABB>& $blocks) : bool
+    {
+        return $this->close[($node / WALK_LEVELS) as usize] == $this->turn && $grid->blocked($at, $blocks);
+    }
+
+    /**
+     * Start from every edge cell a straight line from `$a` reaches, of `$area` alone unless that is -1.
+     */
+    private function enter(const WalkGrid& $grid, Vec3 $a, Vec3 $end, int32 $area, const array<AABB>& $blocks) : void
+    {
+        $r = $grid->used;
+        for (int32 $x = $r->x0; $x <= $r->x1; $x++) {
+            $this->enterAt($grid, $x, $r->z0, $a, $end, $area, $blocks);
+            $this->enterAt($grid, $x, $r->z1, $a, $end, $area, $blocks);
+        }
+
+        for (int32 $z = $r->z0; $z <= $r->z1; $z++) {
+            $this->enterAt($grid, $r->x0, $z, $a, $end, $area, $blocks);
+            $this->enterAt($grid, $r->x1, $z, $a, $end, $area, $blocks);
+        }
+    }
+
+    private function enterAt(const WalkGrid& $grid, int32 $x, int32 $z, Vec3 $a, Vec3 $end, int32 $area, const array<AABB>& $blocks) : void
+    {
+        if (!facing($grid, $x, $z, $a)) {
+            return;
+        }
+
+        int32 $node = ($z * WALK_WIDE + $x) * WALK_LEVELS;
+        Vec3 $at = $grid->place($node);
+        if (!standing($grid, $node) || ($area >= 0 && $grid->area($node) != $area) || $this->shut($grid, $node, $at, $blocks)) {
+            return;
+        }
+        $this->reach($node, -1, flat($a, $at), flat($at, $end));
+    }
+
+    private function walk(const WalkGrid& $grid, Vec3 $end, int32 $goal, const array<AABB>& $blocks) : bool
+    {
+        $r = $grid->used;
+        while ($this->open->count() > 0) {
+            WalkOpen $top = $this->pop();
+            $this->looked++;
+            int32 $node = $top->node;
+            if ($node == $goal) {
+                return true;
+            }
+
+            Vec3 $at = $grid->place($node);
+            float32 $so = $this->far[$node as usize];
+            // reached again by a shorter way since it was put in
+            if ($top->cost > $so + flat($at, $end) + 0.001f) {
+                continue;
+            }
+
+            int32 $cell = $node / WALK_LEVELS;
+            int32 $x = $cell % WALK_WIDE;
+            int32 $z = $cell / WALK_WIDE;
+            if ($goal == WALK_NODES && ($x == $r->x0 || $x == $r->x1 || $z == $r->z0 || $z == $r->z1) && facing($grid, $x, $z, $end)) {
+                $this->reach(WALK_NODES, $node, $so + flat($at, $end), 0.0f);
+            }
+
+            int32 $left = $grid->step($x - 1, $z, $at->y);
+            int32 $right = $grid->step($x + 1, $z, $at->y);
+            int32 $back = $grid->step($x, $z - 1, $at->y);
+            int32 $ahead = $grid->step($x, $z + 1, $at->y);
+            $this->go($grid, $node, $left, $so + WALK_CELL, $end, $blocks);
+            $this->go($grid, $node, $right, $so + WALK_CELL, $end, $blocks);
+            $this->go($grid, $node, $back, $so + WALK_CELL, $end, $blocks);
+            $this->go($grid, $node, $ahead, $so + WALK_CELL, $end, $blocks);
+            // no cutting a corner
+            float32 $aslant = $so + WALK_CELL * 1.41421f;
+            if ($left >= 0 && $back >= 0) {
+                $this->go($grid, $node, $grid->step($x - 1, $z - 1, $at->y), $aslant, $end, $blocks);
+            }
+            if ($right >= 0 && $back >= 0) {
+                $this->go($grid, $node, $grid->step($x + 1, $z - 1, $at->y), $aslant, $end, $blocks);
+            }
+            if ($left >= 0 && $ahead >= 0) {
+                $this->go($grid, $node, $grid->step($x - 1, $z + 1, $at->y), $aslant, $end, $blocks);
+            }
+            if ($right >= 0 && $ahead >= 0) {
+                $this->go($grid, $node, $grid->step($x + 1, $z + 1, $at->y), $aslant, $end, $blocks);
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Step from `$node` to `$to`, `$far` metres from the start, unless there is nothing there, a way as short is
+     * known or something loose stands there. That is asked once a place, however many steps lead to it.
+     */
+    private function go(const WalkGrid& $grid, int32 $node, int32 $to, float32 $far, Vec3 $end, const array<AABB>& $blocks) : void
+    {
+        if ($to < 0) {
+            return;
+        }
+
+        usize $i = $to as usize;
+        if ($this->seen[$i] == $this->turn && $this->far[$i] <= $far) {
+            return;
+        }
+
+        Vec3 $next = $grid->place($to);
+        if ($this->seen[$i] != $this->turn && $this->shut($grid, $to, $next, $blocks)) {
+            // no way there is shorter than none
+            $this->seen[$i] = $this->turn;
+            $this->far[$i] = -1.0f;
+            return;
+        }
+
+        $this->reach($to, $node, $far, flat($next, $end));
+    }
+
+    /**
+     * Put `$node` on the list when this is the shortest way to it so far.
+     */
+    private function reach(int32 $node, int32 $from, float32 $far, float32 $left) : void
+    {
+        usize $i = $node as usize;
+        if ($this->seen[$i] == $this->turn && $this->far[$i] <= $far) {
+            return;
+        }
+
+        $this->seen[$i] = $this->turn;
+        $this->far[$i] = $far;
+        $this->from[$i] = $from;
+        $this->push(WalkOpen($far + $left, $node));
+    }
+
+    /**
+     * The way found, end to start, with only the places kept where it has to turn.
+     */
+    private function corners(const WalkGrid& $grid, int32 $goal, Vec3 $a, Vec3 $b, const array<AABB>& $blocks, array<Vec3>& $out) : void
+    {
+        $this->way->clear();
+        int32 $node = $goal;
+        if ($goal == WALK_NODES) {
+            $node = $this->from[$goal as usize];
+        }
+
+        while ($node >= 0) {
+            $this->way[] = $node;
+            $node = $this->from[$node as usize];
+        }
+
+        int32 $i = ($this->way->count() as int32) - 1;
+        Vec3 $first = $grid->place($this->way[$i]);
+        if ($i == 0 || flat($a, $first) > WALK_CELL) {
+            // not standing in its cell yet
+            $out[] = $first;
+        }
+
+        while ($i > 0) {
+            int32 $to = $i - 1;
+            while ($to > 0 && $this->straight($grid, $this->way[$i], $this->way[$to - 1], $blocks)) {
+                $to--;
+            }
+
+            $out[] = $grid->place($this->way[$to]);
+            $i = $to;
+        }
+
+        if ($goal == WALK_NODES) {
+            $out[] = $b;
+        }
+    }
+
+    /**
+     * Whether a body can walk straight from one place to the other and arrives on that storey.
+     */
+    private const function straight(const WalkGrid& $grid, int32 $a, int32 $b, const array<AABB>& $blocks) : bool
+    {
+        Vec3 $from = $grid->place($a);
+        Vec3 $to = $grid->place($b);
+        int32 $steps = std::math::ceil(flat($from, $to) / WALK_LOOK) as int32;
+        float32 $y = $from->y;
+        int32 $lastX = -1;
+        int32 $lastZ = -1;
+        for (int32 $i = 1; $i <= $steps; $i++) {
+            float32 $t = ($i as float32) / ($steps as float32);
+            int32 $x = $grid->cellX($from->x + ($to->x - $from->x) * $t);
+            int32 $z = $grid->cellZ($from->z + ($to->z - $from->z) * $t);
+            if ($x == $lastX && $z == $lastZ) {
+                continue;
+            }
+
+            $lastX = $x;
+            $lastZ = $z;
+            int32 $node = $grid->step($x, $z, $y);
+            if ($node < 0) {
+                return false;
+            }
+
+            $y = $grid->height($node);
+            if ($this->shut($grid, $node, $grid->place($node), $blocks)) {
+                return false;
+            }
+        }
+
+        return std::math::abs($y - $to->y) < 0.001f;
+    }
+
+    private function push(WalkOpen $in) : void
+    {
+        $this->open[] = $in;
+        usize $i = $this->open->count() - 1;
+        while ($i > 0) {
+            usize $up = ($i - 1) / 2;
+            if ($this->open[$up]->cost <= $in->cost) {
+                break;
+            }
+
+            $this->open[$i] = $this->open[$up];
+            $i = $up;
+        }
+
+        $this->open[$i] = $in;
+    }
+
+    private function pop() : WalkOpen
+    {
+        WalkOpen $top = $this->open[0];
+        usize $n = $this->open->count() - 1;
+        WalkOpen $last = $this->open[$n];
+        $this->open->remove($n);
+        if ($n == 0) {
+            return $top;
+        }
+
+        usize $i = 0;
+        while (true) {
+            usize $down = $i * 2 + 1;
+            if ($down >= $n) {
+                break;
+            }
+
+            if ($down + 1 < $n && $this->open[$down + 1]->cost < $this->open[$down]->cost) {
+                $down = $down + 1;
+            }
+
+            if ($this->open[$down]->cost >= $last->cost) {
+                break;
+            }
+
+            $this->open[$i] = $this->open[$down];
+            $i = $down;
+        }
+
+        $this->open[$i] = $last;
+        return $top;
+    }
+}
+
+private function flat(Vec3 $a, Vec3 $b) : float32
+{
+    float32 $dx = $a->x - $b->x;
+    float32 $dz = $a->z - $b->z;
+    return std::math::sqrt($dx * $dx + $dz * $dz);
+}
+
+/**
+ * Whether the edge cell lies on a side of the grid that `$at`, outside it, looks at.
+ */
+private function facing(const WalkGrid& $grid, int32 $x, int32 $z, Vec3 $at) : bool
+{
+    $r = $grid->used;
+    int32 $ax = $grid->cellX($at->x);
+    int32 $az = $grid->cellZ($at->z);
+    return $x == $r->x0 && $ax < $r->x0 || $x == $r->x1 && $ax > $r->x1
+        || $z == $r->z0 && $az < $r->z0 || $z == $r->z1 && $az > $r->z1;
+}
+
+private function standing(const WalkGrid& $grid, int32 $node) : bool
+{
+    return $grid->height($node) > -999999.0f;
+}

@@ -1,0 +1,386 @@
+/**
+ * What glossy things inside buildings reflect of the frame itself: sharper than a room's picture
+ * and with everything in it that moves, but only what is on screen. The lit frame is kept at half
+ * its size with five halvings beside it (gpu/ssr_levels.comp); the next frame traces a ray a texel
+ * at half resolution through its G-buffer (gpu/ssr_trace.comp) and reads what was there, as
+ * blurred as the surface is rough. `EnclosurePass` lays it over the room's picture.
+ *
+ * Runs while a building is in view; any other frame adds no pass and drops what was kept.
+ * dcapture: `pool:ssr.attachment.color_found`, `pool:ssr.light`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec3, Vec4, distance};
+
+private const int32 SCREEN_LEVELS = 6;
+
+/**
+ * Metres a ray goes.
+ */
+private const float32 SCREEN_REACH = 10.0f;
+
+/**
+ * The trace of this frame, for `EnclosurePass`: the screen's, or that of `ReflectionRays` over it.
+ */
+internal class ScreenFound
+{
+    public const TargetRef $target;
+    public const TextureRef $color;
+
+    /**
+     * By rays, so it has the lamps in it.
+     */
+    public const bool $traced;
+
+    public constructor(TargetRef $target, TextureRef $color, traced: bool $traced = false)
+    {
+        $this->traced = $traced;
+        $this->target = $target;
+        $this->color = $color;
+    }
+}
+
+/**
+ * `ssr_trace.comp`'s uniform (std140).
+ */
+internal struct ScreenTraceParams
+{
+    public Mat4 $before;
+    public Vec4 $size;
+    public Vec4 $ray;
+}
+
+/**
+ * `ssr_levels.comp`'s uniform (std140).
+ */
+internal struct ScreenLevelParams
+{
+    public int32[4] $level;
+
+    public constructor(int32 $wide, int32 $high, int32 $level, bool $more)
+    {
+        $this->level[0] = $wide;
+        $this->level[1] = $high;
+        $this->level[2] = $level;
+        if ($more) {
+            $this->level[3] = 1;
+        }
+    }
+}
+
+public class ScreenReflections
+{
+    public bool $enabled;
+    private Device $device;
+
+    /**
+     * The light kept, and whether it is last frame's, seen through `before` from `eye`.
+     */
+    internal Texture? $light = null;
+    private bool $filled = false;
+    internal Mat4 $before;
+    private Vec3 $eye;
+
+    /**
+     * Where along its first step this frame's rays start, 0 without a history to blend them.
+     */
+    internal float32 $offset = 0.0f;
+    internal float32 $dither = 0.0f;
+    private int64 $frame = 0;
+
+    /**
+     * The pool's names of the levels, built once.
+     */
+    internal array<string> $names;
+
+    public constructor(Device $device, bool $enabled)
+    {
+        $this->names = arr::room<string>(SCREEN_LEVELS as usize);
+        for (int32 $i = 0; $i < SCREEN_LEVELS; $i++) {
+            $this->names[] = "ssr.light{$i}";
+        }
+
+        $this->device = $device;
+        $this->enabled = $enabled;
+        $this->before = Mat4();
+        $this->eye = Vec3(0.0f);
+    }
+
+    /**
+     * Start a frame `$wide` by `$high`. Light kept at another size is dropped here, before `trace`
+     * counts on it: `keep` makes the texture new later in the same frame, ahead of the trace's work.
+     */
+    internal function begin(int32 $wide, int32 $high) : void
+    {
+        if (!$this->filled) {
+            return;
+        }
+
+        Texture $held = guard $this->light;
+        $this->filled = $held->desc->width == keptAcross(bloomSize($wide, 1)) && $held->desc->height == keptDown(bloomSize($high, 1));
+    }
+
+    /**
+     * Whether the light kept is that of the frame before the one `$camera` sees.
+     */
+    internal const function holds(CameraData $camera) : bool
+    {
+        return $this->enabled && $this->filled && !$camera->cut && distance($camera->position, $this->eye) <= HISTORY_CUT_METRES;
+    }
+
+    /**
+     * Trace this frame, when the last one was kept and the eye did not jump.
+     */
+    internal function trace(Pipeline $pipeline, DeferredGpu $gpu, Enclosures $enclosures, CameraData $camera, temporal: bool $temporal) : void
+    {
+        if (!$this->holds($camera)) {
+            return;
+        }
+
+        $this->offset = 0.0f;
+        $this->dither = 0.0f;
+        if ($temporal) {
+            $this->dither = 1.0f;
+            $this->offset = (($this->frame % 8) as float32) * 0.61803399f;
+        }
+
+        $pipeline->add(ScreenTracePass($gpu, $this, $enclosures));
+    }
+
+    /**
+     * Keep `$lit`, the frame before the tone map, for the next one. `$seen`: a building is in view.
+     */
+    internal function keep(Pipeline $pipeline, DeferredGpu $gpu, TextureRef $lit, CameraData $camera, int32 $wide, int32 $high, seen: bool $seen) : void
+    {
+        if (!$this->enabled || !$seen) {
+            $this->filled = false;
+            return;
+        }
+
+        $this->fit(bloomSize($wide, 1), bloomSize($high, 1));
+        $this->before = $camera->projectionView;
+        $this->eye = $camera->position;
+        $this->filled = true;
+        $this->frame++;
+        $pipeline->add(ScreenLightPass($gpu, $this, $lit, bloomSize($wide, 1), bloomSize($high, 1)));
+    }
+
+    private function fit(int32 $wide, int32 $high) : void
+    {
+        int32 $across = keptAcross($wide);
+        int32 $down = keptDown($high);
+        Texture? $old = $this->light;
+        if ($old != null) {
+            Texture $held = guard $old;
+            if ($held->desc->width == $across && $held->desc->height == $down) {
+                return;
+            }
+
+            $held->destroy();
+        }
+
+        TextureDesc $desc = TextureDesc($format: .rgba16f, $width: $across, $height: $down);
+        $desc->usage = TEXTURE_SAMPLED | TEXTURE_STORAGE | TEXTURE_TRANSFER_SRC;
+        $desc->label = 'ssr.light';
+        $this->light = Texture($this->device, 'ssr.light', $desc);
+    }
+
+    public function destroy() : void
+    {
+        $this->light?->destroy();
+        $this->light = null;
+        $this->filled = false;
+    }
+}
+
+/**
+ * The size of the kept light whose first level is `$wide` by `$high`: the halvings stand beside it.
+ */
+internal function keptAcross(int32 $wide) : int32
+{
+    return $wide + bloomSize($wide, 1);
+}
+
+internal function keptDown(int32 $high) : int32
+{
+    // the halvings, each rounded up, may stand a little higher than the first level
+    return std::math::max($high, stacked($high));
+}
+
+/**
+ * Lines the halvings of a level `$high` lines high take, stacked.
+ */
+internal function stacked(int32 $high) : int32
+{
+    int32 $sum = 0;
+    for (int32 $i = 1; $i < SCREEN_LEVELS; $i++) {
+        $sum = $sum + bloomSize($high, $i);
+    }
+
+    return $sum;
+}
+
+internal class ScreenTracePass : Pass
+{
+    private DeferredGpu $gpu;
+    private ScreenReflections $screen;
+    private Enclosures $enclosures;
+
+    /**
+     * What the kept light was seen through, taken now: `keep` puts this frame's there before any
+     * pass runs.
+     */
+    private Mat4 $before;
+
+    /**
+     * Its own, so that it needs no lookup to run.
+     */
+    private TargetRef? $target;
+
+    public constructor(DeferredGpu $gpu, ScreenReflections $screen, Enclosures $enclosures)
+    {
+        $this->target = null;
+        $this->before = $screen->before;
+        $this->gpu = $gpu;
+        $this->screen = $screen;
+        $this->enclosures = $enclosures;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.ssr';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $io->reads($gbuffer->material);
+        // the light it reads is last frame's: naming it here would order this pass after the one
+        // that writes this frame's
+        $options = TextureOptions($format: .rgba16f);
+        $options->storage = true;
+        TargetRef $target = $pipeline->createTarget('ssr', bloomSize($gbuffer->target->width, 1), bloomSize($gbuffer->target->height, 1));
+        $frame->set(ScreenFound($target, $pipeline->createColor($target, 'found', $options)));
+        $io->writes($target);
+        $this->target = $target;
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        TargetRef $own = guard $this->target;
+        RenderTarget $target = guard $ctx->pool->getTarget($own) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $to = $target->colors[0];
+        Texture $position = guard $ctx->pool->getTexture($gbuffer->position) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $normal = guard $ctx->pool->getTexture($gbuffer->normal) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $material = guard $ctx->pool->getTexture($gbuffer->material) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $light = guard $this->screen->light;
+        $wide = $to->desc->width;
+        $high = $to->desc->height;
+        $ctx->device->transitionTexture($to, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(sceneKernel($ctx->device, $ctx->device->gpuShaders, 'ssr_trace'));
+        $enc->upload(ScreenTraceParams(
+            $this->before,
+            Vec4($wide as float32, $high as float32, $light->desc->width as float32, $light->desc->height as float32),
+            Vec4(SCREEN_REACH, $this->screen->offset, $this->screen->dither, 0.0f)
+        ), slot: 0);
+        $enc->upload($ctx->frame->get<CameraData>()->uniforms(), slot: 1);
+        $this->enclosures->uploadViews($enc, 2);
+        $enc->bindTexture(0, $position, $this->gpu->point);
+        $enc->bindTexture(1, $normal, $this->gpu->point);
+        $enc->bindTexture(2, $material, $this->gpu->point);
+        $enc->bindTexture(3, $light, $this->gpu->linear);
+        $enc->bindStorageTexture(0, $to);
+        $enc->dispatch($wide as uint32, $high as uint32);
+        $enc->endCompute();
+        $ctx->device->transitionTexture($to, .shaderRead);
+        return .ok;
+    }
+}
+
+internal class ScreenLightPass : Pass
+{
+    private DeferredGpu $gpu;
+    private ScreenReflections $screen;
+    private TextureRef $lit;
+    private int32 $wide;
+    private int32 $high;
+
+    /**
+     * Each level once more on its own: the next is made from it, and one texture cannot be read
+     * and written at once.
+     */
+    private array<TargetRef> $steps;
+
+    public constructor(DeferredGpu $gpu, ScreenReflections $screen, TextureRef $lit, int32 $wide, int32 $high)
+    {
+        $this->gpu = $gpu;
+        $this->screen = $screen;
+        $this->lit = $lit;
+        $this->wide = $wide;
+        $this->high = $high;
+        $this->steps = arr::room<TargetRef>(SCREEN_LEVELS as usize);
+    }
+
+    public function name() : string
+    {
+        return 'deferred.ssr.light';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        $io->reads($this->lit);
+        Texture $kept = guard $this->screen->light;
+        $io->writes($pipeline->importTexture('ssr.light', $kept));
+        $options = TextureOptions($format: .rgba16f);
+        $options->storage = true;
+        for (int32 $i = 0; $i < SCREEN_LEVELS; $i++) {
+            TargetRef $step = $pipeline->createTarget($this->screen->names[$i as usize], bloomSize($this->wide, $i), bloomSize($this->high, $i));
+            $pipeline->createColor($step, 'color', $options);
+            $io->writes($step);
+            $this->steps[] = $step;
+        }
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        Texture $from = guard $ctx->pool->getTexture($this->lit) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $kept = guard $this->screen->light;
+        $ctx->device->transitionTexture($kept, .storage);
+        for (int32 $i = 0; $i < SCREEN_LEVELS; $i++) {
+            RenderTarget $step = guard $ctx->pool->getTarget($this->steps[$i as usize]) else ($e) {
+                return .error(.pool($e));
+            }
+            Texture $to = $step->colors[0];
+            // a level each: the next one samples it, and that takes the end of this encoder
+            $ctx->device->transitionTexture($to, .storage);
+            ComputeEncoder $enc = $ctx->beginCompute();
+            $enc->setKernel(sceneKernel($ctx->device, $ctx->device->gpuShaders, 'ssr_levels'));
+            $enc->upload(ScreenLevelParams($this->wide, $this->high, $i, $i + 1 < SCREEN_LEVELS), slot: 0);
+            $enc->bindTexture(0, $from, $this->gpu->linear);
+            $enc->bindStorageTexture(0, $kept);
+            $enc->bindStorageTexture(1, $to);
+            $enc->dispatch($to->desc->width as uint32, $to->desc->height as uint32);
+            $enc->endCompute();
+            $ctx->device->transitionTexture($to, .shaderRead);
+            $from = $to;
+        }
+
+        $ctx->device->transitionTexture($kept, .shaderRead);
+        return .ok;
+    }
+}

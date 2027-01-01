@@ -1,0 +1,33 @@
+#version 450
+
+// visu::graphics::BloomPass, one step back up: this level's own image with a share of the wider
+// ones, which arrive through a 3 x 3 tent so no texel of a small level shows.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std140, set = 0, binding = 0) uniform BloomParams {
+    // xy the size written, zw one texel of the wider image
+    vec4 u_size;
+    // y the share the wider ones get
+    vec4 u_step;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D u_wide;
+layout(set = 1, binding = 1) uniform sampler2D u_own;
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_to;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, ivec2(u_size.xy)))) {
+        return;
+    }
+    vec2 uv = (vec2(p) + 0.5) / u_size.xy;
+    vec3 wide = vec3(0.0);
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float weight = float((2 - abs(x)) * (2 - abs(y))) / 16.0;
+            wide += weight * textureLod(u_wide, uv + vec2(x, y) * u_size.zw, 0.0).rgb;
+        }
+    }
+    imageStore(u_to, p, vec4(mix(texelFetch(u_own, p, 0).rgb, wide, u_step.y), 1.0));
+}

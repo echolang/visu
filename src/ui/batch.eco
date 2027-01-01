@@ -20,7 +20,8 @@ internal struct UiVertex
     public Vec4 $color;
     public Vec4 $clip;
     /**
-     * Source rect (u, v, w, h) a tiled quad wraps inside. Zero for every other shape.
+     * Source rect (u, v, w, h) a tiled quad wraps inside; for an arc the way to its middle and
+     * whether its ends are round. Zero for every other shape.
      */
     public Vec4 $region;
 }
@@ -152,6 +153,111 @@ internal function emitShapedBox(
         $shape,
         $col,
         $clip
+    );
+}
+
+/**
+ * A straight line with round ends.
+ */
+internal function emitLine(UiBatch $b, Vec2 $from, Vec2 $to, float32 $wide, Color $color, Vec4 $clip, float32 $pad) : void
+{
+    if ($wide <= 0.0f || $color->a <= 0.0f) {
+        return;
+    }
+
+    Vec2 $way = $to - $from;
+    float32 $long = visu::math::length($way);
+    Vec2 $along = Vec2(1.0f, 0.0f);
+    if ($long > 0.0001f) {
+        $along = $way * (1.0f / $long);
+    }
+
+    Vec2 $across = Vec2(0.0f - $along->y, $along->x);
+    Vec2 $mid = ($from + $to) * 0.5f;
+    float32 $r = $wide * 0.5f;
+    float32 $hx = $long * 0.5f + $r + $pad;
+    float32 $hy = $r + $pad;
+    Vec2 $a = $along * $hx;
+    Vec2 $c = $across * $hy;
+    pushQuad(
+        $b,
+        $mid - $a - $c,
+        $mid + $a - $c,
+        $mid + $a + $c,
+        $mid - $a + $c,
+        Vec2(0.0f - $hx, 0.0f - $hy),
+        Vec2($hx, 0.0f - $hy),
+        Vec2($hx, $hy),
+        Vec2(0.0f - $hx, $hy),
+        Vec4($long * 0.5f + $r, $r, $r, 1.0f),
+        $color->premultiplied(),
+        $clip
+    );
+}
+
+/**
+ * Any four corners in turn, filled. Its edges are lines a pixel wide, so they are as smooth as a line's.
+ */
+internal function emitPatch(UiBatch $b, Vec2 $p0, Vec2 $p1, Vec2 $p2, Vec2 $p3, Color $color, Vec4 $clip, float32 $pad) : void
+{
+    if ($color->a <= 0.0f) {
+        return;
+    }
+
+    // the middle of a huge box: covered everywhere
+    Vec2 $in = Vec2(0.0f);
+    pushQuad($b, $p0, $p1, $p2, $p3, $in, $in, $in, $in, Vec4(1000.0f, 1000.0f, 0.0f, 1.0f), $color->premultiplied(), $clip);
+    if ($color->a < 1.0f) {
+        return;
+    }
+
+    emitLine($b, $p0, $p1, $pad, $color, $clip, $pad);
+    emitLine($b, $p1, $p2, $pad, $color, $clip, $pad);
+    emitLine($b, $p2, $p3, $pad, $color, $clip, $pad);
+    emitLine($b, $p3, $p0, $pad, $color, $clip, $pad);
+}
+
+/**
+ * An arc in one quad. `$mid` is the unit way from `$centre` to the arc's middle, y down, `$half`
+ * half its sweep in radians.
+ */
+internal function emitArc(
+    UiBatch $b,
+    Vec2 $centre,
+    float32 $radius,
+    float32 $width,
+    Vec2 $mid,
+    float32 $half,
+    bool $round,
+    Color $color,
+    Vec4 $clip,
+    float32 $pad
+) : void
+{
+    if ($radius <= 0.0f || $width <= 0.0f || $half <= 0.0f || $color->a <= 0.0f) {
+        return;
+    }
+
+    float32 $r = $radius + $width * 0.5f + $pad;
+    float32 $ends = 0.0f;
+    if ($round) {
+        $ends = 1.0f;
+    }
+
+    pushQuad(
+        $b,
+        Vec2($centre->x - $r, $centre->y - $r),
+        Vec2($centre->x + $r, $centre->y - $r),
+        Vec2($centre->x + $r, $centre->y + $r),
+        Vec2($centre->x - $r, $centre->y + $r),
+        Vec2(0.0f - $r, 0.0f - $r),
+        Vec2($r, 0.0f - $r),
+        Vec2($r, $r),
+        Vec2(0.0f - $r, $r),
+        Vec4($radius, $width * 0.5f, $half, 6.0f),
+        $color->premultiplied(),
+        $clip,
+        Vec4($mid->x, $mid->y, $ends, 0.0f)
     );
 }
 
@@ -347,6 +453,11 @@ internal class UiGpu
     public Font $regular;
     public Font $semibold;
 
+    /**
+     * The app's own, for titles (`Ui.loadDisplay`).
+     */
+    public Font? $display = null;
+
     public constructor(
         ShaderProgram $program,
         GpuPass $pass,
@@ -415,6 +526,9 @@ internal function uiMakeGpu(
     $px[] = 255;
     $tex->upload(0, $px->data(), 4, 4);
     $device->transitionTexture($tex, ResourceState::shaderRead);
+    // an atlas cooked with mips is drawn well under its size; a texture without them samples as before
+    SamplerDesc $smooth = SamplerDesc();
+    $smooth->min = .linearMipmapLinear;
     SamplerDesc $point = SamplerDesc();
     $point->min = .nearest;
     $point->mag = .nearest;
@@ -422,7 +536,7 @@ internal function uiMakeGpu(
         $prog,
         $pass,
         $tex,
-        $device->createSampler(SamplerDesc()),
+        $device->createSampler($smooth),
         $device->createSampler($point),
         $canvas,
         $regular,
@@ -430,10 +544,14 @@ internal function uiMakeGpu(
     ));
 }
 
-internal function uiFont(Ui $ui, bool $bold) : Font?
+internal function uiFont(Ui $ui, bool $bold, display: bool $display = false) : Font?
 {
     UiGpu $g = guard $ui->gpu else {
         return null;
+    }
+
+    if ($display && $g->display != null) {
+        return $g->display;
     }
 
     if ($bold) {
@@ -464,8 +582,8 @@ internal function flushBatch(Ui $ui, RenderEncoder $enc) : void
     uint64 $ib = ($ni as uint64) * (mem::size<uint32>() as uint64);
     TransientSlice $vs = $ui->device->allocTransient($vb, 16);
     TransientSlice $is = $ui->device->allocTransient($ib, 4);
-    mem::copy<UiVertex>(ptr<UiVertex>($vs->data:$), $batch->verts->data(), $nv);
-    mem::copy<uint32>(ptr<uint32>($is->data:$), $batch->indices->data(), $ni);
+    $vs->write<UiVertex>($batch->verts->data(), $nv);
+    $is->write<uint32>($batch->indices->data(), $ni);
     $enc->setVertexTransient(0, $vs);
     $enc->setIndexTransient($is, .uint32);
     $enc->setViewport(0, 0, $enc->width(), $enc->height());

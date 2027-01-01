@@ -1,0 +1,278 @@
+/**
+ * A model that changes level dissolves from one to the other: no pixel is left out on the way, a
+ * turn runs it backwards, a jump ends it at once, and past its cull distance it fades to nothing. Through
+ * a long lens it stands as near as `LensView` says.
+ */
+
+use visu::asset::{Assets, CookedModel, ModelLodDesc, ModelPrimitive, LEVEL_FOCAL, errorAt};
+use visu::components::StaticModel;
+use visu::ecs::{Entities, Entity};
+use visu::geo::{AABB, Pose, Transform};
+use visu::graphics::{
+    Camera, CameraData, DeferredRenderer, DirectionalLight, LensView, LevelRule, Material, Model, ModelBank, Pipeline, Projection, RenderContext,
+    TargetRef, buildModel
+};
+use visu::math::{Quat, Vec3, radians};
+use visu::system::ModelSystem;
+
+/**
+ * Where the far level takes over, and where the one that ends is gone.
+ */
+internal const float32 FADE_SWITCH = 10.0f;
+internal const float32 FADE_GONE = 14.0f;
+
+/**
+ * A tenth of the fade of 0.3 s.
+ */
+internal const int64 FADE_STEP_NS = 30000000;
+
+/**
+ * What the middle 16 x 16 pixels show, in shares.
+ */
+internal struct FadeSeen
+{
+    public float32 $near = 0.0f;
+    public float32 $far = 0.0f;
+    public float32 $none = 0.0f;
+}
+
+internal class FadeStage
+{
+    public GpuContext $gpu;
+    public Entities $world;
+    public Assets $assets;
+    public DeferredRenderer $renderer;
+    public ModelBank $bank;
+    public ModelSystem $models;
+    public Camera $camera;
+    public LevelRule $rule;
+    public bool $lens = false;
+    public int32 $lines = 1440;
+
+    public constructor(GpuContext $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->rule = LevelRule();
+        $this->world = Entities();
+        $this->assets = Assets($gpu->device);
+        $this->renderer = DeferredRenderer($gpu->device);
+        $this->bank = ModelBank($gpu->device, $this->assets);
+        $this->camera = Camera(Projection::perspective);
+        guard $this->renderer->load() else ($e) {
+            die($e->message());
+        }
+        $this->renderer->sun = DirectionalLight(Vec3(0.0f, 0.0f, -1.0f), Vec3(1.0f), 3.0f);
+        $this->renderer->renderSkybox = false;
+        $this->renderer->scene->lodFade = 0.3f;
+        $this->models = ModelSystem($this->bank, $this->renderer, AABB(Vec3(-60.0f), Vec3(60.0f)));
+        $this->renderer->attach($this->models);
+        $this->stock('cut', 0.0f, 0.5f, 0);
+        $this->stock('solid', 0.0f, 0.0f, 0);
+        $this->stock('ends', FADE_GONE, 0.0f, 0);
+        $this->stock('pictured', 0.0f, 0.0f, 3);
+        $this->models->register($this->world);
+    }
+
+    /**
+     * A box, red up to `FADE_SWITCH` and blue past it, or white where the far level is an impostor
+     * of `$pictures` a side.
+     */
+    private function stock(string $id, float32 $cull, float32 $cutoff, int32 $pictures) : void
+    {
+        CookedModel $shape = boxModel('near', Vec3(-2.0f, -2.0f, -0.2f), Vec3(2.0f, 2.0f, 0.2f));
+        $shape->slots[] = 'far';
+        $shape->cullDistance = $cull;
+        ModelLodDesc $far = ModelLodDesc();
+        $far->error = errorAt(FADE_SWITCH);
+        $far->bounds = $shape->bounds;
+        ModelPrimitive $all = ModelPrimitive(1, 0, 36);
+        if ($pictures > 0) {
+            // the face toward the eye alone is its square
+            $all = ModelPrimitive(1, 24, 6);
+        }
+        $far->primitives[] = $all;
+        $shape->lods[] = $far;
+        Model $model = buildModel($this->assets, $id, $shape);
+        Material $red = Material(id: "{$id}.near");
+        $red->diffuseColor = Vec3(0.8f, 0.0f, 0.0f);
+        $red->alphaCutoff = $cutoff;
+        Material $blue = Material(id: "{$id}.far");
+        $blue->diffuseColor = Vec3(0.0f, 0.0f, 0.8f);
+        $blue->alphaCutoff = $cutoff;
+        $blue->impostor = $pictures;
+        $model->materials[0] = $red;
+        $model->materials[1] = $blue;
+        $this->bank->adopt($model);
+    }
+
+    /**
+     * One frame, a tenth of a fade after the last one, `$away` metres from its front face.
+     */
+    public function frame(float32 $away) : FadeSeen
+    {
+        visu::runtime::stepClock(FADE_STEP_NS);
+        drawFade($this, Pose(Vec3(0.0f, 0.0f, $away + 0.2f), Quat(), Vec3(1.0f)));
+        $this->world->roll();
+        array<uint8> $pixels = $this->gpu->readOffscreen('lodfade');
+        FadeSeen $seen = FadeSeen();
+        for (int32 $y = 24; $y < 40; $y++) {
+            for (int32 $x = 24; $x < 40; $x++) {
+                usize $at = (($y * 64 + $x) * 4) as usize;
+                int32 $r = $pixels[$at] as int32;
+                int32 $b = $pixels[$at + 2] as int32;
+                if ($r > $b + 40) {
+                    $seen->near = $seen->near + 1.0f / 256.0f;
+                } else if ($b > 100) {
+                    $seen->far = $seen->far + 1.0f / 256.0f;
+                } else {
+                    $seen->none = $seen->none + 1.0f / 256.0f;
+                }
+            }
+        }
+        return $seen;
+    }
+
+    public function frames(float32 $away, int32 $count) : FadeSeen
+    {
+        FadeSeen $seen = FadeSeen();
+        for (int32 $i = 0; $i < $count; $i++) {
+            $seen = $this->frame($away);
+        }
+        return $seen;
+    }
+}
+
+private function drawFade(FadeStage $stage, Pose $eye) : void
+{
+    $stage->gpu->runFrame(function(Pipeline $p, RenderContext $ctx) : void {
+        TargetRef $out = offscreen64($p, 'lodfade');
+        CameraData $data = $stage->camera->data($eye, 64, 64, 1.0f, 1.0f, 0.0f);
+        if ($stage->lens) {
+            $data->lens = LensView($data->position, $data->view, $data->projection, $stage->lines, $stage->rule);
+        }
+        $ctx->frame->set($data);
+        $stage->renderer->render($ctx, $out);
+    });
+}
+
+private function fadeSays(string $what, const FadeSeen& $seen) : void
+{
+    echo "lodfade: {$what}: near {$seen->near:.2f}, far {$seen->far:.2f}, nothing {$seen->none:.2f}";
+}
+
+/**
+ * There, back in the middle of it, and there again.
+ */
+private function fadeWalk(FadeStage $stage, string $id) : void
+{
+    Entity $e = $stage->world->create();
+    $stage->world->attach($e, Transform());
+    $stage->world->attach($e, StaticModel($id));
+
+    // it comes up in the level of its distance, whole
+    for (int32 $i = 0; $i < 4; $i++) {
+        $seen = $stage->frame(FADE_SWITCH + 0.5f);
+        assert($seen->near == 0.0f, 'what comes into sight does not fade');
+        assert($i < 3 || $seen->far == 1.0f, 'it stands there after a few frames');
+    }
+
+    $seen = $stage->frame(FADE_SWITCH - 1.0f);
+    fadeSays("{$id} after a jump", $seen);
+    assert($seen->near == 1.0f, 'a jump ends the fade in its frame');
+
+    $seen = $stage->frames(FADE_SWITCH + 0.29f, 4);
+    assert($seen->near == 1.0f, 'just past the distance it keeps its level');
+
+    $seen = $stage->frames(FADE_SWITCH + 0.32f, 5);
+    fadeSays("{$id} halfway", $seen);
+    assert($seen->none == 0.0f, 'no pixel is left out');
+    assert($seen->far > 0.35f && $seen->far < 0.65f, 'half the pixels show the new level');
+
+    $seen = $stage->frame(FADE_SWITCH - 0.02f);
+    fadeSays("{$id} turning back", $seen);
+    assert($seen->none == 0.0f, 'nor on the way back');
+    assert($seen->far > 0.05f && $seen->far < 0.35f, 'it goes back from where it was');
+    $seen = $stage->frames(FADE_SWITCH - 0.02f, 3);
+    assert($seen->near == 1.0f, 'and ends where it came from');
+
+    $stage->frames(FADE_SWITCH + 0.29f, 2);
+    $seen = $stage->frames(FADE_SWITCH + 0.32f, 11);
+    assert($seen->far == 1.0f, 'a whole fade ends in the new level');
+    $stage->world->destroy($e);
+    $stage->frames(FADE_SWITCH, 2);
+}
+
+/**
+ * The kernels switch where `LensView` says the far level begins.
+ */
+private function fadeThroughLens(FadeStage $stage) : void
+{
+    Entity $e = $stage->world->create();
+    $stage->world->attach($e, Transform());
+    $stage->world->attach($e, StaticModel('solid'));
+    $stage->camera->fov = 10.0f;
+    $seen = $stage->frames(FADE_SWITCH * 2.0f, 4);
+    assert($seen->far == 1.0f, 'by metres it is far');
+    $stage->lens = true;
+    $seen = $stage->frames(FADE_SWITCH * 2.0f, 2);
+    assert($seen->near == 1.0f, 'the lens brings it near');
+    // at the reference, on more lines and on fewer, which leave it to the lens
+    for (int32 $lines = 2160; $lines >= 720; $lines = $lines - 720) {
+        $stage->lines = $lines;
+        float32 $metres = FADE_SWITCH * (std::math::max($lines, 1440) as float32) * 0.5f / std::math::tan(radians(5.0f)) as float32 / LEVEL_FOCAL;
+        $seen = $stage->frames($metres + 0.05f, 2);
+        fadeSays("past the switch of a lens on {$lines} lines", $seen);
+        assert($seen->far == 1.0f, 'past where the lens puts the switch');
+        $seen = $stage->frames($metres - 0.05f, 2);
+        fadeSays("short of the switch of a lens on {$lines} lines", $seen);
+        assert($seen->near == 1.0f, 'and short of it');
+    }
+
+    // a wide lens on few lines: a coarser level does sooner, by as much as it is let
+    $stage->camera->fov = 65.0f;
+    $stage->lines = 720;
+    $stage->rule->coarsest = 1.5f;
+    $seen = $stage->frames(FADE_SWITCH / 1.5f + 0.05f, 2);
+    fadeSays('past the switch of a small picture', $seen);
+    assert($seen->far == 1.0f, 'the coarse level does sooner');
+    $seen = $stage->frames(FADE_SWITCH / 1.5f - 0.05f, 2);
+    assert($seen->near == 1.0f, 'and no sooner than that');
+    $stage->rule->coarsest = 1.0f;
+    $seen = $stage->frames(FADE_SWITCH - 0.05f, 2);
+    assert($seen->near == 1.0f, 'nothing is given up unasked');
+    $stage->world->destroy($e);
+}
+
+public function checkLodFade(GpuContext $gpu) : void
+{
+    visu::runtime::pinClock();
+    FadeStage $stage = FadeStage($gpu);
+    fadeWalk($stage, 'cut');
+    fadeWalk($stage, 'solid');
+    fadeWalk($stage, 'pictured');
+
+    Entity $e = $stage->world->create();
+    $stage->world->attach($e, Transform());
+    $stage->world->attach($e, StaticModel('ends'));
+    $seen = $stage->frames(FADE_GONE + 0.40f, 1);
+    $seen = $stage->frames(FADE_GONE - 1.0f, 4);
+    assert($seen->far == 1.0f, 'it stands short of its cull distance');
+    $stage->frames(FADE_GONE + 0.41f, 2);
+    $seen = $stage->frames(FADE_GONE + 0.44f, 5);
+    fadeSays('ends halfway', $seen);
+    assert($seen->none > 0.35f && $seen->none < 0.65f, 'it fades to nothing');
+    $seen = $stage->frames(FADE_GONE + 0.44f, 7);
+    assert($seen->none == 1.0f, 'and is gone');
+    $stage->frames(FADE_GONE - 0.41f, 1);
+    $seen = $stage->frames(FADE_GONE - 1.0f, 2);
+    assert($seen->far == 1.0f, 'it comes back');
+
+    // without a fade every level switches in one frame, right at its distance
+    $stage->renderer->scene->lodFade = 0.0f;
+    $seen = $stage->frame(FADE_SWITCH + 0.02f);
+    assert($seen->far == 1.0f, 'the far level, whole');
+    $seen = $stage->frame(FADE_SWITCH - 0.02f);
+    assert($seen->near == 1.0f, 'the near level, whole');
+    fadeThroughLens($stage);
+    $stage->bank->destroy();
+}

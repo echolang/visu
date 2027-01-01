@@ -1,0 +1,235 @@
+/**
+ * The hairs of whoever is near. A skinned model that carries `StrandSet`s shows them while its
+ * nearest level does, over the hair cards that level keeps: `strand_pull.vert` grows each hair
+ * between the two edges of a card the arena holds, so a pose, a slider or a blink moves the hair
+ * without a word uploaded. A rooted set grows from the skin itself (`strand_root.vert`). One instanced draw
+ * a set. With nobody near it does nothing.
+ *
+ * `ModelSystem` owns it: `collect` as the skins are packed, `record` inside its G-buffer draws.
+ */
+
+namespace visu::system;
+
+use std::math;
+use visu::geo::AABB;
+use visu::graphics::{
+    CameraData, Device, GpuPass, Model, ModelBank, Raster, RenderEncoder, SKIN_PALETTE_SLOT, ShaderProgram, StrandSet, TransientSlice,
+    LensView, VertexLayout, lodIndex
+};
+use visu::math::{Mat4, Vec3, Vec4, length};
+
+/**
+ * A set as the shader reads it (strand_pull.vert, `StrandDraw`).
+ */
+internal struct StrandDrawData
+{
+    public Mat4 $model;
+    public Mat4 $before;
+    public uint32 $firstWord;
+    public uint32 $stride;
+    public uint32 $firstSet;
+    public uint32 $locks;
+    public uint32 $palette;
+
+    /**
+     * Last frame's first palette row plus one, or 0 when it is not in the ring.
+     */
+    public uint32 $paletteBefore;
+    public uint32 $material;
+    public uint32 $segments;
+    public Vec4 $shape;
+}
+
+internal struct StrandDraw
+{
+    public StrandDrawData $data;
+    public int32 $hairs;
+    public bool $rooted;
+}
+
+/**
+ * Half heights of the picture a metre of hair has to fill to show every hair; at half of that it has
+ * half of them, each twice as wide on the head.
+ */
+private const float32 STRANDS_WHOLE = 5.9f;
+
+/**
+ * Of a rooted set's hairs this share is always drawn, and the pixels one is wide at least where frames are gathered.
+ */
+private const float32 ROOTED_LEAST = 0.30f;
+private const float32 ROOTED_PIXELS = 0.55f;
+
+public class HairStrands
+{
+    /**
+     * Off, a model's strands are not drawn. Whoever builds models then has to leave their cards in.
+     */
+    public bool $on = true;
+
+    /**
+     * Hairs a lock has against what its set asks for.
+     */
+    public float32 $density = 1.0f;
+
+    /**
+     * Metres: a hair's radius, how thick a lock is, how far a hair wanders; and the pixels a hair is
+     * wide at least.
+     */
+    public Vec4 $shape = Vec4(0.000050f, 0.0030f, 0.00030f, 0.85f);
+
+    /**
+     * Hairs drawn last frame.
+     */
+    public int32 $drawn = 0;
+    private array<StrandDraw> $draws;
+    private Device $device;
+    private GpuPass? $plain = null;
+    private GpuPass? $moving = null;
+    private GpuPass? $rooted = null;
+    private GpuPass? $rootedMoving = null;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->draws = arr::room<StrandDraw>(16);
+    }
+
+    public function begin() : void
+    {
+        $this->draws->clear();
+        $this->drawn = 0;
+        if ($this->plain == null) {
+            $this->plain = $this->pass('strand_pull');
+            $this->moving = $this->pass('strand_pull+motion');
+            $this->rooted = $this->pass('strand_root');
+            $this->rootedMoving = $this->pass('strand_root+motion');
+        }
+    }
+
+    /**
+     * Take `$model`'s strands along if it stands near enough to show its nearest level.
+     * `$zoom` is the lens: half heights of the picture a metre fills from a metre away. `$lens` says which level shows.
+     * `$paletteBefore` is last frame's first palette row plus one, or 0.
+     */
+    public function collect(
+        ModelBank $bank,
+        Model $model,
+        const AABB& $bounds,
+        Vec3 $eye,
+        float32 $zoom,
+        const LensView& $lens,
+        float32 $lodBias,
+        const Mat4& $world,
+        const Mat4& $before,
+        uint32 $palette,
+        uint32 $paletteBefore
+    ) : void {
+        if (!$this->on || $model->strandSets->empty()) {
+            return;
+        }
+
+        float32 $away = length($bounds->closest($eye) - $eye);
+        int32 $level = lodIndex($model->lods, $lens->seen($bounds), $lodBias);
+
+        visu::graphics::ArenaModel $placed = guard $model->arena else {
+            return;
+        }
+        float32 $share = math::min($zoom / math::max($away, 0.01f) / STRANDS_WHOLE, 1.0f) * $this->density;
+        foreach ($model->strandSets as const &$set) {
+            if ($level >= $set->levels) {
+                continue;
+            }
+
+            Vec4 $shape = $this->shape;
+            int32 $hairs = $set->locks * math::max(math::round(($set->hairs as float32) * $share) as int32, 2);
+            if ($set->rooted) {
+                // fewer, each as much wider: what they cover stays
+                float32 $kept = math::clamp($share, ROOTED_LEAST, 1.0f);
+                $hairs = (($set->locks as float32) * $kept) as int32;
+                $shape = Vec4(1.0f / $kept, ROOTED_PIXELS, 0.0f, 0.0f);
+            }
+            $this->drawn = $this->drawn + $hairs;
+            $this->draws[] = StrandDraw(
+                StrandDrawData(
+                    $world,
+                    $before,
+                    $placed->firstWord as uint32,
+                    $placed->stride as uint32,
+                    ($placed->firstStrand + $set->first) as uint32,
+                    $set->locks as uint32,
+                    $palette,
+                    $paletteBefore,
+                    $bank->materialOf($model, $set->slot)->index as uint32,
+                    $set->segments as uint32,
+                    $shape
+                ),
+                $hairs,
+                $set->rooted
+            );
+        }
+    }
+
+    /**
+     * Draw what was collected into the open G-buffer, its camera bound at slot 1.
+     */
+    public function record(RenderEncoder $enc, ModelBank $bank, TransientSlice? $palette, bool $motion) : void
+    {
+        if ($this->draws->empty()) {
+            return;
+        }
+
+        TransientSlice $rows = guard $palette else {
+            return;
+        }
+        visu::profile::begin('strands');
+        if ($motion) {
+            $this->recordOf($enc, $bank, $rows, $this->moving, rooted: false);
+            $this->recordOf($enc, $bank, $rows, $this->rootedMoving, rooted: true);
+        } else {
+            $this->recordOf($enc, $bank, $rows, $this->plain, rooted: false);
+            $this->recordOf($enc, $bank, $rows, $this->rooted, rooted: true);
+        }
+        visu::profile::end();
+    }
+
+    private function recordOf(RenderEncoder $enc, ModelBank $bank, const TransientSlice& $rows, GpuPass? $with, rooted: bool $rooted) : void
+    {
+        GpuPass $pass = guard $with else {
+            return;
+        }
+
+        bool $begun = false;
+        foreach ($this->draws as const &$draw) {
+            if ($draw->rooted != $rooted) {
+                continue;
+            }
+
+            if (!$begun) {
+                $begun = true;
+                $this->begun($enc, $bank, $rows, $pass);
+            }
+            $enc->upload($draw->data, slot: 0);
+            $enc->draw(0, ($draw->data->segments as int32) * 2 + 2, $draw->hairs);
+        }
+    }
+
+    private function begun(RenderEncoder $enc, ModelBank $bank, const TransientSlice& $rows, GpuPass $pass) : void
+    {
+        $pass->bind($enc);
+        $enc->bindStorage(SKIN_PALETTE_SLOT, transient: $rows);
+        $enc->bindStorage(0, $bank->arena->vertices());
+        $enc->bindStorage(1, $bank->arena->detailBuffer());
+        $enc->bindStorage(8, $bank->materialTable());
+        $enc->bindTextureTable($bank->textureTable());
+    }
+
+    private function pass(const string& $name) : GpuPass
+    {
+        ShaderProgram $program = guard $this->device->gpuShaders->program($this->device, $name) else ($e) {
+            die($e->message());
+        }
+        Raster $raster = Raster::opaque();
+        $raster->cull = .none;
+        return GpuPass($program, VertexLayout::none(), $raster, topology: .triangleStrip);
+    }
+}

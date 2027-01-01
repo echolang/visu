@@ -1,71 +1,60 @@
 /**
- * ConsoleCommandRegistry routing and Systems.bindConsole walk.
+ * How a scene binds its verbs, and the console's own.
  */
 
 use visu::ecs::{Entities, Systems};
 use visu::os::{Window, WindowHints};
 use visu::os::input::InputHub;
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::{ConsoleCommandSignal, Dispatcher};
+use visu::runtime::{Arg, Args, DebugConsole, Verb, VerbSet, VerbSource};
+use visu::signal::Dispatcher;
 
-class PingConsole : ConsoleCommandHandler
+class PingConsole : VerbSource
 {
     public int32 $hits;
     public string $last;
+    private string $name;
 
-    public constructor()
+    public constructor(string $name = 'ping')
     {
         $this->hits = 0;
         $this->last = '';
+        $this->name = $name;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('ping', $this);
-        array<string> $names = array<string>();
-        $names[] = 'ping';
-        return $names;
+        PingConsole $me = $this;
+        $set->verb($this->name, 'Answers', .system)->bare([Arg::text('word')->maybe()], function(Args $a, DebugConsole $c) : void {
+            $me->hits = $me->hits + 1;
+            $me->last = $a->text('word');
+            $c->writeLine('pong');
+        });
     }
+}
 
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
+/**
+ * Adds to `ping` and is bound before it.
+ */
+class PongConsole : VerbSource
+{
+    public constructor()
     {
-        $this->hits = $this->hits + 1;
-        $this->last = $cmd->raw;
-        $console->writeLine('pong');
+    }
+
+    public function declare(VerbSet $set) : void
+    {
+        $set->extend('ping')->action('twice', 'Answers twice', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $c->writeLine('pong');
+            $c->writeLine('pong');
+        });
     }
 }
 
-test registry_add_and_find
-{
-    PingConsole $ping = PingConsole();
-    ConsoleCommandRegistry $reg = ConsoleCommandRegistry();
-    $reg->add('ping', $ping, 'pong');
-    assert($reg->usage('ping') == 'pong', 'usage');
-    assert($reg->usage('nope') == '', 'missing usage');
-    array<string> $names = $reg->names();
-    assert($names->count() == 1, 'one');
-    assert($names[0] == 'ping', 'name');
-    ConsoleCommandHandler $found = guard $reg->find('ping') else {
-        assert(false, 'missing');
-        return;
-    }
-    assert($found instanceof PingConsole, 'same');
-    assert($reg->find('nope') == null, 'absent');
-}
-
-#[tests: expects death]
-test registry_duplicate_add_dies
-{
-    PingConsole $ping = PingConsole();
-    ConsoleCommandRegistry $reg = ConsoleCommandRegistry();
-    $reg->add('ping', $ping);
-    $reg->add('ping', $ping);
-}
-
-test systems_register_routes_handler
+test a_scene_brings_its_verbs_and_takes_them_along
 {
     Dispatcher $d = Dispatcher();
     DebugConsole $c = DebugConsole($d, InputHub(Window('commands', 64, 64, WindowHints()), $d));
+    $c->declare(PingConsole('host'));
     PingConsole $ping = PingConsole();
     CountingSystem $other = CountingSystem();
     Systems $systems = Systems();
@@ -76,54 +65,31 @@ test systems_register_routes_handler
     Entities $world = Entities();
     $systems->register($world);
     $c->submit('ping extra');
-    assert($ping->hits == 1, 'routed');
-    assert($ping->last == 'ping extra', 'raw');
+    assert($ping->hits == 1 && $ping->last == 'extra', 'routed');
     assert($other->registers == 1, 'sibling register');
-
     array<string> $h = $c->history();
-    assert($h->count() == 2, 'echo plus pong');
-    assert($h[0] == '> ping extra', 'echo');
-    assert($h[1] == 'pong', 'reply');
+    assert($h->count() == 2 && $h[0] == '> ping extra' && $h[1] == 'pong', 'echo and answer');
 
-    array<string> $regNames = $c->registry->names();
-    assert($regNames->count() == 1, 'registry has ping');
-    assert($regNames[0] == 'ping', 'registry name');
-
-    $c->submit('help');
-    array<string> $help = $c->history();
-    bool $listed = false;
-    foreach ($help as $line) {
-        if ($line->starts('ping')) {
-            $listed = true;
-        }
-    }
-    assert($listed, 'help lists ping');
-
+    $systems->register($world);
+    assert($c->verbs->find('ping') != null, 'a second register declares anew');
     $systems->unregister($world);
     $c->submit('ping');
-    assert($ping->hits == 1, 'unregistered');
+    assert($ping->hits == 1 && $c->verbs->find('ping') == null, 'gone with the scene');
+    assert($c->verbs->find('host') != null, "the host's stay");
 }
 
-test systems_register_keeps_foreign_verbs
+test a_verb_may_be_added_to_before_it_is_declared
 {
     Dispatcher $d = Dispatcher();
     DebugConsole $c = DebugConsole($d, InputHub(Window('commands', 64, 64, WindowHints()), $d));
-    PingConsole $host = PingConsole();
-    $c->registry->add('dcapture', $host);
-    PingConsole $ping = PingConsole();
     Systems $systems = Systems();
     $systems->listen($c);
-    $systems->bindConsole($ping);
-    Entities $world = Entities();
-    $systems->register($world);
-    array<string> $names = $c->registry->names();
-    assert($names->count() == 2, 'host verb kept beside ping');
-    assert($c->registry->find('dcapture') != null, 'dcapture survives register');
-    $systems->register($world);
-    assert($c->registry->names()->count() == 2, 'second register does not duplicate');
-    $systems->unregister($world);
-    assert($c->registry->find('ping') == null, 'ping removed');
-    assert($c->registry->find('dcapture') != null, 'dcapture survives unregister');
+    $systems->bindConsole(PongConsole());
+    $systems->bindConsole(PingConsole());
+    $systems->register(Entities());
+    assert($c->run('ping twice')->count() == 2 && $c->run('ping')->count() == 1);
+    Verb $ping = guard $c->verbs->find('ping');
+    assert($ping->help == 'Answers', 'whoever declares it says what it is');
 }
 
 test console_help_and_clear_builtins

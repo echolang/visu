@@ -1,0 +1,346 @@
+/**
+ * The far cascades as maps that keep what rests. Each covers a ball round the eye, so a turn of the view
+ * never leaves it, and holds nothing of the scene's active set. It is renewed when the light has turned far enough
+ * to show in it, when the eye has used up half its room, or when something large enough in it changed.
+ * A renewal is drawn aside, a quarter of the square a frame, one map at a time, and lands whole:
+ * until then the old map is read with its own matrix. Late, never missing, never torn.
+ *
+ * A view that is not covered at all (the first frame, a jump, a cut) draws its map at once and only for
+ * what that view reads, and the whole follows aside. If the view turns away before that, the whole is
+ * drawn at once instead, or a view that keeps turning would have it drawn anew every frame.
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::geo::AABB;
+use visu::math::{Vec3, length};
+
+/**
+ * Metres from the eye from which a cascade may rest. Nothing sways past `WIND_FADE_TO`, and what
+ * moves out there throws no shadow anybody would miss.
+ */
+internal const float32 SHADOW_REST_FROM = 499.0f;
+
+/**
+ * The share a resting map reaches past the farthest corner of its slice.
+ */
+internal const float32 SHADOW_REST_ROOM = 1.02f;
+
+/**
+ * Texels an edge may trail behind the light before the map is renewed.
+ */
+internal const float32 SHADOW_REST_TRAIL = 0.3f;
+
+/**
+ * How far what casts stands above what it shades, in metres: with the light's height it says how
+ * long a shadow is, and so how fast its edge moves. Measured on 8 km of hills with 240 m between
+ * the lowest and the highest: 95 % of the shaded ground is nearer than that at 5, 10 and 20 degrees.
+ */
+internal const float32 SHADOW_REST_TALL = 90.0f;
+
+/**
+ * The most the light may have turned, in radians, before a map is drawn at once: 0.75 degrees. A
+ * clock that somebody moved, a night slept through, or the moon in the sun's place.
+ */
+internal const float32 SHADOW_REST_JUMP = 0.013f;
+
+internal class RestingMaps
+{
+    private ShadowCascade[5] $held;
+    private Vec3[5] $light;
+    private Vec3[5] $from;
+    private float32[5] $radius;
+    private ShadowReceivers[5] $served;
+    private bool[5] $known;
+
+    /**
+     * Holds the whole square. If not, only what one view read.
+     */
+    private bool[5] $whole;
+    private bool[5] $stale;
+
+    /**
+     * Rests this frame, and the square it would get now.
+     */
+    private bool[5] $rests;
+    private ShadowCascade[5] $fresh;
+    private float32[5] $reach;
+
+    /**
+     * The map that is drawn aside, or -1, and the piece that is next.
+     */
+    private int32 $level;
+    private int32 $piece;
+
+    /**
+     * That map: one, in an array as there is none before the first.
+     */
+    private ShadowCascade[1] $next;
+    private Vec3 $nextLight;
+    private Vec3 $nextFrom;
+    private float32 $nextRadius;
+    private int32 $before;
+
+    /**
+     * The layer the map drawn aside goes to at the end of this frame's pass, or -1.
+     */
+    public int32 $landing;
+
+    /**
+     * Maps renewed aside and drawn at once so far.
+     */
+    public int32 $renewed;
+    public int32 $rushed;
+
+    public constructor()
+    {
+        $this->level = -1;
+        $this->piece = 0;
+        $this->nextLight = Vec3(0.0f);
+        $this->nextFrom = Vec3(0.0f);
+        $this->nextRadius = 0.0f;
+        $this->before = -1;
+        $this->landing = -1;
+        $this->renewed = 0;
+        $this->rushed = 0;
+        $this->forget();
+    }
+
+    /**
+     * Nothing that was drawn counts any more.
+     */
+    public function forget() : void
+    {
+        $this->level = -1;
+        $this->landing = -1;
+        int32 $i = 0;
+        while ($i < SHADOW_CASCADES) {
+            $this->known[$i] = false;
+            $this->whole[$i] = false;
+            $this->stale[$i] = false;
+            $this->rests[$i] = false;
+            $i = $i + 1;
+        }
+    }
+
+    /**
+     * A new frame: nothing rests until `take` says so.
+     */
+    public function begin() : void
+    {
+        $this->landing = -1;
+        int32 $i = 0;
+        while ($i < SHADOW_CASCADES) {
+            $this->rests[$i] = false;
+            $i = $i + 1;
+        }
+    }
+
+    /**
+     * The map cascade `$slice` is read from this frame: the held one, or a new one that has to be
+     * drawn for `$needs` now.
+     */
+    public function take(
+        const ShadowCascade& $slice,
+        const CameraData& $view,
+        Vec3 $light,
+        const ShadowQuality& $quality,
+        const ShadowReceivers& $needs
+    ) : ShadowCascade
+    {
+        int32 $i = $slice->index;
+        float32 $reach = shadowReachOf($view, $slice->splitViewZ);
+        ShadowCascade $fresh = shadowSquare($i, $view->position, $reach * SHADOW_REST_ROOM, $light, $quality, $slice->nearViewZ, $slice->splitViewZ);
+        $fresh->rests = true;
+        $this->rests[$i] = true;
+        $this->fresh[$i] = $fresh;
+        $this->reach[$i] = $reach;
+        bool $fits = $this->known[$i]
+            && length($this->light[$i] - $light) < SHADOW_REST_JUMP
+            && shadowCovers($this->held[$i], $fresh, $view);
+        if ($fits && ($this->whole[$i] || $this->served[$i]->holds($needs))) {
+            return $this->read($i);
+        }
+
+        ShadowCascade $now = $fresh;
+        if (!$fits) {
+            ShadowReceivers $wide = $needs->roomy();
+            $now->frustum = $wide->volume($fresh->lightSpace, $fresh->frustum, cascadeTexel($fresh, $quality->resolution as float32));
+            $this->served[$i] = $wide;
+        }
+
+        $this->hold($i, $now, $light, $view->position, $reach * SHADOW_REST_ROOM);
+        $this->whole[$i] = $fits;
+        $this->stale[$i] = false;
+        $this->rushed = $this->rushed + 1;
+        if ($this->level == $i) {
+            $this->level = -1;
+        }
+
+        return $now;
+    }
+
+    /**
+     * Mark the maps that something in `$boxes` shows in.
+     */
+    public function note(const array<AABB>& $boxes, Vec3 $eye, Vec3 $light, const ShadowQuality& $quality) : void
+    {
+        foreach ($boxes as const &$box) {
+            float32 $size = math::max(math::max($box->width(), $box->height()), $box->depth());
+            // from here on the ground can lie in its shadow
+            float32 $far = length($box->closest($eye) - $eye) + 2.0f * $size + $box->height() / shadowRise($light);
+            int32 $i = 0;
+            while ($i < SHADOW_CASCADES) {
+                if ($this->rests[$i]
+                    && $far >= -$this->fresh[$i]->nearViewZ
+                    && $size >= cascadeTexel($this->fresh[$i], $quality->resolution as float32)
+                ) {
+                    $this->stale[$i] = true;
+                }
+
+                $i = $i + 1;
+            }
+        }
+    }
+
+    /**
+     * Go on with the map that is drawn aside, or begin the one that wants it most. Its piece goes into
+     * its slot of `$draws`; with the last one it is what `$reads` has.
+     */
+    public function renew(ShadowCascade[5]& $reads, ShadowCascade[5]& $draws, Vec3 $eye, Vec3 $light, const ShadowQuality& $quality) : void
+    {
+        if ($this->level < 0) {
+            $this->start($reads, $eye, $light, $quality);
+        }
+
+        int32 $i = $this->level;
+        if ($i < 0) {
+            return;
+        }
+
+        // the slices moved to other distances, or tracing came on
+        if (!$this->rests[$i] || $reads[$i]->drawn) {
+            $this->level = -1;
+            return;
+        }
+
+        ShadowCascade $part = $this->next[0];
+        $part->frustum = shadowPiece($part->lightSpace, $this->piece);
+        $part->piece = $this->piece;
+        $part->drawn = true;
+        $draws[$i] = $part;
+        $this->piece = $this->piece + 1;
+        if ($this->piece < SHADOW_PIECES) {
+            return;
+        }
+
+        ShadowCascade $done = $this->next[0];
+        $this->hold($i, $done, $this->nextLight, $this->nextFrom, $this->nextRadius);
+        $this->whole[$i] = true;
+        $this->landing = $i;
+        $this->before = $i;
+        $this->level = -1;
+        $this->renewed = $this->renewed + 1;
+        $reads[$i] = $this->read($i);
+    }
+
+    private function start(const ShadowCascade[5]& $reads, Vec3 $eye, Vec3 $light, const ShadowQuality& $quality) : void
+    {
+        float32 $most = 1.0f;
+        int32 $pick = -1;
+        int32 $i = 0;
+        while ($i < SHADOW_CASCADES) {
+            if ($this->rests[$i] && !$reads[$i]->drawn) {
+                float32 $wants = $this->urgency($i, $eye, $light, $quality);
+                // of two that want it alike they take turns
+                if ($i == $this->before) {
+                    $wants = $wants * 0.5f;
+                    if ($wants >= 0.5f) {
+                        $wants = math::max($wants, 1.0f);
+                    }
+                }
+
+                if ($wants >= $most) {
+                    $most = $wants;
+                    $pick = $i;
+                }
+            }
+
+            $i = $i + 1;
+        }
+
+        if ($pick < 0) {
+            return;
+        }
+
+        $this->level = $pick;
+        $this->piece = 0;
+        $this->next[0] = $this->fresh[$pick];
+        $this->nextLight = $light;
+        $this->nextFrom = $eye;
+        $this->nextRadius = $this->reach[$pick] * SHADOW_REST_ROOM;
+        $this->stale[$pick] = false;
+    }
+
+    /**
+     * How much map `$i` wants to be drawn anew: from 1 on it does.
+     */
+    private const function urgency(int32 $i, Vec3 $eye, Vec3 $light, const ShadowQuality& $quality) : float32
+    {
+        if (!$this->whole[$i]) {
+            return 100.0f;
+        }
+
+        float32 $texel = cascadeTexel($this->held[$i], $quality->resolution as float32);
+        float32 $turned = length($this->light[$i] - $light) / shadowTrail($texel, $light);
+        // the room is what the ball has past the slice's corners
+        float32 $spare = $this->radius[$i] - $this->reach[$i];
+        float32 $used = 2.0f * length($this->from[$i] - $eye) / math::max($spare, 0.001f);
+        float32 $wants = math::max($turned, $used);
+        if ($this->stale[$i]) {
+            $wants = math::max($wants, 1.0f) + 1.0f;
+        }
+
+        return $wants;
+    }
+
+    private function hold(int32 $i, const ShadowCascade& $map, Vec3 $light, Vec3 $from, float32 $radius) : void
+    {
+        $this->held[$i] = $map;
+        $this->light[$i] = $light;
+        $this->from[$i] = $from;
+        $this->radius[$i] = $radius;
+        $this->known[$i] = true;
+    }
+
+    /**
+     * Map `$i` as it stands, for this frame's slice.
+     */
+    private const function read(int32 $i) : ShadowCascade
+    {
+        ShadowCascade $kept = $this->held[$i];
+        $kept->nearViewZ = $this->fresh[$i]->nearViewZ;
+        $kept->splitViewZ = $this->fresh[$i]->splitViewZ;
+        $kept->frustum = visu::geo::Frustum::nothing();
+        $kept->drawn = false;
+        return $kept;
+    }
+}
+
+/**
+ * The sine of the light's height, never so low that a shadow has no end.
+ */
+internal function shadowRise(Vec3 $light) : float32
+{
+    return math::max(math::abs($light->y), 0.05f);
+}
+
+/**
+ * How far the light may turn, in radians, before an edge in a map with texels `$texel` metres wide
+ * trails by `SHADOW_REST_TRAIL` of one.
+ */
+internal function shadowTrail(float32 $texel, Vec3 $light) : float32
+{
+    return SHADOW_REST_TRAIL * $texel * shadowRise($light) / SHADOW_REST_TALL;
+}

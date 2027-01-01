@@ -34,12 +34,24 @@ public class Device : DeviceProtocol
     internal float64 $contentsScale;
     internal bool $encoderOpen;
     internal mtl::RenderCommandEncoder? $activeEnc;
+
+    /**
+     * The blit encoder `fillBuffer` / `copyBuffer` left open on the scene command buffer, so a
+     * pass's run of counter clears and copies shares one encoder. Ended before any other
+     * encoder, debug group, commit or present (`endBlit`).
+     */
+    internal mtl::BlitCommandEncoder? $pendingBlit;
     internal bool $inFrame;
     internal bool $sceneCommitted;
     internal DeviceLimits $limits;
     internal AdapterInfo $adapter;
     internal Texture? $bb;
     internal map<string, PipelineHandle> $psos;
+
+    /**
+     * The bind path's view of `psos`, cleared whenever a pipeline is dropped.
+     */
+    internal PipelineCache<PipelineHandle> $psoCache;
     internal map<string, Sampler> $samplers;
     internal int32 $anisoWanted;
     internal int32 $anisoLevel;
@@ -49,8 +61,23 @@ public class Device : DeviceProtocol
     public GpuProfiler $gpuProfiler;
     internal GpuClock $clock;
     internal TextureGrave $grave;
+
+    /**
+     * Every acceleration structure, resident for every command buffer of the queue (null without
+     * ray queries), and the one primitive descriptor bottom-level builds refill.
+     */
+    internal mtl::ResidencySet? $resident;
+    internal mtl::PrimitiveAccelerationStructureDescriptor $rayPrimitive;
+    internal array<AccelHandle> $graveAccels;
+    internal array<uint64> $graveAccelFrames;
     internal GpuCounts $counts;
+
+    /**
+     * Who holds how much memory.
+     */
+    public MemoryLedger $ledger;
     internal DeferredCache $deferred;
+    internal GpuShaders $gpuShaders;
     internal BakedShaderCache $sceneShaders;
 
     public constructor()
@@ -60,6 +87,7 @@ public class Device : DeviceProtocol
         $this->layer = null;
         $this->drawable = null;
         $this->cmd = null;
+        $this->pendingBlit = null;
         $this->preCmd = null;
         $this->preEnc = null;
         $this->preScope = -1;
@@ -83,12 +111,14 @@ public class Device : DeviceProtocol
         $this->sceneCommitted = false;
         $this->limits = DeviceLimits();
         $this->limits->uniformAlign = 16;
+        $this->limits->storageAlign = 16;
         $this->limits->vertexTextures = true;
         AdapterInfo $info = AdapterInfo();
         $info->api = 'Metal';
         $this->adapter = $info;
         $this->bb = null;
         $this->psos = map<string, PipelineHandle>();
+        $this->psoCache = PipelineCache<PipelineHandle>();
         $this->samplers = map<string, Sampler>();
         $this->anisoWanted = 1;
         $this->anisoLevel = 1;
@@ -98,8 +128,14 @@ public class Device : DeviceProtocol
         $this->gpuProfiler = GpuProfiler();
         $this->clock = GpuClock();
         $this->grave = TextureGrave();
+        $this->resident = null;
+        $this->rayPrimitive = mtl::PrimitiveAccelerationStructureDescriptor();
+        $this->graveAccels = array<AccelHandle>();
+        $this->graveAccelFrames = array<uint64>();
         $this->counts = GpuCounts();
+        $this->ledger = MemoryLedger();
         $this->deferred = DeferredCache();
+        $this->gpuShaders = GpuShaders();
         $this->sceneShaders = BakedShaderCache();
     }
 
@@ -148,6 +184,8 @@ public class Device : DeviceProtocol
         $this->limits->tessFactorAlign = TESS_FACTOR_ALIGN;
         $this->limits->vertexTextures = true;
         $this->limits->maxAnisotropy = 16;
+        $this->limits->bindless = $gpu->supportsMetal3();
+        mtlCreateResidency($this, $gpu, $queue);
         $this->ready = true;
         announceVersion();
         string $line = $info->line();
@@ -156,6 +194,14 @@ public class Device : DeviceProtocol
         if ($this->gpuProfiler->supported) {
             $this->gpuProfiler->mode = .lightweight;
             info('gpu timestamps: on (stage boundary)');
+        }
+
+        if ($this->limits->rayQuery) {
+            string $hw = 'software';
+            if ($this->limits->rayHardware) {
+                $hw = 'hardware';
+            }
+            info("ray queries: on ({$hw})");
         }
 
         return .ok;
@@ -256,6 +302,7 @@ public class Device : DeviceProtocol
     {
         assert($this->inFrame, 'endFrame outside beginFrame');
         assert(!$this->encoderOpen, 'endFrame with an open encoder');
+        $this->endBlit();
         if (!$this->sceneCommitted) {
             mtlCommitPreRender($this, false);
         }
@@ -384,6 +431,7 @@ public class Device : DeviceProtocol
     {
         assert($this->inFrame, 'beginRender outside beginFrame');
         assert(!$this->encoderOpen, 'beginRender while an encoder is open');
+        $this->endBlit();
         mtl::CommandBuffer $cmd = guard $this->cmd else {
             die('beginRender without a command buffer');
         }
@@ -460,6 +508,7 @@ public class Device : DeviceProtocol
     {
         assert($this->inFrame, 'beginCompute outside beginFrame');
         assert(!$this->encoderOpen, 'beginCompute while an encoder is open');
+        $this->endBlit();
         mtl::CommandBuffer $cmd = guard $this->cmd else {
             die('beginCompute without a command buffer');
         }
@@ -477,6 +526,31 @@ public class Device : DeviceProtocol
 
         $this->encoderOpen = true;
         return ComputeEncoder($this, $enc, $labelled);
+    }
+
+    public function beginAccel() : AccelEncoder
+    {
+        return mtlBeginAccel($this);
+    }
+
+    public function accelSizes(const BlasDesc& $desc) : AccelSizes
+    {
+        return mtlAccelSizes($this, $desc);
+    }
+
+    public function accelSizes(const TlasDesc& $desc) : AccelSizes
+    {
+        return mtlTopSizes($this, $desc);
+    }
+
+    public function createAccel(AccelKind $kind, uint64 $bytes, const string& $label) : result<AccelHandle, DeviceError>
+    {
+        return mtlCreateAccel($this, $bytes, $label);
+    }
+
+    public function destroyAccel(AccelHandle $handle) : void
+    {
+        mtlDestroyAccel($this, $handle);
     }
 
     public function transitionTexture(Texture $texture, ResourceState $to) : void
@@ -685,10 +759,60 @@ public class Device : DeviceProtocol
         // rc drop
     }
 
+    public function createTextureTable(int32 $capacity) : result<TextureTableHandle, DeviceError>
+    {
+        mtl::Device $gpu = guard $this->gpu else {
+            return .error(.noDevice);
+        }
+        // the layout is the shaders': every declared texture id, then the sampler ids
+        uint64 $bytes = metalTableTexture(TEXTURE_TABLE_CAPACITY);
+        mtl::Buffer $buf = guard $gpu->newBuffer($bytes as usize, .shared) else {
+            return .error(.outOfMemory($bytes));
+        }
+        mem::zero<uint8>($buf->contents(), $bytes as usize);
+        return .ok(TextureTableHandle(MetalTextureTable($buf, $capacity)));
+    }
+
+    public function writeTextureTable(TextureTableHandle $handle, int32 $slot, Texture $texture) : void
+    {
+        MetalTextureTable $table = guard $handle->table else {
+            die('metal: texture table handle is empty');
+        }
+        mtl::Texture $tex = guard $texture->handle->texture else {
+            die('metal: texture table entry has no texture');
+        }
+        $table->write($slot, $tex);
+    }
+
+    public function eraseTextureTable(TextureTableHandle $handle, int32 $slot) : void
+    {
+        MetalTextureTable $table = guard $handle->table else {
+            return;
+        }
+        $table->erase($slot);
+    }
+
+    public function writeTextureTableSampler(TextureTableHandle $handle, int32 $index, Sampler $sampler) : void
+    {
+        MetalTextureTable $table = guard $handle->table else {
+            die('metal: texture table handle is empty');
+        }
+        mtl::SamplerState $state = guard $sampler->handle->sampler else {
+            die('metal: texture table sampler has no state');
+        }
+        $table->writeSampler($index, $state);
+    }
+
+    public function destroyTextureTable(TextureTableHandle $handle) : void
+    {
+        // rc drop: a command buffer in flight retains the buffer it bound
+    }
+
     public function uploadBuffer(BufferHandle $handle, uint64 $offset, ptr<const uint8> $src, uint64 $bytes) : void
     {
         assert($this->gpu != null, 'uploadBuffer before initialize');
         assert($bytes > 0, 'uploadBuffer size');
+        assert(!$this->encoderOpen, 'uploadBuffer with an open encoder');
         mtl::Buffer $buf = guard $handle->buffer else {
             die('uploadBuffer handle is empty');
         }
@@ -696,7 +820,204 @@ public class Device : DeviceProtocol
         assert($base:$ != null, 'buffer is not host visible');
         ptr<uint8> $dst = $base;
         $dst:$ = $base:$ + ($offset as isize);
-        mem::copy<uint8>($dst, ptr<uint8>($src:$), $bytes);
+        mem::copy<uint8>($dst, $src, $bytes);
+    }
+
+    public function readMapped(Buffer $buffer, ptr<uint8> $dst, uint64 $bytes) : void
+    {
+        mtl::Buffer $buf = guard $buffer->handle->buffer else {
+            die('metal: readMapped handle is empty');
+        }
+        mem::copy<uint8>($dst, $buf->contents(), $bytes);
+    }
+
+    public function readbackBuffer(Buffer $buffer, uint64 $offset, uint64 $bytes) : result<array<uint8>, DeviceError>
+    {
+        assert($this->gpu != null, 'readbackBuffer before initialize');
+        assert(!$this->encoderOpen, 'readbackBuffer with an open encoder');
+        assert(!$this->inFrame, 'readbackBuffer inside a frame');
+        mtl::Buffer $buf = guard $buffer->handle->buffer else {
+            return .error(.metal('readback', 'buffer handle is empty'));
+        }
+        $this->waitIdle();
+        array<uint8> $out = pixelsFilled($bytes);
+        if ($bytes == 0) {
+            return .ok($out);
+        }
+
+        ptr<uint8> $base = $buf->contents();
+        ptr<uint8> $src = $base;
+        $src:$ = $base:$ + ($offset as isize);
+        mem::copy<uint8>(ptr<uint8>(&$out[0]), $src, $bytes);
+        return .ok($out);
+    }
+
+    public function fillBuffer(Buffer $buffer, uint64 $offset, uint64 $bytes, uint32 $value) : void
+    {
+        assert(!$this->encoderOpen, 'fillBuffer with an open encoder');
+        assert(($offset % 4) == 0 && ($bytes % 4) == 0, 'fillBuffer: offset and size are multiples of 4');
+        uint8 $byte = ($value & 0xFF) as uint8;
+        assert($value == (($byte as uint32) * 0x01010101), 'metal: fillBuffer takes a repeated byte');
+        if ($bytes == 0) {
+            return;
+        }
+
+        mtl::Buffer $buf = guard $buffer->handle->buffer else {
+            die('metal: fillBuffer handle is empty');
+        }
+        mtl::BlitCommandEncoder $blit = $this->openBlit();
+        $blit->fillBuffer($buf, $offset as usize, $bytes as usize, $byte);
+    }
+
+    public function copyBuffer(Buffer $src, uint64 $srcOffset, Buffer $dst, uint64 $dstOffset, uint64 $bytes) : void
+    {
+        assert(!$this->encoderOpen, 'copyBuffer with an open encoder');
+        if ($bytes == 0) {
+            return;
+        }
+
+        mtl::Buffer $from = guard $src->handle->buffer else {
+            die('metal: copyBuffer source handle is empty');
+        }
+        mtl::Buffer $to = guard $dst->handle->buffer else {
+            die('metal: copyBuffer target handle is empty');
+        }
+        mtl::BlitCommandEncoder $blit = $this->openBlit();
+        $blit->copyFromBuffer($from, $srcOffset as usize, $to, $dstOffset as usize, $bytes as usize);
+    }
+
+    /**
+     * Uploads write shared memory at once, so this does too: a blit would run after them.
+     */
+    public function carryBuffer(Buffer $src, Buffer $dst, uint64 $bytes) : void
+    {
+        assert($bytes <= $src->handle->bytes && $bytes <= $dst->handle->bytes, 'carryBuffer: past a buffer');
+        mtl::Buffer $from = guard $src->handle->buffer else {
+            die('metal: carryBuffer source handle is empty');
+        }
+        mtl::Buffer $to = guard $dst->handle->buffer else {
+            die('metal: carryBuffer target handle is empty');
+        }
+        mem::copy<uint8>($to->contents(), $from->contents(), $bytes);
+    }
+
+    /**
+     * Copy the top level of `$texture` into `$dst` (BUFFER_READBACK), tight rows from the top, on this
+     * frame's commands. Nothing waits: `readMapped` it once this frame slot has come round again.
+     */
+    public function copyTextureToBuffer(Texture $texture, Buffer $dst) : void
+    {
+        assert(!$this->encoderOpen, 'copyTextureToBuffer with an open encoder');
+        mtl::Texture $from = guard $texture->handle->texture else {
+            die('metal: copyTextureToBuffer texture handle is empty');
+        }
+        mtl::Buffer $to = guard $dst->handle->buffer else {
+            die('metal: copyTextureToBuffer buffer handle is empty');
+        }
+        int32 $w = $texture->desc->width;
+        int32 $h = $texture->desc->height;
+        assert($dst->handle->bytes >= mipByteCount($texture->desc->format, $w, $h), 'copyTextureToBuffer: the buffer is too small');
+        mtl::BlitCommandEncoder $blit = $this->openBlit();
+        $blit->copyFromTexture(
+            $from,
+            mtl::Size($w as usize, $h as usize),
+            toBuffer: $to,
+            bytesPerRow: mipRowBytes($texture->desc->format, $w) as usize
+        );
+    }
+
+    public function copyTextureLayer(Texture $src, Texture $dst, int32 $layer) : void
+    {
+        assert(!$this->encoderOpen, 'copyTextureLayer with an open encoder');
+        assert($src->desc->width == $dst->desc->width && $src->desc->height == $dst->desc->height, 'copyTextureLayer: another size');
+        assert($src->desc->format == $dst->desc->format, 'copyTextureLayer: another format');
+        assert($layer >= 0 && $layer < $dst->layers(), 'copyTextureLayer: no such layer');
+        mtl::Texture $from = guard $src->handle->texture else {
+            die('metal: copyTextureLayer source handle is empty');
+        }
+        mtl::Texture $to = guard $dst->handle->texture else {
+            die('metal: copyTextureLayer target handle is empty');
+        }
+        mtl::BlitCommandEncoder $blit = $this->openBlit();
+        $blit->copyFromTexture(
+            $from,
+            mtl::Origin(),
+            mtl::Size($src->desc->width as usize, $src->desc->height as usize),
+            $to,
+            mtl::Origin(),
+            sourceSlice: 0,
+            sourceLevel: 0,
+            destinationSlice: $layer as uint32,
+            destinationLevel: 0
+        );
+        $dst->state = .shaderRead;
+    }
+
+    public function mapped(Buffer $buffer) : ptr<uint8>
+    {
+        mtl::Buffer $buf = guard $buffer->handle->buffer else {
+            die('metal: mapped handle is empty');
+        }
+        return $buf->contents();
+    }
+
+    public function copyBufferToTexture(Buffer $src, uint64 $offset, Texture $dst, int32 $mip) : void
+    {
+        assert(!$this->encoderOpen, 'copyBufferToTexture with an open encoder');
+        assert(($offset % mipByteCount($dst->desc->format, 1, 1)) == 0, 'copyBufferToTexture: the offset cuts a block');
+        mtl::Buffer $from = guard $src->handle->buffer else {
+            die('metal: copyBufferToTexture buffer handle is empty');
+        }
+        mtl::Texture $to = guard $dst->handle->texture else {
+            die('metal: copyBufferToTexture texture handle is empty');
+        }
+        int32 $w = mipSize($dst->desc->width, $mip);
+        int32 $h = mipSize($dst->desc->height, $mip);
+        uint64 $bytes = mipByteCount($dst->desc->format, $w, $h);
+        assert($src->handle->bytes >= $offset + $bytes, 'copyBufferToTexture: past the buffer');
+        mtl::BlitCommandEncoder $blit = $this->openBlit();
+        $blit->copyFromBuffer(
+            $from,
+            mtl::Size($w as usize, $h as usize),
+            toTexture: $to,
+            bytesPerRow: mipRowBytes($dst->desc->format, $w) as usize,
+            bytesPerImage: $bytes as usize,
+            offset: $offset as usize,
+            destinationLevel: $mip as uint32
+        );
+        $dst->state = .shaderRead;
+    }
+
+    /**
+     * The open blit encoder on the scene command buffer, in order with the frame's other
+     * encoders; a fresh one when none is open.
+     */
+    private function openBlit() : mtl::BlitCommandEncoder
+    {
+        assert($this->inFrame, 'blit outside beginFrame');
+        mtl::BlitCommandEncoder $open = guard $this->pendingBlit else {
+            mtl::CommandBuffer $cmd = guard $this->cmd else {
+                die('metal: blit without a command buffer');
+            }
+            mtl::BlitCommandEncoder $blit = guard $cmd->blitCommandEncoder() else {
+                die('metal: blitCommandEncoder failed');
+            }
+            $this->pendingBlit = $blit;
+            return $blit;
+        }
+        return $open;
+    }
+
+    /**
+     * End the blit encoder `openBlit` left open, if any.
+     */
+    internal function endBlit() : void
+    {
+        mtl::BlitCommandEncoder $open = guard $this->pendingBlit else {
+            return;
+        }
+        $open->endEncoding();
+        $this->pendingBlit = null;
     }
 
     public function createTexture(const TextureDesc& $desc) : result<TextureHandle, DeviceError>
@@ -777,7 +1098,7 @@ public class Device : DeviceProtocol
             }
             $staged->replace(
                 mtl::Region(mtl::Origin(), mtl::Size($width as usize, $height as usize)),
-                ptr<uint8>($src:$),
+                $src,
                 $row as usize,
                 0,
                 slice: 0,
@@ -796,10 +1117,9 @@ public class Device : DeviceProtocol
             mtl::Origin($x as usize, $y as usize),
             mtl::Size($width as usize, $height as usize)
         );
-        ptr<uint8> $p = ptr<uint8>($src:$);
         $mt->replace(
             $region,
-            $p,
+            $src,
             $row as usize,
             $mip as uint32,
             slice: $layer as uint32,
@@ -822,6 +1142,7 @@ public class Device : DeviceProtocol
 
         // inside a frame the source mip was written by the frame's own command buffer, so the blit has to ride along with it
         if ($this->inFrame) {
+            $this->endBlit();
             mtl::CommandBuffer $cmd = guard $this->cmd else {
                 die('generateMipmaps without a command buffer');
             }
@@ -915,6 +1236,9 @@ public class Device : DeviceProtocol
             $sd->maxAnisotropy = $this->anisoLevel as uint32;
         }
 
+        // any sampler may sit in a TextureTable's sampler row
+        $sd->supportArgumentBuffers = $this->limits->bindless;
+
         mtl::SamplerState $samp = guard $gpu->newSamplerState($sd) else {
             die('metal: newSamplerState failed');
         }
@@ -937,7 +1261,18 @@ public class Device : DeviceProtocol
             return .error(.shader($name, 'unsupported stage'));
         }
 
-        mtl::Library $lib = guard $gpu->newLibrary(source: $bytes) else ($e) {
+        // a program that reads the texture table (set 3) is MSL 3: argument buffers of resource ids
+        mtl::LanguageVersion $version = .default;
+        // a program that traces (visu/ray.glsl) needs MSL 2.4 for its intersection_params
+        if ($bytes->contains(METAL_RAY_MARKER)) {
+            $version = .v2_4;
+        }
+
+        if ($bytes->contains(METAL_TABLE_MARKER)) {
+            $version = .v3_0;
+        }
+
+        mtl::Library $lib = guard $gpu->newLibrary(source: $bytes, mtl::CompileOptions(true, $version)) else ($e) {
             string $log = match ($e) {
                 mtl::Error::compile($m) => $m,
                 mtl::Error::pipeline($m) => $m,
@@ -970,6 +1305,7 @@ public class Device : DeviceProtocol
     public function shutdown() : void
     {
         $this->deferred->drop();
+        $this->gpuShaders->drop();
         $this->sceneShaders->drop();
         if ($this->gpu == null) {
             $this->ready = false;
@@ -979,8 +1315,11 @@ public class Device : DeviceProtocol
         $this->loseSurface();
         $this->waitSlots();
         $this->releaseRetired();
+        mtlSweepAccels($this, true);
+        $this->resident = null;
         mtlDestroySlots($this);
         $this->psos = map<string, PipelineHandle>();
+        $this->psoCache->clear();
         $this->computePsos = map<uint32, mtl::ComputePipelineState>();
         $this->samplers = map<string, Sampler>();
         $this->depthStates = map<uint32, mtl::DepthStencilState>();
@@ -1019,6 +1358,7 @@ public class Device : DeviceProtocol
     private function acquireBackbuffer() : Texture
     {
         assert($this->inFrame, 'backbuffer outside beginFrame');
+        $this->endBlit();
         FrameSlot $slot = $this->slots[$this->slot];
         bool $hadWork = $slot->stamps->pending->count() > 0 || $this->preEnc != null;
 
@@ -1074,11 +1414,14 @@ public class Device : DeviceProtocol
 
     public function gpuBegin(const string& $name) : GpuProfileScope
     {
+        // a pass's blits stay its own: nothing merges across a profile scope
+        $this->endBlit();
         return mtlGpuBegin($this, $name, .graphics);
     }
 
     public function gpuEnd(GpuProfileScope $scope) : void
     {
+        $this->endBlit();
         mtlGpuEnd($this, $scope);
     }
 
@@ -1114,6 +1457,7 @@ public class Device : DeviceProtocol
 
     private function abortFrame() : void
     {
+        $this->endBlit();
         mtlCommitPreRender($this, true);
         mtl::RenderCommandEncoder? $held = $this->activeEnc;
 

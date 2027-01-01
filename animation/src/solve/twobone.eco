@@ -1,0 +1,69 @@
+/**
+ * Two bones that reach: a leg to the ground, an arm to a handle. The middle joint keeps bending the way it
+ * did, and what is too far away is reached for with the limb nearly straight.
+ */
+
+namespace visu::animation;
+
+use visu::math::{Quat, Vec3, dot, length, normalize};
+
+/**
+ * How much of its length a limb is stretched to at most, so the middle joint never snaps through.
+ */
+private const float32 TWO_STRETCH = 0.9985f;
+
+/**
+ * Metres the middle joint has to stand off the line between the ends to say which way it bends.
+ */
+private const float32 TWO_STRAIGHT = 0.004f;
+
+public struct TwoBone
+{
+    /**
+     * Where the middle joint and the end come to. The end is short of where it was wanted when that is
+     * out of reach.
+     */
+    public Vec3 $middle;
+    public Vec3 $tip;
+
+    /**
+     * The turns that take the upper and the lower bone there, each about its own upper joint.
+     */
+    public Quat $upper;
+    public Quat $lower;
+
+    /**
+     * Bring a limb that stands at `$from`, `$bend` and `$end` to begin at `$top` and to end at `$want`. One
+     * that is straight bends toward `$pole`.
+     */
+    public constructor(Vec3 $from, Vec3 $bend, Vec3 $end, Vec3 $top, Vec3 $want, Vec3 $pole)
+    {
+        float32 $upper = length($bend - $from);
+        float32 $lower = length($end - $bend);
+        Vec3 $tip = $want;
+        Vec3 $reach = $want - $top;
+        float32 $far = length($reach);
+        float32 $most = ($upper + $lower) * TWO_STRETCH;
+        Vec3 $way = $reach * (1.0f / std::math::max($far, 0.0001f));
+        if ($far > $most) {
+            $far = $most;
+            $tip = $top + $way * $far;
+        }
+
+        Vec3 $old = normalize($end - $from);
+        Vec3 $out = ($bend - $from) - $old * dot($bend - $from, $old);
+        if (length($out) < TWO_STRAIGHT) {
+            $out = $pole;
+        }
+        $out = between($old, $way) * $out;
+        $out = normalize($out - $way * dot($out, $way));
+        float32 $along = ($upper * $upper - $lower * $lower + $far * $far) / (2.0f * std::math::max($far, 0.0001f));
+        float32 $off = std::math::sqrt(std::math::max($upper * $upper - $along * $along, 0.0f));
+        Vec3 $middle = $top + $way * $along + $out * $off;
+
+        $this->middle = $middle;
+        $this->tip = $tip;
+        $this->upper = between(normalize($bend - $from), normalize($middle - $top));
+        $this->lower = between(normalize($end - $bend), normalize($tip - $middle));
+    }
+}

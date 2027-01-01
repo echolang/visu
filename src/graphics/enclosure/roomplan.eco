@@ -1,0 +1,239 @@
+/**
+ * Where a building's rooms are looked at from. Every 1.5 m, on every storey, stands a candidate
+ * under a roof and between walls; the one with the most room round it becomes an eye and takes
+ * every candidate its room holds, then the next, until all are taken or `ROOMS_MAX` eyes stand.
+ * Read off the voxels alone, so the same walls always give the same eyes.
+ *
+ * A bounded number of columns or one eye a `step`, since a house is a few thousand walks. No GPU.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, distance};
+
+/**
+ * Eyes one building gets. Matches `ROOMS` in gpu/room_assign.comp.
+ */
+internal const int32 ROOMS_MAX = 24;
+
+/**
+ * Voxels between candidates, columns a side, and columns read a step.
+ */
+private const int32 ROOM_PACE = 8;
+private const int32 ROOM_COLUMNS = 24;
+private const int32 ROOM_BATCH = 24;
+
+/**
+ * Free voxels over a floor someone can stand on, and the eye's height over it.
+ */
+private const int32 ROOM_HEAD = 10;
+private const float32 ROOM_EYE = 1.5f;
+
+/**
+ * Metres past which a side counts as open, and metres an eye answers for.
+ */
+private const float32 ROOM_REACH = 12.0f;
+private const float32 ROOM_SIGHT = 9.0f;
+
+/**
+ * An eye and the box of the room round it, metres in the building's own frame.
+ */
+internal struct RoomSpot
+{
+    public Vec3 $eye;
+    public Vec3 $lo;
+    public Vec3 $hi;
+
+    public const function holds(Vec3 $at) : bool
+    {
+        return $at->x >= $this->lo->x && $at->y >= $this->lo->y && $at->z >= $this->lo->z
+            && $at->x <= $this->hi->x && $at->y <= $this->hi->y && $at->z <= $this->hi->z;
+    }
+
+    /**
+     * Metres to the nearest side wall.
+     */
+    public const function clearance() : float32
+    {
+        float32 $x = std::math::min($this->eye->x - $this->lo->x, $this->hi->x - $this->eye->x);
+        float32 $z = std::math::min($this->eye->z - $this->lo->z, $this->hi->z - $this->eye->z);
+        return std::math::min($x, $z);
+    }
+}
+
+internal class RoomPlan
+{
+    public array<RoomSpot> $spots;
+    private array<RoomSpot> $open;
+    private int32 $column = 0;
+
+    public constructor()
+    {
+        $this->spots = arr::room<RoomSpot>(ROOMS_MAX as usize);
+        $this->open = arr::room<RoomSpot>(256);
+    }
+
+    public function begin() : void
+    {
+        $this->spots->clear();
+        $this->open->clear();
+        $this->column = 0;
+    }
+
+    /**
+     * One share of the work. Whether it was the last.
+     */
+    public function step(EnclosureGrid $grid) : bool
+    {
+        if ($this->column < ROOM_COLUMNS * ROOM_COLUMNS) {
+            for (int32 $i = 0; $i < ROOM_BATCH && $this->column < ROOM_COLUMNS * ROOM_COLUMNS; $i++) {
+                $this->read($grid, $this->column);
+                $this->column++;
+            }
+
+            return false;
+        }
+
+        if ($this->open->count() == 0 || $this->spots->count() as int32 >= ROOMS_MAX) {
+            return true;
+        }
+
+        $this->pick($grid);
+        return false;
+    }
+
+    /**
+     * The candidates over column `$c`, one a floor.
+     */
+    private function read(EnclosureGrid $grid, int32 $c) : void
+    {
+        float32 $pace = (ROOM_PACE as float32) * ENCLOSURE_VOXEL;
+        Vec3 $foot = $grid->corner + Vec3((($c % ROOM_COLUMNS) as float32 + 0.5f) * $pace, 0.5f * ENCLOSURE_VOXEL_HIGH, (($c / ROOM_COLUMNS) as float32 + 0.5f) * $pace);
+        $up = Vec3(0.0f, ENCLOSURE_VOXEL_HIGH, 0.0f);
+        int32 $top = -1;
+        for (int32 $y = ENCLOSURE_HIGH - 1; $y >= 0; $y--) {
+            if ($grid->solid($foot + $up * ($y as float32))) {
+                $top = $y;
+                break;
+            }
+        }
+
+        // free voxels so far above the last solid one
+        int32 $free = 0;
+        bool $floor = false;
+        for (int32 $y = 0; $y <= $top; $y++) {
+            if ($grid->solid($foot + $up * ($y as float32))) {
+                $free = 0;
+                $floor = true;
+                continue;
+            }
+
+            $free++;
+            if ($floor && $free == ROOM_HEAD) {
+                $this->look($grid, $foot + $up * (($y - ROOM_HEAD) as float32 + 0.5f) + Vec3(0.0f, ROOM_EYE, 0.0f));
+            }
+        }
+    }
+
+    /**
+     * Take `$eye` for a candidate when at least three of its sides are closed.
+     */
+    private function look(EnclosureGrid $grid, Vec3 $eye) : void
+    {
+        $x = Vec3(ENCLOSURE_VOXEL, 0.0f, 0.0f);
+        $y = Vec3(0.0f, ENCLOSURE_VOXEL_HIGH, 0.0f);
+        $z = Vec3(0.0f, 0.0f, ENCLOSURE_VOXEL);
+        float32 $west = reach($grid, $eye, $x * -1.0f, $z);
+        float32 $east = reach($grid, $eye, $x, $z);
+        float32 $north = reach($grid, $eye, $z * -1.0f, $x);
+        float32 $south = reach($grid, $eye, $z, $x);
+        int32 $open = 0;
+        foreach ([$west, $east, $north, $south] as $side) {
+            if ($side >= ROOM_REACH) {
+                $open++;
+            }
+        }
+
+        if ($open > 1) {
+            return;
+        }
+
+        $this->open[] = RoomSpot(
+            $eye,
+            $eye - Vec3($west, reach($grid, $eye, $y * -1.0f, $x), $north),
+            $eye + Vec3($east, reach($grid, $eye, $y, $x), $south)
+        );
+    }
+
+    /**
+     * The candidate with the most room round it, and off the list with every one it answers for.
+     */
+    private function pick(EnclosureGrid $grid) : void
+    {
+        RoomSpot $best = $this->open[0];
+        foreach ($this->open as const &$spot) {
+            if ($spot->clearance() > $best->clearance()) {
+                $best = $spot;
+            }
+        }
+
+        $this->spots[] = $best;
+        usize $kept = 0;
+        for (usize $i = 0; $i < $this->open->count(); $i++) {
+            RoomSpot $spot = $this->open[$i];
+            if ($spot->eye == $best->eye
+                || ($best->holds($spot->eye) && distance($best->eye, $spot->eye) < ROOM_SIGHT && sees($grid, $best->eye, $spot->eye))
+            ) {
+                continue;
+            }
+
+            $this->open[$kept] = $spot;
+            $kept++;
+        }
+
+        while ($this->open->count() > $kept) {
+            $this->open->pop();
+        }
+    }
+}
+
+/**
+ * Metres from `$from` to the wall along `$step`, the middle one of three walks side by side, so
+ * neither a pillar nor a doorway speaks for the whole wall.
+ */
+private function reach(EnclosureGrid $grid, Vec3 $from, Vec3 $step, Vec3 $beside) : float32
+{
+    float32 $a = walk($grid, $from, $step);
+    float32 $b = walk($grid, $from + $beside * 3.0f, $step);
+    float32 $c = walk($grid, $from - $beside * 3.0f, $step);
+    return std::math::max(std::math::min($a, $b), std::math::min(std::math::max($a, $b), $c));
+}
+
+private function walk(EnclosureGrid $grid, Vec3 $from, Vec3 $step) : float32
+{
+    float32 $pace = std::math::abs($step->x) + std::math::abs($step->y) + std::math::abs($step->z);
+    Vec3 $at = $from;
+    float32 $gone = 0.0f;
+    while ($gone < ROOM_REACH) {
+        if ($grid->solid($at)) {
+            return std::math::max($gone - $pace * 0.5f, 0.0f);
+        }
+
+        $at = $at + $step;
+        $gone = $gone + $pace;
+    }
+
+    return ROOM_REACH;
+}
+
+private function sees(EnclosureGrid $grid, Vec3 $from, Vec3 $to) : bool
+{
+    int32 $steps = std::math::ceil(distance($from, $to) / 0.12f) as int32 + 1;
+    for (int32 $i = 1; $i < $steps; $i++) {
+        if ($grid->solid($from + ($to - $from) * (($i as float32) / ($steps as float32)))) {
+            return false;
+        }
+    }
+
+    return true;
+}

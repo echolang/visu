@@ -1,0 +1,65 @@
+/**
+ * Room in one buffer, handed out in a circle and given back in the same order. Whoever takes a piece
+ * gets it in one stretch; what is left over at the end of the buffer goes with it.
+ */
+
+namespace visu::stream;
+
+public class StreamRing
+{
+    public const uint64 $size;
+    private uint64 $head = 0;
+    private uint64 $used = 0;
+
+    public constructor(uint64 $size)
+    {
+        $this->size = $size;
+    }
+
+    /**
+     * Where `$bytes` may lie, or null while there is no room. Always a multiple of 16.
+     */
+    public function take(uint64 $bytes) : StreamSpan?
+    {
+        uint64 $need = ($bytes + 15) / 16 * 16;
+        uint64 $skip = 0;
+        if ($this->head + $need > $this->size) {
+            $skip = $this->size - $this->head;
+        }
+        if ($this->used + $skip + $need > $this->size) {
+            return null;
+        }
+
+        uint64 $at = ($this->head + $skip) % $this->size;
+        $this->head = ($at + $need) % $this->size;
+        $this->used = $this->used + $skip + $need;
+        return StreamSpan($at, $skip + $need);
+    }
+
+    /**
+     * Give back the oldest piece that is still out.
+     */
+    public function give(StreamSpan $oldest) : void
+    {
+        assert($this->used >= $oldest->taken, 'StreamRing: more given back than taken');
+        $this->used = $this->used - $oldest->taken;
+        if ($this->used == 0) {
+            $this->head = 0;
+        }
+    }
+
+    public const function empty() : bool
+    {
+        return $this->used == 0;
+    }
+}
+
+public struct StreamSpan
+{
+    public const uint64 $at;
+
+    /**
+     * What it takes up, the rest it skipped included.
+     */
+    public const uint64 $taken;
+}

@@ -1,0 +1,310 @@
+/**
+ * All rays of a frame: those of the probes whose turn it is (`gi_probe_trace.comp`) and those of the
+ * pixels (`gi_gather.comp`) leave their numbers in the cells they met (`LightCache`), the cells are
+ * lit (`gi_cell_shade.comp`), and the probes take in what theirs found (`gi_probe_update.comp`). What
+ * the pixels' found `GiGatherPass` takes. dcapture: `pool:gi.probes.light`,
+ * `pool:gi.probes.depth`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * `ProbeList` in `visu/gi_probe_list.glsl` (std140).
+ */
+internal struct ProbeListParams
+{
+    public uint32 $count = 0;
+    public uint32 $frame = 0;
+    public uint32 $pad0 = 0;
+    public uint32 $pad1 = 0;
+    public Vec4 $settle = Vec4(0.0f);
+    public uint32[2048] $rows;
+
+    public constructor()
+    {
+    }
+}
+
+/**
+ * `gi_probe_update.comp`'s uniform (std140).
+ */
+internal struct ProbeBoxesParams
+{
+    public Vec4[6] $boxes;
+
+    public constructor()
+    {
+    }
+}
+
+internal class GiProbePass : Pass
+{
+    private DeferredGpu $gpu;
+    private ProbeCascades $probes;
+    private LightCache $cache;
+    private GiGather $gather;
+    private bool $gathers;
+    private ProbeListParams $params;
+    private TextureRef? $lights;
+    private TextureRef? $depths;
+
+    public constructor(DeferredGpu $gpu, ProbeCascades $probes, LightCache $cache, GiGather $gather, bool $gathers)
+    {
+        $this->gpu = $gpu;
+        $this->probes = $probes;
+        $this->cache = $cache;
+        $this->gather = $gather;
+        $this->gathers = $gathers;
+        $this->params = ProbeListParams();
+        $this->lights = null;
+        $this->depths = null;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.gi.probes';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->id);
+        $io->reads($gbuffer->normal);
+        $frame->get<GiWorldData>()->reads($io);
+        TextureRef $lights = $pipeline->importTexture('gi.probes.light', $this->probes->lightSheet());
+        TextureRef $depths = $pipeline->importTexture('gi.probes.depth', $this->probes->depthSheet());
+        $io->writes($lights);
+        $io->writes($depths);
+        $this->lights = $lights;
+        $this->depths = $depths;
+        $frame->set(GiProbeData($lights, $depths));
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        if (!$ctx->frame->get<RaySceneData>()->ready()) {
+            $this->probes->restart();
+            return .ok;
+        }
+
+        int32 $count = $this->probes->list->count() as int32;
+        $this->params->count = $count as uint32;
+        $this->params->frame = ($ctx->device->frameIndex() % 65536) as uint32;
+        $this->params->settle = Vec4($this->hurried(0.08f, 0.35f, $ctx), 16.0f, 0.0f, 0.0f);
+        for (int32 $i = 0; $i < $count; $i++) {
+            $this->params->rows[$i] = $this->probes->list[$i as usize];
+        }
+
+        Texture $lights = $this->probes->lightSheet();
+        Texture $depths = $this->probes->depthSheet();
+        $ctx->device->transitionTexture($lights, .shaderRead);
+        $ctx->device->transitionTexture($depths, .shaderRead);
+        $this->cache->clear();
+        visu::profile::begin('rays');
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $this->cache->begin($enc, $ctx->frame->get<GiWorldData>()->frame->noise->x);
+        $this->forget($ctx, $enc);
+        $enc->setKernel(rayKernel($ctx->device, 'gi_probe_trace'));
+        status<PipelineError> $bound = $this->bind($ctx, $enc);
+        if (!$bound->failed()) {
+            $enc->dispatch(($count * PROBE_RAYS) as uint32);
+            if ($this->gathers) {
+                $enc->setKernel(rayKernel($ctx->device, 'gi_gather'));
+                $enc->bindStorage(10, $this->gather->metBuffer());
+                $enc->dispatch($this->gather->width as uint32, $this->gather->height as uint32);
+            }
+
+            $enc->barrier();
+            $this->cache->count($enc);
+        }
+
+        $enc->endCompute();
+        visu::profile::end();
+        if ($bound->failed()) {
+            return $bound;
+        }
+
+        visu::profile::begin('cells');
+        $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($ctx->device, 'gi_cell_shade'));
+        $bound = $this->bind($ctx, $enc);
+        if (!$bound->failed()) {
+            $enc->dispatchIndirect($this->cache->wordBuffer(), 0 as uint64);
+        }
+
+        $enc->endCompute();
+        visu::profile::end();
+        if ($bound->failed()) {
+            return $bound;
+        }
+
+        visu::profile::begin('update');
+        $ctx->device->transitionTexture($lights, .storage);
+        $ctx->device->transitionTexture($depths, .storage);
+        $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($ctx->device, 'gi_probe_update'));
+        ProbeBoxesParams $boxes = ProbeBoxesParams();
+        for (int32 $c = 0; $c < PROBE_CASCADES; $c++) {
+            $boxes->boxes[$c] = $this->probes->box($c);
+        }
+
+        $enc->upload($boxes, slot: 0);
+        $enc->upload($this->params, slot: 2);
+        $enc->bindStorage(3, $this->cache->lightBuffer());
+        $enc->bindStorage(9, $this->probes->rowBuffer());
+        $enc->bindStorage(10, $this->probes->rayBuffer());
+        $enc->bindStorageTexture(0, $lights);
+        $enc->bindStorageTexture(1, $depths);
+        $enc->dispatch(($count * 8) as uint32, 8);
+        $enc->endCompute();
+        $ctx->device->transitionTexture($lights, .shaderRead);
+        $ctx->device->transitionTexture($depths, .shaderRead);
+        visu::profile::end();
+        return .ok;
+    }
+
+    /**
+     * All that the kernels that trace want: the world, the cells, the list and the rays of the probes,
+     * the G-buffer.
+     */
+    private function bind(RenderContext $ctx, ComputeEncoder $enc) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        $enc->upload(giGatherSize($this->gather, $gbuffer->target->width, $gbuffer->target->height), slot: 0);
+        $enc->upload($this->params, slot: 2);
+        $this->cache->bind($enc);
+        $enc->bindStorage(10, $this->probes->rayBuffer());
+        try $ctx->frame->get<GiWorldData>()->bind($ctx, $enc);
+        try computePooled($ctx, $enc, 0, $gbuffer->position, $this->gpu->point);
+        try computePooled($ctx, $enc, 5, $gbuffer->id, $this->gpu->point);
+        return computePooled($ctx, $enc, 1, $gbuffer->normal, $this->gpu->point);
+    }
+
+    /**
+     * `$calm`, or toward `$fast` the more of a hurry the light is in.
+     */
+    private const function hurried(float32 $calm, float32 $fast, RenderContext $ctx) : float32
+    {
+        return $calm + ($fast - $calm) * $ctx->frame->get<GiWorldData>()->frame->noise->w;
+    }
+
+    /**
+     * The probes that came in know nothing, before anybody asks them.
+     */
+    private function forget(RenderContext $ctx, ComputeEncoder $enc) : void
+    {
+        usize $came = $this->probes->came->count();
+        if ($came == 0) {
+            return;
+        }
+
+        TransientSlice $slice = $ctx->device->allocTransient(($came as uint64) * 4, $ctx->device->limits->storageAlign);
+        $slice->write<uint32>(ptr<const uint32>(&$this->probes->came[0]), $came);
+        $enc->setKernel(rayKernel($ctx->device, 'gi_probe_clear'));
+        uint32[4] $count;
+        $count[0] = $came as uint32;
+        $enc->upload($count, slot: 0);
+        $enc->bindStorage(0, transient: $slice);
+        $enc->bindStorage(1, $this->probes->rowBuffer());
+        $enc->dispatch($came as uint32);
+        $enc->barrier();
+    }
+}
+
+/**
+ * On a frame that traced probes, so whoever reads them runs after.
+ */
+internal class GiProbeData
+{
+    public const TextureRef $lights;
+    public const TextureRef $depths;
+
+    public constructor(TextureRef $lights, TextureRef $depths)
+    {
+        $this->lights = $lights;
+        $this->depths = $depths;
+    }
+
+    public const function reads(IoSink $io) : void
+    {
+        $io->reads($this->lights);
+        $io->reads($this->depths);
+    }
+}
+
+/**
+ * The light on every pixel from the probes alone.
+ */
+internal class GiProbeLightPass : Pass
+{
+    private DeferredGpu $gpu;
+    private TargetRef? $target;
+
+    public constructor(DeferredGpu $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->target = null;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.gi.probelight';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $frame->get<GiWorldData>()->reads($io);
+        $frame->get<GiProbeData>()->reads($io);
+        TargetRef $target = $pipeline->createTarget('gi.probelight', $gbuffer->target->width, $gbuffer->target->height);
+        TextureOptions $options = TextureOptions($format: .rgba16f);
+        $options->storage = true;
+        $frame->set(GiLightData($pipeline->createColor($target, 'output', $options)));
+        $io->writes($target);
+        $this->target = $target;
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        TargetRef $ref = guard $this->target else {
+            return .ok;
+        }
+        RenderTarget $target = guard $ctx->pool->getTarget($ref) else ($e) {
+            return .error(.pool($e));
+        }
+        if (!$ctx->frame->get<RaySceneData>()->ready()) {
+            return .ok;
+        }
+
+        Texture $to = $target->colors[0];
+        $ctx->device->transitionTexture($to, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($ctx->device, 'gi_probe_light'));
+        uint32[4] $size;
+        $size[0] = $to->desc->width as uint32;
+        $size[1] = $to->desc->height as uint32;
+        $enc->upload($size, slot: 0);
+        status<PipelineError> $bound = $this->bind($ctx, $enc);
+        if (!$bound->failed()) {
+            $enc->bindStorageTexture(0, $to);
+            $enc->dispatch($size[0], $size[1]);
+        }
+
+        $enc->endCompute();
+        $ctx->device->transitionTexture($to, .shaderRead);
+        return $bound;
+    }
+
+    private function bind(RenderContext $ctx, ComputeEncoder $enc) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        try $ctx->frame->get<GiWorldData>()->bind($ctx, $enc);
+        try computePooled($ctx, $enc, 0, $gbuffer->position, $this->gpu->point);
+        return computePooled($ctx, $enc, 1, $gbuffer->normal, $this->gpu->point);
+    }
+}

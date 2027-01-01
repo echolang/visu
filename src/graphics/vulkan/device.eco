@@ -35,6 +35,16 @@ public class Device : DeviceProtocol
     internal array<uint64> $graveBufferFrames;
     internal array<TextureHandle> $graveTextures;
     internal array<uint64> $graveTextureFrames;
+    internal array<AccelHandle> $graveAccels;
+    internal array<uint64> $graveAccelFrames;
+
+    /**
+     * The geometry rows, ranges and primitive counts every acceleration structure build refills:
+     * they keep their room, so a build in the displayed frame allocates nothing.
+     */
+    internal array<vk::AccelerationStructureGeometryKHR> $rayGeometries;
+    internal array<vk::AccelerationStructureBuildRangeInfoKHR> $rayRanges;
+    internal array<uint32> $rayCounts;
     internal uint32 $imageIndex;
     internal bool $ready;
     internal bool $lostFlag;
@@ -58,6 +68,11 @@ public class Device : DeviceProtocol
     internal vk::CommandPool $setupPool;
     internal vk::CommandBuffer $setupCmd;
     internal map<string, PipelineHandle> $psos;
+
+    /**
+     * The bind path's view of `psos`, cleared whenever a pipeline is dropped.
+     */
+    internal PipelineCache<PipelineHandle> $psoCache;
     internal map<uint32, vk::Pipeline> $computePsos;
     internal map<string, Sampler> $samplers;
     internal int32 $anisoWanted;
@@ -70,11 +85,28 @@ public class Device : DeviceProtocol
     internal float32 $timestampPeriod;
     internal uint32 $timestampBits;
     internal bool $sync2;
+
+    /**
+     * Vulkan 1.2 descriptor indexing is enabled: a TextureTable binds (`limits.bindless`).
+     */
+    internal bool $descriptorIndexing;
+
+    /**
+     * Set 3, the texture table's layout: update-after-bind with descriptor indexing, empty
+     * without it so every pipeline layout still has four sets.
+     */
+    internal vk::DescriptorSetLayout $setLayout3;
     internal bool $debugLabels;
     public DrawCounters $draws;
     public GpuProfiler $gpuProfiler;
     internal GpuCounts $counts;
+
+    /**
+     * Who holds how much memory.
+     */
+    public MemoryLedger $ledger;
     internal DeferredCache $deferred;
+    internal GpuShaders $gpuShaders;
     internal BakedShaderCache $sceneShaders;
 
     public constructor()
@@ -97,6 +129,11 @@ public class Device : DeviceProtocol
         $this->frames = 0;
         $this->graveBuffers = array<BufferHandle>();
         $this->graveBufferFrames = array<uint64>();
+        $this->graveAccels = array<AccelHandle>();
+        $this->graveAccelFrames = array<uint64>();
+        $this->rayGeometries = arr::room<vk::AccelerationStructureGeometryKHR>(16);
+        $this->rayRanges = arr::room<vk::AccelerationStructureBuildRangeInfoKHR>(16);
+        $this->rayCounts = arr::room<uint32>(16);
         $this->graveTextures = array<TextureHandle>();
         $this->graveTextureFrames = array<uint64>();
         $this->imageIndex = 0;
@@ -124,6 +161,7 @@ public class Device : DeviceProtocol
         $this->setupPool = vk::CommandPool::none();
         $this->setupCmd = vk::CommandBuffer::none();
         $this->psos = map<string, PipelineHandle>();
+        $this->psoCache = PipelineCache<PipelineHandle>();
         $this->computePsos = map<uint32, vk::Pipeline>();
         $this->samplers = map<string, Sampler>();
         $this->anisoWanted = 1;
@@ -136,11 +174,15 @@ public class Device : DeviceProtocol
         $this->timestampPeriod = 0.0f;
         $this->timestampBits = 0;
         $this->sync2 = false;
+        $this->descriptorIndexing = false;
+        $this->setLayout3 = vk::DescriptorSetLayout::none();
         $this->debugLabels = false;
         $this->draws = DrawCounters();
         $this->gpuProfiler = GpuProfiler();
         $this->counts = GpuCounts();
+        $this->ledger = MemoryLedger();
         $this->deferred = DeferredCache();
+        $this->gpuShaders = GpuShaders();
         $this->sceneShaders = BakedShaderCache();
     }
 
@@ -319,6 +361,25 @@ public class Device : DeviceProtocol
         $this->graveBuffers->truncate($keep);
         $this->graveBufferFrames->truncate($keep);
         $keep = 0;
+        $n = $this->graveAccels->count();
+        $i = 0;
+        while ($i < $n) {
+            AccelHandle $a = $this->graveAccels[$i];
+            uint64 $accelAt = $this->graveAccelFrames[$i];
+            if ($all || $accelAt + (FRAMES_IN_FLIGHT as uint64) <= $horizon) {
+                vkFreeAccel($this, $a);
+            } else {
+                $this->graveAccels[$keep] = $a;
+                $this->graveAccelFrames[$keep] = $accelAt;
+                $keep = $keep + 1;
+            }
+
+            $i = $i + 1;
+        }
+
+        $this->graveAccels->truncate($keep);
+        $this->graveAccelFrames->truncate($keep);
+        $keep = 0;
         $n = $this->graveTextures->count();
         $i = 0;
         while ($i < $n) {
@@ -342,6 +403,7 @@ public class Device : DeviceProtocol
     public function forgetProgram(uint32 $id) : void
     {
         string $prefix = "{$id}|";
+        $this->psoCache->clear();
         array<string> $keys = $this->psos->keys();
         array<PipelineHandle> $drop = array<PipelineHandle>();
         foreach ($keys as $key) {
@@ -400,6 +462,7 @@ public class Device : DeviceProtocol
         vkTimestampsResolve($this, $slot, $this->gpuProfiler);
         $this->sweepGraves(false);
         $slot->ring->reset();
+        $slot->staging->reset($this);
         $slot->uniformsDirty = true;
 
         if ($slot->set1pool->handle != 0) {
@@ -638,6 +701,39 @@ public class Device : DeviceProtocol
         return ComputeEncoder($this);
     }
 
+    public function beginAccel() : AccelEncoder
+    {
+        return vkBeginAccel($this);
+    }
+
+    public function accelSizes(const BlasDesc& $desc) : AccelSizes
+    {
+        vkFillBottom($this, $desc);
+        return vkSizes($this, vk::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, $desc->flags);
+    }
+
+    public function accelSizes(const TlasDesc& $desc) : AccelSizes
+    {
+        vkFillTop($this, $desc);
+        return vkSizes($this, vk::ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, $desc->flags);
+    }
+
+    public function createAccel(AccelKind $kind, uint64 $bytes, const string& $label) : result<AccelHandle, DeviceError>
+    {
+        assert($this->limits->rayQuery, 'createAccel on a device without ray queries');
+        return vkCreateAccel($this, $kind, $bytes);
+    }
+
+    public function destroyAccel(AccelHandle $handle) : void
+    {
+        if ($this->logical->handle == 0 || $handle->accel->handle == 0) {
+            return;
+        }
+
+        $this->graveAccels[] = $handle;
+        $this->graveAccelFrames[] = $this->frames;
+    }
+
     public function transitionTexture(Texture $texture, ResourceState $to) : void
     {
         assert(!$this->encoderOpen, 'transitionTexture inside a render pass');
@@ -696,16 +792,138 @@ public class Device : DeviceProtocol
     public function createBuffer(const BufferDesc& $desc) : result<BufferHandle, DeviceError>
     {
         assert($this->logical->handle != 0, 'createBuffer before initialize');
+        bool $readback = ($desc->usage & BUFFER_READBACK) != 0;
+        uint32 $memory = vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        if ($readback) {
+            $memory = vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        }
+
+        bool $addressed = vkBufferAddressed($desc->usage);
+        assert(!$addressed || $this->limits->rayQuery, 'a ray buffer on a device without ray queries');
         BufferHandle $handle = guard vkCreateBoundBuffer(
             $this,
             $desc->bytes,
             vkBufferUsage($desc->usage),
-            vk::MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            $memory,
+            address: $addressed
         ) else ($e) {
             return .error($e);
         }
+        if ($readback) {
+            ptr<uint8> $mapped = null;
+            guard vkCheck(
+                vk::MapMemory($this->logical, $handle->memory, 0 as uint64, vk::WHOLE_SIZE, 0, &$mapped),
+                'MapMemory'
+            ) else ($e) {
+                return .error($e);
+            }
+            // re-seat: a plain `=` on a ptr writes through it, here into the null it starts as
+            $handle->mapped:$ = $mapped:$;
+        }
+
         vkNoteAlloc($this, $handle->bytes);
         return .ok($handle);
+    }
+
+    public function createTextureTable(int32 $capacity) : result<TextureTableHandle, DeviceError>
+    {
+        if (!$this->descriptorIndexing) {
+            return .error(.vulkan('descriptor indexing', 0));
+        }
+
+        vk::DescriptorPoolSize[2] $sizes;
+        $sizes[0] = vk::DescriptorPoolSize();
+        $sizes[0]->type = vk::DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        $sizes[0]->descriptorCount = TEXTURE_TABLE_CAPACITY as uint32;
+        $sizes[1] = vk::DescriptorPoolSize();
+        $sizes[1]->type = vk::DESCRIPTOR_TYPE_SAMPLER;
+        $sizes[1]->descriptorCount = TEXTURE_TABLE_SAMPLERS as uint32;
+        vk::DescriptorPoolCreateInfo $pci = vk::DescriptorPoolCreateInfo();
+        $pci->flags = vk::DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+        $pci->maxSets = 1;
+        $pci->poolSizeCount = 2;
+        $pci->pPoolSizes:$ = &$sizes[0];
+        vk::DescriptorPool $pool = vk::DescriptorPool::none();
+        guard vkCheck(vk::CreateDescriptorPool($this->logical, &$pci, null, &$pool), 'CreateDescriptorPool') else ($e) {
+            return .error($e);
+        }
+
+        vk::DescriptorSetAllocateInfo $ai = vk::DescriptorSetAllocateInfo();
+        $ai->descriptorPool = $pool;
+        $ai->descriptorSetCount = 1;
+        $ai->pSetLayouts:$ = &$this->setLayout3;
+        vk::DescriptorSet $set = vk::DescriptorSet::none();
+        guard vkCheck(vk::AllocateDescriptorSets($this->logical, &$ai, &$set), 'AllocateDescriptorSets') else ($e) {
+            vk::DestroyDescriptorPool($this->logical, $pool, null);
+            return .error($e);
+        }
+
+        TextureTableHandle $handle = TextureTableHandle($pool, $set);
+        // every sampler entry starts on the dummy, so a partially filled row is still valid
+        int32 $i = 0;
+        while ($i < TEXTURE_TABLE_SAMPLERS) {
+            $this->writeTableSampler($handle, $i, $this->dummySampler);
+            $i = $i + 1;
+        }
+
+        return .ok($handle);
+    }
+
+    public function writeTextureTable(TextureTableHandle $handle, int32 $slot, Texture $texture) : void
+    {
+        $this->writeTableImage($handle, $slot, $texture->handle->view);
+    }
+
+    public function eraseTextureTable(TextureTableHandle $handle, int32 $slot) : void
+    {
+        // partially bound: the slot could stay stale, but the dummy keeps it a valid image
+        $this->writeTableImage($handle, $slot, $this->dummyImage->view);
+    }
+
+    public function writeTextureTableSampler(TextureTableHandle $handle, int32 $index, Sampler $sampler) : void
+    {
+        $this->writeTableSampler($handle, $index, $sampler->handle);
+    }
+
+    /**
+     * Frees the table's pool at once: tables go down with their scene, after the device is idle.
+     */
+    public function destroyTextureTable(TextureTableHandle $handle) : void
+    {
+        if ($this->logical->handle == 0 || $handle->pool->handle == 0) {
+            return;
+        }
+
+        vk::DestroyDescriptorPool($this->logical, $handle->pool, null);
+    }
+
+    private function writeTableImage(TextureTableHandle $handle, int32 $slot, vk::ImageView $view) : void
+    {
+        vk::DescriptorImageInfo $info = vk::DescriptorImageInfo();
+        $info->imageLayout = vk::IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        $info->imageView = $view;
+        vk::WriteDescriptorSet $write = vk::WriteDescriptorSet();
+        $write->dstSet = $handle->set;
+        $write->dstBinding = TEXTURE_TABLE_TEXTURE_BINDING;
+        $write->dstArrayElement = $slot as uint32;
+        $write->descriptorCount = 1;
+        $write->descriptorType = vk::DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        $write->pImageInfo:$ = &$info;
+        vk::UpdateDescriptorSets($this->logical, 1, &$write, 0, null);
+    }
+
+    private function writeTableSampler(TextureTableHandle $handle, int32 $index, SamplerHandle $sampler) : void
+    {
+        vk::DescriptorImageInfo $info = vk::DescriptorImageInfo();
+        $info->sampler = $sampler->sampler;
+        vk::WriteDescriptorSet $write = vk::WriteDescriptorSet();
+        $write->dstSet = $handle->set;
+        $write->dstBinding = 0;
+        $write->dstArrayElement = $index as uint32;
+        $write->descriptorCount = 1;
+        $write->descriptorType = vk::DESCRIPTOR_TYPE_SAMPLER;
+        $write->pImageInfo:$ = &$info;
+        vk::UpdateDescriptorSets($this->logical, 1, &$write, 0, null);
     }
 
     /**
@@ -739,10 +957,21 @@ public class Device : DeviceProtocol
         }
     }
 
+    /**
+     * Inside a frame the bytes go through the slot's staging belt and the copy is recorded on the
+     * frame's command buffer, ordered after what the frame recorded so far. Outside a frame it is
+     * a one-shot copy that waits for the queue. Not while an encoder is open.
+     */
     public function uploadBuffer(BufferHandle $handle, uint64 $offset, ptr<const uint8> $src, uint64 $bytes) : void
     {
         assert($this->logical->handle != 0, 'uploadBuffer before initialize');
         assert($bytes > 0, 'uploadBuffer size');
+        assert(!$this->encoderOpen, 'uploadBuffer with an open encoder');
+        if ($this->inFrame) {
+            vkUploadBufferInFrame($this, $handle, $offset, $src, $bytes);
+            return;
+        }
+
         BufferHandle $staging = guard vkCreateBoundBuffer(
             $this,
             $bytes,
@@ -760,11 +989,166 @@ public class Device : DeviceProtocol
             die($e->message());
         }
 
-        mem::copy<uint8>($mapped, ptr<uint8>($src:$), $bytes);
+        mem::copy<uint8>($mapped, $src, $bytes);
         vk::UnmapMemory($this->logical, $staging->memory);
         vkOneShotCopy($this, $staging, $handle, $offset, $bytes);
         vk::DestroyBuffer($this->logical, $staging->buffer, null);
         vk::FreeMemory($this->logical, $staging->memory, null);
+    }
+
+    public function readMapped(Buffer $buffer, ptr<uint8> $dst, uint64 $bytes) : void
+    {
+        assert($buffer->handle->mapped:$ != null, 'vulkan: readMapped needs BUFFER_READBACK');
+        mem::copy<uint8>($dst, $buffer->handle->mapped, $bytes);
+    }
+
+    public function readbackBuffer(Buffer $buffer, uint64 $offset, uint64 $bytes) : result<array<uint8>, DeviceError>
+    {
+        assert(!$this->encoderOpen, 'readbackBuffer with an open encoder');
+        assert(!$this->inFrame, 'readbackBuffer inside a frame');
+        $this->waitIdle();
+        array<uint8> $out = pixelsFilled($bytes);
+        if ($bytes == 0) {
+            return .ok($out);
+        }
+
+        BufferHandle $staging = guard vkCreateBoundBuffer(
+            $this,
+            $bytes,
+            vk::BUFFER_USAGE_TRANSFER_DST_BIT,
+            vk::MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk::MEMORY_PROPERTY_HOST_COHERENT_BIT
+        ) else ($e) {
+            return .error($e);
+        }
+
+        vkOneShotReadback($this, $buffer->handle, $offset, $staging, $bytes);
+        ptr<uint8> $mapped = null;
+        guard vkCheck(
+            vk::MapMemory($this->logical, $staging->memory, 0 as uint64, vk::WHOLE_SIZE, 0, &$mapped),
+            'MapMemory'
+        ) else ($e) {
+            vk::DestroyBuffer($this->logical, $staging->buffer, null);
+            vk::FreeMemory($this->logical, $staging->memory, null);
+            return .error($e);
+        }
+
+        mem::copy<uint8>(ptr<uint8>(&$out[0]), $mapped, $bytes);
+        vk::UnmapMemory($this->logical, $staging->memory);
+        vk::DestroyBuffer($this->logical, $staging->buffer, null);
+        vk::FreeMemory($this->logical, $staging->memory, null);
+        return .ok($out);
+    }
+
+    public function fillBuffer(Buffer $buffer, uint64 $offset, uint64 $bytes, uint32 $value) : void
+    {
+        assert($this->inFrame, 'fillBuffer outside beginFrame');
+        assert(!$this->encoderOpen, 'fillBuffer with an open encoder');
+        assert(($offset % 4) == 0 && ($bytes % 4) == 0, 'fillBuffer: offset and size are multiples of 4');
+        if ($bytes == 0) {
+            return;
+        }
+
+        vk::CommandBuffer $cmd = $this->currentCmd();
+        vkTransferOpen($cmd);
+        vk::CmdFillBuffer($cmd, $buffer->handle->buffer, $offset, $bytes, $value);
+        vkTransferClose($cmd);
+    }
+
+    public function copyBuffer(Buffer $src, uint64 $srcOffset, Buffer $dst, uint64 $dstOffset, uint64 $bytes) : void
+    {
+        assert($this->inFrame, 'copyBuffer outside beginFrame');
+        assert(!$this->encoderOpen, 'copyBuffer with an open encoder');
+        if ($bytes == 0) {
+            return;
+        }
+
+        vkRecordBufferCopy($this->currentCmd(), $src->handle->buffer, $srcOffset, $dst->handle->buffer, $dstOffset, $bytes);
+    }
+
+    public function carryBuffer(Buffer $src, Buffer $dst, uint64 $bytes) : void
+    {
+        assert(!$this->encoderOpen, 'carryBuffer with an open encoder');
+        assert($bytes <= $src->handle->bytes && $bytes <= $dst->handle->bytes, 'carryBuffer: past a buffer');
+        if ($bytes == 0) {
+            return;
+        }
+
+        if ($this->inFrame) {
+            $this->copyBuffer($src, 0, $dst, 0, $bytes);
+            return;
+        }
+
+        vkOneShotCopy($this, $src->handle, $dst->handle, 0, $bytes);
+    }
+
+    /**
+     * Copy the top level of `$texture` into `$dst` (BUFFER_READBACK), tight rows from the top, on this
+     * frame's commands. Nothing waits: `readMapped` it once this frame slot has come round again.
+     */
+    public function copyTextureToBuffer(Texture $texture, Buffer $dst) : void
+    {
+        assert($this->inFrame, 'copyTextureToBuffer outside beginFrame');
+        assert(!$this->encoderOpen, 'copyTextureToBuffer with an open encoder');
+        ResourceState $prev = $texture->state;
+        $this->transitionTexture($texture, .transferSrc);
+        int32 $w = $texture->desc->width;
+        int32 $h = $texture->desc->height;
+        uint32 $bpp = pixelByteCount($texture->desc->format);
+        vk::BufferImageCopy $region = vkFillBufferImageCopy($texture, 0, 0, $w, $h, 0, 0, ($w as uint64) * ($bpp as uint64), $bpp);
+        vk::CmdCopyImageToBuffer(
+            $this->currentCmd(),
+            $texture->handle->image,
+            vk::IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            $dst->handle->buffer,
+            1,
+            &$region
+        );
+        if ($prev != ResourceState::undefined) {
+            $this->transitionTexture($texture, $prev);
+        }
+    }
+
+    public function copyTextureLayer(Texture $src, Texture $dst, int32 $layer) : void
+    {
+        assert($this->inFrame, 'copyTextureLayer outside beginFrame');
+        assert(!$this->encoderOpen, 'copyTextureLayer with an open encoder');
+        assert($src->desc->width == $dst->desc->width && $src->desc->height == $dst->desc->height, 'copyTextureLayer: another size');
+        assert($src->desc->format == $dst->desc->format, 'copyTextureLayer: another format');
+        assert($layer >= 0 && $layer < $dst->layers(), 'copyTextureLayer: no such layer');
+        vkRecordCopyLayer($this->currentCmd(), $src, $dst, $layer);
+        $src->state = .transferSrc;
+        $dst->state = .shaderRead;
+    }
+
+    public function mapped(Buffer $buffer) : ptr<uint8>
+    {
+        assert($buffer->handle->mapped:$ != null, 'vulkan: mapped needs BUFFER_READBACK');
+        return $buffer->handle->mapped;
+    }
+
+    public function copyBufferToTexture(Buffer $src, uint64 $offset, Texture $dst, int32 $mip) : void
+    {
+        assert($this->inFrame, 'copyBufferToTexture outside beginFrame');
+        assert(!$this->encoderOpen, 'copyBufferToTexture with an open encoder');
+        assert(($offset % mipByteCount($dst->desc->format, 1, 1)) == 0, 'copyBufferToTexture: the offset cuts a block');
+        PixelFormat $fmt = $dst->desc->format;
+        int32 $w = mipSize($dst->desc->width, $mip);
+        int32 $h = mipSize($dst->desc->height, $mip);
+        assert($src->handle->bytes >= $offset + mipByteCount($fmt, $w, $h), 'copyBufferToTexture: past the buffer');
+        vk::BufferImageCopy $region = vkFillBufferImageCopy($dst, 0, 0, $w, $h, $mip, 0, mipRowBytes($fmt, $w), pixelByteCount($fmt));
+        $region->bufferOffset = $offset;
+        vk::CommandBuffer $cmd = $this->currentCmd();
+        vkRecordBarrier($cmd, $dst->handle->image, $dst->state, .transferDst, vkAspect($fmt));
+        vk::CmdCopyBufferToImage(
+            $cmd,
+            $src->handle->buffer,
+            $dst->handle->image,
+            vk::IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1,
+            &$region
+        );
+        vkRecordBarrier($cmd, $dst->handle->image, .transferDst, .shaderRead, vkAspect($fmt));
+        $dst->state = .shaderRead;
     }
 
     public function createTexture(const TextureDesc& $desc) : result<TextureHandle, DeviceError>
@@ -903,7 +1287,10 @@ public class Device : DeviceProtocol
         usize $words = $n / 4;
         ptr<uint32> $code = mem::alloc<uint32>($words);
         ptr<const uint8> $src = $bytes->data();
-        mem::copy<uint8>($code:$ as ptr<uint8>, ptr<uint8>($src:$), $n);
+        unsafe {
+            // the words are filled as the bytes they are
+            mem::copy<uint8>($code:$ as ptr<uint8>, $src, $n);
+        }
         vk::ShaderModuleCreateInfo $ci = vk::ShaderModuleCreateInfo();
         $ci->codeSize = $n;
         $ci->pCode:$ = ptr<const uint32>($code:$);
@@ -960,6 +1347,7 @@ public class Device : DeviceProtocol
     public function shutdown() : void
     {
         $this->deferred->drop();
+        $this->gpuShaders->drop();
         $this->sceneShaders->drop();
         // headless construct never loaded vk; destroy stubs SIGSEGV
         if ($this->instance->handle == 0 && $this->logical->handle == 0) {

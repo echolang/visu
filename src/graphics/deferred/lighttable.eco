@@ -1,0 +1,313 @@
+/**
+ * Every point light the frame could shade, as rows on the GPU: `PointLightSystem` adds a row
+ * when a light is attached, rewrites it when the light moves or is relit, and frees it when the
+ * light goes. Nothing walks the lights per frame; a moving light rewrites only its own row.
+ * A row's slot is what the cull keys carry, so it stays put for the light's life.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec2, Vec4};
+
+/**
+ * Most rows: a visible key keeps the slot in its low `LIGHT_SLOT_BITS` bits.
+ */
+public const int32 LIGHT_SLOTS_MAX = 8192;
+public const uint32 LIGHT_SLOT_BITS = 13;
+
+/**
+ * Rows `LightTable.stirred` holds at most: every pixel looks at each of them.
+ */
+internal const int32 LIGHTS_STIRRED_MOST = 16;
+
+/**
+ * One light row (std430 `LightGpu` in `visu/light_gpu.glsl`, 80 bytes).
+ * `positionRadius` xyz world position, w radius (0 marks a free slot or a dark light);
+ * `colorIntensity` rgb linear colour, w base intensity; `source` x source radius, y 1 when it
+ * casts, z normal offset, w the radius of what burns; `flicker` x amplitude, y speed in radians a second,
+ * z phase, w a spot's cone offset; `spot` xyz a spot's world axis, w its cone scale. The cone is
+ * `clamp(dot(axis, d) * scale + offset)` squared, with scale `1 / (cos inner - cos outer)` and
+ * offset `-cos outer * scale` (`spotCone`); a light that shines every way has scale 0 and
+ * offset 1.
+ */
+public struct LightGpu
+{
+    public Vec4 $positionRadius;
+    public Vec4 $colorIntensity;
+    public Vec4 $source;
+    public Vec4 $flicker;
+    public Vec4 $spot;
+}
+
+operator (const LightGpu& $a) == (const LightGpu& $b) : bool
+{
+    return $a->positionRadius == $b->positionRadius && $a->colorIntensity == $b->colorIntensity
+        && $a->source == $b->source && $a->flicker == $b->flicker && $a->spot == $b->spot;
+}
+
+/**
+ * A row that shades nothing and is culled before anything reads it: a free slot, or a light
+ * whose radius or intensity is zero. It holds no position, so a dark light that moves never
+ * rewrites it.
+ */
+public function darkLight() : LightGpu
+{
+    return LightGpu(Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f));
+}
+
+/**
+ * Whether `$row` is a lit light that asks for shadow pages.
+ */
+internal function lightCasts(const LightGpu& $row) : bool
+{
+    return $row->source->y > 0.5f && $row->positionRadius->w > 0.0f;
+}
+
+public class LightTable
+{
+    private GpuTable<LightGpu> $rows;
+    private array<int32> $free;
+
+    /**
+     * The rows as the CPU last wrote them, so a moved or removed light knows where it was.
+     */
+    private array<LightGpu> $mirror;
+
+    /**
+     * Slots whose light was added, changed or removed this frame: the shadow atlas retires
+     * every page of each (a new generation). The atlas clears it once read.
+     */
+    public array<int32> $changed;
+
+    /**
+     * Lit lights that were switched, moved or dimmed since `LampRays` last took them, as they were
+     * and as they are, `LIGHTS_STIRRED_MOST` at most; `flicker.y` holds the slot of one that was lit
+     * before, or -1. Whoever keeps what a lamp's light did forgets it where these reach.
+     */
+    internal array<LightGpu> $stirred;
+
+    /**
+     * Rows holding a light.
+     */
+    public int32 $live;
+
+    /**
+     * Rows holding a lit spot (a cone scale above zero). The light pass runs its spot variant
+     * only while this is above zero, so a table of lights that shine every way never pays for
+     * the cone. Kept on every write, never counted.
+     */
+    public int32 $spots;
+
+    /**
+     * Rows holding a lit light that casts. At 0 the shadow atlas does nothing at all: a lamp
+     * that lights up again rewrites its row, which retires whatever pages it had.
+     */
+    public int32 $casting;
+
+    /**
+     * The largest radius any casting light has had since the table was cleared: how far a
+     * shadow page's casters can be from its light. It only grows, so it is always safe.
+     */
+    public float32 $reach;
+
+    /**
+     * Moves on with every change of a light that shines every way: what light bounces in a room
+     * is solved again for. Spots ride cars and carry no room, so they leave it alone.
+     */
+    public int64 $steady = 0;
+
+    /**
+     * Moves on with every change of any light, so whoever keeps something made of them knows when
+     * it is old.
+     */
+    public int64 $version = 0;
+
+    public constructor(Device $device)
+    {
+        $this->rows = GpuTable<LightGpu>($device, 'lights.table');
+        $this->free = array<int32>();
+        $this->mirror = array<LightGpu>();
+        $this->changed = array<int32>();
+        $this->stirred = arr::room<LightGpu>(LIGHTS_STIRRED_MOST as usize);
+        $this->live = 0;
+        $this->spots = 0;
+        $this->casting = 0;
+        $this->reach = 0.0f;
+    }
+
+    /**
+     * A slot for a new light holding `$row`, or -1 when all `LIGHT_SLOTS_MAX` are taken.
+     */
+    public function add(const LightGpu& $row) : int32
+    {
+        int32 $slot = -1;
+        if ($this->free->count() > 0) {
+            usize $last = $this->free->count() - 1;
+            $slot = $this->free[$last];
+            $this->free->pop();
+        } else if ($this->rows->rows < LIGHT_SLOTS_MAX) {
+            $slot = $this->rows->rows;
+        } else {
+            return -1;
+        }
+
+        $this->write($slot, $row);
+        $this->live = $this->live + 1;
+        return $slot;
+    }
+
+    public function set(int32 $slot, const LightGpu& $row) : void
+    {
+        $this->write($slot, $row);
+    }
+
+    /**
+     * Free `$slot`: its row goes dark at the next scatter.
+     */
+    public function remove(int32 $slot) : void
+    {
+        $this->write($slot, darkLight());
+        $this->free[] = $slot;
+        $this->live = $this->live - 1;
+    }
+
+    /**
+     * Rows the cull walks: one past the highest slot ever used.
+     */
+    public const function rows() : int32
+    {
+        return $this->rows->rows;
+    }
+
+    /**
+     * Row `$slot` as last written.
+     */
+    public const function row(int32 $slot) : LightGpu
+    {
+        return $this->mirror[$slot as usize];
+    }
+
+    public function grow(RenderContext $ctx) : void
+    {
+        $this->rows->grow($ctx);
+    }
+
+    public function scatter(ComputeEncoder $enc, ComputeProgram $kernel) : void
+    {
+        $this->rows->scatter($enc, $kernel);
+    }
+
+    public function buffer() : Buffer
+    {
+        return $this->rows->buffer();
+    }
+
+    public const function ready() : bool
+    {
+        return $this->rows->ready();
+    }
+
+    public function clear() : void
+    {
+        $this->version++;
+        $this->rows->clear();
+        $this->free->clear();
+        $this->mirror->clear();
+        $this->changed->clear();
+        $this->stirred->clear();
+        $this->live = 0;
+        $this->spots = 0;
+        $this->casting = 0;
+        $this->reach = 0.0f;
+    }
+
+    /**
+     * Queue `$row` and note where the slot's light was and now is. A row equal to the one
+     * already there (a prop turned about its lamp) queues nothing and keeps the light's shadow
+     * pages.
+     */
+    private function write(int32 $slot, const LightGpu& $row) : void
+    {
+        if ($slot < ($this->mirror->count() as int32) && $this->mirror[$slot as usize] == $row) {
+            return;
+        }
+
+        while (($this->mirror->count() as int32) <= $slot) {
+            $this->mirror[] = darkLight();
+        }
+
+        $this->changed[] = $slot;
+        bool $lit = $this->mirror[$slot as usize]->positionRadius->w > 0.0f;
+        LightGpu $was = $this->mirror[$slot as usize];
+        $this->stir($was, $slot, $lit);
+        $this->stir($row, $slot, $lit);
+        $this->version++;
+        if ($row->spot->w <= 0.0f && $this->mirror[$slot as usize]->spot->w <= 0.0f) {
+            $this->steady++;
+        }
+        if ($this->mirror[$slot as usize]->spot->w > 0.0f) {
+            $this->spots = $this->spots - 1;
+        }
+        if ($row->spot->w > 0.0f) {
+            $this->spots = $this->spots + 1;
+        }
+        if (lightCasts($this->mirror[$slot as usize])) {
+            $this->casting = $this->casting - 1;
+        }
+        if (lightCasts($row)) {
+            $this->casting = $this->casting + 1;
+        }
+        if ($row->source->y > 0.5f && $row->positionRadius->w > $this->reach) {
+            $this->reach = $row->positionRadius->w;
+        }
+        $this->mirror[$slot as usize] = $row;
+        $this->rows->set($slot, $row);
+    }
+
+    private function stir(const LightGpu& $row, int32 $slot, bool $wasLit) : void
+    {
+        if ($row->positionRadius->w <= 0.0f || ($this->stirred->count() as int32) >= LIGHTS_STIRRED_MOST) {
+            return;
+        }
+
+        LightGpu $one = $row;
+        $one->flicker->y = -1.0f;
+        if ($wasLit) {
+            $one->flicker->y = $slot as float32;
+        }
+
+        $this->stirred[] = $one;
+    }
+}
+
+/**
+ * A spot's cone as the row holds it: the scale in x and the offset in y, from the half-angles
+ * (radians) inside which it is full and past which it is dark.
+ */
+public function spotCone(float32 $inner, float32 $outer) : Vec2
+{
+    float32 $o = std::math::clamp($outer, 0.0002f, std::math::PI_F32);
+    float32 $i = std::math::clamp($inner, 0.0f, $o - 0.0001f);
+    float32 $cosOuter = std::math::cos($o);
+    float32 $scale = 1.0f / std::math::max(std::math::cos($i) - $cosOuter, 0.0001f);
+    return Vec2($scale, -$cosOuter * $scale);
+}
+
+test spot_cone_is_full_inside_dark_outside_and_ramps_between {
+    Vec2 $c = spotCone(0.3f, 0.5f);
+    float32 $axis = std::math::clamp(1.0f * $c->x + $c->y, 0.0f, 1.0f);
+    float32 $inner = std::math::clamp(std::math::cos(0.29f) * $c->x + $c->y, 0.0f, 1.0f);
+    float32 $between = std::math::clamp(std::math::cos(0.4f) * $c->x + $c->y, 0.0f, 1.0f);
+    float32 $outside = std::math::clamp(std::math::cos(0.51f) * $c->x + $c->y, 0.0f, 1.0f);
+    assert($axis == 1.0f);
+    assert($inner == 1.0f);
+    assert($between > 0.0f && $between < 1.0f);
+    assert($outside == 0.0f);
+}
+
+test spot_cone_keeps_inner_inside_outer {
+    Vec2 $c = spotCone(0.9f, 0.4f);
+    assert($c->x > 0.0f);
+    float32 $past = std::math::clamp(std::math::cos(0.41f) * $c->x + $c->y, 0.0f, 1.0f);
+    assert($past == 0.0f);
+}

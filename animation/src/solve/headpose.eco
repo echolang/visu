@@ -1,0 +1,66 @@
+/**
+ * Turns the head of a posed body on top of whatever clip it plays: to look somewhere, or as a filmed
+ * head turned (`AnimationPlayer.nod`). Neck and head share the turn, so neither breaks.
+ *
+ * `SkinSystem` calls it on the joint worlds, after the arms. The turn is in the body's own frame: y is
+ * up and z where it faces. It keeps nothing from frame to frame and allocates nothing.
+ */
+
+namespace visu::animation;
+
+use visu::math::{Mat4, Quat, Vec3, slerp};
+
+/**
+ * How much of a turn the neck takes, with the head on it.
+ */
+private const float32 HEAD_NECK = 0.4f;
+
+public class HeadPose
+{
+    private int32 $neck;
+    private int32 $head;
+
+    /**
+     * Behind the last joint that goes with each.
+     */
+    private int32 $neckEnd;
+    private int32 $headEnd;
+
+    internal constructor(const JointTree& $tree, int32 $neck, int32 $head)
+    {
+        $this->neck = $neck;
+        $this->head = $head;
+        $this->neckEnd = $tree->ends[$neck as usize];
+        $this->headEnd = $tree->ends[$head as usize];
+    }
+
+    /**
+     * Turn the head of the joints `$world` holds by `$turn`.
+     */
+    public const function turn(array<Mat4>& $world, Quat $turn) : void
+    {
+        Quat $low = slerp(Quat(), $turn, HEAD_NECK);
+        Quat $high = slerp(Quat(), $turn, 1.0f - HEAD_NECK);
+        Vec3 $at = spot($world[$this->neck as usize]);
+        carriedRun($world, $this->neck, $this->neckEnd, $low, $at, $at);
+        Vec3 $top = spot($world[$this->head as usize]);
+        carriedRun($world, $this->head, $this->headEnd, $high, $top, $top);
+    }
+}
+
+/**
+ * The head of a skeleton that has one on a neck, or null.
+ */
+internal function findHead(const Skeleton& $skeleton) : HeadPose?
+{
+    int32 $neck = $skeleton->find('neck_01');
+    int32 $head = $skeleton->find('Head');
+    if ($head < 0) {
+        $head = $skeleton->find('head');
+    }
+    if ($neck < 0 || $head <= $neck || !$skeleton->tree->under($head, $neck)) {
+        return null;
+    }
+
+    return HeadPose($skeleton->tree, $neck, $head);
+}

@@ -1,0 +1,60 @@
+/**
+ * What years of neglect left on a model: dirt, cracks and paint that came off, laid over its own
+ * textures by the G-buffer program. The pattern follows the model's `SurfaceFrame`, so it runs on
+ * across the parts of a wall. As the dirt goes down it breaks up into patches and is gone, so
+ * lowering it a little every update reads as cleaning. None of it costs a pixel of a model
+ * without any. A change reports `changed` on the component that holds it.
+ */
+
+namespace visu::components;
+
+public struct SurfaceWear
+{
+    /**
+     * 0 clean, 1 under a coat of dirt.
+     */
+    public float32 $grime = 0.0f;
+
+    /**
+     * How far it is cracked and weathered, 0 to 1.
+     */
+    public float32 $cracks = 0.0f;
+
+    /**
+     * How much of its paint is gone, 0 to 1: only on a material that `peels`.
+     */
+    public float32 $peel = 0.0f;
+
+    /**
+     * 16 bits of the scene row: the dirt in eight, cracks and peel in four each. 0 is a clean one.
+     */
+    public const function code() : uint32
+    {
+        return wearSteps($this->grime, 255) | (wearSteps($this->cracks, 15) << 8) | (wearSteps($this->peel, 15) << 12);
+    }
+}
+
+/**
+ * `$share` in `$most` steps. Any at all is at least one, so the last trace does not vanish early.
+ */
+private function wearSteps(float32 $share, int32 $most) : uint32
+{
+    if ($share <= 0.0f) {
+        return 0;
+    }
+
+    float32 $steps = std::math::round(std::math::min($share, 1.0f) * ($most as float32));
+    return std::math::max($steps as int32, 1) as uint32;
+}
+
+test clean_is_no_code_at_all
+{
+    assert(SurfaceWear()->code() == 0);
+    SurfaceWear $w = SurfaceWear();
+    $w->grime = 0.0001f;
+    assert($w->code() == 1, 'a trace is still there');
+    $w->grime = 1.0f;
+    $w->cracks = 1.0f;
+    $w->peel = 1.0f;
+    assert($w->code() == 65535);
+}

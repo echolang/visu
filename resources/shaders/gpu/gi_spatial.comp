@@ -1,0 +1,77 @@
+#version 450
+
+// visu::graphics::GiGatherPass, over the neighbours: a step of a filter that widens from step to step,
+// among places on one plane. Where the rays met something near it stays narrow, or the shade in
+// corners would go; where a place is new it is wide
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std140, set = 0, binding = 0) uniform SpatialParams {
+    // xy the pixels that sent rays, zw all pixels
+    uvec4 u_size;
+    // x pixels from one tap to the next, y the widest reach, z the narrowest
+    vec4 u_step;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+layout(set = 1, binding = 2) uniform sampler2D u_light;
+layout(set = 1, binding = 3) uniform sampler2D u_way;
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_light_out;
+layout(set = 2, binding = 17, rgba16f) uniform writeonly image2D u_way_out;
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(u_size.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+
+    vec4 light = texelFetch(u_light, p, 0);
+    vec4 way = texelFetch(u_way, p, 0);
+    if (light.a <= 0.0) {
+        imageStore(u_light_out, p, light);
+        imageStore(u_way_out, p, way);
+        return;
+    }
+
+    ivec2 last = ivec2(u_size.zw) - 1;
+    vec3 at = texelFetch(gbuffer_position, min(p * 2, last), 0).xyz;
+    vec3 n = texelFetch(gbuffer_normal, min(p * 2, last), 0).xyz;
+    n = dot(n, n) > 1e-6 ? normalize(n) : vec3(0.0, 1.0, 0.0);
+    float young = clamp(1.0 - floor(way.w) / 16.0, 0.0, 1.0);
+    float reach = mix(u_step.z, u_step.y, max(fract(way.w), young * 0.7));
+    float plane = 1.0 / (0.004 * light.a + 0.004);
+    vec4 sum = vec4(light.rgb, 1.0);
+    vec4 ways = way;
+    float open = fract(way.w);
+    float weights = 1.0;
+    int s = int(u_step.x);
+    for (int i = 0; i < 8; i++) {
+        ivec2 o = i < 4 ? ivec2(i < 2 ? i * 2 - 1 : 0, i < 2 ? 0 : i * 2 - 5) : ivec2((i & 1) * 2 - 1, (i & 2) - 1);
+        ivec2 q = p + o * s;
+        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
+            continue;
+        }
+        vec4 l = texelFetch(u_light, q, 0);
+        if (l.a <= 0.0) {
+            continue;
+        }
+        vec3 there = texelFetch(gbuffer_position, min(q * 2, last), 0).xyz;
+        vec3 m = normalize(texelFetch(gbuffer_normal, min(q * 2, last), 0).xyz + vec3(1e-6));
+        vec4 d = texelFetch(u_way, q, 0);
+        float far = length(vec2(o * s)) / reach;
+        float w = exp(-far * far - abs(dot(there - at, n)) * plane);
+        w *= pow(max(dot(n, m), 0.0), 8.0);
+        // a place known for long says more
+        w *= (floor(d.w) + 1.0) / 32.0 + 0.1;
+        w /= (floor(way.w) + 1.0) / 32.0 + 0.1;
+        sum.rgb += l.rgb * w;
+        ways.xyz += d.xyz * w;
+        open += fract(d.w) * w;
+        weights += w;
+    }
+    imageStore(u_light_out, p, vec4(sum.rgb / weights, light.a));
+    imageStore(u_way_out, p, vec4(ways.xyz / weights, floor(way.w) + min(open / weights, 0.97)));
+}

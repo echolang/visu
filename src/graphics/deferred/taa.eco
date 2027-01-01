@@ -1,0 +1,214 @@
+/**
+ * Temporal anti-aliasing's state across frames: the jitter sequence, the history it resolves
+ * into, and what the next frame reprojects with. The renderer jitters the frame's camera with
+ * `begin` before any pass uploads it, then `add` puts the resolve between the lit scene and the
+ * tone map. The history belongs to the renderer and lives across frames; the pool never sees it.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec2, Vec4};
+
+/**
+ * How far below `AntiAliasing.taaHistory` the weight falls on a pixel whose history disagrees
+ * with the current frame.
+ */
+public const float32 TAA_FEEDBACK_SPREAD = 0.12f;
+
+/**
+ * A history whose distance differs from the reprojected point's by more than this share of it
+ * saw another surface and is dropped.
+ */
+public const float32 TAA_DISOCCLUSION = 0.04f;
+
+/**
+ * Mirrors TaaUniforms in resources/shaders/include/visu/taa_uniforms.glsl, slot 0 of the
+ * resolve; std140 with mat4 and vec4 members only.
+ */
+internal struct TaaUniforms
+{
+    /**
+     * This frame's jittered inverse projection-view: the depth was rasterised with it.
+     */
+    public Mat4 $inverseProjectionView;
+
+    /**
+     * This frame's and last frame's unjittered projection-view.
+     */
+    public Mat4 $projectionView;
+    public Mat4 $prevProjectionView;
+
+    /**
+     * xyz the eye, w 1 when the history holds last frame.
+     */
+    public Vec4 $eye;
+    public Vec4 $prevEye;
+
+    /**
+     * x 1 / width, y 1 / height, z width, w height.
+     */
+    public Vec4 $metrics;
+
+    /**
+     * x history weight, y the spread below it, z sharpening, w disocclusion tolerance.
+     */
+    public Vec4 $params;
+
+    /**
+     * x the debug view (`AaDebug.code`), y 1 where thin things keep their history (`taaThin`).
+     */
+    public Vec4 $debug;
+
+    /**
+     * Only `taa+upscale` reads it: xy the shaded scene's width and height, zw this frame's jitter in its
+     * pixels, y down.
+     */
+    public Vec4 $source;
+}
+
+/**
+ * The resolve's mailbox for one frame: its uniforms and the history it writes and reads.
+ */
+internal class TaaData
+{
+    public TaaUniforms $uniforms;
+    public TextureRef $scene;
+    public TextureRef $resolved;
+    public TextureRef $previous;
+
+    public constructor(TaaUniforms $uniforms, TextureRef $scene, TextureRef $resolved, TextureRef $previous)
+    {
+        $this->uniforms = $uniforms;
+        $this->scene = $scene;
+        $this->resolved = $resolved;
+        $this->previous = $previous;
+    }
+}
+
+internal class TemporalAa
+{
+    private TemporalHistory $history;
+    private TaaPass $pass;
+
+    /**
+     * Built by `begin` for the resolve `add` puts in.
+     */
+    private TaaUniforms $uniforms;
+
+    public constructor(DeferredGpu $gpu, int32 $width, int32 $height)
+    {
+        $this->history = TemporalHistory($gpu->device, 'deferred.taa', TEXTURE_RENDER_TARGET, $width, $height);
+        $this->pass = TaaPass($gpu);
+        $this->uniforms = TaaUniforms(Mat4(), Mat4(), Mat4(), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f));
+    }
+
+    /**
+     * Jitter `$camera` for a scene of `$wide` x `$high` pixels resolved to `$width` x `$height`, and build the resolve's uniforms from
+     * last frame's state, then keep this frame's for the next. Call before any pass uploads the
+     * camera.
+     */
+    public function begin(CameraData $camera, const AntiAliasing& $aa, int32 $width, int32 $height, int32 $wide, int32 $high) : void
+    {
+        TemporalHistory $history = $this->history;
+        $history->fit($width, $height);
+        bool $kept = $history->kept($camera);
+        Mat4 $previous = $camera->projectionView;
+        float32 $holds = 0.0f;
+        if ($kept) {
+            $previous = $history->prevProjectionView;
+            $holds = 1.0f;
+        }
+        Vec2 $jitter = taaJitter($history->frame, taaPositions($aa->taaJitter, $wide, $width), $wide, $high);
+        $camera->jitterBy($jitter, $previous);
+        $this->pass->upscales = $wide != $width;
+
+        float32 $thin = 0.0f;
+        if ($aa->taaThin) {
+            $thin = 1.0f;
+        }
+        float32 $w = $width as float32;
+        float32 $h = $height as float32;
+        $this->uniforms = TaaUniforms(
+            $camera->uniforms()->inverseProjectionView,
+            $camera->projectionView,
+            $previous,
+            Vec4($camera->position, $holds),
+            Vec4($history->prevEye, 0.0f),
+            Vec4(1.0f / $w, 1.0f / $h, $w, $h),
+            Vec4($aa->taaHistory, TAA_FEEDBACK_SPREAD, $aa->taaSharpen, TAA_DISOCCLUSION),
+            Vec4($aa->taaDebug->code(), $thin, 0.0f, 0.0f),
+            Vec4($wide as float32, $high as float32, $jitter->x * 0.5f * $wide as float32, $jitter->y * -0.5f * $high as float32)
+        );
+        $history->advance($camera);
+    }
+
+    /**
+     * The resolve of `$scene` (the lit HDR frame) into this frame's history, which the tone map
+     * then reads instead: returns it. Needs `begin` this frame.
+     */
+    public function add(Pipeline $pipeline, const AntiAliasing& $aa, TextureRef $scene, Frame $frame) : TextureRef
+    {
+        TextureRef $resolved = $pipeline->importTexture('taa.history', $this->history->written());
+        TextureRef $previous = $pipeline->importTexture('taa.previous', $this->history->read());
+        $frame->set(TaaData($this->uniforms, $scene, $resolved, $previous));
+        $this->pass->quality = $aa->quality;
+        $pipeline->add($this->pass);
+        return $resolved;
+    }
+
+    /**
+     * A frame without the resolve: keep the textures, forget their content.
+     */
+    public function idle() : void
+    {
+        $this->history->forget();
+    }
+
+    public function destroy() : void
+    {
+        $this->history->destroy();
+    }
+}
+
+/**
+ * Positions the jitter walks through: `$samples` for a scene of the output's size, and as many for each
+ * of the output's pixels when it is only `$wide` of `$width` pixels across.
+ */
+public function taaPositions(int32 $samples, int32 $wide, int32 $width) : int32
+{
+    float32 $grown = $width as float32 / std::math::max($wide, 1) as float32;
+    return std::math::ceil($samples as float32 * $grown * $grown - 0.001f) as int32;
+}
+
+/**
+ * The radical inverse of `$index` in `$base`: the Halton sequence's `$index`th value in [0, 1).
+ */
+public function halton(int32 $index, int32 $base) : float32
+{
+    float64 $result = 0.0;
+    float64 $fraction = 1.0;
+    int32 $i = $index;
+    while ($i > 0) {
+        $fraction = $fraction / ($base as float64);
+        $result = $result + $fraction * (($i % $base) as float64);
+        $i = $i / $base;
+    }
+    return $result as float32;
+}
+
+/**
+ * Frame `$frame`'s projection shift in NDC for a `$width` x `$height` frame: Halton (2, 3) over
+ * `$samples` positions (indices from 1, so the first is not the centre), within half a pixel.
+ */
+public function taaJitter(int64 $frame, int32 $samples, int32 $width, int32 $height) : Vec2
+{
+    int32 $n = $samples;
+    if ($n < 1) {
+        $n = 1;
+    }
+    int32 $index = (($frame % ($n as int64)) as int32) + 1;
+    float32 $x = halton($index, 2) - 0.5f;
+    float32 $y = halton($index, 3) - 0.5f;
+    // one pixel is 2 / size in NDC
+    return Vec2($x * 2.0f / ($width as float32), $y * 2.0f / ($height as float32));
+}

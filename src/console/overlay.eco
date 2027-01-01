@@ -1,90 +1,13 @@
 /**
- * Console grammar and handler for the instrument overlay. The overlay remains the HUD; this type
- * owns the `metrics` verb.
+ * `metrics`: the instrument overlay.
  */
 
 namespace visu::console;
 
 use visu::instrument::{Overlay, Sample, Tab, findTab, formatLine, formatTab};
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
 
-internal enum MetricsAction
-{
-    case status;
-    case usage;
-    case on;
-    case off;
-    case toggle;
-    case expand(bool $on);
-    case expandToggle;
-    case tab(string $id);
-    case depth(int32 $depth);
-}
-
-/**
- * `metrics` alone is status; `metrics on|off|toggle`; `metrics expand [on|off]`; `metrics tab <id>`;
- * `metrics depth <n>` limits the graph tree.
- */
-internal function parseMetricsConsole(const ConsoleCommandSignal& $cmd) : MetricsAction
-{
-    if (!$cmd->isAction('metrics')) {
-        return .usage;
-    }
-
-    if ($cmd->parts->count() < 2) {
-        return .status;
-    }
-
-    string $arg = $cmd->parts[1];
-    if ($arg == 'on') {
-        return .on;
-    }
-
-    if ($arg == 'off') {
-        return .off;
-    }
-
-    if ($arg == 'toggle') {
-        return .toggle;
-    }
-
-    if ($arg == 'expand') {
-        if ($cmd->parts->count() >= 3) {
-            string $on = $cmd->parts[2];
-            if ($on == 'on') {
-                return .expand(true);
-            }
-
-            if ($on == 'off') {
-                return .expand(false);
-            }
-
-            return .usage;
-        }
-
-        return .expandToggle;
-    }
-
-    if ($arg == 'tab') {
-        if ($cmd->parts->count() < 3) {
-            return .usage;
-        }
-
-        return .tab($cmd->parts[2]);
-    }
-
-    if ($arg == 'depth') {
-        int32 $n = guard consoleInt($cmd, 2) else {
-            return .usage;
-        }
-        return .depth($n);
-    }
-
-    return .usage;
-}
-
-public class OverlayConsole : ConsoleCommandHandler
+public class OverlayConsole : VerbSource
 {
     private Overlay $overlay;
 
@@ -93,81 +16,46 @@ public class OverlayConsole : ConsoleCommandHandler
         $this->overlay = $overlay;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('metrics', $this, 'on|off|toggle|expand|tab <id>|depth <n>');
-        array<string> $names = array<string>();
-        $names[] = 'metrics';
-        return $names;
-    }
+        Overlay $o = $this->overlay;
+        Verb $v = $set->verb('metrics', 'The performance overlay (F2)', .system);
+        $v->enabled(() => $o->enabled, function(bool $x) : void {
+            $o->enabled = $x;
+        });
+        $v->toggle('expand', 'All of it, not one line', () => $o->expanded, function(bool $x) : void {
+            $o->expanded = $x;
+        });
+        $v->action('tab', 'Open a tab', [Arg::live('id', function() : array<string> {
+            array<string> $out = array<string>();
+            Sample $sample = guard $o->lastSample else {
+                return $out;
+            }
+            foreach ($sample->tabs as $tab) {
+                $out[] = $tab->id;
+            }
 
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        MetricsAction $action = parseMetricsConsole($cmd);
-        match ($action) {
-            MetricsAction::status => {
-                $this->writeStatus($console);
-            },
-            MetricsAction::usage => {
-                $console->writeLine('usage: metrics [on|off|toggle|expand|tab <id>|depth <n>]');
-            },
-            MetricsAction::on => {
-                $this->overlay->enabled = true;
-                $console->writeLine('metrics: on');
-            },
-            MetricsAction::off => {
-                $this->overlay->enabled = false;
-                $console->writeLine('metrics: off');
-            },
-            MetricsAction::toggle => {
-                $this->overlay->enabled = !$this->overlay->enabled;
-                $this->writeStatus($console);
-            },
-            MetricsAction::expand($on) => {
-                $this->overlay->expanded = $on;
-                $this->writeStatus($console);
-            },
-            MetricsAction::expandToggle => {
-                $this->overlay->expanded = !$this->overlay->expanded;
-                $this->writeStatus($console);
-            },
-            MetricsAction::tab($id) => {
-                $this->overlay->selected = $id;
-                $this->overlay->expanded = true;
-                $this->writeStatus($console);
-            },
-            MetricsAction::depth($depth) => {
-                $this->overlay->setGraphDepth($depth);
-                $this->writeStatus($console);
-            },
-        };
-    }
-
-    private function writeStatus(DebugConsole $console) : void
-    {
-        Overlay $overlay = $this->overlay;
-        string $vis = 'off';
-        if ($overlay->enabled) {
-            $vis = 'on';
-        }
-
-        string $exp = 'compact';
-        if ($overlay->expanded) {
-            $exp = 'expanded';
-        }
-
-        int32 $depth = $overlay->graphDepth;
-        $console->writeLine("metrics: {$vis} {$exp} tab {$overlay->selected} depth {$depth}");
-        Sample $sample = guard $overlay->lastSample else {
-            return;
-        }
-        $console->writeLine(formatLine($sample));
-        Tab $tab = guard findTab($sample, $overlay->selected) else {
-            return;
-        }
-        array<string> $lines = formatTab($tab, $depth);
-        foreach ($lines as $line) {
-            $console->writeLine($line);
-        }
+            return $out;
+        })], function(Args $a, DebugConsole $c) : void {
+            $o->selected = $a->text('id');
+            $o->expanded = true;
+        });
+        $v->whole('depth', 'Levels of the graph tree', Span(0.0f, 15.0f), () => $o->graphDepth, function(int32 $x) : void {
+            $o->setGraphDepth($x);
+        })->atLeast(0.0f)->atMost(15.0f);
+        $v->facts(function(DebugConsole $c) : void {
+            $c->writeLine("  tab {$o->selected}");
+            Sample $sample = guard $o->lastSample else {
+                return;
+            }
+            $c->writeLine(formatLine($sample));
+            Tab $tab = guard findTab($sample, $o->selected) else {
+                return;
+            }
+            array<string> $lines = formatTab($tab, $o->graphDepth);
+            foreach ($lines as $line) {
+                $c->writeLine($line);
+            }
+        });
     }
 }

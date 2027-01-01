@@ -1,0 +1,355 @@
+/**
+ * The GPU-driven main views' pipelines, one per G-buffer class (`SceneClass`) and view: the
+ * camera (back-face culled, or both faces, with the class's depth bias), the water mirror
+ * (front-face culled, since the reflection reverses winding; both faces stay unculled; no bias,
+ * as the mirror is half resolution) and the outline mask (the mask's own depth keeps the front
+ * surface, both faces, so two-sided cards outline too). Rigid or skinned, plain or parallax pick
+ * the program; the mirror takes the plain one, as does the camera while `Parallax` is off. A cut-out class also has a depth pre-pass per view (depth only, its cutout) and
+ * its shading pipeline then tests depth equal and writes none, so each pixel shades once. Built the first time a class draws, after the bank registered it at a load step;
+ * a raster knob that flips (wireframe) drops them all.
+ */
+
+namespace visu::system;
+
+use visu::graphics::{
+    Device, GpuPass, ModelBank, Raster, SCENE_CLASSES_MAX, SceneClass, SceneDrawList, ScenePassTable, ShaderProgram,
+    VertexLayout
+};
+
+internal class ScenePasses : ScenePassTable
+{
+    private Device $device;
+    private array<GpuPass?> $camera;
+
+    /**
+     * The see-through classes, blended over the lit scene; they have no G-buffer pipeline.
+     */
+    private array<GpuPass?> $pane;
+    private array<GpuPass?> $paneTraced;
+    private array<GpuPass?> $paneForm;
+
+    /**
+     * A bit per class in that list.
+     */
+    public uint32 $glassClasses = 0;
+    private array<GpuPass?> $mirror;
+    private array<GpuPass?> $outline;
+    private array<GpuPass?> $cameraDepth;
+    private array<GpuPass?> $mirrorDepth;
+
+    /**
+     * The camera's pipelines while the G-buffer carries motion (TAA): the `+motion` programs,
+     * which also write each pixel's object motion. Built beside the plain ones; `motion` picks.
+     */
+    private array<GpuPass?> $cameraMotion;
+    private array<GpuPass?> $cameraDepthMotion;
+
+    /**
+     * The camera's pipelines of the classes with parallax while it is off: the plain programs.
+     */
+    private array<GpuPass?> $cameraFlat;
+    private array<GpuPass?> $cameraFlatMotion;
+
+    /**
+     * Whether those classes march this frame. `ModelSystem` sets it from the renderer's `Parallax`.
+     */
+    public bool $parallax = true;
+
+    /**
+     * Draw the camera with the motion programs this frame. `ModelSystem` sets it from the
+     * views each frame.
+     */
+    public bool $motion = false;
+    private bool $wireframe;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->camera = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->pane = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->paneTraced = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->paneForm = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->mirror = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->outline = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->cameraDepth = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->mirrorDepth = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->cameraMotion = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->cameraDepthMotion = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->cameraFlat = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->cameraFlatMotion = arr::room<GpuPass?>(SCENE_CLASSES_MAX as usize);
+        $this->wireframe = false;
+        $this->reset(false);
+    }
+
+    /**
+     * Forget every pipeline; the next draw builds them with `$wireframe`.
+     */
+    public function reset(bool $wireframe) : void
+    {
+        $this->wireframe = $wireframe;
+        $this->camera->clear();
+        $this->pane->clear();
+        $this->paneTraced->clear();
+        $this->paneForm->clear();
+        $this->glassClasses = 0;
+        $this->mirror->clear();
+        $this->outline->clear();
+        $this->cameraDepth->clear();
+        $this->mirrorDepth->clear();
+        $this->cameraMotion->clear();
+        $this->cameraDepthMotion->clear();
+        $this->cameraFlat->clear();
+        $this->cameraFlatMotion->clear();
+        GpuPass? $none = null;
+        int32 $i = 0;
+        while ($i < SCENE_CLASSES_MAX) {
+            $this->camera[] = $none;
+            $this->pane[] = $none;
+            $this->paneTraced[] = $none;
+            $this->paneForm[] = $none;
+            $this->mirror[] = $none;
+            $this->outline[] = $none;
+            $this->cameraDepth[] = $none;
+            $this->mirrorDepth[] = $none;
+            $this->cameraMotion[] = $none;
+            $this->cameraDepthMotion[] = $none;
+            $this->cameraFlat[] = $none;
+            $this->cameraFlatMotion[] = $none;
+            $i = $i + 1;
+        }
+    }
+
+    /**
+     * Build the pipelines of every class the bank has registered and this table has not yet,
+     * outside any encoder (`fill`), so a draw only looks them up.
+     */
+    public function ensure(ModelBank $bank) : void
+    {
+        int32 $k = 0;
+        int32 $n = $bank->classCount();
+        while ($k < $n) {
+            if ($this->outline[$k as usize] == null) {
+                SceneClass $c = $bank->gclass($k);
+                $this->outline[$k as usize] = $this->build($c, 2, false);
+                if ($c->glass) {
+                    $this->pane[$k as usize] = $this->paneOf($c, 'pane');
+                    if ($this->device->limits()->rayQuery) {
+                        $this->paneTraced[$k as usize] = $this->paneOf($c, 'pane_traced');
+                        $this->paneForm[$k as usize] = $this->paneOf($c, 'paneform');
+                    }
+
+                    $this->glassClasses = $this->glassClasses | ((1 as uint32) << ($k as uint32));
+                } else {
+                    $this->camera[$k as usize] = $this->build($c, 0, false);
+                    $this->cameraMotion[$k as usize] = $this->build($c, 0, true);
+                    if ($c->parallax) {
+                        SceneClass $flat = $c;
+                        $flat->parallax = false;
+                        $this->cameraFlat[$k as usize] = $this->build($flat, 0, false);
+                        $this->cameraFlatMotion[$k as usize] = $this->build($flat, 0, true);
+                    }
+                    $this->mirror[$k as usize] = $this->build($c, 1, false);
+                    if ($c->cutout && !$this->wireframe) {
+                        $this->cameraDepth[$k as usize] = $this->prepass($c, 0, false);
+                        $this->cameraDepthMotion[$k as usize] = $this->prepass($c, 0, true);
+                        $this->mirrorDepth[$k as usize] = $this->prepass($c, 1, false);
+                    }
+                }
+            }
+
+            $k = $k + 1;
+        }
+    }
+
+    public function pass(SceneDrawList $list, int32 $class) : GpuPass?
+    {
+        return match ($list) {
+            SceneDrawList::cameraDepth => $this->cameraDepth($class),
+            SceneDrawList::camera => $this->camera($class),
+            SceneDrawList::pane => $this->pane[$class as usize],
+            SceneDrawList::paneTraced => $this->paneTraced[$class as usize],
+            SceneDrawList::paneForm => $this->paneForm[$class as usize],
+            SceneDrawList::mirror => $this->mirror($class),
+            SceneDrawList::outline => $this->outline($class),
+        };
+    }
+
+    public const function camera(int32 $k) : GpuPass?
+    {
+        if (!$this->parallax && $this->cameraFlat[$k as usize] != null) {
+            if ($this->motion) {
+                return $this->cameraFlatMotion[$k as usize];
+            }
+            return $this->cameraFlat[$k as usize];
+        }
+        if ($this->motion) {
+            return $this->cameraMotion[$k as usize];
+        }
+        return $this->camera[$k as usize];
+    }
+
+    public const function mirror(int32 $k) : GpuPass?
+    {
+        return $this->mirror[$k as usize];
+    }
+
+    public const function outline(int32 $k) : GpuPass?
+    {
+        return $this->outline[$k as usize];
+    }
+
+    /**
+     * Class `$k`'s depth pre-pass in the camera or the mirror, null for a class without a cutout.
+     */
+    public const function cameraDepth(int32 $k) : GpuPass?
+    {
+        if ($this->motion) {
+            return $this->cameraDepthMotion[$k as usize];
+        }
+        return $this->cameraDepth[$k as usize];
+    }
+
+    public const function mirrorDepth(int32 $k) : GpuPass?
+    {
+        return $this->mirrorDepth[$k as usize];
+    }
+
+    /**
+     * Class `$c`'s depth pre-pass for view 0 (camera) or 1 (mirror): its raster, no colour. With
+     * `$motion` the pre-pass of the motion programs, whose vertex code it has to match for the
+     * depth-equal shading after it.
+     */
+    private function prepass(const SceneClass& $c, int32 $view, bool $motion) : GpuPass
+    {
+        Raster $raster = $this->raster($c, $view);
+        $raster->colorWrite = false;
+        return GpuPass($this->program(modelProgram($c->skinned, false, true, $motion)), VertexLayout::none(), $raster);
+    }
+
+    /**
+     * Glass class `$c` in the camera with program `$variant`: blended, tested against the opaque depth,
+     * writing none, or its form, the nearest of a pixel against a depth of its own.
+     */
+    private function paneOf(const SceneClass& $c, const string& $variant) : GpuPass
+    {
+        string $name = "model_pull+{$variant}";
+        if ($c->skinned) {
+            $name = "model_pull+skinned_{$variant}";
+        }
+
+        Raster $raster = $this->raster($c, 0);
+        if ($variant == 'paneform') {
+            return GpuPass($this->program($name), VertexLayout::none(), $raster);
+        }
+
+        $raster->blend = .premultiplied;
+        $raster->depthWrite = false;
+        return GpuPass($this->program($name), VertexLayout::none(), $raster);
+    }
+
+    private function raster(const SceneClass& $c, int32 $view) : Raster
+    {
+        Raster $raster = Raster::opaque();
+        if ($this->wireframe) {
+            $raster->fill = .lines;
+        }
+
+        if ($view == 0) {
+            $raster->cull = .back;
+            $raster->depthBias = $c->depthBias;
+            $raster->depthSlope = $c->depthSlope;
+        } else {
+            $raster->cull = .front;
+        }
+
+        if ($c->doubleSided) {
+            $raster->cull = .none;
+        }
+
+        return $raster;
+    }
+
+    /**
+     * Class `$c`'s pipeline for view 0 (camera), 1 (mirror) or 2 (outline mask); `$motion` takes
+     * the camera's motion program.
+     */
+    private function build(const SceneClass& $c, int32 $view, bool $motion) : GpuPass
+    {
+        if ($view == 2) {
+            string $mask = 'outline_pull';
+            if ($c->skinned) {
+                $mask = 'outline_pull+skinned';
+            }
+
+            Raster $raster = Raster();
+            $raster->depthTest = true;
+            $raster->depthWrite = true;
+            $raster->cull = .none;
+            return GpuPass($this->program($mask), VertexLayout::none(), $raster);
+        }
+
+        Raster $raster = $this->raster($c, $view);
+        // a cut-out class shades against its own pre-pass in the camera: depth equal, written
+        // already. The half-resolution mirror shades directly; its pre-pass costs more vertex
+        // work than the overdraw it saves
+        if ($view == 0 && $c->cutout && !$this->wireframe) {
+            $raster->depthCompare = .equal;
+            $raster->depthWrite = false;
+        }
+
+        if ($c->impostor) {
+            // the square turns to the eye whichever way it was cut, and stands still
+            $raster->cull = .none;
+            return GpuPass($this->program('impostor_pull'), VertexLayout::none(), $raster);
+        }
+
+        // half as sharp, and seen in ripples: the mirror marches nothing
+        bool $marches = $c->parallax && $view == 0;
+        return GpuPass($this->program(modelProgram($c->skinned, $marches, false, $motion)), VertexLayout::none(), $raster);
+    }
+
+    private function program(const string& $name) : ShaderProgram
+    {
+        ShaderProgram $p = guard $this->device->gpuShaders->program($this->device, $name) else ($e) {
+            die($e->message());
+        }
+        return $p;
+    }
+}
+
+/**
+ * The baked `model_pull` variant for a G-buffer class: its defines joined in the order
+ * `model_pull.vert`'s pragmas name them. Built when a class first draws, never per frame.
+ */
+internal function modelProgram(bool $skinned, bool $parallax, bool $prepass, bool $motion) : string
+{
+    array<string> $parts = array<string>();
+    if ($skinned) {
+        $parts[] = 'skinned';
+    }
+
+    if ($prepass) {
+        $parts[] = 'prepass';
+    } else if ($parallax) {
+        $parts[] = 'parallax';
+    }
+
+    if ($motion) {
+        $parts[] = 'motion';
+    }
+
+    if ($parts->empty()) {
+        return 'model_pull';
+    }
+
+    string $variant = str::join($parts, '_');
+    return "model_pull+{$variant}";
+}
+
+test model_programs_name_their_variant
+{
+    assert(modelProgram(false, false, false, false) == 'model_pull');
+    assert(modelProgram(false, false, false, true) == 'model_pull+motion');
+    assert(modelProgram(true, true, false, true) == 'model_pull+skinned_parallax_motion');
+    assert(modelProgram(true, false, true, false) == 'model_pull+skinned_prepass');
+}

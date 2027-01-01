@@ -1,0 +1,247 @@
+/**
+ * A track's value at a moment, and how a playhead folds into a clip's length.
+ */
+
+namespace visu::animation;
+
+use visu::math::{Quat, Vec3, conjugate, mix, slerp};
+
+/**
+ * Sample `$track` at `$time` into whichever of the three channels it drives. `$weight` 1
+ * overwrites; below 1 it moves that far from the value the channel already holds. Missing
+ * keys leave the channel. Node transforms and skin joints both land here.
+ */
+public function blendSample(
+    const AnimTrack& $track,
+    float32 $time,
+    float32 $weight,
+    Vec3& $position,
+    Quat& $orientation,
+    Vec3& $scale
+) : void
+{
+    if ($track->path == AnimPath::rotation) {
+        Quat $r = guard sampleQuat($track, $time) else {
+            return;
+        }
+        if ($weight >= 1.0f) {
+            $orientation = $r;
+        } else {
+            $orientation = slerp($orientation, $r, $weight);
+        }
+        return;
+    }
+
+    Vec3 $v = guard sampleVec3($track, $time) else {
+        return;
+    }
+    if ($track->path == AnimPath::translation) {
+        $position = blendVec3($position, $v, $weight);
+        return;
+    }
+
+    $scale = blendVec3($scale, $v, $weight);
+}
+
+/**
+ * Add what `$track` changes from its first key to `$time` to the channel it drives, `$weight` of it: a turn on
+ * top of the turn that is there, in the joint's own frame.
+ */
+public function addSample(
+    const AnimTrack& $track,
+    float32 $time,
+    float32 $weight,
+    Vec3& $position,
+    Quat& $orientation,
+    Vec3& $scale
+) : void
+{
+    if ($track->path == AnimPath::rotation) {
+        Quat $r = guard sampleQuat($track, $time) else {
+            return;
+        }
+        $orientation = $orientation * slerp(Quat(), conjugate(trackQuat($track, 0)) * $r, $weight);
+        return;
+    }
+
+    Vec3 $v = guard sampleVec3($track, $time) else {
+        return;
+    }
+    Vec3 $first = trackVec3($track, 0);
+    if ($track->path == AnimPath::translation) {
+        $position = $position + ($v - $first) * $weight;
+        return;
+    }
+
+    $scale = Vec3(
+        $scale->x * grown($first->x, $v->x, $weight),
+        $scale->y * grown($first->y, $v->y, $weight),
+        $scale->z * grown($first->z, $v->z, $weight)
+    );
+}
+
+private function grown(float32 $from, float32 $to, float32 $weight) : float32
+{
+    if (std::math::abs($from) < 0.000001f) {
+        return 1.0f;
+    }
+
+    return 1.0f + ($to / $from - 1.0f) * $weight;
+}
+
+public function sampleVec3(const AnimTrack& $track, float32 $time) : Vec3?
+{
+    int32 $i0 = 0;
+    int32 $i1 = 0;
+    float32 $u = 0.0f;
+    if (!trackSpan($track, $time, $i0, $i1, $u)) {
+        return null;
+    }
+
+    Vec3 $a = trackVec3($track, $i0);
+    if ($track->interp == AnimInterp::step || $i0 == $i1) {
+        return $a;
+    }
+
+    return mix($a, trackVec3($track, $i1), $u);
+}
+
+public function sampleQuat(const AnimTrack& $track, float32 $time) : Quat?
+{
+    int32 $i0 = 0;
+    int32 $i1 = 0;
+    float32 $u = 0.0f;
+    if (!trackSpan($track, $time, $i0, $i1, $u)) {
+        return null;
+    }
+
+    Quat $a = trackQuat($track, $i0);
+    if ($track->interp == AnimInterp::step || $i0 == $i1) {
+        return $a;
+    }
+
+    return slerp($a, trackQuat($track, $i1), $u);
+}
+
+/**
+ * Fold `$time` into `[0, $duration)` for looping. Zero duration stays at 0.
+ */
+public function loopTime(float32 $time, float32 $duration) : float32
+{
+    if ($duration <= 0.0f) {
+        return 0.0f;
+    }
+
+    float32 $m = $time - $duration * (std::math::floor(($time / $duration) as float64) as float32);
+    if ($m < 0.0f) {
+        $m = $m + $duration;
+    }
+
+    if ($m >= $duration) {
+        return 0.0f;
+    }
+
+    return $m;
+}
+
+/**
+ * Triangle-wave fold into `[0, $duration]` for ping-pong seek.
+ */
+public function pingpongTime(float32 $time, float32 $duration) : float32
+{
+    if ($duration <= 0.0f) {
+        return 0.0f;
+    }
+
+    float32 $cycle = $duration * 2.0f;
+    float32 $m = loopTime($time, $cycle);
+    if ($m > $duration) {
+        return $duration - ($m - $duration);
+    }
+
+    return $m;
+}
+
+internal function blendVec3(Vec3 $from, Vec3 $to, float32 $weight) : Vec3
+{
+    if ($weight >= 1.0f) {
+        return $to;
+    }
+
+    return mix($from, $to, $weight);
+}
+
+internal function trackSpan(
+    const AnimTrack& $track,
+    float32 $time,
+    int32& $i0,
+    int32& $i1,
+    float32& $u
+) : bool
+{
+    int32 $n = $track->keys();
+    if ($n < 1) {
+        return false;
+    }
+
+    int32 $stride = $track->stride();
+    if (($track->values->count() as int32) < $n * $stride) {
+        return false;
+    }
+
+    if ($n == 1 || $time <= $track->times[0]) {
+        $i0 = 0;
+        $i1 = 0;
+        $u = 0.0f;
+        return true;
+    }
+
+    int32 $last = $n - 1;
+    if ($time >= $track->times[$last as usize]) {
+        $i0 = $last;
+        $i1 = $last;
+        $u = 0.0f;
+        return true;
+    }
+
+    int32 $lo = 0;
+    int32 $hi = $last;
+    while ($lo + 1 < $hi) {
+        int32 $mid = ($lo + $hi) / 2;
+        if ($track->times[$mid as usize] <= $time) {
+            $lo = $mid;
+        } else {
+            $hi = $mid;
+        }
+    }
+
+    $i0 = $lo;
+    $i1 = $hi;
+    float32 $t0 = $track->times[$lo as usize];
+    float32 $t1 = $track->times[$hi as usize];
+    float32 $dt = $t1 - $t0;
+    if ($dt <= 0.0000001f) {
+        $u = 0.0f;
+    } else {
+        $u = ($time - $t0) / $dt;
+    }
+
+    return true;
+}
+
+internal function trackVec3(const AnimTrack& $track, int32 $i) : Vec3
+{
+    int32 $s = $i * 3;
+    return Vec3($track->values[$s as usize], $track->values[($s + 1) as usize], $track->values[($s + 2) as usize]);
+}
+
+internal function trackQuat(const AnimTrack& $track, int32 $i) : Quat
+{
+    int32 $s = $i * 4;
+    return Quat(
+        $track->values[$s as usize],
+        $track->values[($s + 1) as usize],
+        $track->values[($s + 2) as usize],
+        $track->values[($s + 3) as usize]
+    );
+}

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import export, lod, names, vmat, vmod
+from . import export, levelerror, lod, names, vmat, vmod
 
 try:
     import bpy
@@ -128,10 +128,10 @@ def apply_imported(context, path: Path, assembly: dict, materials: dict[str, dic
             coll.children.link(sub)
         sub.visu_part = True
         sub.visu_dynamic = bool(part.get("dynamic"))
-        sub.visu_lod_bias = float(part.get("lodBias") or 1)
         sub.visu_cull_distance = float(part.get("cullDistance") or 0)
-        lods = part.get("lod") or []
-        sub.visu_lod_distances = ",".join(str(x) for x in lods)
+        sub.visu_sway = float(part.get("sway") or 0)
+        lods = part.get("error") or []
+        sub.visu_lod_distances = ",".join(f"{levelerror.metres_at(x):g}" for x in lods)
         sub.visu_impostor = bool(part.get("impostor"))
         part_colls[name] = sub
     for obj in imported:
@@ -300,7 +300,7 @@ class EXPORT_SCENE_OT_visu_model(*( (bpy.types.Operator, ExportHelper) if bpy el
     bl_description = (
         "Write the selected mesh into a folder the game can load: the .glb, PNG copies of "
         "its textures, and small JSON files for materials. Save under the game's "
-        "resources/source directory, then run: echoc run --target cook"
+        "assets/cook directory, then run: echoc run --target cook"
     )
     filename_ext = ".glb"
     filter_glob: StringProperty(default="*.glb", options={"HIDDEN"})
@@ -311,23 +311,8 @@ class EXPORT_SCENE_OT_visu_model(*( (bpy.types.Operator, ExportHelper) if bpy el
         if not objects:
             self.report({"ERROR"}, "select a mesh, or tick VISU asset on the object")
             return {"CANCELLED"}
-        export.select_only(context, objects)
         try:
-            kwargs = {
-                "filepath": str(path),
-                "export_format": "GLB",
-                "use_selection": True,
-                "export_animations": True,
-            }
-            try:
-                bpy.ops.export_scene.gltf(
-                    **kwargs,
-                    export_skins=True,
-                    export_nla_strips=True,
-                    export_force_sampling=True,
-                )
-            except TypeError:
-                bpy.ops.export_scene.gltf(**kwargs)
+            export.write_glb(context, objects, path)
         except Exception as e:
             self.report({"ERROR"}, f"glTF export failed: {e}")
             return {"CANCELLED"}

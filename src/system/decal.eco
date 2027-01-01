@@ -1,0 +1,178 @@
+/**
+ * Keeps the renderer's `DecalTable` in step with the `Decal`s of a world: a row when one is attached,
+ * a new one when it is edited (`changed<Decal>`) or moved (`changed<Transform>`), none when it goes.
+ * Nothing walks them: a frame costs the rows that changed. A material is loaded with the first decal
+ * that shows it, so `warm` at load whatever may be attached later. Bind anywhere.
+ */
+
+namespace visu::system;
+
+use visu::components::Decal;
+use visu::ecs::{Entities, Entity, EntityHook, Schedule, System};
+use visu::geo::Transform;
+use visu::graphics::{DecalGpu, DecalTable, ModelBank, RenderContext};
+use visu::math::{Mat4, Vec4};
+
+public class DecalSystem : System
+{
+    private DecalTable $table;
+    private ModelBank $bank;
+    private map<Entity, int32> $slotOf;
+    private map<string, int32> $materials;
+    private array<EntityHook> $hooks;
+
+    public constructor(DecalTable $table, ModelBank $bank)
+    {
+        $this->table = $table;
+        $this->bank = $bank;
+        $this->slotOf = map<Entity, int32>();
+        $this->materials = map<string, int32>();
+        $this->hooks = array<EntityHook>();
+    }
+
+    /**
+     * Load `$material` now, for decals attached later.
+     */
+    public function warm(const string& $material) : void
+    {
+        $this->index($material);
+    }
+
+    /**
+     * Room for `$n` decals, at load.
+     */
+    public function reserve(int32 $n) : void
+    {
+        $this->table->reserve($n);
+        $this->slotOf->reserve($n as usize);
+    }
+
+    public function register(Entities $entities) : void
+    {
+        DecalSystem $sys = $this;
+        $this->hooks[] = $entities->onAttach<Decal>(function(Entities $w, Entity $e, const Decal& $d) : void {
+            $sys->take($w, $e);
+        });
+        $this->hooks[] = $entities->onDetach<Decal>(function(Entities $w, Entity $e, const Decal& $d) : void {
+            $sys->drop($e);
+        });
+        $this->hooks[] = $entities->onChange<Decal>(function(Entities $w, Entity $e, const Decal& $d) : void {
+            $sys->take($w, $e);
+        });
+        $this->hooks[] = $entities->onChange<Transform>(function(Entities $w, Entity $e, const Transform& $t) : void {
+            if ($sys->slotOf->has($e)) {
+                $sys->take($w, $e);
+            }
+        });
+        foreach ($entities->view<Decal>() as $id => &$each) {
+            $this->take($entities, $id);
+        }
+    }
+
+    public function unregister(Entities $entities) : void
+    {
+        foreach ($this->hooks as $hook) {
+            $entities->release($hook);
+        }
+
+        $this->hooks->clear();
+        $this->slotOf->clear();
+        $this->materials->clear();
+        $this->table->clear();
+    }
+
+    public function schedule(Schedule& $schedule) : void
+    {
+        $schedule->update = false;
+        $schedule->render = false;
+    }
+
+    public function update(Entities $entities) : void
+    {
+    }
+
+    public function render(Entities $entities, RenderContext $ctx) : void
+    {
+    }
+
+    /**
+     * Write `$e`'s row. It needs a `Transform`, which has to be on it before the `Decal`.
+     */
+    internal function take(Entities $entities, Entity $e) : void
+    {
+        if (!$entities->has<Transform>($e)) {
+            return;
+        }
+
+        const Decal& $decal = $entities->get<Decal>($e);
+        int32 $material = $this->index($decal->material);
+        if ($material < 0) {
+            return;
+        }
+
+        DecalGpu $row = decalRow($decal, $entities->get<Transform>($e)->world($entities), $material, $e->fold());
+        if ($this->slotOf->has($e)) {
+            $this->table->set($this->slotOf[$e], $row);
+            return;
+        }
+
+        int32 $slot = $this->table->add($row);
+        if ($slot >= 0) {
+            $this->slotOf[$e] = $slot;
+        }
+    }
+
+    internal function drop(Entity $e) : void
+    {
+        if (!$this->slotOf->has($e)) {
+            return;
+        }
+
+        $this->table->remove($this->slotOf[$e]);
+        $this->slotOf->remove($e);
+    }
+
+    private function index(const string& $material) : int32
+    {
+        if (!$this->materials->has($material)) {
+            $this->materials[$material] = $this->bank->materialIndex($material);
+        }
+
+        return $this->materials[$material];
+    }
+}
+
+/**
+ * The row of `$decal` standing at `$world`, `$seed` telling its patches from another's.
+ */
+internal function decalRow(const Decal& $decal, const Mat4& $world, int32 $material, uint64 $seed) : DecalGpu
+{
+    Vec4 $middle = Vec4($world->c3->xyz(), $material as float32);
+    Vec4 $across = Vec4($world->c0->xyz() * ($decal->size->x * 0.5f), std::math::clamp($decal->left, 0.0f, 1.0f));
+    Vec4 $up = Vec4($world->c1->xyz() * ($decal->size->y * 0.5f), std::math::clamp($decal->wet, 0.0f, 1.0f));
+    Vec4 $along = Vec4($world->c2->xyz() * ($decal->size->z * 0.5f), (($seed % 1021) as float32) / 1021.0f);
+    float32 $there = 1.0f;
+    if ($decal->left <= 0.0f && $decal->wet <= 0.0f) {
+        $there = 0.0f;
+    }
+
+    return DecalGpu($middle, $across, $up, $along, Vec4($decal->tint, $there));
+}
+
+test a_decal_is_half_its_size_each_way
+{
+    Decal $d = Decal('stain');
+    $d->size = visu::math::Vec3(2.0f, 0.4f, 1.0f);
+    DecalGpu $row = decalRow($d, Mat4(), 7, 3);
+    assert($row->across->x == 1.0f && $row->up->y == 0.2f && $row->along->z == 0.5f);
+    assert($row->middle->w == 7.0f && $row->tint->w == 1.0f);
+}
+
+test one_that_is_gone_and_dry_is_not_drawn
+{
+    Decal $d = Decal('stain');
+    $d->left = 0.0f;
+    assert(decalRow($d, Mat4(), 0, 0)->tint->w == 0.0f);
+    $d->wet = 0.5f;
+    assert(decalRow($d, Mat4(), 0, 0)->tint->w == 1.0f, 'the wet spot stays until it has dried');
+}

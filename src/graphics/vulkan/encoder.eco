@@ -8,6 +8,11 @@ public class RenderEncoder : RenderEncoderProtocol
 {
     private Device $device;
     private TargetFormats $formats;
+
+    /**
+     * These targets' index in the device pipeline cache, resolved once at open.
+     */
+    private int32 $formatSet;
     private int32 $width;
     private int32 $height;
     private bool $ended;
@@ -31,6 +36,8 @@ public class RenderEncoder : RenderEncoderProtocol
         $this->bindings = VkBindings();
         $this->topology = .triangles;
         $this->patchControlPoints = 0;
+        // the depth format is part of `TargetFormats` here
+        $this->formatSet = $device->psoCache->formatSet($formats, 0);
     }
 
     destructor()
@@ -56,7 +63,7 @@ public class RenderEncoder : RenderEncoderProtocol
     public function setGpuPass(const GpuPass& $pass) : void
     {
         assert(!$this->ended, 'setGpuPass after endRender');
-        PipelineHandle $pso = vkGetPipeline($this->device, $pass, $this->formats);
+        PipelineHandle $pso = vkGetPipeline($this->device, $pass, $this->formats, $this->formatSet);
         vk::CmdBindPipeline(
             $this->device->currentCmd(),
             vk::PIPELINE_BIND_POINT_GRAPHICS,
@@ -170,6 +177,13 @@ public class RenderEncoder : RenderEncoderProtocol
         $this->bindings->buffer($slot, $buffer, $offset);
     }
 
+    public function bindStorage(uint32 $slot, transient: TransientSlice $slice) : void
+    {
+        assert(!$this->ended, 'bindStorage after endRender');
+        assert($slice->frameSlot == $this->device->slot, 'transient from another frame');
+        $this->bindings->ring($slot, $this->device->slots[$this->device->slot]->ring->buffer, $slice->offset);
+    }
+
     public function tessellateWith(ComputeProgram $kernel, uint32 $patchCount) : void
     {
         assert(!$this->ended, 'tessellateWith after endRender');
@@ -208,6 +222,40 @@ public class RenderEncoder : RenderEncoderProtocol
             $vertexOffset,
             0
         );
+    }
+
+    public function drawIndirect(Buffer $arguments, uint64 $offset = 0) : void
+    {
+        assert(!$this->ended, 'drawIndirect after endRender');
+        assert($this->pipelineSet, 'drawIndirect before setGpuPass');
+        vkFlushUniforms($this->device);
+        vkFlushTextures($this->device, $this->bindings, vk::PIPELINE_BIND_POINT_GRAPHICS);
+        vkFlushStorage($this->device, $this->bindings, vk::PIPELINE_BIND_POINT_GRAPHICS);
+        $this->device->draws->drawIndirect($this->topology, $indexed: false);
+        vk::CmdDrawIndirect($this->device->currentCmd(), $arguments->handle->buffer, $offset, 1, 16);
+    }
+
+    public function bindTextureTable(TextureTable $table) : void
+    {
+        assert(!$this->ended, 'bindTextureTable after endRender');
+        vkBindTable($this->device, $table, vk::PIPELINE_BIND_POINT_GRAPHICS);
+    }
+
+    public function bindAccel(AccelStructure $accel) : void
+    {
+        assert(!$this->ended, 'bindAccel after endRender');
+        $this->bindings->structure($accel);
+    }
+
+    public function drawIndexedIndirect(Buffer $arguments, uint64 $offset = 0) : void
+    {
+        assert(!$this->ended, 'drawIndexedIndirect after endRender');
+        assert($this->pipelineSet, 'drawIndexedIndirect before setGpuPass');
+        vkFlushUniforms($this->device);
+        vkFlushTextures($this->device, $this->bindings, vk::PIPELINE_BIND_POINT_GRAPHICS);
+        vkFlushStorage($this->device, $this->bindings, vk::PIPELINE_BIND_POINT_GRAPHICS);
+        $this->device->draws->drawIndirect($this->topology, $indexed: true);
+        vk::CmdDrawIndexedIndirect($this->device->currentCmd(), $arguments->handle->buffer, $offset, 1, 20);
     }
 
     public function endRender() : void

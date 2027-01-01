@@ -6,7 +6,7 @@
 
 namespace visu::graphics;
 
-use visu::math::{Vec3, Vec4};
+use visu::math::{Vec2, Vec3, Vec4};
 
 /**
  * View and light samples for the mirror sky. The mirror target is mostly empty, so the main
@@ -15,6 +15,11 @@ use visu::math::{Vec3, Vec4};
  */
 internal const float32 MIRROR_SKY_VIEW_SAMPLES = 8.0f;
 internal const float32 MIRROR_SKY_LIGHT_SAMPLES = 4.0f;
+
+/**
+ * The water's slot for the clouds' shadow map (`u_cloud_shadow` in water.frag).
+ */
+internal const uint32 WATER_CLOUD_SLOT = 3;
 
 /**
  * Half-resolution G-buffer for the reflected camera. Does not publish `GBufferData` on the frame.
@@ -77,7 +82,8 @@ public class MirrorGBufferPass : Pass
 }
 
 /**
- * The light pass aimed at the mirror G-buffer. Fog is off. Point-light tiles are the mirror's.
+ * The light pass aimed at the mirror G-buffer. Fog is off. Point lights come through the
+ * mirror view's cull of the light table.
  */
 public class MirrorLightPass : Pass
 {
@@ -103,6 +109,7 @@ public class MirrorLightPass : Pass
             return;
         }
         readGBuffer($io, $gbuffer);
+        readAerial($io, $this->lighting->aerial);
         EnvironmentData? $environment = $frame->find<EnvironmentData>();
         if ($environment != null) {
             EnvironmentData $found = guard $environment;
@@ -125,18 +132,12 @@ public class MirrorLightPass : Pass
             $io->reads($found->map);
         }
 
-        PointShadowData? $points = $frame->find<PointShadowData>();
-        if ($points != null) {
-            PointShadowData $found = guard $points;
-            $io->reads($found->map);
-        }
-
         TargetRef $target = $pipeline->createTarget(
             'reflect.light',
             $gbuffer->target->width,
             $gbuffer->target->height
         );
-        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions());
+        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .rgba16f));
         $this->water->color = $output;
         $this->water->colorTarget = $target;
         $io->writes($target);
@@ -151,29 +152,29 @@ public class MirrorLightPass : Pass
             return .ok;
         }
         HeightFog $fog = $this->lighting->fog;
-        $fog->enabled = false;
+        $fog->enabled = $fog->enabled && $this->water->hazed;
+        // the mirror takes no aerial perspective either; the table stays bound, unread
+        FogLighting $quiet = $this->lighting->fogLighting;
+        $quiet->aerialScale = 0.0f;
         return $this->lighting->shade(
             $ctx,
             $target,
             $gbuffer,
             $this->water->camera,
             $fog,
-            true,
-            $this->water->tiles,
-            $this->water->tilesX,
-            $this->water->tilesY,
-            true,
+            $quiet,
             Vec4(0.0f, 0.0f, 0.0f, 0.0f),
-            false,
-            true
+            mirror: true,
+            cull: $this->water->cull,
+            args: $this->water->occlusion?->waterArgs()
         );
     }
 }
 
 /**
- * Sky behind the mirror's shaded pixels. Fog stays off. A probe marches the analytic sky
- * with fewer samples than the main view, because this target is mostly empty. An HDRI
- * samples its cube. The reflected eye's height is the sky origin.
+ * Sky behind the mirror's shaded pixels. Fog stays off. A probe reads the mirror's sky-view
+ * table, filled at the reflected eye's height with fewer samples than the main view's,
+ * because this target is mostly empty. An HDRI samples its cube.
  */
 public class MirrorSkyPass : Pass
 {
@@ -184,6 +185,8 @@ public class MirrorSkyPass : Pass
     private DirectionalLight $sun;
     private Moon $moon;
     private bool $probe;
+    private TextureRef? $view;
+    private FogLighting $fogLighting;
 
     public constructor(
         DeferredGpu $gpu,
@@ -192,7 +195,9 @@ public class MirrorSkyPass : Pass
         HeightFog $fog,
         DirectionalLight $sun,
         Moon $moon,
-        bool $probe
+        bool $probe,
+        FogLighting $fogLighting,
+        TextureRef? $view = null
     )
     {
         $this->gpu = $gpu;
@@ -202,6 +207,8 @@ public class MirrorSkyPass : Pass
         $this->sun = $sun;
         $this->moon = $moon;
         $this->probe = $probe;
+        $this->view = $view;
+        $this->fogLighting = $fogLighting;
     }
 
     public function name() : string
@@ -219,6 +226,11 @@ public class MirrorSkyPass : Pass
         }
         $io->reads($gbuffer->depth);
         $io->writes($target);
+        readSkyView($io, $this->view);
+        if ($this->probe) {
+            readCloudShade($io, $frame);
+        }
+
         if (!$this->probe) {
             EnvironmentData? $environment = $frame->find<EnvironmentData>();
             if ($environment != null) {
@@ -239,6 +251,12 @@ public class MirrorSkyPass : Pass
         string $programName = 'skybox';
         if ($this->probe) {
             $programName = 'sky';
+            if ($ctx->frame->find<CloudData>()?->seen != null) {
+                $programName = 'sky+cloudsheet';
+                if ($ctx->frame->find<CloudData>()?->veiled ?? false) {
+                    $programName = 'sky+cloudsheet_veiled';
+                }
+            }
         }
 
         ShaderProgram $program = guard $this->gpu->shaders->program($programName) else ($e) {
@@ -250,27 +268,16 @@ public class MirrorSkyPass : Pass
         Texture $depth = guard $ctx->pool->getTexture($gbuffer->depth) else ($e) {
             return .error(.pool($e));
         }
-        RenderEncoder $enc = guard openColorDepth($ctx, $color, $depth, .load, .load) else ($e) {
+        RenderEncoder $enc = guard openColorDepth($ctx, $color, $depth, .load, .load, false) else ($e) {
             return .error($e);
         }
-        Device $device = $ctx->device;
-        Mesh $mesh = $ctx->pool->cache<Mesh>('cube', function() : Mesh {
-            return .cube($device);
-        });
-        GpuPass $pass = GpuPass($program, VertexLayout::pos3(), skyRaster());
+        Mesh $mesh = $this->gpu->skyCube;
+        GpuPass $pass = $this->gpu->cubePass($program, skyRaster());
         $pass->bind($enc);
         $enc->upload($this->water->camera->uniforms(), slot: 1);
         HeightFog $quiet = $this->fog;
         $quiet->enabled = false;
-        FogUniforms $fog = fogUniforms(
-            $quiet,
-            $this->water->camera->position,
-            fogSunTint($this->sun, $this->sky),
-            FOG_VIEW_SAMPLES,
-            FOG_LIGHT_SAMPLES,
-            fogMoonTint($this->moon, $this->sky),
-            fogLight($this->moon, $this->sky)
-        );
+        FogUniforms $fog = fogUniforms($quiet, $this->water->camera->position, $this->fogLighting);
         bool $disk = $this->probe;
         float32 $viewSamples = SKY_VIEW_SAMPLES;
         float32 $lightSamples = SKY_LIGHT_SAMPLES;
@@ -294,6 +301,10 @@ public class MirrorSkyPass : Pass
             return .error($e);
         }
         $enc->upload($fog, slot: 3);
+        guard bindSkyView($ctx, $enc, $this->gpu, $this->view) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
         if (!$this->probe) {
             EnvironmentData? $environment = $ctx->frame->find<EnvironmentData>();
             if ($environment != null) {
@@ -307,7 +318,21 @@ public class MirrorSkyPass : Pass
             }
         }
 
-        $mesh->draw($enc);
+        CloudData? $clouds = $ctx->frame->find<CloudData>();
+        if ($this->probe && $clouds != null) {
+            CloudData $held = guard $clouds;
+            bindCloudShade($ctx, $enc, $this->gpu, SKY_CLOUD_SLOT);
+            $enc->upload($held->sheet, slot: 0);
+        }
+
+        Buffer? $args = $this->water->occlusion?->waterArgs();
+        if ($args != null) {
+            Buffer $asked = guard $args;
+            $mesh->drawIndirect($enc, $asked, OCCLUSION_SKY_ARGS);
+        } else {
+            $mesh->draw($enc);
+        }
+
         $enc->endRender();
         return .ok;
     }
@@ -343,9 +368,11 @@ public class WaterPass : Pass
         $io->reads($gbuffer->position);
         $io->reads($gbuffer->depth);
         readGodRays($io, $frame);
+        readCloudShade($io, $frame);
+        readAerial($io, $this->lighting->aerial);
         TextureRef $mirror = guard $this->water->color else {
             TargetRef $target = $pipeline->createTarget('water', $light->target->width, $light->target->height);
-            TextureRef $output = $pipeline->createColor($target, 'color', TextureOptions());
+            TextureRef $output = $pipeline->createColor($target, 'color', TextureOptions($format: .rgba16f));
             $this->water->presented = $output;
             $this->water->outputTarget = $target;
             $io->writes($target);
@@ -353,7 +380,7 @@ public class WaterPass : Pass
         }
         $io->reads($mirror);
         TargetRef $target = $pipeline->createTarget('water', $light->target->width, $light->target->height);
-        TextureRef $output = $pipeline->createColor($target, 'color', TextureOptions());
+        TextureRef $output = $pipeline->createColor($target, 'color', TextureOptions($format: .rgba16f));
         $this->water->presented = $output;
         $this->water->outputTarget = $target;
         $io->writes($target);
@@ -381,23 +408,18 @@ public class WaterPass : Pass
         Texture $scene = guard $ctx->pool->getTexture($light->output) else ($e) {
             return .error(.pool($e));
         }
-        RenderEncoder $enc = guard openColorDepth($ctx, $color, $depth, .dontCare, .load) else ($e) {
+        RenderEncoder $enc = guard openColorDepth($ctx, $color, $depth, .dontCare, .load, $gbuffer->depthRead) else ($e) {
             return .error($e);
         }
         Device $device = $ctx->device;
-        Mesh $quad = $ctx->pool->cache<Mesh>('quad', function() : Mesh {
-            return .quad($device);
-        });
-        $this->gpu->blit->draw($enc, $quad, $scene, $this->gpu->linear);
+        $this->gpu->blit->draw($enc, $this->gpu->quad, $scene, $this->gpu->linear);
 
         ShaderProgram $program = guard $this->gpu->shaders->program('water') else ($e) {
             $enc->endRender();
             return .error(.shader($e));
         }
-        Mesh $surface = $ctx->pool->cache<Mesh>('water.quad', function() : Mesh {
-            return waterQuad($device);
-        });
-        GpuPass $pass = GpuPass($program, VertexLayout::pos3uv2(), Raster::opaque());
+        Mesh $surface = $this->gpu->waterSurface;
+        GpuPass $pass = $this->gpu->quadPass($program, Raster::opaque());
         $pass->bind($enc);
         $this->gpu->camera->bind($enc);
         CameraData $camera = $ctx->frame->get<CameraData>();
@@ -408,22 +430,11 @@ public class WaterPass : Pass
             $this->lighting->environment,
             $ctx->frame->find<ShadowMapData>()
         );
-        PointLightFrame? $points = $ctx->frame->find<PointLightFrame>();
-        if ($points != null) {
-            PointLightFrame $packed = guard $points;
-            packPointUniforms($lights, $packed);
-        }
+        bindClusters($enc, $this->gpu, $ctx->frame->find<LightClusterData>(), null, $lights);
+        $lights->clouds = bindCloudShade($ctx, $enc, $this->gpu, WATER_CLOUD_SLOT);
 
         $enc->upload($lights, slot: 2);
-        FogUniforms $fog = fogUniforms(
-            $this->lighting->fog,
-            $camera->position,
-            fogSunTint($this->lighting->sun, $this->lighting->sky),
-            FOG_VIEW_SAMPLES,
-            FOG_LIGHT_SAMPLES,
-            fogMoonTint($this->lighting->moon, $this->lighting->sky),
-            fogLight($this->lighting->moon, $this->lighting->sky)
-        );
+        FogUniforms $fog = fogUniforms($this->lighting->fog, $camera->position, $this->lighting->fogLighting);
         guard bindGodRays($ctx, $enc, $this->gpu, $fog, true) else ($e) {
             $enc->endRender();
             return .error($e);
@@ -457,6 +468,7 @@ public class WaterPass : Pass
             $enc->endRender();
             return .error(.device(.metal('water', 'no fallback cube')));
         }
+        Texture $next = $prefilter;
         IblData? $ibl = $ctx->frame->find<IblData>();
         if ($ibl != null) {
             IblData $maps = guard $ibl;
@@ -465,25 +477,79 @@ public class WaterPass : Pass
                 return .error(.pool($e));
             }
             $prefilter = $found;
+            Texture $other = guard $ctx->pool->getTexture($maps->prefilterB) else ($e) {
+                $enc->endRender();
+                return .error(.pool($e));
+            }
+            $next = $other;
         }
 
         $enc->bindTexture(7, $prefilter, $this->gpu->cube);
+        $enc->bindTexture(10, $next, $this->gpu->cube);
         guard bindShadowOrDummy($ctx, $enc, $this->gpu) else ($e) {
             $enc->endRender();
             return .error($e);
         }
-        guard $this->lighting->bindPoints($ctx, $enc, null) else ($e) {
+        guard bindAerial($ctx, $enc, $this->gpu, AERIAL_WATER_SLOT, $this->lighting->aerial) else ($e) {
             $enc->endRender();
             return .error($e);
         }
-        array<WaterDraw> $draws = $this->water->draws;
-        foreach ($draws as $draw) {
-            $enc->upload($draw->uniforms, slot: 0);
-            $surface->draw($enc);
+        bool $runs = false;
+        foreach ($this->water->draws as const &$draw) {
+            if ($draw->running) {
+                $runs = true;
+                continue;
+            }
+
+            $enc->upload(rained($draw->uniforms, $this->water->rings), slot: 0);
+            Mesh $shape = $draw->mesh ?? $surface;
+            $shape->draw($enc);
         }
+
+        if ($runs) {
+            ShaderProgram $running = guard $this->gpu->shaders->program('water+running') else ($e) {
+                $enc->endRender();
+                return .error(.shader($e));
+            }
+            // the same slots as the still water's, so all that is bound stays
+            GpuPass $pass = $this->gpu->streamPass($running);
+            $pass->bind($enc);
+            foreach ($this->water->draws as const &$draw) {
+                if (!$draw->running) {
+                    continue;
+                }
+
+                Mesh $shape = guard $draw->mesh;
+                $enc->upload(rained($draw->uniforms, $this->water->rings), slot: 0);
+                $shape->draw($enc);
+            }
+        }
+
         $enc->endRender();
         return .ok;
     }
+}
+
+/**
+ * `$uniforms` with the rain on them.
+ */
+private function rained(WaterUniforms $uniforms, float32 $rings) : WaterUniforms
+{
+    $uniforms->extra = Vec4($uniforms->extra->x, $uniforms->extra->y, $rings, 0.0f);
+    return $uniforms;
+}
+
+/**
+ * What a mesh of running water has a vertex: where it is, uv, and the current: metres a second along
+ * the world's x and z, how broken the water is there (0 to 1), and one to spare.
+ */
+public function runningWaterLayout() : VertexLayout
+{
+    return VertexLayout::build(function(VertexBuilder $b) : void {
+        $b->attr<Vec3>(0);
+        $b->attr<Vec2>(1);
+        $b->attr<Vec4>(2);
+    });
 }
 
 /**
@@ -504,14 +570,16 @@ internal function waterQuad(Device $device) : Mesh
 
 /**
  * Colour plus a depth that belongs to another target. `$colorLoad` is `.dontCare` when the
- * first draw covers every pixel.
+ * first draw covers every pixel. The depth is discarded after the pass unless `$keepDepth`
+ * (a pass later in the frame reads it: `GBufferData.depthRead`).
  */
 internal function openColorDepth(
     RenderContext $ctx,
     Texture $color,
     Texture $depth,
     LoadOp $colorLoad,
-    LoadOp $depthLoad
+    LoadOp $depthLoad,
+    bool $keepDepth
 ) : result<RenderEncoder, PipelineError>
 {
     ColorTarget $colorTarget = ColorTarget($color);
@@ -521,6 +589,9 @@ internal function openColorDepth(
     DepthTarget $depthTarget = DepthTarget($depth);
     $depthTarget->load = $depthLoad;
     $depthTarget->store = .dontCare;
+    if ($keepDepth) {
+        $depthTarget->store = .store;
+    }
     $depthTarget->clearDepth = 1.0f;
     RenderPassDesc $desc = RenderPassDesc();
     $desc->colors[] = $colorTarget;

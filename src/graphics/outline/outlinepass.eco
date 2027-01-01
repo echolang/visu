@@ -26,7 +26,8 @@ internal struct OutlineUniforms
     public Vec4[4] $colors;
 
     /**
-     * Per style: glow width in device pixels, strength behind an occluder, unused, unused.
+     * Per style: glow width in device pixels, strength behind an occluder, silhouette fill,
+     * unused.
      */
     public Vec4[4] $params;
 
@@ -86,6 +87,9 @@ public class OutlinePass : Pass
             $scale = 1.0f;
         }
 
+        // widths are the output's, the mask's pixels are the scene's
+        $scale = $scale * $mask->target->width as float32 / $this->output->width as float32;
+
         OutlineUniforms $u = OutlineUniforms();
         float32 $widest = 1.0f;
         int32 $i = 0;
@@ -101,7 +105,7 @@ public class OutlinePass : Pass
             }
 
             $u->colors[$i] = $style->color;
-            $u->params[$i] = Vec4($px, $style->hidden, 0.0f, 0.0f);
+            $u->params[$i] = Vec4($px, $style->hidden, $style->fill, 0.0f);
             $i = $i + 1;
         }
 
@@ -117,13 +121,14 @@ public class OutlinePass : Pass
         ShaderProgram $program = guard $this->gpu->shaders->program('outline') else ($e) {
             return .error(.shader($e));
         }
-        RenderEncoder $enc = guard $ctx->beginRender($this->output) else ($e) {
-            return .error($e);
-        }
+        // the first use uploads the quad, which needs no encoder open
         Device $device = $ctx->device;
         Mesh $quad = $ctx->pool->cache<Mesh>('quad', function() : Mesh {
             return .quad($device);
         });
+        RenderEncoder $enc = guard $ctx->beginRender($this->output) else ($e) {
+            return .error($e);
+        }
         Raster $raster = Raster::none();
         $raster->depthWrite = false;
         $raster->blend = .alpha;

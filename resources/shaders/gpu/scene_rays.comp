@@ -1,0 +1,238 @@
+#version 450
+
+// visu::graphics::GpuScene as a ray scene source: the casters within the reach ball become
+// top-level rows. One workgroup per grid cell of the window round the ball (row by row) and then
+// per block of the active set walks its members in list order. A member passes when it is live,
+// casts, is not skinned, comes from this list (an active row never from its chunk), touches the
+// ball and is inside its model's cull distance; its level is picked from the play eye as the
+// cull picks it (scene_members), and it needs a bottom level there. Mode 0 counts each
+// workgroup's passes; after the counts are scanned, mode 1 writes them from the scene's running
+// row count (rayCount[0], the rows earlier sources wrote) at the scanned offsets, so the rows come
+// out in the same order every run
+layout(local_size_x = 64) in;
+
+#include "visu/scene_lod.glsl"
+#include "visu/lens.glsl"
+#include "visu/scene_wind.glsl"
+#include "visu/ray_mask.glsl"
+
+layout(std140, set = 0, binding = 0) uniform SceneRayParams {
+    // xyz the play eye every lod is picked from, w the global lod bias
+    vec4 u_eye;
+    // xyz the centre of the ball a caster must touch, w its radius
+    vec4 u_reach;
+    // the chunk grid: x the world x of its west edge, y the z of its north edge, z metres a cell
+    vec4 u_grid;
+    // x the window's first column, y its first row, z cells a side, w the grid's columns
+    uvec4 u_window;
+    // x the grid's rows, y active rows, z mode (0 count, 1 write), w the row layout
+    uvec4 u_counts;
+    // x most rows, y the mask of a row that is solid throughout, z what one with leaves writes: 1
+    // itself, 2 its stand-in, w unused
+    uvec4 u_rows;
+    // scene_lod_next's step and, in x, the frame the level words are stepped in
+    vec4 u_lod;
+    uvec4 u_fade;
+    // the camera's lens, as the cull has it
+    vec4 u_lens;
+    vec4 u_lens_rim;
+};
+
+layout(std430, set = 2, binding = 0) readonly buffer Chunks {
+    SceneChunk chunks[];
+};
+
+layout(std430, set = 2, binding = 1) readonly buffer Lists {
+    uint lists[];
+};
+
+layout(std430, set = 2, binding = 2) readonly buffer Instances {
+    SceneInstance instances[];
+};
+
+layout(std430, set = 2, binding = 3) readonly buffer Models {
+    SceneModel models[];
+};
+
+layout(std430, set = 2, binding = 4) readonly buffer Poses {
+    ScenePose poses[];
+};
+
+// RayBottomGpu: x, y the handle, z first geometry, w geometries | RAY_BOTTOM_CUTOUT
+layout(std430, set = 2, binding = 5) readonly buffer Bottoms {
+    uvec4 bottoms[];
+};
+
+// one count per workgroup, then one more for the total; scanned in place between the modes
+layout(std430, set = 2, binding = 6) buffer Counts {
+    uint counts[];
+};
+
+layout(std430, set = 2, binding = 7) writeonly buffer RayRows {
+    uint rayRows[];
+};
+
+// x the rows earlier sources wrote, y rows dropped past the capacity
+layout(std430, set = 2, binding = 8) buffer RayCount {
+    uint rayCount[];
+};
+
+// each row's level word, stepped here like the cull steps it, never written
+layout(std430, set = 2, binding = 9) readonly buffer Levels {
+    uint levels[];
+};
+
+#include "visu/ray_rows.glsl"
+
+// a model row with no bottom levels
+#define RAY_NO_BOTTOM 0xFFFFFFFFu
+
+shared uint s_scan[64];
+shared uint s_total;
+
+// how many rows `row` writes here: the bottom row of itself in `bottomRow` and of its stand-in in
+// `solidRow`, 0xFFFFFFFF where it writes none
+uint ray_member(uint row, bool fromActive, out uint bottomRow, out uint solidRow)
+{
+    bottomRow = RAY_NO_BOTTOM;
+    solidRow = RAY_NO_BOTTOM;
+    SceneInstance inst = instances[row];
+    uint flags = inst.meta.y;
+    uint need = SCENE_INSTANCE_LIVE | SCENE_INSTANCE_CASTS;
+    if ((flags & need) != need || (flags & SCENE_INSTANCE_SKINNED) != 0u) {
+        return 0u;
+    }
+
+    bool listed = (flags & SCENE_INSTANCE_ACTIVE) != 0u;
+    if (listed != fromActive) {
+        return 0u;
+    }
+
+    vec3 near = clamp(u_reach.xyz, inst.lo.xyz, inst.hi.xyz) - u_reach.xyz;
+    if (dot(near, near) > u_reach.w * u_reach.w) {
+        return 0u;
+    }
+
+    SceneModel m = models[inst.meta.x];
+    if (m.head.w == RAY_NO_BOTTOM) {
+        return 0u;
+    }
+
+    float dist = scene_box_distance(u_eye.xyz, inst.lo.xyz, inst.hi.xyz)
+        * lens_at(u_lens, u_lens_rim, u_eye.xyz, inst.lo.xyz, inst.hi.xyz, 1.0);
+    uint level = scene_lod_settled(scene_lod_next(levels[row], m, dist, inst.lo.w, u_eye.w, u_lod, u_fade.x));
+    if (level >= m.head.x) {
+        return 0u;
+    }
+
+    uvec4 b = bottoms[m.head.w + level];
+    uint wrote = 0u;
+    bool there = b.x != 0u || b.y != 0u;
+    if (there && ((b.w & RAY_BOTTOM_CUTOUT) == 0u || (u_rows.z & 1u) != 0u)) {
+        bottomRow = m.head.w + level;
+        wrote++;
+    }
+    // past its levels lies the stand-in; a level without a mask is its own
+    if ((u_rows.z & 2u) != 0u && (b.w & RAY_BOTTOM_CUTOUT) != 0u) {
+        uvec4 s = bottoms[m.head.w + m.head.x];
+        if (s.x != 0u || s.y != 0u) {
+            solidRow = m.head.w + m.head.x;
+            wrote++;
+        }
+    }
+    return wrote;
+}
+
+void main()
+{
+    uint g = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint side = u_window.z;
+    uint cells = side * side;
+    bool fromActive = g >= cells;
+    uint first = 0u;
+    uint count = 0u;
+    if (fromActive) {
+        uint block = g - cells;
+        first = chunks[0].range.x + block * SCENE_ACTIVE_BLOCK_ROWS;
+        count = min(SCENE_ACTIVE_BLOCK_ROWS, u_counts.y - block * SCENE_ACTIVE_BLOCK_ROWS);
+    } else {
+        uint cx = u_window.x + g % side;
+        uint cz = u_window.y + g / side;
+        if (cx < u_window.w && cz < u_counts.x) {
+            SceneChunk c = chunks[cz * u_window.w + cx + 1u];
+            vec3 near = clamp(u_reach.xyz, c.lo.xyz, c.hi.xyz) - u_reach.xyz;
+            bool casts = (c.range.z & SCENE_INSTANCE_CASTS) != 0u;
+            if (casts && c.range.y > 0u && dot(near, near) <= u_reach.w * u_reach.w) {
+                first = c.range.x;
+                count = c.range.y;
+            }
+        }
+    }
+
+    bool writing = u_counts.z == 1u;
+    if (t == 0u) {
+        s_total = 0u;
+    }
+    barrier();
+
+    uint base = 0u;
+    if (writing) {
+        base = rayCount[0] + counts[g];
+    }
+
+    for (uint i0 = 0u; i0 < count; i0 += 64u) {
+        uint i = i0 + t;
+        uint bottomRow = 0u;
+        uint solidRow = 0u;
+        uint row = 0u;
+        uint mine = 0u;
+        if (i < count) {
+            row = lists[first + i];
+            mine = ray_member(row, fromActive, bottomRow, solidRow);
+        }
+
+        s_scan[t] = mine;
+        barrier();
+        for (uint o = 1u; o < 64u; o <<= 1u) {
+            uint add = t >= o ? s_scan[t - o] : 0u;
+            barrier();
+            s_scan[t] += add;
+            barrier();
+        }
+
+        if (writing && mine > 0u) {
+            uint slot = base + s_total + s_scan[t] - mine;
+            SceneInstance inst = instances[row];
+            ScenePose p = poses[inst.meta.z];
+            p = scene_lean(p, scene_lean_of(p, inst.meta.y, scene_box_distance(u_eye.xyz, inst.lo.xyz, inst.hi.xyz)));
+            for (uint k = 0u; k < 2u; k++) {
+                uint bottom = k == 0u ? bottomRow : solidRow;
+                if (bottom == RAY_NO_BOTTOM) {
+                    continue;
+                }
+                if (slot < u_rows.x) {
+                    uvec4 b = bottoms[bottom];
+                    uint mask = k == 1u ? RAY_MASK_SOLID : ((b.w & RAY_BOTTOM_CUTOUT) != 0u ? RAY_MASK_CUTOUT : u_rows.y);
+                    ray_row_write(slot, u_counts.w, p.r0, p.r1, p.r2, b.xy, bottom, mask, 0u);
+                } else {
+                    atomicAdd(rayCount[1], 1u);
+                }
+                slot++;
+            }
+        }
+        barrier();
+
+        if (t == 63u) {
+            s_total += s_scan[63];
+        }
+        barrier();
+    }
+
+    if (!writing && t == 0u) {
+        counts[g] = s_total;
+        if (g == 0u) {
+            counts[gl_NumWorkGroups.x] = 0u;
+        }
+    }
+}

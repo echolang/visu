@@ -1,6 +1,7 @@
 /**
- * The two SSAO passes: sample the hemisphere into a single-channel buffer, then blur the noise out of it.
- * The light pass multiplies sun and ambient by the result, not emissive.
+ * The two SSAO passes: sample the hemisphere or find the horizon (`SsaoMethod`) into a single-channel buffer, then blur the noise out of it.
+ * The light pass multiplies the ambient light by the result, and the sun and the lamps with
+ * `DeferredRenderer.occludeDirect`.
  */
 
 namespace visu::graphics;
@@ -9,9 +10,11 @@ public class SsaoPass : Pass
 {
     private DeferredGpu $gpu;
     private SsaoQuality $quality;
+    private SsaoMethod $method;
 
-    public constructor(DeferredGpu $gpu, SsaoQuality $quality)
+    public constructor(DeferredGpu $gpu, SsaoQuality $quality, SsaoMethod $method)
     {
+        $this->method = $method;
         $this->gpu = $gpu;
         $this->quality = $quality;
     }
@@ -27,6 +30,10 @@ public class SsaoPass : Pass
         $io->reads($gbuffer->position);
         $io->reads($gbuffer->normal);
         $io->reads($gbuffer->id);
+        if ($this->method == SsaoMethod::horizon) {
+            $io->reads($gbuffer->albedo);
+        }
+
         int32 $width = ($gbuffer->target->width as float32 * $this->quality->scale) as int32;
         int32 $height = ($gbuffer->target->height as float32 * $this->quality->scale) as int32;
 
@@ -39,7 +46,7 @@ public class SsaoPass : Pass
         }
 
         TargetRef $target = $pipeline->createTarget('ssao', $width, $height);
-        TextureRef $output = $pipeline->createColor($target, 'output', occlusionOptions());
+        TextureRef $output = $pipeline->createColor($target, 'output', occlusionOptions($this->method));
         $frame->set(SsaoRawData($target, $output));
         $io->writes($target);
     }
@@ -48,18 +55,20 @@ public class SsaoPass : Pass
     {
         SsaoRawData $data = $ctx->frame->get<SsaoRawData>();
         GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
-        ShaderProgram $program = guard $this->gpu->shaders->program('ssao') else ($e) {
+        string $name = 'ssao';
+        if ($this->method == SsaoMethod::horizon) {
+            $name = 'ssao_horizon';
+        }
+
+        ShaderProgram $program = guard $this->gpu->shaders->program($name) else ($e) {
             return .error(.shader($e));
         }
 
         RenderEncoder $enc = guard $ctx->beginRender($data->target, overwrite: true) else ($e) {
             return .error($e);
         }
-        Device $device = $ctx->device;
-        Mesh $mesh = $ctx->pool->cache<Mesh>('quad', function() : Mesh {
-            return .quad($device);
-        });
-        GpuPass $pass = GpuPass($program, VertexLayout::pos3uv2(), Raster::none());
+        Mesh $mesh = $this->gpu->quad;
+        GpuPass $pass = $this->gpu->quadPass($program, Raster::none());
         $pass->bind($enc);
         $this->gpu->camera->bind($enc);
         $enc->upload($this->gpu->ssaoUniforms($this->quality, $data->target->width, $data->target->height), slot: 0);
@@ -76,7 +85,15 @@ public class SsaoPass : Pass
             $enc->endRender();
             return .error($e);
         }
-        $enc->bindTexture(2, $this->gpu->noise, $this->gpu->noiseRepeat);
+        if ($this->method == SsaoMethod::horizon) {
+            guard bindPooled($ctx, $enc, 4, $gbuffer->albedo, $this->gpu->point) else ($e) {
+                $enc->endRender();
+                return .error($e);
+            }
+        } else {
+            $enc->bindTexture(2, $this->gpu->noise, $this->gpu->noiseRepeat);
+        }
+
         $mesh->draw($enc);
         $enc->endRender();
         return .ok;
@@ -86,9 +103,11 @@ public class SsaoPass : Pass
 public class SsaoBlurPass : Pass
 {
     private DeferredGpu $gpu;
+    private SsaoMethod $method;
 
-    public constructor(DeferredGpu $gpu)
+    public constructor(DeferredGpu $gpu, SsaoMethod $method)
     {
+        $this->method = $method;
         $this->gpu = $gpu;
     }
 
@@ -102,8 +121,13 @@ public class SsaoBlurPass : Pass
         SsaoRawData $raw = $frame->get<SsaoRawData>();
         $io->reads($raw->output);
         // full float between the halves, so the two passes sum like the 7 x 7 box did
+        PixelFormat $across = .r32f;
+        if ($this->method == SsaoMethod::horizon) {
+            $across = .rg16f;
+        }
+
         TargetRef $target = $pipeline->createTarget('ssaoBlurH', $raw->target->width, $raw->target->height);
-        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: .r32f));
+        TextureRef $output = $pipeline->createColor($target, 'output', TextureOptions($format: $across));
         $frame->set(SsaoAcrossData($target, $output));
         $io->writes($target);
     }
@@ -112,7 +136,12 @@ public class SsaoBlurPass : Pass
     {
         SsaoRawData $raw = $ctx->frame->get<SsaoRawData>();
         SsaoAcrossData $data = $ctx->frame->get<SsaoAcrossData>();
-        return ssaoBlur($ctx, $this->gpu, 'ssao_blur', $data->target, $raw->output);
+        string $name = 'ssao_blur';
+        if ($this->method == SsaoMethod::horizon) {
+            $name = 'ssao_blur+edge';
+        }
+
+        return ssaoBlur($ctx, $this->gpu, $name, $data->target, $raw->output);
     }
 }
 
@@ -123,9 +152,11 @@ public class SsaoBlurPass : Pass
 public class SsaoBlurVerticalPass : Pass
 {
     private DeferredGpu $gpu;
+    private SsaoMethod $method;
 
-    public constructor(DeferredGpu $gpu)
+    public constructor(DeferredGpu $gpu, SsaoMethod $method)
     {
+        $this->method = $method;
         $this->gpu = $gpu;
     }
 
@@ -139,7 +170,7 @@ public class SsaoBlurVerticalPass : Pass
         SsaoAcrossData $across = $frame->get<SsaoAcrossData>();
         $io->reads($across->output);
         TargetRef $target = $pipeline->createTarget('ssaoBlur', $across->target->width, $across->target->height);
-        TextureRef $output = $pipeline->createColor($target, 'output', occlusionOptions());
+        TextureRef $output = $pipeline->createColor($target, 'output', occlusionOptions(.hemisphere));
         $frame->set(SsaoData($target, $output));
         $io->writes($target);
     }
@@ -148,7 +179,12 @@ public class SsaoBlurVerticalPass : Pass
     {
         SsaoAcrossData $across = $ctx->frame->get<SsaoAcrossData>();
         SsaoData $data = $ctx->frame->get<SsaoData>();
-        return ssaoBlur($ctx, $this->gpu, 'ssao_blur+vertical', $data->target, $across->output);
+        string $name = 'ssao_blur+vertical';
+        if ($this->method == SsaoMethod::horizon) {
+            $name = 'ssao_blur+edge_vertical';
+        }
+
+        return ssaoBlur($ctx, $this->gpu, $name, $data->target, $across->output);
     }
 }
 
@@ -185,11 +221,8 @@ internal function ssaoBlur(
     RenderEncoder $enc = guard $ctx->beginRender($target, overwrite: true) else ($e) {
         return .error($e);
     }
-    Device $device = $ctx->device;
-    Mesh $mesh = $ctx->pool->cache<Mesh>('quad', function() : Mesh {
-        return .quad($device);
-    });
-    GpuPass $pass = GpuPass($program, VertexLayout::pos3uv2(), Raster::none());
+    Mesh $mesh = $gpu->quad;
+    GpuPass $pass = $gpu->quadPass($program, Raster::none());
     $pass->bind($enc);
 
     guard bindPooled($ctx, $enc, 0, $source, $gpu->linear) else ($e) {
@@ -202,9 +235,14 @@ internal function ssaoBlur(
 }
 
 /**
- * Single channel, linear so the blur reads between texels.
+ * Linear, so the light pass reads between texels: the occlusion, and with the horizon
+ * method the depth its blur weighs by beside it, which the last pass drops again.
  */
-internal function occlusionOptions() : TextureOptions
+internal function occlusionOptions(SsaoMethod $method) : TextureOptions
 {
+    if ($method == SsaoMethod::horizon) {
+        return TextureOptions($format: .rg16f);
+    }
+
     return TextureOptions($format: .r16f);
 }

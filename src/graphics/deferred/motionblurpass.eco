@@ -1,0 +1,203 @@
+/**
+ * Smears the resolved frame along its motion, before the lens and the tone map, so lights stay bright in the
+ * smear. Reads what TAA reads: the depth, the G-buffer's velocity and last frame's matrices. Four kernels: the
+ * motion of each pixel (`motion_field.comp`), the longest in a tile and round it (`motion_tiles.comp`,
+ * `motion_spread.comp`), and the smear (`motion_blur.comp`). dcapture: `pool:motionblur.attachment.color_output`,
+ * `pool:motionblur.field.attachment.color_field`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec4};
+
+/**
+ * Mirrors MotionBlurParams in visu/motion_params.glsl, slot 0; std140, mat4 and vec4 members only.
+ */
+internal struct MotionBlurParams
+{
+    public Mat4 $inverseProjectionView;
+    public Mat4 $projectionView;
+    public Mat4 $prevProjectionView;
+    public Vec4 $eye;
+
+    /**
+     * xy the picture's size, z the share of a frame, w the longest smear in pixels.
+     */
+    public Vec4 $shutter;
+
+    /**
+     * xy the tiles, z the pixels along the side of one, w the most taps.
+     */
+    public Vec4 $tiles;
+}
+
+/**
+ * Pixels along the side of a tile, for smears of `$longest` at most: one reaches half its length either way,
+ * so never past the next tile.
+ */
+internal function motionTile(float32 $longest) : int32
+{
+    return std::math::max(std::math::ceil($longest * 0.5f) as int32 + 1, 8);
+}
+
+/**
+ * Tiles of `$side` pixels it takes to cover `$pixels`.
+ */
+internal function motionTiles(int32 $pixels, int32 $side) : int32
+{
+    return ($pixels + $side - 1) / $side;
+}
+
+internal class MotionBlurPass : Pass
+{
+    private DeferredGpu $gpu;
+    private const MotionBlur $blur;
+    private TextureRef $source;
+    private TargetRef $output;
+    private TargetRef $field;
+    private TargetRef $longest;
+    private TargetRef $reaching;
+
+    public constructor(DeferredGpu $gpu, const MotionBlur& $blur, TextureRef $source, TargetRef $output, TargetRef $field, TargetRef $longest, TargetRef $reaching)
+    {
+        $this->gpu = $gpu;
+        $this->blur = $blur;
+        $this->source = $source;
+        $this->output = $output;
+        $this->field = $field;
+        $this->longest = $longest;
+        $this->reaching = $reaching;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.motionblur';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($this->source);
+        $io->reads($gbuffer->depth);
+        TextureRef $velocity = guard $gbuffer->velocity;
+        $io->reads($velocity);
+        $io->writes($this->field);
+        $io->writes($this->longest);
+        $io->writes($this->reaching);
+        $io->writes($this->output);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        TextureRef $motion = guard $gbuffer->velocity;
+        Texture $scene = guard $ctx->pool->getTexture($this->source) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $depth = guard $ctx->pool->getTexture($gbuffer->depth) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $velocity = guard $ctx->pool->getTexture($motion) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $field = try $this->colour($ctx, $this->field);
+        Texture $longest = try $this->colour($ctx, $this->longest);
+        Texture $reaching = try $this->colour($ctx, $this->reaching);
+        Texture $output = try $this->colour($ctx, $this->output);
+
+        MotionBlurParams $params = $this->params($ctx);
+        $this->step($ctx, 'motion_field', $params, $depth, $velocity, null, $field);
+        $this->step($ctx, 'motion_tiles', $params, $field, null, null, $longest);
+        $this->step($ctx, 'motion_spread', $params, $longest, null, null, $reaching);
+        $this->step($ctx, 'motion_blur', $params, $scene, $field, $reaching, $output);
+        return .ok;
+    }
+
+    private const function params(RenderContext $ctx) : MotionBlurParams
+    {
+        TaaUniforms $taa = $ctx->frame->get<TaaData>()->uniforms;
+        float32 $w = $this->output->width as float32;
+        float32 $h = $this->output->height as float32;
+        float32 $longest = $this->blur->longest * $h;
+        return MotionBlurParams(
+            $taa->inverseProjectionView,
+            $taa->projectionView,
+            $taa->prevProjectionView,
+            $taa->eye,
+            Vec4($w, $h, $this->blur->shutter, $longest),
+            Vec4($this->longest->width as float32, $this->longest->height as float32, motionTile($longest) as float32, $this->blur->taps as float32)
+        );
+    }
+
+    /**
+     * One kernel, in an encoder of its own: the next one samples what this one wrote.
+     */
+    private function step(RenderContext $ctx, const string& $kernel, const MotionBlurParams& $params, Texture $a, Texture? $b, Texture? $c, Texture $to) : void
+    {
+        $ctx->device->transitionTexture($to, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(sceneKernel($ctx->device, $ctx->device->gpuShaders, $kernel));
+        $enc->upload($params, slot: 0);
+        $enc->bindTexture(0, $a, $this->gpu->point);
+        if ($b != null) {
+            Texture $second = guard $b;
+            $enc->bindTexture(1, $second, $this->gpu->point);
+        }
+
+        if ($c != null) {
+            Texture $third = guard $c;
+            $enc->bindTexture(2, $third, $this->gpu->point);
+        }
+
+        $enc->bindStorageTexture(0, $to);
+        $enc->dispatch($to->desc->width as uint32, $to->desc->height as uint32);
+        $enc->endCompute();
+        $ctx->device->transitionTexture($to, .shaderRead);
+    }
+
+    private const function colour(RenderContext $ctx, TargetRef $ref) : result<Texture, PipelineError>
+    {
+        RenderTarget $target = guard $ctx->pool->getTarget($ref) else ($e) {
+            return .error(.pool($e));
+        }
+        return .ok($target->colors[0]);
+    }
+}
+
+/**
+ * Put the shutter over `$scene` and return the picture it leaves. Needs TAA's resolve in this frame.
+ */
+internal function addMotionBlur(
+    Pipeline $pipeline,
+    DeferredGpu $gpu,
+    const MotionBlur& $blur,
+    TextureRef $scene,
+    int32 $width,
+    int32 $height
+) : TextureRef
+{
+    $options = TextureOptions($format: .rgba16f);
+    $options->storage = true;
+    int32 $side = motionTile($blur->longest * $height as float32);
+    int32 $across = motionTiles($width, $side);
+    int32 $down = motionTiles($height, $side);
+    TargetRef $field = $pipeline->createTarget('motionblur.field', $width, $height);
+    $pipeline->createColor($field, 'field', $options);
+    TargetRef $longest = $pipeline->createTarget('motionblur.longest', $across, $down);
+    $pipeline->createColor($longest, 'longest', $options);
+    TargetRef $reaching = $pipeline->createTarget('motionblur.reaching', $across, $down);
+    $pipeline->createColor($reaching, 'reaching', $options);
+    TargetRef $target = $pipeline->createTarget('motionblur', $width, $height);
+    TextureRef $output = $pipeline->createColor($target, 'output', $options);
+    $pipeline->add(MotionBlurPass($gpu, $blur, $scene, $target, $field, $longest, $reaching));
+    return $output;
+}
+
+test a_smear_never_reaches_past_the_next_tile
+{
+    assert(motionTile(86.4f) as float32 >= 43.2f);
+    assert(motionTile(0.0f) == 8, 'and no tile is so small that there are millions');
+    assert(motionTiles(3840, 45) * 45 >= 3840 && (motionTiles(3840, 45) - 1) * 45 < 3840);
+    assert(motionTiles(90, 45) == 2);
+    assert(mem::size<MotionBlurParams>() == 240);
+}

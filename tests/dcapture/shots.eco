@@ -1,0 +1,172 @@
+/**
+ * Pictures by hand: who gets the key P, and how they are numbered. No GPU.
+ */
+
+use visu::console::ShotConsole;
+use visu::dcapture::{ShotNote, Shots, lastShot, remarkShot};
+use visu::os::{HostEvent, Window, WindowHints};
+use visu::os::input::{InputHub, Key, KeyPhase, MOD_CONTROL};
+use visu::runtime::DebugConsole;
+use visu::signal::{Dispatcher, Flow, KeySignal};
+
+private class Heard
+{
+    public int32 $keys = 0;
+}
+
+private function appHears(Dispatcher $d) : Heard
+{
+    Heard $heard = Heard();
+    $d->register<KeySignal>(function(const KeySignal& $key) : Flow {
+        $heard->keys = $heard->keys + 1;
+        return .proceed;
+    });
+    return $heard;
+}
+
+test the_key_is_the_apps_without_a_context
+{
+    Dispatcher $d = Dispatcher();
+    Heard $app = appHears($d);
+    Shots $shots = Shots('var/test/shots');
+    $shots->listen($d);
+    $d->dispatch(KeySignal(Key::p, 0, KeyPhase::press, 0));
+    assert($app->keys == 1, 'the app has it');
+    assert(!$shots->take(''), 'and there is no picture');
+
+    $shots->open('evening walk');
+    assert($shots->context == 'evening_walk', 'a folder name');
+    $d->dispatch(KeySignal(Key::p, 0, KeyPhase::press, 0));
+    $d->dispatch(KeySignal(Key::p, 0, KeyPhase::repeat, 0));
+    assert($app->keys == 1, 'taken before the app');
+    $d->dispatch(KeySignal(Key::p, 0, KeyPhase::press, MOD_CONTROL));
+    $d->dispatch(KeySignal(Key::o, 0, KeyPhase::press, 0));
+    assert($app->keys == 3, 'other keys go on');
+}
+
+test p_is_a_letter_while_somebody_types
+{
+    Dispatcher $d = Dispatcher();
+    Heard $app = appHears($d);
+    Shots $shots = Shots('var/test/shots');
+    $shots->listen($d);
+    $shots->open('names');
+    $shots->typing = function() : bool {
+        return true;
+    };
+    $d->dispatch(KeySignal(Key::p, 0, KeyPhase::press, 0));
+    assert($app->keys == 1, 'typed');
+}
+
+test numbers_go_on_after_the_last_picture
+{
+    guard visu::app::Paths::ensureDir('var/test/shots/numbers');
+    guard std::fs::writefile('var/test/shots/numbers/003.png', 'x');
+    guard std::fs::writefile('var/test/shots/numbers/012.png', 'x');
+    guard std::fs::writefile('var/test/shots/numbers/cover.png', 'x');
+    guard std::fs::writefile('var/test/shots/numbers/shots.jsonl', 'x');
+    assert(lastShot('var/test/shots/numbers') == 12, 'the highest');
+    assert(lastShot('var/test/shots/nowhere') == 0, 'none yet');
+    Shots $shots = Shots('var/test/shots');
+    $shots->open('numbers');
+    assert($shots->count == 12, 'goes on');
+}
+
+test the_verb_names_a_context
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = DebugConsole($d, InputHub(Window('verbs', 64, 64, WindowHints()), $d));
+    Shots $shots = Shots('var/test/shots');
+    $c->declare(ShotConsole($shots));
+    assert($c->run('shot too dark here')[0]->starts('! '), 'refused without one');
+    $c->run('shot into pond');
+    assert($shots->context == 'pond', 'opened');
+    assert(!$c->run('shot too dark here')[0]->starts('! '), 'taken');
+    $c->run('shot off');
+    assert($shots->context->empty(), 'closed');
+}
+
+private class Said
+{
+    public string $picture = '';
+    public string $text = '-';
+}
+
+test a_comment_is_typed_without_the_app_noticing
+{
+    Dispatcher $d = Dispatcher();
+    Window $w = Window('note', 64, 64, WindowHints());
+    InputHub $hub = InputHub($w, $d);
+    Said $said = Said();
+    ShotNote $note = ShotNote($hub, function(string $picture, string $text) : void {
+        $said->picture = $picture;
+        $said->text = $text;
+    });
+    $note->listen($d);
+    Heard $app = appHears($d);
+    $hub->handle($w, HostEvent::key(Key::w, 0, KeyPhase::press, 0));
+    $hub->handle($w, HostEvent::key(Key::p, 0, KeyPhase::press, 0));
+    $app->keys = 0;
+    $note->ask('004.png', 'x / 004.png');
+    assert(!$hub->keysFree(), 'claimed');
+    $hub->handle($w, HostEvent::char(112));
+    $hub->handle($w, HostEvent::key(Key::p, 0, KeyPhase::release, 0));
+    $hub->handle($w, HostEvent::key(Key::w, 0, KeyPhase::release, 0));
+    assert(!$hub->down(Key::w), 'what was held comes up');
+    foreach ([117, 112, 252, 120] as $letter) {
+        $hub->handle($w, HostEvent::char($letter));
+    }
+    $hub->handle($w, HostEvent::key(Key::backspace, 0, KeyPhase::press, 0));
+    assert($note->shown == 'upü|', 'no letter of the key that took it');
+    $hub->handle($w, HostEvent::key(Key::enter, 0, KeyPhase::press, 0));
+    assert($said->picture == '004.png' && $said->text == 'upü', 'handed over');
+    assert($app->keys == 0 && !$hub->hasBeenPressed(Key::enter) && $hub->frameChars()->empty(), 'nobody else saw a key');
+    assert($hub->keysFree() && !$note->open(), 'given back');
+
+    $note->ask('005.png', 'x / 005.png');
+    $hub->handle($w, HostEvent::char(97));
+    $hub->handle($w, HostEvent::key(Key::escape, 0, KeyPhase::press, 0));
+    assert($said->picture == '005.png' && $said->text->empty(), 'left out');
+    assert(!$hub->hasBeenPressed(Key::escape), 'and no pause card');
+}
+
+test a_comment_goes_to_its_own_picture
+{
+    guard visu::app::Paths::ensureDir('var/test/shots/remarks');
+    string $path = 'var/test/shots/remarks/shots.jsonl';
+    guard std::fs::writefile($path, "{\"file\":\"001.png\",\"fov\":65.5}\n{\"file\":\"002.png\"}\n");
+    assert(remarkShot($path, '001.png', 'too "dark"')->failed() == false, 'written');
+    string $text = guard std::fs::readfile($path);
+    assert($text == "{\"file\":\"001.png\",\"fov\":65.5,\"remark\":\"too \\\"dark\\\"\"}\n{\"file\":\"002.png\"}\n", 'only its line changed');
+    assert(remarkShot($path, '009.png', 'x')->failed(), 'no such picture');
+}
+
+test the_end_says_where_the_pictures_are
+{
+    Shots $shots = Shots('/pictures');
+    $shots->open('pond');
+    assert($shots->report()->empty(), 'none taken');
+    $shots->tally();
+    $shots->tally();
+    $shots->open('');
+    assert($shots->report()->count() == 1, 'closed or not');
+    assert($shots->report()[0] == 'shots: 2 pictures in /pictures/pond', 'the whole path');
+}
+
+test a_line_says_what_the_witnesses_know
+{
+    Shots $shots = Shots('var/test/shots');
+    $shots->witness('app', function(visu::graphics::CameraData? $seen) : json::Value {
+        json::Value $out = json::object();
+        $out['map'] = json::str('pond');
+        return $out;
+    });
+    $shots->witness('scene', function(visu::graphics::CameraData? $seen) : json::Value {
+        json::Value $out = json::object();
+        $out['piece'] = json::int(12);
+        return $out;
+    });
+    assert(json::dump($shots->line(null, '001.png')) == "{\"file\":\"001.png\",\"map\":\"pond\",\"piece\":12}", 'key by key');
+    $shots->dismiss('scene');
+    assert(json::dump($shots->line(null, '002.png')) == "{\"file\":\"002.png\",\"map\":\"pond\"}", 'not after its scene went');
+}

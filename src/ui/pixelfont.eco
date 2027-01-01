@@ -1,0 +1,154 @@
+/**
+ * A bitmap font for a `PixelCanvas`: glyphs cut from one picture, drawn dot for dot, so type looks
+ * the way a screen of the year 2000 set it. The picture is white with the shapes in alpha; the metrics
+ * are JSON: `{"height": 11, "glyphs": [[code, x, y, width, height, left, top, advance], ..]}`, `top`
+ * counted from the top of the line. Codes under 256 are Latin-1; whatever is missing shows as `?`.
+ */
+
+namespace visu::ui;
+
+use visu::graphics::Texture;
+
+public struct PixelGlyph
+{
+    public int32 $x = 0;
+    public int32 $y = 0;
+    public int32 $width = 0;
+    public int32 $height = 0;
+    public int32 $left = 0;
+    public int32 $top = 0;
+
+    /**
+     * To the next glyph; below zero there is no such glyph.
+     */
+    public int32 $advance = -1;
+}
+
+/**
+ * Codes a font holds: Latin-1 and the euro sign behind it.
+ */
+internal const int32 PIXEL_FONT_CODES = 257;
+private const int32 PIXEL_FONT_EURO = 256;
+
+public class PixelFont
+{
+    public const Texture $texture;
+
+    /**
+     * From one line to the next, pixels.
+     */
+    public const int32 $height;
+    private array<PixelGlyph> $glyphs;
+
+    /**
+     * Null when `$root` is not a font's metrics.
+     */
+    public static function of(Texture $texture, const json::Value& $root) : PixelFont?
+    {
+        int64 $height = guard $root->get('height')?->asInt() else {
+            return null;
+        }
+        array<json::Value> $rows = guard $root->get('glyphs')?->asArray() else {
+            return null;
+        }
+        array<PixelGlyph> $glyphs = arr::room<PixelGlyph>(PIXEL_FONT_CODES as usize);
+        for (int32 $i = 0; $i < PIXEL_FONT_CODES; $i++) {
+            $glyphs[] = PixelGlyph();
+        }
+
+        foreach ($rows as const &$row) {
+            fixed_array<int32, 8> $n;
+            for (int32 $i = 0; $i < 8; $i++) {
+                int64 $value = guard $row->at($i as usize)?->asInt() else {
+                    return null;
+                }
+                $n[$i] = $value as int32;
+            }
+
+            int32 $slot = pixelSlot($n[0]);
+            if ($slot >= 0) {
+                $glyphs[$slot as usize] = PixelGlyph($n[1], $n[2], $n[3], $n[4], $n[5], $n[6], $n[7]);
+            }
+        }
+
+        return PixelFont($texture, $height as int32, $glyphs);
+    }
+
+    public constructor(Texture $texture, int32 $height, array<PixelGlyph> $glyphs)
+    {
+        $this->texture = $texture;
+        $this->height = $height;
+        $this->glyphs = $glyphs;
+    }
+
+    /**
+     * The glyph for a code point, the question mark's when the font has none.
+     */
+    public const function glyph(int32 $code) : PixelGlyph
+    {
+        int32 $slot = pixelSlot($code);
+        if ($slot >= 0 && $this->glyphs[$slot as usize]->advance >= 0) {
+            return $this->glyphs[$slot as usize];
+        }
+
+        return $this->glyphs[63];
+    }
+
+    /**
+     * How wide `$text` is on one line.
+     */
+    public const function width(const string& $text) : int32
+    {
+        int32 $wide = 0;
+        usize $i = 0;
+        while ($i < $text->size()) {
+            $wide = $wide + $this->glyph(pixelCode($text, $i))->advance;
+        }
+
+        return $wide;
+    }
+}
+
+/**
+ * The code point at byte `$i` of `$text`, and `$i` behind it.
+ */
+public function pixelCode(const string& $text, usize& $i) : int32
+{
+    ptr<const uint8> $at = $text->data();
+    int32 $first = $at:$[$i] as int32;
+    $i = $i + 1;
+    if ($first < 0x80) {
+        return $first;
+    }
+
+    int32 $more = 1;
+    int32 $code = $first & 0x1F;
+    if ($first >= 0xF0) {
+        $more = 3;
+        $code = $first & 0x07;
+    } else if ($first >= 0xE0) {
+        $more = 2;
+        $code = $first & 0x0F;
+    }
+
+    while ($more > 0 && $i < $text->size()) {
+        $code = ($code << 6) | (($at:$[$i] as int32) & 0x3F);
+        $i = $i + 1;
+        $more = $more - 1;
+    }
+
+    return $code;
+}
+
+private function pixelSlot(int32 $code) : int32
+{
+    if ($code == 0x20AC) {
+        return PIXEL_FONT_EURO;
+    }
+
+    if ($code < 0 || $code >= PIXEL_FONT_EURO) {
+        return -1;
+    }
+
+    return $code;
+}

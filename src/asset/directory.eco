@@ -24,7 +24,7 @@ public class DirectoryStore : Store
     {
         string $path = slashDir($root);
         $path->append('catalog.vcat');
-        string $text = guard io::readfile($path) else ($e) {
+        string $text = guard std::fs::readfile($path) else ($e) {
             return .error(.io($path, $e->message()));
         }
         return parseCatalog($root, $text);
@@ -41,10 +41,15 @@ public class DirectoryStore : Store
 
     public function read(const CatalogEntry& $entry) : result<Blob, AssetError>
     {
-        string $bytes = guard io::readfile($entry->path) else ($e) {
+        string $bytes = guard std::fs::readfile($entry->path) else ($e) {
             return .error(.io($entry->path, $e->message()));
         }
         return .ok(Blob($bytes));
+    }
+
+    public function range(const CatalogEntry& $entry, uint64 $from, usize $count) : result<string, AssetError>
+    {
+        return readRange($entry->path, $from, $count);
     }
 
     public function entries() : array<CatalogEntry>
@@ -60,45 +65,38 @@ public function writeDirectory(const string& $root, const array<PackItem>& $item
 {
     string $base = slashDir($root);
     string $vcat = '';
-    array<CatalogEntry> $all = array<CatalogEntry>();
-
-    foreach ($items as $item) {
-        string $rel = $item->id;
-        $rel->append('.');
-        $rel->append($item->kind);
-        string $path = $base;
-        $path->append($rel);
-        guard ensureParent($path) else ($e) {
+    foreach ($items as const &$item) {
+        string $row = guard writeItem($base, $item) else ($e) {
             return .error($e);
         }
-        guard io::writefile($path, $item->blob->bytes) else ($e) {
-            return .error(.io($path, $e->message()));
-        }
-        uint64 $hash = blobHash($item->blob->bytes);
-        $vcat->append($item->id);
-        $vcat->append(' ');
-        $vcat->append($item->kind);
-        $vcat->append(' ');
-        $vcat->append($rel);
-        $vcat->append(' ');
-        $vcat->append("{$hash}");
+        $vcat->append($row);
         $vcat->append("\n");
-        CatalogEntry $ent = CatalogEntry();
-        $ent->id = $item->id;
-        $ent->kind = $item->kind;
-        $ent->size = $item->blob->bytes->size() as uint64;
-        $ent->hash = $hash;
-        $ent->path = $path;
-        $all[] = $ent;
     }
 
     string $catPath = $base;
     $catPath->append('catalog.vcat');
-    guard io::writefile($catPath, $vcat) else ($e) {
+    guard std::fs::writefile($catPath, $vcat) else ($e) {
         return .error(.io($catPath, $e->message()));
     }
 
     return .ok;
+}
+
+/**
+ * Write `$item` under `$base` (which ends in a slash): its catalog line.
+ */
+internal function writeItem(const string& $base, const PackItem& $item) : result<string, AssetError>
+{
+    string $rel = "{$item->id}.{$item->kind}";
+    string $path = "{$base}{$rel}";
+    guard ensureParent($path) else ($e) {
+        return .error($e);
+    }
+    guard std::fs::writefile($path, $item->blob->bytes) else ($e) {
+        return .error(.io($path, $e->message()));
+    }
+    uint64 $hash = blobHash($item->blob->bytes);
+    return .ok("{$item->id} {$item->kind} {$rel} {$hash}");
 }
 
 internal function parseCatalog(const string& $root, const string& $text) : result<DirectoryStore, AssetError>

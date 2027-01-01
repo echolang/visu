@@ -1,0 +1,78 @@
+/**
+ * `exposure`: how the camera meters, the renderer's `Exposure`.
+ */
+
+namespace visu::console;
+
+use visu::graphics::{DeferredRenderer, Exposure};
+use visu::math::Vec2;
+use visu::runtime::{Arg, Args, DebugConsole, Span, Verb, VerbSet, VerbSource};
+
+public class ExposureConsole : VerbSource
+{
+    private DeferredRenderer $renderer;
+
+    public constructor(DeferredRenderer $renderer)
+    {
+        $this->renderer = $renderer;
+    }
+
+    public function declare(VerbSet $set) : void
+    {
+        DeferredRenderer $r = $this->renderer;
+        Verb $v = $set->verb('exposure', 'How bright the camera takes the scene', .look);
+        $v->choice('mode', 'Meter the light, or take ev alone', ['auto', 'fixed'], function() : string {
+            if ($r->exposure->auto) {
+                return 'auto';
+            }
+
+            return 'fixed';
+        }, function(string $word) : void {
+            $r->exposure->auto = $word == 'auto';
+        })->leading();
+        $v->number('ev', 'Stops on top of the meter; fixed, the whole exposure', Span(-6.0f, 6.0f), () => $r->exposure->compensation, function(float32 $x) : void {
+            $r->exposure->compensation = $x;
+        })->atLeast(-16.0f)->atMost(16.0f);
+        $v->number('strength', 'How much of a metered change it follows', Span(0.0f, 1.0f), () => $r->exposure->strength, function(float32 $x) : void {
+            $r->exposure->strength = $x;
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->number('room', 'How far it opens for a room darker than the garden', Span(0.0f, 1.0f), () => $r->exposure->room, function(float32 $x) : void {
+            $r->exposure->room = $x;
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->number('reference', 'Light on the ground at which it adds nothing', Span(0.1f, 20.0f, curve: 2.0f), () => $r->exposure->reference, function(float32 $x) : void {
+            $r->exposure->reference = $x;
+        })->atLeast(0.0001f)->in('lux');
+        $v->number('min', 'Darkest it goes', Span(-16.0f, 0.0f), () => $r->exposure->minEv, function(float32 $x) : void {
+            $r->exposure->minEv = $x;
+        })->atLeast(-24.0f)->atMost(24.0f)->in('EV');
+        $v->number('max', 'Brightest it goes', Span(0.0f, 16.0f), () => $r->exposure->maxEv, function(float32 $x) : void {
+            $r->exposure->maxEv = $x;
+        })->atLeast(-24.0f)->atMost(24.0f)->in('EV');
+        $v->vector('speed', 'Rates a second towards brighter and towards darker', Span(0.1f, 10.0f, curve: 2.0f), function() : Vec2 {
+            return Vec2($r->exposure->speedUp, $r->exposure->speedDown);
+        }, function(Vec2 $x) : void {
+            $r->exposure->speedUp = $x->x;
+            $r->exposure->speedDown = $x->y;
+        })->atLeast(0.001f)->atMost(60.0f);
+        $v->number('highlight', 'Stops the brightest part may stand over the middle', Span(0.0f, 16.0f), () => $r->exposure->highlight, function(float32 $x) : void {
+            $r->exposure->highlight = $x;
+        })->atLeast(0.0f)->atMost(16.0f)->in('stops');
+        $v->number('highlight weight', 'Share of each stop past that it gives back', Span(0.0f, 1.0f), () => $r->exposure->highlightWeight, function(float32 $x) : void {
+            $r->exposure->highlightWeight = $x;
+        })->atLeast(0.0f)->atMost(1.0f);
+        $v->number('glint', 'Radiance from which a tiny glint stops counting in full, 0 never', Span(0.0f, 64.0f), () => $r->exposure->glint, function(float32 $x) : void {
+            $r->exposure->glint = $x;
+        })->atLeast(0.0f);
+        $v->action('reset', "Back to the engine's own values", array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $r->exposure = Exposure();
+        });
+        $v->facts(function(DebugConsole $c) : void {
+            string $live = 'idle';
+            if ($r->exposureLive()) {
+                $live = 'running';
+            }
+
+            $c->writeLine("  meter {$live}");
+        });
+    }
+}

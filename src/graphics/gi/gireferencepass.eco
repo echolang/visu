@@ -1,0 +1,184 @@
+/**
+ * The light on every pixel by whole paths, added up while the camera stands still
+ * (`gi_reference.comp`): slow, and right. `gi show reference` puts it in place of what is played
+ * with, through the same light pass. dcapture: `pool:gi.reference`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Mat4;
+
+/**
+ * `gi_reference.comp`'s uniform (std140).
+ */
+internal struct GiReferenceParams
+{
+    public uint32[8] $words;
+
+    public constructor(int32 $wide, int32 $high, int32 $frames, int32 $paths, int32 $bounces)
+    {
+        $this->words[0] = $wide as uint32;
+        $this->words[1] = $high as uint32;
+        $this->words[2] = $frames as uint32;
+        $this->words[3] = $paths as uint32;
+        $this->words[4] = $bounces as uint32;
+    }
+}
+
+internal class GiReference
+{
+    /**
+     * Paths a pixel in a frame, and how often each bounces at most.
+     */
+    public int32 $paths = 2;
+    public int32 $bounces = 24;
+
+    /**
+     * Frames after which it stands: a half float cannot hold a finer mean.
+     */
+    public int32 $most = 512;
+
+    private Device $device;
+    private string $label;
+    private TemporalHistory? $sum;
+    public int32 $frames;
+    private Mat4 $seen;
+
+    public constructor(Device $device, string $label = 'gi.reference')
+    {
+        $this->device = $device;
+        $this->label = $label;
+        $this->sum = null;
+        $this->frames = 0;
+        $this->seen = Mat4();
+    }
+
+    /**
+     * This frame's sum, from the start again when the camera moved.
+     */
+    public function follow(CameraData $camera, int32 $wide, int32 $high) : TemporalHistory
+    {
+        TemporalHistory $sum = guard $this->sum else {
+            TemporalHistory $fresh = TemporalHistory($this->device, $this->label, TEXTURE_STORAGE, $wide, $high);
+            $this->sum = $fresh;
+            $this->frames = 0;
+            $this->seen = $camera->projectionView;
+            return $fresh;
+        }
+        bool $fits = $sum->width == $wide && $sum->height == $high;
+        $sum->fit($wide, $high);
+        if (!$fits || $camera->cut || !($this->seen == $camera->projectionView)) {
+            $this->frames = 0;
+            $this->seen = $camera->projectionView;
+        }
+
+        return $sum;
+    }
+
+    public function restart() : void
+    {
+        $this->frames = 0;
+    }
+
+    public function destroy() : void
+    {
+        $this->sum?->destroy();
+        $this->sum = null;
+        $this->frames = 0;
+    }
+}
+
+internal class GiReferencePass : Pass
+{
+    private DeferredGpu $gpu;
+    private GiReference $reference;
+    private TextureRef? $written;
+    private TextureRef? $before;
+    private int32 $frames;
+
+    public constructor(DeferredGpu $gpu, GiReference $reference)
+    {
+        $this->gpu = $gpu;
+        $this->reference = $reference;
+        $this->written = null;
+        $this->before = null;
+        $this->frames = 0;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.gi.reference';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $frame->get<GiWorldData>()->reads($io);
+        CameraData $camera = $frame->get<CameraData>();
+        TemporalHistory $sum = $this->reference->follow($camera, $gbuffer->target->width, $gbuffer->target->height);
+        $this->frames = $this->reference->frames;
+        if ($this->frames < $this->reference->most) {
+            $sum->advance($camera);
+            $this->reference->frames++;
+            TextureRef $before = $pipeline->importTexture('gi.reference.before', $sum->read());
+            $io->reads($before);
+            $this->before = $before;
+        }
+
+        TextureRef $written = $pipeline->importTexture('gi.reference', $sum->written());
+        $io->writes($written);
+        $this->written = $written;
+        $frame->set(GiLightData($written));
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        TextureRef $toRef = guard $this->written else {
+            return .ok;
+        }
+        TextureRef $fromRef = guard $this->before else {
+            return .ok;
+        }
+        Texture $to = guard $ctx->pool->getTexture($toRef) else ($e) {
+            return .error(.pool($e));
+        }
+        if (!$ctx->frame->get<RaySceneData>()->ready()) {
+            $this->reference->restart();
+            return .ok;
+        }
+
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        // the first frame reads nothing of it, but it has to be readable
+        Texture $from = guard $ctx->pool->getTexture($fromRef) else ($e) {
+            return .error(.pool($e));
+        }
+        if ($this->frames == 0) {
+            $ctx->device->transitionTexture($from, .shaderRead);
+        }
+
+        $ctx->device->transitionTexture($to, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($ctx->device, 'gi_reference'));
+        $enc->upload(GiReferenceParams($to->desc->width, $to->desc->height, $this->frames, $this->reference->paths, $this->reference->bounces), slot: 0);
+        status<PipelineError> $bound = $this->bind($ctx, $enc, $gbuffer, $from);
+        if (!$bound->failed()) {
+            $enc->bindStorageTexture(0, $to);
+            $enc->dispatch($to->desc->width as uint32, $to->desc->height as uint32);
+        }
+
+        $enc->endCompute();
+        $ctx->device->transitionTexture($to, .shaderRead);
+        return $bound;
+    }
+
+    private function bind(RenderContext $ctx, ComputeEncoder $enc, GBufferData $gbuffer, Texture $from) : status<PipelineError>
+    {
+        try $ctx->frame->get<GiWorldData>()->bind($ctx, $enc);
+        try computePooled($ctx, $enc, 0, $gbuffer->position, $this->gpu->point);
+        try computePooled($ctx, $enc, 1, $gbuffer->normal, $this->gpu->point);
+        $enc->bindTexture(2, $from, $this->gpu->point);
+        return .ok;
+    }
+}

@@ -1,0 +1,386 @@
+/**
+ * `LampRays`' frame: the rays (`lamp_trace.comp`), the filter over time (`lamp_temporal.comp`) and
+ * over the neighbours (`lamp_spatial.comp`), which writes the words the light pass reads.
+ * dcapture: `pool:lamps.raw.attachment.color`, `pool:lamps.history`,
+ * `pool:lamps.reference`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec3, Vec4};
+
+/**
+ * The most rays a history may stand on (`visu/lamp_history.glsl`).
+ */
+private const int32 LAMP_FRAMES_MOST = 63;
+
+/**
+ * `lamp_trace.comp`'s uniform (std140).
+ */
+private struct LampTraceParams
+{
+    public Mat4 $view;
+    public Vec4 $eye;
+    public Vec4 $clusterHead;
+    public Vec4 $clusterZ;
+    public Vec4 $size;
+    public Vec4 $ray;
+    public Vec4 $rate;
+    public Mat4 $before;
+    public uint32[4] $sets;
+}
+
+/**
+ * `lamp_temporal.comp`'s uniform (std140).
+ */
+private struct LampTemporalParams
+{
+    public Mat4 $before;
+    public Vec4 $eye;
+    public Vec4 $eyeBefore;
+    public Vec4 $size;
+    public Vec4 $rate;
+}
+
+/**
+ * `lamp_spatial.comp`'s uniform (std140).
+ */
+private struct LampSpatialParams
+{
+    public Vec4 $size;
+    public Vec4 $disk;
+}
+
+internal class LampRayPass : Pass
+{
+    private LampRays $lamps;
+    private DeferredGpu $gpu;
+    private LightClusterData $clusters;
+    private TemporalHistory $history;
+    private Buffer $words;
+    private Buffer $sets;
+    private bool $reference;
+
+    /**
+     * 1 when a frame traces every second pixel.
+     */
+    private float32 $halved;
+    private LampTemporalParams $temporal;
+    private int64 $frame;
+    private int32 $summed;
+
+    /**
+     * The targets behind `raw`: the pool makes a texture when its target is asked for.
+     */
+    private array<TargetRef> $targets;
+    private TextureRef? $raw;
+    private TextureRef? $written;
+    private TextureRef? $previous;
+
+    public constructor(LampRays $lamps, DeferredGpu $gpu, LightClusterData $clusters, TemporalHistory $history, Buffer $words, Buffer $sets)
+    {
+        $this->lamps = $lamps;
+        $this->gpu = $gpu;
+        $this->clusters = $clusters;
+        $this->history = $history;
+        $this->words = $words;
+        $this->sets = $sets;
+        // the console may change these between setup and execute
+        $this->reference = $lamps->reference;
+        $this->halved = 0.0f;
+        if ($lamps->halved) {
+            $this->halved = 1.0f;
+        }
+
+        $this->temporal = LampTemporalParams(Mat4(), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f), Vec4(0.0f));
+        $this->frame = 0;
+        $this->summed = 0;
+        $this->targets = array<TargetRef>();
+        $this->raw = null;
+        $this->written = null;
+        $this->previous = null;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.lamprays';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        CameraData $camera = $frame->get<CameraData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $io->reads($gbuffer->id);
+        $io->reads($gbuffer->material);
+        $frame->set(LampShareData($this->words));
+
+        int32 $w = $this->history->width;
+        int32 $h = $this->history->height;
+        if ($this->reference) {
+            TemporalHistory $sum = $this->lamps->sum->follow($camera, $w, $h);
+            $this->history->forget();
+            $this->summed = $this->lamps->sum->frames;
+            $this->frame = $this->summed as int64;
+            $sum->advance($camera);
+            // a half float cannot hold a finer mean than this many frames
+            $this->lamps->sum->frames = std::math::min($this->summed + 1, $this->lamps->sum->most);
+            $this->keep($pipeline, $io, 'lamps.reference', 'lamps.reference.before', $sum);
+            return;
+        }
+
+        $this->lamps->sum->destroy();
+        $this->raw = $this->texture($pipeline, $io, 'lamps.raw', $w, $h);
+
+        float32 $kept = 0.0f;
+        if ($this->history->kept($camera)) {
+            $kept = 1.0f;
+        }
+
+        float32 $motion = 0.0f;
+        if ($gbuffer->velocity != null) {
+            TextureRef $velocity = guard $gbuffer->velocity;
+            $io->reads($velocity);
+            $motion = 1.0f;
+        }
+
+        $this->temporal = LampTemporalParams(
+            $this->history->prevProjectionView,
+            Vec4($camera->position, $kept),
+            Vec4($this->history->prevEye, RAY_SHADOW_DEPTH_REJECT),
+            Vec4($w as float32, $h as float32, std::math::min($this->lamps->historyFrames, LAMP_FRAMES_MOST) as float32, $this->lamps->clampSigma),
+            Vec4($this->halved, ($this->history->frame % 65536) as float32, $motion, 0.0f)
+        );
+        $this->frame = $this->history->frame;
+        $this->history->advance($camera);
+        $this->keep($pipeline, $io, 'lamps.history', 'lamps.previous', $this->history);
+    }
+
+    private function texture(Pipeline $pipeline, IoSink $io, string $name, int32 $w, int32 $h) : TextureRef
+    {
+        TextureOptions $options = TextureOptions($format: .rgba16f);
+        $options->storage = true;
+        TargetRef $target = $pipeline->createTarget($name, $w, $h);
+        TextureRef $color = $pipeline->createColor($target, 'color', $options);
+        $io->writes($target);
+        $this->targets[] = $target;
+        return $color;
+    }
+
+    private function keep(Pipeline $pipeline, IoSink $io, string $to, string $from, TemporalHistory $history) : void
+    {
+        TextureRef $written = $pipeline->importTexture($to, $history->written());
+        TextureRef $previous = $pipeline->importTexture($from, $history->read());
+        $io->writes($written);
+        $io->reads($previous);
+        $this->written = $written;
+        $this->previous = $previous;
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        TextureRef $written = guard $this->written;
+        TextureRef $previous = guard $this->previous;
+        bool $ready = $ctx->frame->get<RaySceneData>()->ready();
+        if ($this->reference) {
+            if ($this->summed == 0) {
+                // nothing is read of it, but it has to be readable
+                Texture $from = guard $ctx->pool->getTexture($previous) else ($e) {
+                    return .error(.pool($e));
+                }
+                $ctx->device->transitionTexture($from, .shaderRead);
+            }
+
+            if ($ready) {
+                try $this->trace($ctx, $written, 'lamp_trace+reference', $previous);
+            } else {
+                $this->lamps->sum->restart();
+            }
+
+            return $this->spatial($ctx, $written, $ready);
+        }
+
+        foreach ($this->targets as $target) {
+            guard $ctx->pool->getTarget($target) else ($e) {
+                return .error(.pool($e));
+            }
+        }
+
+        TextureRef $raw = guard $this->raw;
+        if (!$ready) {
+            $this->history->forget();
+            return $this->spatial($ctx, $raw, false);
+        }
+
+        try $this->trace($ctx, $raw, 'lamp_trace', null);
+        visu::profile::begin('temporal');
+        ComputeEncoder $enc = guard $this->open($ctx, $written) else ($e) {
+            return .error($e);
+        }
+        $enc->setKernel(rayKernel($ctx->device, 'lamp_temporal'));
+        $enc->upload($this->temporal, slot: 0);
+        try computePooled($ctx, $enc, 0, $raw, $this->gpu->point);
+        try computePooled($ctx, $enc, 1, $previous, $this->gpu->linear);
+        try computePooled($ctx, $enc, 2, $ctx->frame->get<GBufferData>()->position, $this->gpu->point);
+        TextureRef? $motion = $ctx->frame->get<GBufferData>()->velocity;
+        if ($motion != null) {
+            TextureRef $velocity = guard $motion;
+            try computePooled($ctx, $enc, 3, $velocity, $this->gpu->point);
+        } else {
+            $enc->bindTexture(3, $this->gpu->white, $this->gpu->point);
+        }
+
+        try $this->write($ctx, $enc, $written, $this->history->width);
+        visu::profile::end();
+        return $this->spatial($ctx, $written, true);
+    }
+
+    private function trace(RenderContext $ctx, TextureRef $to, string $kernel, TextureRef? $before) : status<PipelineError>
+    {
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        LampRays $l = $this->lamps;
+        LightCull $view = $this->clusters->main;
+        float32 $halved = $this->halved;
+        int32 $across = $this->history->width;
+        if ($before != null) {
+            $halved = 0.0f;
+        }
+
+        if ($halved > 0.5f) {
+            $across = ($across + 1) / 2;
+        }
+
+        visu::profile::begin('trace');
+        uint32[4] $sets = $this->turnSets($ctx->device);
+        ComputeEncoder $enc = guard $this->open($ctx, $to) else ($e) {
+            return .error($e);
+        }
+        $enc->setKernel(rayKernel($ctx->device, $kernel));
+        $enc->upload(LampTraceParams(
+            $camera->view,
+            Vec4($camera->position, $this->clusters->atlas->shadowDistance),
+            $view->head(),
+            $view->zparams($this->clusters->seconds),
+            Vec4($this->history->width as float32, $this->history->height as float32, ($this->frame % 65536) as float32, $this->summed as float32),
+            Vec4($l->offset, $l->offsetPerMetre, $l->clear, $l->size),
+            Vec4($halved, $this->temporal->eye->w, $l->stirred->count() as float32, 0.0f),
+            $this->temporal->before,
+            $sets
+        ), slot: 0);
+        $ctx->frame->get<RaySceneData>()->bind($enc);
+        $enc->bindStorage(0, $this->clusters->table->buffer());
+        $view->bindCompute($enc);
+        try computePooled($ctx, $enc, 0, $gbuffer->position, $this->gpu->point);
+        try computePooled($ctx, $enc, 1, $gbuffer->normal, $this->gpu->point);
+        try computePooled($ctx, $enc, 2, $gbuffer->id, $this->gpu->point);
+        try computePooled($ctx, $enc, 3, $gbuffer->material, $this->gpu->point);
+        if ($before != null) {
+            TextureRef $sum = guard $before;
+            try computePooled($ctx, $enc, 4, $sum, $this->gpu->point);
+        } else {
+            $enc->bindStorage(9, $this->sets);
+            $enc->bindStorage(10, transient: $this->stirred($ctx->device));
+        }
+
+        try $this->write($ctx, $enc, $to, $across);
+        visu::profile::end();
+        return .ok;
+    }
+
+    /**
+     * Empty this frame's set of lamps, and where it and the two before start, in words; then the tiles
+     * across.
+     */
+    private function turnSets(Device $device) : uint32[4]
+    {
+        uint32 $words = ($this->sets->handle->bytes / 12) as uint32;
+        uint32 $turn = ($this->frame % 3) as uint32;
+        uint32[4] $at;
+        $at[0] = $turn * $words;
+        $at[1] = (($turn + 2) % 3) * $words;
+        $at[2] = (($turn + 1) % 3) * $words;
+        $at[3] = (($this->history->width + LAMP_TILE - 1) / LAMP_TILE) as uint32;
+        if (!$this->reference) {
+            $device->fillBuffer($this->sets, ($at[0] as uint64) * 4, ($words as uint64) * 4, 0);
+        }
+
+        return $at;
+    }
+
+    /**
+     * The lamps that changed, never empty: the slot has to hold something.
+     */
+    private const function stirred(Device $device) : TransientSlice
+    {
+        usize $count = $this->lamps->stirred->count();
+        TransientSlice $slice = $device->allocTransient((mem::size<LightGpu>() * std::math::max($count, 1 as usize)) as uint64, $device->limits->storageAlign);
+        if ($count > 0) {
+            $slice->write<LightGpu>(ptr<const LightGpu>(&$this->lamps->stirred[0]), $count);
+        }
+
+        return $slice;
+    }
+
+    /**
+     * `$share` over its neighbours, into the light pass's words. Not `$traced`: all light arrives.
+     */
+    private function spatial(RenderContext $ctx, TextureRef $share, bool $traced) : status<PipelineError>
+    {
+        Texture $from = guard $ctx->pool->getTexture($share) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $normal = guard $ctx->pool->getTexture($ctx->frame->get<GBufferData>()->normal) else ($e) {
+            return .error(.pool($e));
+        }
+        float32 $on = 1.0f;
+        if (!$traced) {
+            $on = 0.0f;
+            $ctx->device->transitionTexture($from, .shaderRead);
+        }
+
+        visu::profile::begin('spatial');
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($ctx->device, 'lamp_spatial'));
+        $enc->upload(LampSpatialParams(
+            Vec4($this->history->width as float32, $this->history->height as float32, $this->lamps->widest, $this->lamps->narrowest),
+            Vec4(rayPixelSpread($ctx->frame->get<CameraData>(), $this->history->height), 0.0f, 0.0f, $on)
+        ), slot: 0);
+        $enc->bindTexture(0, $from, $this->gpu->point);
+        $enc->bindTexture(1, $normal, $this->gpu->point);
+        $enc->bindStorage(0, $this->words);
+        $enc->dispatch($this->history->width as uint32, $this->history->height as uint32);
+        $enc->endCompute();
+        visu::profile::end();
+        return .ok;
+    }
+
+    /**
+     * An encoder that is about to write `$to`.
+     */
+    private function open(RenderContext $ctx, TextureRef $to) : result<ComputeEncoder, PipelineError>
+    {
+        Texture $texture = guard $ctx->pool->getTexture($to) else ($e) {
+            return .error(.pool($e));
+        }
+        $ctx->device->transitionTexture($texture, .storage);
+        return .ok($ctx->beginCompute());
+    }
+
+    /**
+     * Run what `$enc` is set up for `$across` pixels wide and as high as the image into `$to`, and end it.
+     */
+    private function write(RenderContext $ctx, ComputeEncoder $enc, TextureRef $to, int32 $across) : status<PipelineError>
+    {
+        Texture $texture = guard $ctx->pool->getTexture($to) else ($e) {
+            $enc->endCompute();
+            return .error(.pool($e));
+        }
+        $enc->bindStorageTexture(0, $texture);
+        $enc->dispatch($across as uint32, $this->history->height as uint32);
+        $enc->endCompute();
+        $ctx->device->transitionTexture($texture, .shaderRead);
+        return .ok;
+    }
+}

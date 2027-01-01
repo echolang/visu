@@ -1,0 +1,183 @@
+/**
+ * One pass of the post anti-aliasing chain: reads an image off `AaData` (and optionally a
+ * second, or SMAA's two tables), and draws its tier's program either into a pooled target of
+ * its own, leaving the result on `AaData`, or into the frame's output.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+public class AaStagePass : Pass
+{
+    private DeferredGpu $gpu;
+    private string $name;
+
+    /**
+     * One pass per tier (`AaQuality.index`), or a single one for a pass without tiers. Built
+     * once, so a tier switch links nothing.
+     */
+    private array<GpuPass> $passes;
+    private AaImage $input;
+    private Sampler $sampler;
+
+    /**
+     * A second pooled image at slot 1, or null.
+     */
+    private AaImage? $second;
+    private Sampler $secondSampler;
+
+    /**
+     * SMAA's area and search tables at slots 1 and 2.
+     */
+    private Texture? $tableA;
+    private Sampler $tableASampler;
+    private Texture? $tableB;
+    private Sampler $tableBSampler;
+
+    /**
+     * The image on `AaData` this pass writes into a pooled target of its own (`into`); null for
+     * the pass that writes `output`.
+     */
+    private AaImage? $writes;
+    private string $targetName;
+    private string $colorName;
+    private bool $clear;
+
+    /**
+     * The tier this frame draws, and the output when the pass writes it; the chain sets both
+     * before each add.
+     */
+    internal int32 $quality;
+    internal TargetRef? $output;
+    private TargetRef? $target;
+    private TextureRef? $source;
+    private TextureRef? $source2;
+
+    public constructor(DeferredGpu $gpu, string $name, const array<string>& $programs, AaImage $input, Sampler $sampler)
+    {
+        $this->gpu = $gpu;
+        $this->name = $name;
+        array<GpuPass> $passes = arr::room<GpuPass>($programs->count());
+        foreach ($programs as const &$program) {
+            $passes[] = tonePass($gpu, $program);
+        }
+        $this->passes = mv $passes;
+        $this->input = $input;
+        $this->sampler = $sampler;
+        $this->second = null;
+        $this->secondSampler = $sampler;
+        $this->tableA = null;
+        $this->tableASampler = $sampler;
+        $this->tableB = null;
+        $this->tableBSampler = $sampler;
+        $this->writes = null;
+        $this->targetName = '';
+        $this->colorName = '';
+        $this->clear = false;
+        $this->quality = 0;
+        $this->output = null;
+        $this->target = null;
+        $this->source = null;
+        $this->source2 = null;
+    }
+
+    /**
+     * Also read `$image` at slot 1.
+     */
+    internal function also(AaImage $image, Sampler $sampler) : void
+    {
+        $this->second = $image;
+        $this->secondSampler = $sampler;
+    }
+
+    /**
+     * Bind `$a` at slot 1 and `$b` at slot 2, textures the chain owns.
+     */
+    internal function tables(Texture $a, Sampler $aSampler, Texture $b, Sampler $bSampler) : void
+    {
+        $this->tableA = $a;
+        $this->tableASampler = $aSampler;
+        $this->tableB = $b;
+        $this->tableBSampler = $bSampler;
+    }
+
+    /**
+     * Write the pooled `$target` (an rgba8 colour `$color` at the frame's size) and leave it on
+     * `AaData` as `$image`; `clear` for a pass that discards where it has nothing to say.
+     */
+    internal function into(string $target, string $color, AaImage $image, clear: bool $clear) : void
+    {
+        $this->targetName = $target;
+        $this->colorName = $color;
+        $this->writes = $image;
+        $this->clear = $clear;
+    }
+
+    public function name() : string
+    {
+        return $this->name;
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        AaData $data = $frame->get<AaData>();
+        TextureRef $source = guard $data->image($this->input);
+        $io->reads($source);
+        $this->source = $source;
+        $this->source2 = null;
+        if ($this->second != null) {
+            AaImage $also = guard $this->second;
+            TextureRef $second = guard $data->image($also);
+            $io->reads($second);
+            $this->source2 = $second;
+        }
+
+        if ($this->writes != null) {
+            AaImage $image = guard $this->writes;
+            int32 $w = ($data->uniforms->metrics->z + 0.5f) as int32;
+            int32 $h = ($data->uniforms->metrics->w + 0.5f) as int32;
+            TargetRef $target = $pipeline->createTarget($this->targetName, $w, $h);
+            $data->put($image, $pipeline->createColor($target, $this->colorName, TextureOptions()));
+            $this->target = $target;
+        } else {
+            TargetRef $output = guard $this->output;
+            $this->target = $output;
+        }
+
+        TargetRef $written = guard $this->target;
+        $io->writes($written);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        AaData $data = $ctx->frame->get<AaData>();
+        TargetRef $target = guard $this->target;
+        if ($this->clear) {
+            $ctx->pipeline->requestClear($target, ClearPassOptions(color: Vec4(0.0f, 0.0f, 0.0f, 0.0f)));
+        }
+
+        RenderEncoder $enc = guard $ctx->beginRender($target, overwrite: !$this->clear) else ($e) {
+            return .error($e);
+        }
+        $enc->setGpuPass($this->passes[$this->quality as usize]);
+        $enc->upload($data->uniforms, slot: 0);
+        guard bindStage($ctx, $enc, 0, $this->source, $this->sampler) else ($e) {
+            return .error($e);
+        }
+        if ($this->source2 != null) {
+            guard bindStage($ctx, $enc, 1, $this->source2, $this->secondSampler) else ($e) {
+                return .error($e);
+            }
+        }
+        if ($this->tableA != null) {
+            Texture $a = guard $this->tableA;
+            $enc->bindTexture(1, $a, $this->tableASampler);
+        }
+        if ($this->tableB != null) {
+            Texture $b = guard $this->tableB;
+            $enc->bindTexture(2, $b, $this->tableBSampler);
+        }
+        return drawStage($ctx, $enc, $this->gpu->quad);
+    }
+}

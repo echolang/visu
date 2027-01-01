@@ -1,17 +1,13 @@
 /**
- * Console verbs of the debug capture: `dump` and `dcapture`.
- * The Host registers this directly on the console registry so scene loads do not drop the names.
+ * `dump` writes named images after the frame, `dcapture` says how a running script stands.
  */
 
 namespace visu::console;
 
 use visu::dcapture::{DCapture, DumpQueue};
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{Arg, Args, DebugConsole, Verb, VerbSet, VerbSource};
 
-internal const DUMP_USAGE = 'usage: dump list | dump <name or glob> [...]   (after this frame)';
-
-public class DCaptureConsole : ConsoleCommandHandler
+public class DCaptureConsole : VerbSource
 {
     private DumpQueue $dumps;
     private DCapture? $script;
@@ -22,58 +18,32 @@ public class DCaptureConsole : ConsoleCommandHandler
         $this->script = $script;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('dump', $this, 'list | <name or glob> [...]');
-        array<string> $names = array<string>();
-        $names[] = 'dump';
-        if ($this->script != null) {
-            $registry->add('dcapture', $this, 'status of the running capture');
-            $names[] = 'dcapture';
-        }
-
-        return $names;
-    }
-
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if ($cmd->isAction('dump')) {
-            $this->dump($cmd, $console);
-            return;
-        }
-
-        DCapture $script = guard $this->script else {
-            $console->writeLine('dcapture idle');
-            return;
-        }
-        $console->writeLine($script->status());
-    }
-
-    private function dump(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if ($cmd->parts->count() < 2) {
-            $console->writeLine(DUMP_USAGE);
-            return;
-        }
-
-        if ($cmd->parts[1] == 'list') {
-            $this->dumps->queueList();
-            $console->writeLine('dump: catalog after this frame, see manifest.json');
-            return;
-        }
-
-        usize $n = $cmd->parts->count();
-        usize $i = 1;
-        while ($i < $n) {
-            string $pattern = $cmd->parts[$i];
-            if (!$pattern->empty()) {
-                $this->dumps->queue($pattern);
+        DumpQueue $dumps = $this->dumps;
+        Verb $v = $set->verb('dump', 'Write images of this frame to disk', .system);
+        $v->bare([Arg::text('name')->repeating()], function(Args $a, DebugConsole $c) : void {
+            array<string> $names = $a->all('name');
+            foreach ($names as const &$pattern) {
+                $dumps->queue($pattern);
             }
 
-            $i = $i + 1;
+            usize $count = $names->count();
+            $c->writeLine("dump: {$count} pattern(s) after this frame");
+        });
+        $v->action('list', 'Write the names of all there are into the manifest', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $dumps->queueList();
+            $c->writeLine('dump: catalog after this frame, see manifest.json');
+        });
+        DCapture? $maybe = $this->script;
+        if ($maybe == null) {
+            return;
         }
 
-        int32 $count = ($n - 1) as int32;
-        $console->writeLine("dump: {$count} pattern(s) after this frame");
+        DCapture $script = guard $maybe;
+        Verb $dcapture = $set->verb('dcapture', 'How the running script stands', .system);
+        $dcapture->bare(array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            $c->writeLine($script->status());
+        });
     }
 }

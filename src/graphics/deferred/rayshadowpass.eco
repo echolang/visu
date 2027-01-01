@@ -1,0 +1,341 @@
+/**
+ * `RayShadows`' frame: the trace (`rtshadow_trace.comp`), the temporal stage into the history the
+ * feature owns (`rtshadow_temporal.comp`) and the spatial passes (`rtshadow_spatial.comp`), each
+ * stage its own compute encoder and profile scope. Reads the G-buffer's position and normal after
+ * the geometry pass and the frame's top level after the ray scene pass (added before it); writes
+ * `RayShadowData` for the light pass. dcapture: `pool:rtshadow.raw.attachment.color`,
+ * `pool:rtshadow.a.attachment.color`, `pool:rtshadow.b.attachment.color`, `pool:rtshadow.history`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec3, Vec4};
+
+/**
+ * `rtshadow_trace.comp`'s uniform (std140).
+ */
+internal struct RayShadowTraceParams
+{
+    public Vec4 $eye;
+    public Vec4 $light;
+    public Vec4 $range;
+    public Vec4 $size;
+    public Vec4 $skip;
+}
+
+/**
+ * `rtshadow_temporal.comp`'s uniform (std140).
+ */
+internal struct RayShadowTemporalParams
+{
+    public Mat4 $prevProjectionView;
+    public Vec4 $eye;
+    public Vec4 $prevEye;
+    public Vec4 $size;
+    public Vec4 $settle;
+}
+
+/**
+ * `rtshadow_spatial.comp`'s uniform (std140).
+ */
+internal struct RayShadowSpatialParams
+{
+    public Vec4 $size;
+    public Vec4 $cone;
+}
+
+/**
+ * A history's distance mismatch, as a share of the distance, past which it is dropped.
+ */
+internal const float32 RAY_SHADOW_DEPTH_REJECT = 0.05f;
+
+/**
+ * The noise offsets frame `$frame` walks: golden ratio and the second R2 axis.
+ */
+internal function rayShadowJitter(int64 $frame) : Vec4
+{
+    float64 $f = ($frame % 100000) as float64;
+    float64 $a = $f * 0.6180339887498949;
+    float64 $b = $f * 0.7548776662466927;
+    return Vec4(($a - std::math::floor($a)) as float32, ($b - std::math::floor($b)) as float32, 0.0f, 0.0f);
+}
+
+public class RayShadowPass : Pass
+{
+    private RayShadows $shadows;
+    private PersonShadows $persons;
+    private TemporalHistory $history;
+    private Sampler $point;
+    private Sampler $linear;
+    private Vec3 $toLight;
+    private bool $moonKey;
+    private TargetRef? $raw;
+    private TargetRef? $ping;
+    private TargetRef? $pong;
+    private TextureRef? $written;
+    private TextureRef? $previous;
+    private bool $kept;
+    private Mat4 $prevProjectionView;
+    private Vec3 $prevEye;
+    private int64 $frame;
+
+    /**
+     * Spatial passes as `setup` made targets for them; a settings screen may change them before `execute`.
+     */
+    private int32 $passes;
+
+    public constructor(RayShadows $shadows, PersonShadows $persons, TemporalHistory $history, Sampler $point, Sampler $linear, Vec3 $toLight, bool $moonKey)
+    {
+        $this->shadows = $shadows;
+        $this->persons = $persons;
+        $this->history = $history;
+        $this->point = $point;
+        $this->linear = $linear;
+        $this->toLight = $toLight;
+        $this->moonKey = $moonKey;
+        $this->raw = null;
+        $this->ping = null;
+        $this->pong = null;
+        $this->written = null;
+        $this->previous = null;
+        $this->kept = false;
+        $this->prevProjectionView = Mat4();
+        $this->prevEye = Vec3(0.0f, 0.0f, 0.0f);
+        $this->frame = 0;
+        $this->passes = $shadows->denoisePasses;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.rtshadow';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        CameraData $camera = $frame->get<CameraData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $io->reads($gbuffer->id);
+        $io->reads($gbuffer->material);
+        PersonShadowData? $maps = $frame->find<PersonShadowData>();
+        if ($maps != null) {
+            PersonShadowData $found = guard $maps;
+            $io->reads($found->map);
+        }
+
+        int32 $w = $gbuffer->target->width;
+        int32 $h = $gbuffer->target->height;
+        TextureOptions $opt = TextureOptions($format: .rgba16f);
+        $opt->storage = true;
+        TargetRef $raw = $pipeline->createTarget('rtshadow.raw', $w, $h);
+        $pipeline->createColor($raw, 'color', $opt);
+        TargetRef $ping = $pipeline->createTarget('rtshadow.a', $w, $h);
+        TextureRef $pingColor = $pipeline->createColor($ping, 'color', $opt);
+        $io->writes($raw);
+        $io->writes($ping);
+        $this->raw = $raw;
+        $this->ping = $ping;
+        $this->pong = null;
+
+        // the last spatial pass writes `a` when the count is odd; a count of 0 still runs one
+        // pass, with no step, which only turns the moments into (visibility, share). One pass
+        // never touches `b`
+        int32 $passes = std::math::max($this->passes, 1);
+        TextureRef $final = $pingColor;
+        if ($passes > 1) {
+            TargetRef $pong = $pipeline->createTarget('rtshadow.b', $w, $h);
+            TextureRef $pongColor = $pipeline->createColor($pong, 'color', $opt);
+            $io->writes($pong);
+            $this->pong = $pong;
+            if ($passes % 2 == 0) {
+                $final = $pongColor;
+            }
+        }
+
+        $frame->set(RayShadowData($final));
+
+        // the history: last frame's becomes the one read, and the camera it was seen from
+        TemporalHistory $history = $this->history;
+        $this->kept = $history->kept($camera, $this->moonKey);
+        $this->prevProjectionView = $history->prevProjectionView;
+        $this->prevEye = $history->prevEye;
+        $this->frame = $history->frame;
+        $history->advance($camera, $this->moonKey);
+        TextureRef $written = $pipeline->importTexture('rtshadow.history', $history->written());
+        TextureRef $previous = $pipeline->importTexture('rtshadow.previous', $history->read());
+        $io->writes($written);
+        $io->reads($previous);
+        $this->written = $written;
+        $this->previous = $previous;
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        RaySceneData $scene = $ctx->frame->get<RaySceneData>();
+        Texture $position = guard $ctx->pool->getTexture($gbuffer->position) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $normal = guard $ctx->pool->getTexture($gbuffer->normal) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $id = guard $ctx->pool->getTexture($gbuffer->id) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $material = guard $ctx->pool->getTexture($gbuffer->material) else ($e) {
+            return .error(.pool($e));
+        }
+        TargetRef $rawRef = guard $this->raw else {
+            return .ok;
+        }
+        TargetRef $pingRef = guard $this->ping else {
+            return .ok;
+        }
+        RenderTarget $rawTarget = guard $ctx->pool->getTarget($rawRef) else ($e) {
+            return .error(.pool($e));
+        }
+        RenderTarget $pingTarget = guard $ctx->pool->getTarget($pingRef) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $raw = $rawTarget->colors[0];
+        Texture $ping = $pingTarget->colors[0];
+        Texture $pong = $ping;
+        if ($this->pong != null) {
+            TargetRef $pongRef = guard $this->pong;
+            RenderTarget $pongTarget = guard $ctx->pool->getTarget($pongRef) else ($e) {
+                return .error(.pool($e));
+            }
+            $pong = $pongTarget->colors[0];
+        }
+        TextureRef $writtenRef = guard $this->written else {
+            return .ok;
+        }
+        TextureRef $previousRef = guard $this->previous else {
+            return .ok;
+        }
+        Texture $history = guard $ctx->pool->getTexture($writtenRef) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $previous = guard $ctx->pool->getTexture($previousRef) else ($e) {
+            return .error(.pool($e));
+        }
+
+        RayShadows $s = $this->shadows;
+        Device $device = $ctx->device;
+        Sampler $point = $this->point;
+        Sampler $linear = $this->linear;
+        uint32 $w = $rawTarget->width as uint32;
+        uint32 $h = $rawTarget->height as uint32;
+        Vec4 $size = Vec4($w as float32, $h as float32, 0.0f, 0.0f);
+        Vec4 $jitter = rayShadowJitter($this->frame);
+        float32 $tanRadius = std::math::tan($s->angularRadius);
+        // the trace skips everything (a frame whose top level is not built yet): every pixel
+        // takes the cascades
+        float32 $range = $s->range;
+        if (!$scene->ready()) {
+            $range = 0.0f;
+        }
+
+        float32 $skip = 0.0f;
+        if ($s->skipAway) {
+            $skip = 1.0f;
+        }
+
+        visu::profile::begin('trace');
+        $device->transitionTexture($raw, .storage);
+        Texture $persons = $this->persons->readable();
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($device, 'rtshadow_trace'));
+        $enc->upload(RayShadowTraceParams(
+            Vec4($camera->position, $jitter->x),
+            Vec4($this->toLight, $tanRadius),
+            Vec4($range, $range * $s->fade, $s->normalOffset, $s->offsetPerMetre),
+            Vec4($size->x, $size->y, 2.0f * $tanRadius, $jitter->y),
+            Vec4($skip, 0.0f, 0.0f, 0.0f)
+        ), slot: 0);
+        if ($scene->ready()) {
+            $scene->bind($enc);
+        }
+        $enc->bindTexture(0, $position, $point);
+        $enc->bindTexture(1, $normal, $point);
+        $enc->bindTexture(2, $id, $point);
+        $enc->bindTexture(3, $persons, $point);
+        $enc->bindTexture(4, $material, $point);
+        $enc->upload($this->persons->uniforms($camera->position), slot: 1);
+        $enc->bindStorageTexture(0, $raw);
+        $enc->dispatch($w, $h);
+        $enc->endCompute();
+        $device->transitionTexture($raw, .shaderRead);
+        visu::profile::end();
+
+        visu::profile::begin('temporal');
+        float32 $kept = 0.0f;
+        if ($this->kept) {
+            $kept = 1.0f;
+        }
+        $device->transitionTexture($history, .storage);
+        $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($device, 'rtshadow_temporal'));
+        $enc->upload(RayShadowTemporalParams(
+            $this->prevProjectionView,
+            Vec4($camera->position, $kept),
+            Vec4($this->prevEye, RAY_SHADOW_DEPTH_REJECT),
+            Vec4($size->x, $size->y, $s->historyFrames as float32, $s->clampSigma),
+            Vec4($s->settle, 0.0f, 0.0f, 0.0f)
+        ), slot: 0);
+        $enc->bindTexture(0, $raw, $point);
+        $enc->bindTexture(1, $previous, $linear);
+        $enc->bindTexture(2, $position, $point);
+        $enc->bindStorageTexture(0, $history);
+        $enc->dispatch($w, $h);
+        $enc->endCompute();
+        $device->transitionTexture($history, .shaderRead);
+        visu::profile::end();
+
+        visu::profile::begin('spatial');
+        int32 $passes = std::math::max($this->passes, 1);
+        float32 $pixel = rayPixelSpread($camera, $rawTarget->height);
+        Texture $from = $history;
+        int32 $i = 0;
+        while ($i < $passes) {
+            Texture $to = $ping;
+            if ($i % 2 == 1) {
+                $to = $pong;
+            }
+            float32 $first = 0.0f;
+            if ($i == 0) {
+                $first = 1.0f;
+            }
+            float32 $last = 0.0f;
+            if ($i == $passes - 1) {
+                $last = 1.0f;
+            }
+            float32 $widest = (1 << $i) as float32;
+            if ($this->passes == 0) {
+                $widest = 0.0f;
+            }
+
+            $device->transitionTexture($to, .storage);
+            $enc = $ctx->beginCompute();
+            $enc->setKernel(rayKernel($device, 'rtshadow_spatial'));
+            $enc->upload(RayShadowSpatialParams(
+                Vec4($size->x, $size->y, $widest, $first),
+                Vec4(2.0f * $tanRadius, $pixel, $last, $s->edgeSigma)
+            ), slot: 0);
+            $enc->bindTexture(0, $from, $point);
+            $enc->bindTexture(1, $raw, $point);
+            $enc->bindTexture(2, $position, $point);
+            $enc->bindTexture(3, $normal, $point);
+            $enc->bindStorageTexture(0, $to);
+            $enc->dispatch($w, $h);
+            $enc->endCompute();
+            $device->transitionTexture($to, .shaderRead);
+            $from = $to;
+            $i = $i + 1;
+        }
+        visu::profile::end();
+        return .ok;
+    }
+}

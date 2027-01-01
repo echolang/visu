@@ -1,0 +1,328 @@
+/**
+ * The key light's cascades: the depth array it owns (rebuilt only when the quality's resolution
+ * changes) and the cascade pass, added on the frames a key light is up and shadows are on.
+ *
+ * The near cascades are drawn every frame. The far ones (`SHADOW_KEPT_FROM` on) take turns, one a
+ * frame, and stand as they were drawn in between, matrix and all. One is drawn out of turn as soon
+ * as what is kept would show: the view has left it, the light has turned, or a frame went by
+ * without shadows.
+ *
+ * With `rest` on, those that begin past `SHADOW_REST_FROM` keep what stands still, all round the eye
+ * (`RestingMaps`): a turn of the view costs them nothing, nor does anything while the light stands.
+ */
+
+namespace visu::graphics;
+
+use visu::geo::{AABB, Frustum};
+use visu::math::{Vec3, dot, normalize};
+
+/**
+ * The first cascade that is kept between its turns.
+ */
+internal const int32 SHADOW_KEPT_FROM = 2;
+
+/**
+ * How much wider than its slice a kept cascade is fitted. At 1.08 a view that turns 90 degrees a
+ * second stays inside for its two frames, for texels a twelfth larger.
+ */
+internal const float32 SHADOW_KEPT_ROOM = 1.08f;
+
+/**
+ * The cosine of the most the light may turn while a cascade is kept: 0.2 degrees. The estate's
+ * sun at 4x turns a fifth of that between two turns.
+ */
+internal const float32 SHADOW_KEPT_TURN = 0.99999391f;
+
+internal class SunShadows
+{
+    private Device $device;
+    private Texture? $map;
+
+    /**
+     * Where a resting map is drawn aside before it lands in its layer. Made when one first rests.
+     */
+    private Texture? $aside;
+    private RestingMaps $resting;
+    private array<ShadowCaster> $casters;
+
+    /**
+     * Keep the far cascades between their turns. Off draws all five every frame.
+     */
+    public bool $keep;
+
+    /**
+     * The far cascades hold only what rests, all round the eye. Off (or without `keep`) they are
+     * fitted to the view and take turns.
+     */
+    public bool $rest;
+    private array<AABB> $changes;
+
+    /**
+     * Weight the taps of a lookup, so an edge moves with the surface and not in whole texels of
+     * the map. Off is the plain mean of nine. A settings apply leaves it alone.
+     */
+    public bool $smooth;
+
+    /**
+     * Draw only the casters that can shade what the view reads (`ShadowReceivers`). Off draws all
+     * in each cascade's square.
+     */
+    public bool $fit;
+
+    /**
+     * What each cascade as last drawn has the casters for.
+     */
+    private ShadowReceivers[5] $served;
+
+    /**
+     * The cascades as last drawn, the light they were drawn for, and the device frame that last
+     * added the pass. `$valid` is false until every layer has been drawn.
+     */
+    private ShadowCascade[5] $held;
+    private Vec3[5] $light;
+    private uint64 $last;
+    private bool $valid;
+    private int32 $turn;
+
+    public constructor(Device $device, bool $smooth, bool $rest)
+    {
+        $this->device = $device;
+        $this->map = null;
+        $this->aside = null;
+        $this->resting = RestingMaps();
+        $this->rest = $rest;
+        $this->changes = arr::room<AABB>(SCENE_CHANGED_MAX as usize);
+        $this->casters = arr::room<ShadowCaster>(4);
+        $this->keep = true;
+        $this->smooth = $smooth;
+        $this->fit = true;
+        $this->last = 0;
+        $this->valid = false;
+        $this->turn = 0;
+    }
+
+    /**
+     * Add the cascade pass for `$key` at `$quality`. Its setup publishes `ShadowMapData`, which
+     * the casters fill and the light pass reads. A leaf looks its shadow up as far as `$crown`
+     * metres toward the light, which may be in the next cascade.
+     */
+    public function add(Pipeline $pipeline, const DirectionalLight& $key, ShadowQuality $quality, float32 $crown, GpuScene $scene) : void
+    {
+        $pipeline->add(ShadowMapPass($this->ensureMap($quality), $this, $key, $quality, $crown, $scene, $this->casters));
+    }
+
+    /**
+     * This frame's cascades: fresh ones for those it draws, the held ones for the rest. `$mirror`
+     * is the water's camera when it is seen, whose points read the cascades too. `$draws` is what the
+     * pass draws, which differs where a resting map is renewed aside. `$scene` says what changed.
+     */
+    internal function cascades(
+        const CameraData& $view,
+        CameraData? $mirror,
+        const DirectionalLight& $sun,
+        const ShadowQuality& $quality,
+        float32 $crown,
+        GpuScene $scene,
+        ShadowCascade[5]& $draws
+    ) : ShadowCascade[5]
+    {
+        if (!$this->keep) {
+            $this->valid = false;
+            $this->resting->forget();
+            ShadowCascade[5] $all = shadowCascades($view, $sun, $quality);
+            int32 $c = 0;
+            while ($c < SHADOW_CASCADES) {
+                ShadowReceivers $needs = $this->needs($view, $mirror, $all[$c], $quality, $crown);
+                $all[$c]->frustum = $needs->volume($all[$c]->lightSpace, $all[$c]->frustum, cascadeTexel($all[$c], $quality->resolution as float32));
+                $c = $c + 1;
+            }
+
+            $draws = $all;
+            return $all;
+        }
+
+        ShadowCascade[5] $out = shadowCascades($view, $sun, $quality, roomyFrom: SHADOW_KEPT_FROM, room: SHADOW_KEPT_ROOM);
+        uint64 $now = $this->device->frameIndex();
+        bool $follows = $this->valid && $now == $this->last + 1;
+        Vec3 $light = normalize($sun->direction);
+        int32 $due = SHADOW_KEPT_FROM + $this->turn;
+        $this->turn = ($this->turn + 1) % (SHADOW_CASCADES - SHADOW_KEPT_FROM);
+        $this->last = $now;
+        $this->valid = true;
+        if (!$follows || !$this->rest) {
+            $this->resting->forget();
+        }
+
+        $this->resting->begin();
+        int32 $i = 0;
+        while ($i < SHADOW_CASCADES) {
+            ShadowReceivers $needs = $this->needs($view, $mirror, $out[$i], $quality, $crown);
+            if ($this->rest && -$out[$i]->nearViewZ >= SHADOW_REST_FROM) {
+                $out[$i] = $this->resting->take($out[$i], $view, $light, $quality, $needs);
+                $this->light[$i] = Vec3(0.0f);
+            } else if ($follows
+                && $i >= SHADOW_KEPT_FROM
+                && $i != $due
+                && dot($this->light[$i], $light) >= SHADOW_KEPT_TURN
+                && shadowCovers($this->held[$i], $out[$i], $view)
+                && $this->served[$i]->holds($needs)
+            ) {
+                // the slice is this frame's, the map and its matrix are the ones drawn
+                ShadowCascade $kept = $this->held[$i];
+                $kept->nearViewZ = $out[$i]->nearViewZ;
+                $kept->splitViewZ = $out[$i]->splitViewZ;
+                $kept->frustum = Frustum::nothing();
+                $kept->drawn = false;
+                $out[$i] = $kept;
+            } else {
+                if ($i >= SHADOW_KEPT_FROM) {
+                    $needs = $needs->roomy();
+                }
+
+                $out[$i]->frustum = $needs->volume($out[$i]->lightSpace, $out[$i]->frustum, cascadeTexel($out[$i], $quality->resolution as float32));
+                $this->served[$i] = $needs;
+                $this->held[$i] = $out[$i];
+                $this->light[$i] = $light;
+            }
+
+            $i = $i + 1;
+        }
+
+        $draws = $out;
+        if ($this->rest) {
+            $this->resting->note($scene->settled, $view->position, $light, $quality);
+            $this->resting->note($this->changes, $view->position, $light, $quality);
+            $this->resting->renew($out, $draws, $view->position, $light, $quality);
+        }
+
+        $scene->settled->clear();
+        $this->changes->clear();
+        return $out;
+    }
+
+    /**
+     * What reads `$cascade` this frame.
+     */
+    private const function needs(
+        const CameraData& $view,
+        CameraData? $mirror,
+        const ShadowCascade& $cascade,
+        const ShadowQuality& $quality,
+        float32 $crown
+    ) : ShadowReceivers
+    {
+        // a leaf near the end of a slice looks into the next one from up to a crown away
+        ShadowSlice $slice = ShadowSlice(
+            $view->view,
+            $view->projection,
+            std::math::max(-$cascade->nearViewZ - $crown, 0.0f),
+            -$cascade->splitViewZ + $crown
+        );
+        ShadowReceivers $out = ShadowReceivers($slice);
+        $out->fitted = $this->fit;
+        if ($mirror != null) {
+            CameraData $water = guard $mirror;
+            float32[5] $fars = shadowCascadeFars($quality);
+            $out->mirror = ShadowSlice($water->view, $water->projection, 0.0f, $fars[SHADOW_CASCADES - 1]);
+            $out->mirrored = true;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Boxes of what changed and is no model; `ShadowMapData.changed` fills it.
+     */
+    internal function changed() : array<AABB>
+    {
+        return $this->changes;
+    }
+
+    /**
+     * The layer the map drawn aside has to land in after this frame's pass, or -1.
+     */
+    internal const function landing() : int32
+    {
+        return $this->resting->landing;
+    }
+
+    public const function status() : string
+    {
+        if (!$this->rest || !$this->keep) {
+            return 'resting maps off';
+        }
+
+        return "resting maps: {$this->resting->renewed} renewed aside, {$this->resting->rushed} drawn at once";
+    }
+
+    /**
+     * The target a resting map is drawn aside in, as large as a layer of the map.
+     */
+    internal function side() : Texture
+    {
+        Texture $map = guard $this->map else {
+            die('shadow: a map aside before the map');
+        }
+        Texture $have = guard $this->aside else {
+            Texture $fresh = makeSide($this->device, $map->desc->width);
+            $this->aside = $fresh;
+            return $fresh;
+        }
+        if ($have->desc->width == $map->desc->width) {
+            return $have;
+        }
+
+        $have->destroy();
+        Texture $resized = makeSide($this->device, $map->desc->width);
+        $this->aside = $resized;
+        return $resized;
+    }
+
+    public function destroy() : void
+    {
+        $this->aside = dropTexture($this->aside);
+        $this->map = dropTexture($this->map);
+    }
+
+    private function ensureMap(ShadowQuality $quality) : Texture
+    {
+        Texture $have = guard $this->map else {
+            Texture $fresh = makeShadowMap($this->device, $quality);
+            $this->valid = false;
+            $this->map = $fresh;
+            return $fresh;
+        }
+        if ($have->desc->width == $quality->resolution
+            && $have->desc->height == $quality->resolution
+            && $have->desc->arrayLength == SHADOW_CASCADES) {
+            return $have;
+        }
+
+        // the device buries the old map until no frame in flight samples it
+        $have->destroy();
+        $this->valid = false;
+        Texture $resized = makeShadowMap($this->device, $quality);
+        $this->map = $resized;
+        return $resized;
+    }
+}
+
+internal function makeShadowMap(Device $device, ShadowQuality $quality) : Texture
+{
+    TextureDesc $desc = TextureDesc(
+        $format: .depth32f,
+        $width: $quality->resolution,
+        $height: $quality->resolution
+    );
+    $desc->kind = .array2D;
+    $desc->arrayLength = SHADOW_CASCADES;
+    $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET | TEXTURE_TRANSFER_DST;
+    return Texture($device, 'deferred.shadow', $desc);
+}
+
+private function makeSide(Device $device, int32 $resolution) : Texture
+{
+    TextureDesc $desc = TextureDesc($format: .depth32f, $width: $resolution, $height: $resolution);
+    $desc->usage = TEXTURE_RENDER_TARGET | TEXTURE_TRANSFER_SRC;
+    return Texture($device, 'deferred.shadow.aside', $desc);
+}

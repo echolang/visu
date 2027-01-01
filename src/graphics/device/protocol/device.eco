@@ -105,6 +105,11 @@ public interface DeviceProtocol
     function endFrame() : status<DeviceError>;
 
     /**
+     * Whether `beginFrame` has opened a frame that `endFrame` has not yet closed.
+     */
+    const function inFrame() : bool;
+
+    /**
      * Index into the in-flight ring (0 .. frames-in-flight-1).
      * Transient slices and per-frame GPU objects live on this slot.
      */
@@ -171,6 +176,36 @@ public interface DeviceProtocol
     function beginCompute() : ComputeEncoder;
 
     /**
+     * Open an acceleration structure encoder. Inside a frame it records on the scene command
+     * buffer in order with the passes, and a later kernel or draw traces what it built. Outside a
+     * frame (load) it records on a command buffer of its own, and `endAccel` submits and waits.
+     * No encoder may already be open. Needs `limits.rayQuery`.
+     */
+    function beginAccel() : AccelEncoder;
+
+    /**
+     * Bytes a bottom level of `$desc` and its build need.
+     */
+    function accelSizes(const BlasDesc& $desc) : AccelSizes;
+
+    /**
+     * Bytes a top level of `$desc` and its build need.
+     */
+    function accelSizes(const TlasDesc& $desc) : AccelSizes;
+
+    /**
+     * Storage for an acceleration structure of `$bytes`. `AccelStructure` wraps this; typical
+     * code never calls it.
+     */
+    function createAccel(AccelKind $kind, uint64 $bytes, const string& $label) : result<AccelHandle, DeviceError>;
+
+    /**
+     * Bury an acceleration structure until no frame in flight can trace it. `AccelStructure.destroy`
+     * is the call site.
+     */
+    function destroyAccel(AccelHandle $handle) : void;
+
+    /**
      * Open a debug label on the current command buffer. Encoder timestamps tag
      * `profiler().currentNode()`, not this label. Empty under VISU_RELEASE.
      */
@@ -215,9 +250,94 @@ public interface DeviceProtocol
     function destroyBuffer(BufferHandle $handle) : void;
 
     /**
-     * CPU write into a host-visible buffer at `$offset`.
+     * A bindless texture table with room for `$capacity` textures (`TextureTable`). Needs
+     * `limits.bindless`.
+     */
+    function createTextureTable(int32 $capacity) : result<TextureTableHandle, DeviceError>;
+
+    /**
+     * Table slot `$slot` names `$texture` from the next encoder that binds the table on. The slot
+     * must not be read by a frame in flight; `TextureTable` delays reuse for that.
+     */
+    function writeTextureTable(TextureTableHandle $handle, int32 $slot, Texture $texture) : void;
+
+    /**
+     * Table slot `$slot` names nothing.
+     */
+    function eraseTextureTable(TextureTableHandle $handle, int32 $slot) : void;
+
+    /**
+     * The table's sampler row entry `$index` is `$sampler`.
+     */
+    function writeTextureTableSampler(TextureTableHandle $handle, int32 $index, Sampler $sampler) : void;
+
+    function destroyTextureTable(TextureTableHandle $handle) : void;
+
+    /**
+     * Copy `$bytes` from `$src` into the buffer at `$offset`. Inside a frame the copy is recorded
+     * on the command stream and counted (Vulkan stages through the slot's belt; Metal writes
+     * shared memory). Outside a frame it may stall. Not while an encoder is open.
      */
     function uploadBuffer(BufferHandle $handle, uint64 $offset, ptr<const uint8> $src, uint64 $bytes) : void;
+
+    /**
+     * Copy the first `$bytes` of a `BUFFER_READBACK` buffer into `$dst`, with no stall. Read
+     * what a frame wrote only after that frame retired (its slot came round again); a frame
+     * still in flight may be writing it.
+     */
+    function readMapped(Buffer $buffer, ptr<uint8> $dst, uint64 $bytes) : void;
+
+    /**
+     * Copy level 0 of `$texture`, rows tight, into `$dst` (`BUFFER_READBACK`) on this frame's commands.
+     * Nothing waits: `readMapped` it once this frame slot has come round again.
+     */
+    function copyTextureToBuffer(Texture $texture, Buffer $dst) : void;
+
+    /**
+     * Copy the top level of `$src` into layer `$layer` of `$dst`, same size and format, on this frame's
+     * commands. Depth too. Needs TEXTURE_TRANSFER_SRC and TEXTURE_TRANSFER_DST; `$dst` is left to be sampled.
+     */
+    function copyTextureLayer(Texture $src, Texture $dst, int32 $layer) : void;
+
+    /**
+     * Where a `BUFFER_READBACK` buffer lies in memory, for whoever fills it by hand, on any thread. The
+     * bytes are the GPU's once a copy out of them is recorded, until that frame slot has come round again.
+     */
+    function mapped(Buffer $buffer) : ptr<uint8>;
+
+    /**
+     * One whole level of `$dst`, rows tight, from `$offset` in `$src`, in order on this frame's command
+     * stream (no stall). The offset is a multiple of a texel's bytes, or a block's. Not while an encoder is open.
+     */
+    function copyBufferToTexture(Buffer $src, uint64 $offset, Texture $dst, int32 $mip) : void;
+
+    /**
+     * waitIdle, then copy `$bytes` at `$offset` of `$buffer` to the CPU. Tests and debug dumps
+     * only: it stalls the GPU, like readbackTexture. Not inside a frame.
+     */
+    function readbackBuffer(Buffer $buffer, uint64 $offset, uint64 $bytes) : result<array<uint8>, DeviceError>;
+
+    /**
+     * Set `$bytes` bytes at `$offset` in `$buffer` to the repeated uint32 `$value`, in order on
+     * this frame's command stream (no stall). Metal fills bytes, so all four bytes of `$value`
+     * must match: 0 and 0xFFFFFFFF are the portable values. Offset and size are multiples of 4.
+     * Not while an encoder is open.
+     */
+    function fillBuffer(Buffer $buffer, uint64 $offset, uint64 $bytes, uint32 $value) : void;
+
+    /**
+     * Copy `$bytes` from `$src` at `$srcOffset` into `$dst` at `$dstOffset`, in order on this
+     * frame's command stream (no stall). Not while an encoder is open.
+     */
+    function copyBuffer(Buffer $src, uint64 $srcOffset, Buffer $dst, uint64 $dstOffset, uint64 $bytes) : void;
+
+    /**
+     * The first `$bytes` of `$src` into `$dst`, in the order of uploads: all that was uploaded so far
+     * is in it, and what is uploaded into `$dst` next stays. For a buffer that outgrew its room and
+     * has no copy on the CPU, so only for one that nothing but uploads writes. Not while an encoder is
+     * open; outside a frame it may wait for the queue.
+     */
+    function carryBuffer(Buffer $src, Buffer $dst, uint64 $bytes) : void;
 
     /**
      * Allocate a GPU texture, 2D or cube. `Texture` wraps this handle.
@@ -233,6 +353,8 @@ public interface DeviceProtocol
     /**
      * CPU write a rectangle of one mip of one array slice (a cube face). Sets state to shaderRead.
      * `$bytesPerRow` 0 means tightly packed. `$x` `$y` `$width` `$height` are in texels at `$mip`.
+     * Inside a frame the copy is recorded and counted; outside a frame it may stall. Not while an
+     * encoder is open.
      */
     function uploadTexture(
         Texture $texture,

@@ -1,6 +1,6 @@
 /**
- * One frame of flat water. The system publishes it before the deferred passes.
- * The mirror is one reflected camera. Surfaces past the first eight are dropped.
+ * One frame of water. The system publishes it before the deferred passes. The mirror is one
+ * reflected camera, for flat water only. Surfaces past the first `WATER_MAX` are dropped.
  * `casters` is the mailbox geometry fills during `fill`, the same shape as shadow casters.
  */
 
@@ -10,9 +10,9 @@ use visu::geo::{AABB, Frustum, Plane};
 use visu::math::{Mat4, Vec3, Vec4, dot};
 
 /**
- * Surfaces considered in one frame. A river raises this.
+ * Surfaces considered in one frame: a river is several, one a bend.
  */
-public const int32 WATER_MAX = 8;
+public const int32 WATER_MAX = 24;
 
 /**
  * Mirror resolution relative to the framebuffer. Half is the quality default.
@@ -29,6 +29,10 @@ public struct WaterUniforms
     public Vec4 $absorption;
     public Vec4 $ripple;
     public Vec4 $flow;
+
+    /**
+     * x 1 for the surface that owns the mirror, y the seconds, z how hard it rains on it.
+     */
     public Vec4 $extra;
 
     /**
@@ -59,6 +63,16 @@ public struct WaterDraw
     public AABB $bounds;
     public WaterUniforms $uniforms;
     public float32 $radius;
+
+    /**
+     * What is drawn in place of the unit quad (`WaterSurface.mesh`).
+     */
+    public Mesh? $mesh;
+
+    /**
+     * The mesh carries a current: another program, no mirror (`WaterSurface.running`).
+     */
+    public bool $running;
 }
 
 /**
@@ -105,6 +119,16 @@ public class WaterFrame
     public bool $mirror;
     public CameraData $camera;
     public float32 $time;
+
+    /**
+     * How thick the rings of the rain stand on all of it, 0 to 1. Whoever makes it rain sets it, every frame.
+     */
+    public float32 $rings = 0.0f;
+
+    /**
+     * The mirror takes the height fog: under a closed sky the far shore is grey, and so is its picture.
+     */
+    public bool $hazed = false;
     public int32 $mirrorIndex;
     public array<WaterDraw> $draws;
     public array<ReflectionCaster> $casters;
@@ -113,9 +137,16 @@ public class WaterFrame
     public TargetRef? $colorTarget;
     public TextureRef? $presented;
     public TargetRef? $outputTarget;
-    public Texture? $tiles;
-    public int32 $tilesX;
-    public int32 $tilesY;
+
+    /**
+     * The mirror view's cull of the light table; the light pass uses the main one when null.
+     */
+    public LightCull? $cull;
+
+    /**
+     * What knows whether the water is behind a wall.
+     */
+    public Occlusion? $occlusion = null;
     public Texture? $fallbackCube;
 
     public constructor()
@@ -143,13 +174,11 @@ public class WaterFrame
         $this->draws = array<WaterDraw>();
         $this->casters = array<ReflectionCaster>();
         $this->gbuffer = null;
+        $this->cull = null;
         $this->color = null;
         $this->colorTarget = null;
         $this->presented = null;
         $this->outputTarget = null;
-        $this->tiles = null;
-        $this->tilesX = 0;
-        $this->tilesY = 0;
         $this->fallbackCube = null;
     }
 }

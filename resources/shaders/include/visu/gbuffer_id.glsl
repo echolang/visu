@@ -11,6 +11,14 @@ const uint GBUFFER_ID_TERRAIN = 2u;
 const uint GBUFFER_ID_GRASS = 3u;
 const uint GBUFFER_ID_FOLIAGE = 4u;
 const uint GBUFFER_ID_UNLIT = 5u;
+// a person's, lit again by the people pass (visu/people_light.glsl)
+const uint GBUFFER_ID_SKIN = 6u;
+const uint GBUFFER_ID_HAIR = 7u;
+const uint GBUFFER_ID_EYE = 8u;
+const uint GBUFFER_ID_CLOTH = 9u;
+
+// the largest ball a pictured crown may fill, metres (`gbuffer_crown`)
+const float GBUFFER_CROWN_MOST = 32.0;
 
 uint gbuffer_id_decode(float t)
 {
@@ -33,7 +41,7 @@ float gbuffer_id_wrap(uint id)
         return 0.55;
     }
     if (id == GBUFFER_ID_FOLIAGE) {
-        return 0.20;
+        return 0.35;
     }
     return 0.0;
 }
@@ -44,7 +52,7 @@ float gbuffer_id_thickness(uint id)
         return 0.55;
     }
     if (id == GBUFFER_ID_FOLIAGE) {
-        return 0.25;
+        return 0.50;
     }
     return 0.0;
 }

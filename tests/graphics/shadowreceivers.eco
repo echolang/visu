@@ -1,0 +1,150 @@
+/**
+ * The cull volume of a cascade: it has to hold every caster of every point that reads the map, and
+ * leave out most of the square.
+ */
+
+use visu::geo::{Frustum, Transform};
+use visu::graphics::{
+    Camera, CameraData, DirectionalLight, SHADOW_CASCADES, ShadowCascade, ShadowOutline, ShadowQuality,
+    ShadowReceivers, ShadowSlice, cascadeTexel, shadowCascades
+};
+use visu::math::{Quat, Vec2, Vec3, Vec4, inverse, normalize};
+
+function lookingView(float32 $yaw, float32 $pitch) : CameraData
+{
+    Camera $lens = Camera(.perspective);
+    $lens->fov = 65.0f;
+    $lens->near = 0.1f;
+    $lens->far = 8000.0f;
+    Transform $pose = Transform();
+    $pose->position = Vec3(410.0f, 274.0f, -262.0f);
+    $pose->orientation = Quat(angleAxis: $yaw, Vec3(0.0f, 1.0f, 0.0f)) * Quat(angleAxis: $pitch, Vec3(1.0f, 0.0f, 0.0f));
+    return $lens->data($pose->mix(0.0f), 2560, 1440, 1.0f, 1.0f, 0.0f);
+}
+
+function wideSplits() : ShadowQuality
+{
+    ShadowQuality $q = ShadowQuality::high();
+    array<float32> $splits = [50.0f, 200.0f, 500.0f, 2000.0f, 5000.0f];
+    $q->splits = $splits;
+    return $q;
+}
+
+/**
+ * A point of `$view` at depth `$z`, `$x` and `$y` from -1 to 1 across the picture.
+ */
+function seen(const CameraData& $view, float32 $x, float32 $y, float32 $z) : Vec3
+{
+    Vec4 $at = Vec4($x * $z / $view->projection->c0->x, $y * $z / $view->projection->c1->y, -$z, 1.0f);
+    return (inverse($view->view) * $at)->xyz();
+}
+
+test every_caster_of_every_seen_point_is_kept
+{
+    ShadowQuality $q = wideSplits();
+    int32 $case = 0;
+    while ($case < 60) {
+        float32 $c = $case as float32;
+        CameraData $view = lookingView($c * 0.7f, -0.9f + ($c % 7.0f) * 0.25f);
+        DirectionalLight $sun = DirectionalLight();
+        $sun->direction = normalize(Vec3(std::math::sin($c * 1.3f), -0.05f - ($c % 5.0f) * 0.4f, std::math::cos($c * 1.3f)));
+        ShadowCascade[5] $all = shadowCascades($view, $sun, $q);
+        int32 $i = 0;
+        while ($i < SHADOW_CASCADES) {
+            float32 $from = -$all[$i]->nearViewZ;
+            float32 $to = -$all[$i]->splitViewZ;
+            ShadowReceivers $needs = ShadowReceivers(ShadowSlice($view->view, $view->projection, $from, $to));
+            Frustum $tight = $needs->volume($all[$i]->lightSpace, $all[$i]->frustum, cascadeTexel($all[$i], 4096.0f));
+            Frustum $roomy = $needs->roomy()->volume($all[$i]->lightSpace, $all[$i]->frustum, cascadeTexel($all[$i], 4096.0f));
+            int32 $n = 0;
+            while ($n < 45) {
+                float32 $x = (($n % 3) as float32) - 1.0f;
+                float32 $y = (($n / 3 % 3) as float32) - 1.0f;
+                float32 $z = $from + ($to - $from) * ((($n / 9) as float32) * 0.25f);
+                Vec3 $point = seen($view, $x, $y, $z);
+                // up to the near end of the light's box
+                Vec3 $caster = $point - normalize($sun->direction) * ((($n % 4) as float32) * 250.0f);
+                assert($tight->contains($caster, 0.01f), 'a caster of a seen point was left out');
+                assert($roomy->contains($caster, 0.01f), 'a caster of a seen point was left out of a kept cascade');
+                $n = $n + 1;
+            }
+
+            $i = $i + 1;
+        }
+
+        $case = $case + 1;
+    }
+}
+
+test what_shades_nothing_seen_is_left_out
+{
+    ShadowQuality $q = wideSplits();
+    CameraData $view = lookingView(0.0f, 0.0f);
+    DirectionalLight $sun = DirectionalLight();
+    $sun->direction = normalize(Vec3(0.3f, -1.0f, 0.2f));
+    ShadowCascade[5] $all = shadowCascades($view, $sun, $q);
+    ShadowReceivers $needs = ShadowReceivers(ShadowSlice($view->view, $view->projection, 200.0f, 500.0f));
+    Frustum $tight = $needs->volume($all[2]->lightSpace, $all[2]->frustum, 0.3f);
+    Vec3 $atEye = Vec3(410.0f, 274.0f, -262.0f);
+    assert($all[2]->frustum->contains($atEye, 1.0f), 'the square reaches back to the eye');
+    assert(!$tight->contains($atEye, 1.0f), 'what stands at the eye shades nothing 200 metres off');
+}
+
+test a_kept_cascade_serves_a_view_that_turns_and_walks_a_little
+{
+    CameraData $was = lookingView(0.0f, 0.0f);
+    ShadowReceivers $drawn = ShadowReceivers(ShadowSlice($was->view, $was->projection, 200.0f, 500.0f))->roomy();
+    // 90 degrees a second for two frames
+    CameraData $turned = lookingView(0.052f, 0.0f);
+    assert($drawn->holds(ShadowReceivers(ShadowSlice($turned->view, $turned->projection, 200.0f, 500.0f))), 'two frames of a turn');
+    CameraData $away = lookingView(0.3f, 0.0f);
+    assert(!$drawn->holds(ShadowReceivers(ShadowSlice($away->view, $away->projection, 200.0f, 500.0f))), 'a jump of the view');
+}
+
+test a_cascade_without_the_mirror_does_not_serve_it
+{
+    CameraData $view = lookingView(0.0f, 0.0f);
+    ShadowSlice $slice = ShadowSlice($view->view, $view->projection, 200.0f, 500.0f);
+    ShadowReceivers $plain = ShadowReceivers($slice)->roomy();
+    ShadowReceivers $watered = ShadowReceivers($slice);
+    $watered->mirror = ShadowSlice($view->view, $view->projection, 0.0f, 5000.0f);
+    $watered->mirrored = true;
+    assert($plain->holds(ShadowReceivers($slice)));
+    assert(!$plain->holds($watered), 'the water came into view');
+    assert($watered->roomy()->holds($watered));
+    assert($watered->roomy()->holds(ShadowReceivers($slice)), 'the water went out of view');
+    ShadowReceivers $all = $plain;
+    $all->fitted = false;
+    assert($all->holds($watered), 'a cascade with all its casters serves anything');
+    assert(!$plain->holds($all), 'fitting was switched off');
+}
+
+test an_outline_loses_sides_and_never_ground
+{
+    ShadowOutline $round = ShadowOutline();
+    int32 $i = 0;
+    while ($i < 12) {
+        float32 $a = ($i as float32) * 0.5235988f;
+        $round->add(Vec2(std::math::cos($a) * 0.8f, std::math::sin($a) * 0.8f));
+        $i = $i + 1;
+    }
+
+    ShadowOutline $out = $round->hull();
+    assert($out->count == 12, 'every corner of a round');
+    assert($out->simplify(6));
+    assert($out->count == 6);
+    int32 $s = 0;
+    while ($s < 6) {
+        Vec2 $a = $out->at[$s];
+        Vec2 $b = $out->at[($s + 1) % 6];
+        $i = 0;
+        while ($i < 12) {
+            Vec2 $p = $round->at[$i];
+            float32 $left = ($b->x - $a->x) * ($p->y - $a->y) - ($b->y - $a->y) * ($p->x - $a->x);
+            assert($left >= -0.0001f, 'a corner fell outside');
+            $i = $i + 1;
+        }
+
+        $s = $s + 1;
+    }
+}

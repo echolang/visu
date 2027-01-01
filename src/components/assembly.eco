@@ -7,9 +7,11 @@
 
 namespace visu::components;
 
+use visu::animation::AnimationPlayer;
 use visu::asset::{Assembly, AssemblyPart};
 use visu::ecs::{Entities, Entity};
 use visu::geo::Transform;
+use visu::math::{Quat, Vec3};
 
 /**
  * Create the root plus every node. `$root` is the asset transform in the world.
@@ -58,10 +60,128 @@ public function spawnAssembly(Entities $world, Assembly $assembly, Transform $ro
 }
 
 /**
- * Destroy an assembly spawned by `spawnAssembly`: every node, then the root. Destroying the root
- * alone would leave its parts drawing, because a destroy does not cascade down the Transform
- * parents. Each part's model components detach on the way out, so the model system drops them
- * through its detach hooks. A root without an `AssemblyInstance` is destroyed on its own.
+ * Hang `$child` on the node `$socket` of the assembly `$root`, `''` for the root itself, under
+ * `$name`. Its Transform is read as standing in the socket's frame. A socket is any node of the
+ * assembly, usually one without a part that marks a place. Whatever already draws or lights the
+ * child follows at once.
+ */
+public function mount(Entities $world, Entity $root, Entity $child, const string& $name, const string& $socket = '') : status<AttachError>
+{
+    if (!$world->valid($root) || !$world->has<AssemblyInstance>($root)) {
+        return .error(.noAssembly);
+    }
+
+    if (!$world->valid($child) || !$world->has<Transform>($child)) {
+        return .error(.noTransform);
+    }
+
+    if ($world->has<Attachment>($child)) {
+        return .error(.mounted);
+    }
+
+    AssemblyInstance& $inst = $world->get<AssemblyInstance>($root);
+    Entity $on = $root;
+    if (!$socket->empty()) {
+        Entity $node = guard $inst->node($socket) else {
+            return .error(.noSocket($socket));
+        }
+        $on = $node;
+    }
+
+    if (!$world->valid($on)) {
+        return .error(.noSocket($socket));
+    }
+
+    Entity? $held = $inst->node($name);
+    if ($name->empty() || ($held != null && $world->valid($held ?? Entity::none()))) {
+        return .error(.taken($name));
+    }
+
+    Entity $walk = $on;
+    while ($walk != Entity::none()) {
+        if ($walk == $child) {
+            return .error(.cycle);
+        }
+
+        $walk = $world->get<Transform>($walk)->parent;
+    }
+
+    Transform& $t = $world->get<Transform>($child);
+    $t->parent($world, $on);
+    // the pose it had before was in another frame
+    $t->resetPrevious();
+    $inst->nodes[$name] = $child;
+    $world->attach($child, Attachment($root, $name));
+    changedAssembly($world, $child);
+    return .ok;
+}
+
+/**
+ * Take `$child` off what it hangs on. It stays in the world exactly where it is, on its own.
+ * False when it hangs on nothing.
+ */
+public function unmount(Entities $world, Entity $child) : bool
+{
+    if (!$world->valid($child) || !$world->has<Attachment>($child)) {
+        return false;
+    }
+
+    letGo($world, $child);
+    Transform& $t = $world->get<Transform>($child);
+    Vec3 $position = $t->worldPosition($world);
+    Quat $orientation = $t->worldOrientation($world);
+    Vec3 $scale = $t->worldScale($world);
+    $t->parent($world, Entity::none());
+    $t->position = $position;
+    $t->orientation = $orientation;
+    $t->scale = $scale;
+    $t->resetPrevious();
+    $world->detach<Attachment>($child);
+    changedAssembly($world, $child);
+    return true;
+}
+
+/**
+ * Take mounted `$child`'s name off its assembly.
+ */
+private function letGo(Entities $world, Entity $child) : void
+{
+    Attachment $held = $world->get<Attachment>($child);
+    if (!$world->valid($held->root) || !$world->has<AssemblyInstance>($held->root)) {
+        return;
+    }
+
+    $world->get<AssemblyInstance>($held->root)->nodes->remove($held->name);
+}
+
+/**
+ * Append every live part under the assembly `$root` to `$into`, the parts of the assemblies
+ * mounted on it included, `$root` itself not. Nothing for an entity that is no assembly. The
+ * caller owns the array, so a system that asks every frame reuses one.
+ */
+public function assemblyParts(Entities $world, Entity $root, array<Entity>& $into) : void
+{
+    if (!$world->valid($root) || !$world->has<AssemblyInstance>($root)) {
+        return;
+    }
+
+    AssemblyInstance& $inst = $world->get<AssemblyInstance>($root);
+    foreach ($inst->nodes as $name => $node) {
+        if ($node == $root || !$world->valid($node)) {
+            continue;
+        }
+
+        $into[] = $node;
+        assemblyParts($world, $node, $into);
+    }
+}
+
+/**
+ * Destroy an assembly: every part, what is mounted on it included, then the root. Destroying the
+ * root alone would leave its parts drawing, because a destroy does not cascade down the Transform
+ * parents. Each part's components detach on the way out, so models, lights, pick boxes and
+ * bodies go through their systems' detach hooks. A mounted one leaves its name free, and one
+ * without an `AssemblyInstance` is destroyed on its own.
  */
 public function despawnAssembly(Entities $world, Entity $root) : void
 {
@@ -69,23 +189,68 @@ public function despawnAssembly(Entities $world, Entity $root) : void
         return;
     }
 
-    if ($world->has<AssemblyInstance>($root)) {
-        AssemblyInstance& $inst = $world->get<AssemblyInstance>($root);
-        array<Entity> $nodes = arr::room<Entity>($inst->nodes->count());
-        foreach ($inst->nodes as $name => $node) {
-            if ($node != $root) {
-                $nodes[] = $node;
-            }
-        }
+    if ($world->has<Attachment>($root)) {
+        letGo($world, $root);
+    }
 
-        foreach ($nodes as $node) {
-            if ($world->valid($node)) {
-                $world->destroy($node);
-            }
+    array<Entity> $parts = array<Entity>();
+    assemblyParts($world, $root, $parts);
+    foreach ($parts as $part) {
+        if ($world->valid($part)) {
+            $world->destroy($part);
         }
     }
 
     $world->destroy($root);
+}
+
+/**
+ * Report a moved assembly: `Entities.changed<Transform>` for every part, those of what is mounted
+ * on it included, then the root, so each system that caches a placement (a static model, a light,
+ * a pick box) follows the whole prop. The caller has written the root's Transform; the parts
+ * follow through their parents. A root without an `AssemblyInstance` is reported on its own.
+ */
+public function changedAssembly(Entities $world, Entity $root) : void
+{
+    if (!$world->valid($root)) {
+        return;
+    }
+
+    if ($world->has<AssemblyInstance>($root)) {
+        AssemblyInstance& $inst = $world->get<AssemblyInstance>($root);
+        foreach ($inst->nodes as $name => $node) {
+            if ($node != $root) {
+                changedAssembly($world, $node);
+            }
+        }
+    }
+
+    $world->changed<Transform>($root);
+}
+
+/**
+ * Put every model of the assembly under `$root` in the camera's view or out of it, shadows kept
+ * (`StaticModel.shown`).
+ */
+public function showAssembly(Entities $world, Entity $root, bool $shown) : void
+{
+    if (!$world->valid($root)) {
+        return;
+    }
+
+    if ($world->has<AssemblyInstance>($root)) {
+        AssemblyInstance& $inst = $world->get<AssemblyInstance>($root);
+        foreach ($inst->nodes as $name => $node) {
+            if ($node != $root) {
+                showAssembly($world, $node, $shown);
+            }
+        }
+    }
+
+    if ($world->has<StaticModel>($root)) {
+        $world->get<StaticModel>($root)->shown = $shown;
+        $world->changed<StaticModel>($root);
+    }
 }
 
 internal function attachPartModel(
@@ -111,4 +276,28 @@ internal function attachPartModel(
     } else {
         $world->attach($e, StaticModel($part->model));
     }
+}
+
+/**
+ * The assembly root `$e` belongs to: `$e` itself when it is one, else the first ancestor that
+ * is, or `Entity::none()` outside any assembly. O(depth).
+ */
+public function assemblyRootOf(Entities $entities, Entity $e) : Entity
+{
+    Entity $walk = $e;
+    int32 $depth = 0;
+    while ($walk != Entity::none() && $depth < 32) {
+        if ($entities->has<AssemblyInstance>($walk)) {
+            return $walk;
+        }
+
+        if (!$entities->has<Transform>($walk)) {
+            return Entity::none();
+        }
+
+        $walk = $entities->get<Transform>($walk)->parent;
+        $depth = $depth + 1;
+    }
+
+    return Entity::none();
 }

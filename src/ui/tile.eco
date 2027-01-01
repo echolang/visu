@@ -1,0 +1,90 @@
+/**
+ * Picture tile for catalogues: an atlas cell over a one-line caption, with a selected state. A
+ * tile without a picture keeps its box and shows the caption alone. Construct, emit.
+ */
+
+namespace visu::ui;
+
+use visu::graphics::Texture;
+use visu::math::{Vec2, Vec4};
+use visu::vg::Color;
+
+internal function uiTile(
+    Ui $ui,
+    const string& $id,
+    Icon? $icon,
+    const string& $caption,
+    bool $selected,
+    float32 $width
+) : bool
+{
+    uint64 $wid = $ui->makeId($id, '');
+    bool $hit = $ui->click($wid);
+    const TileStyle& $st = &$ui->theme->tile;
+    float32 $w = $width;
+
+    if ($w <= 0.0f) {
+        $w = $st->width;
+    }
+
+    int32 $p = $ui->tiles->count() as int32;
+    $ui->tiles[] = TileRun($icon, $caption, $selected, $ui->measureText($caption, $st->fontSize, false));
+    Node $n = Node();
+    $n->kind = .tile;
+    $n->payload = $p;
+    $n->id = $wid;
+    $n->radius = $st->radius;
+    $n->measured = Vec2($w, $w + $st->captionHeight);
+    $ui->push($n);
+    return $hit;
+}
+
+internal function emitTileBox(Ui $ui, const Node& $n, float32 $pad) : void
+{
+    TileRun $run = $ui->tiles[$n->payload as usize];
+    const TileStyle& $st = &$ui->theme->tile;
+    Color $bg = $st->bg;
+
+    if ($run->selected) {
+        $bg = $st->selectedBg;
+    } else if ($ui->hot($n)) {
+        $bg = $st->hoverBg;
+    }
+
+    fillBox($ui, $n->pos, $n->size, $st->radius, $bg, $pad);
+
+    if ($run->selected) {
+        strokeRing($ui, $n->pos, $n->size, $st->radius, $st->ring, $pad);
+    }
+}
+
+internal function emitTile(Ui $ui, const Node& $n) : void
+{
+    TileRun $run = $ui->tiles[$n->payload as usize];
+    const TileStyle& $st = &$ui->theme->tile;
+    float32 $edge = $n->size->x - $st->pad * 2.0f;
+    Icon? $maybe = $run->icon;
+    Vec2 $mid = Vec2($n->pos->x + $n->size->x * 0.5f, $n->pos->y + $n->size->y * 0.5f);
+
+    if ($maybe != null) {
+        Icon $icon = guard $maybe;
+        emitSlotIcon($ui, $icon, Vec2($n->pos->x + $st->pad, $n->pos->y + $st->pad), Vec2($edge, $edge), Color::white());
+        $mid->y = $n->pos->y + $n->size->y - $st->captionHeight * 0.5f - $st->pad * 0.5f;
+    }
+
+    Color $ink = $st->text;
+
+    if ($run->selected) {
+        $ink = $st->selectedText;
+    }
+
+    Vec4 $clip = clipBox(Vec2($n->pos->x + $st->pad, $n->pos->y), Vec2($edge, $n->size->y));
+
+    // a caption wider than the tile starts at its left edge, so its first letters show
+    if ($run->captionSize->x > $edge) {
+        paintText($ui, Vec2($n->pos->x + $st->pad, $mid->y), $run->caption, $st->fontSize, $ink, false, false, $clip, true);
+        return;
+    }
+
+    paintText($ui, $mid, $run->caption, $st->fontSize, $ink, false, true, $clip);
+}

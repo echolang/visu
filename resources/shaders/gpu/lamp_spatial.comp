@@ -1,0 +1,100 @@
+#version 450
+
+// visu::graphics::LampRays, over the neighbours: a few of them on a disk as wide as the penumbra,
+// turned a little from pixel to pixel. How noisy a share still is follows from itself and the frames it stands
+// on, so a sharp edge that has settled stays sharp and what is settled everywhere is left alone.
+// Writes the words the light pass reads (visu/lamp_share.glsl), which has no texture slot left for them.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/lamp_history.glsl"
+
+layout(std140, set = 0, binding = 0) uniform LampSpatialParams {
+    // xy the image, z the widest disk in pixels, w the narrowest
+    vec4 u_size;
+    // x a pixel's width per metre from the eye, w 0 when nothing was traced and all light arrives
+    vec4 u_disk;
+};
+
+// the share of the light, that of the highlight, the frames with the penumbra, the distance from the eye
+layout(set = 1, binding = 0) uniform sampler2D u_in;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+
+layout(std430, set = 2, binding = 0) writeonly buffer LampShare {
+    uint lamp_words[];
+};
+
+const int LAMP_TAPS = 8;
+
+void put(ivec2 p, vec2 share)
+{
+    lamp_words[p.y * int(u_size.x) + p.x] = packUnorm2x16(clamp(share, vec2(0.0), vec2(1.0)));
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = ivec2(u_size.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+    if (u_disk.w < 0.5) {
+        put(p, vec2(1.0));
+        return;
+    }
+
+    vec4 centre = texelFetch(u_in, p, 0);
+    if (centre.z == LAMP_FINAL) {
+        put(p, centre.xy);
+        return;
+    }
+    vec2 share = centre.xy;
+    float frames = lamp_frames(centre.z);
+    if (frames < 0.5) {
+        put(p, vec2(1.0));
+        return;
+    }
+
+    // the noise left in the mean of that many zeros and ones, spread evenly over them
+    vec2 likely = (clamp(share, vec2(0.0), vec2(1.0)) * frames + 0.5) / (frames + 1.0);
+    vec2 noise = sqrt(likely * (1.0 - likely)) / pow(frames, 0.9);
+    // many rays that all found the same: lit through and through, or dark
+    bool settled = frames > 15.5 && all(lessThan(share * (1.0 - share), vec2(0.004)));
+    if (settled || max(noise.x, noise.y) < 0.003) {
+        put(p, centre.xy);
+        return;
+    }
+
+    float pixels = lamp_width(centre.z) / max(centre.w * u_disk.x, 1e-6);
+    // young pixels look wide whatever the penumbra
+    float radius = max(clamp(pixels * 0.5, u_size.w, u_size.z), u_size.z / frames);
+    vec3 normal = normalize(texelFetch(gbuffer_normal, p, 0).xyz);
+    // four turns, a pixel's neighbours each another: more of them read all over the image, which costs
+    // several times what the taps do
+    float turn = 6.2831853 * (float((p.x & 1) + (p.y & 1) * 2) * 0.03125 + 0.31);
+    vec2 arm = vec2(cos(turn), sin(turn));
+    // the golden angle from one to the next
+    const mat2 STEP = mat2(-0.7373688, 0.6754903, -0.6754903, -0.7373688);
+    vec2 sum = vec2(1.0);
+    vec2 got = share;
+    for (int i = 0; i < LAMP_TAPS; i++) {
+        float r = sqrt((float(i) + 0.5) / float(LAMP_TAPS)) * radius;
+        ivec2 q = p + ivec2(round(arm * r));
+        arm = STEP * arm;
+        if (q.x < 0 || q.y < 0 || q.x >= size.x || q.y >= size.y) {
+            continue;
+        }
+        vec4 tap = texelFetch(u_in, q, 0);
+        float known = lamp_frames(tap.z);
+        if (known < 0.5) {
+            continue;
+        }
+        float wd = exp(-abs(tap.w - centre.w) / (0.01 * centre.w + 0.03));
+        float wn = pow(max(dot(normal, normalize(texelFetch(gbuffer_normal, q, 0).xyz)), 0.0), 16.0);
+        vec2 wv = exp(-abs(tap.xy - share) / (3.0 * noise + 0.005));
+        // who knows more counts more
+        vec2 w = wd * wn * wv * min(known / frames, 4.0);
+        sum += w;
+        got += w * tap.xy;
+    }
+    put(p, got / sum);
+}

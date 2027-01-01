@@ -1,0 +1,259 @@
+/**
+ * When a far map that keeps what rests is drawn anew: `RestingMaps` on paper, without a device.
+ */
+
+use visu::geo::{AABB, Transform};
+use visu::graphics::{
+    Camera, CameraData, DirectionalLight, RestingMaps, SHADOW_CASCADES, SHADOW_PIECES, SHADOW_REST_FROM, ShadowCascade,
+    ShadowQuality, ShadowReceivers, ShadowSlice, shadowCascades, shadowCovers, shadowPiece
+};
+use visu::math::{Quat, Vec3, Vec4, normalize, radians};
+
+/**
+ * One view after another over one set of maps, as `SunShadows` walks them.
+ */
+class RestRig
+{
+    public RestingMaps $maps;
+    public ShadowQuality $quality;
+    public array<AABB> $boxes;
+    public ShadowCascade[5] $reads;
+    public ShadowCascade[5] $draws;
+
+    public constructor()
+    {
+        $this->maps = RestingMaps();
+        $this->quality = ShadowQuality::high();
+        $this->quality->splits = [50.0f, 200.0f, 500.0f, 2000.0f, 5000.0f];
+        $this->boxes = array<AABB>();
+    }
+
+    public function frame(const CameraData& $view, Vec3 $light) : void
+    {
+        DirectionalLight $sun = DirectionalLight();
+        $sun->direction = $light;
+        ShadowCascade[5] $out = shadowCascades($view, $sun, $this->quality);
+        $this->maps->begin();
+        int32 $i = 0;
+        while ($i < SHADOW_CASCADES) {
+            if (-$out[$i]->nearViewZ >= SHADOW_REST_FROM) {
+                ShadowReceivers $needs = ShadowReceivers(ShadowSlice($view->view, $view->projection, -$out[$i]->nearViewZ, -$out[$i]->splitViewZ));
+                $needs->fitted = true;
+                $out[$i] = $this->maps->take($out[$i], $view, normalize($light), $this->quality, $needs);
+            }
+
+            $i = $i + 1;
+        }
+
+        $this->draws = $out;
+        $this->maps->note($this->boxes, $view->position, normalize($light), $this->quality);
+        $this->boxes->clear();
+        $this->maps->renew($out, $this->draws, $view->position, normalize($light), $this->quality);
+        $this->reads = $out;
+    }
+
+    public const function drawn() : int32
+    {
+        int32 $n = 0;
+        int32 $i = 3;
+        while ($i < SHADOW_CASCADES) {
+            if ($this->draws[$i]->drawn) {
+                $n = $n + 1;
+            }
+
+            $i = $i + 1;
+        }
+
+        return $n;
+    }
+
+    public function settle(const CameraData& $view, Vec3 $light) : void
+    {
+        int32 $i = 0;
+        while ($i < 1 + 2 * SHADOW_PIECES) {
+            $this->frame($view, $light);
+            $i = $i + 1;
+        }
+    }
+}
+
+function restView(Vec3 $at, float32 $yaw) : CameraData
+{
+    Camera $lens = Camera(.perspective);
+    $lens->fov = 65.0f;
+    $lens->near = 0.1f;
+    $lens->far = 8000.0f;
+    Transform $pose = Transform();
+    $pose->position = $at;
+    $pose->orientation = Quat(angleAxis: radians($yaw), Vec3(0.0f, 1.0f, 0.0f));
+    return $lens->data($pose->mix(0.0f), 2560, 1440, 1.0f, 1.0f, 0.0f);
+}
+
+/**
+ * Light from `$degrees` over the horizon.
+ */
+function restLight(float32 $degrees) : Vec3
+{
+    return Vec3(-std::math::cos(radians($degrees)), -std::math::sin(radians($degrees)), 0.0f);
+}
+
+test the_first_frame_draws_both_far_maps_and_then_they_rest
+{
+    RestRig $rig = RestRig();
+    CameraData $view = restView(Vec3(0.0f, 200.0f, 0.0f), 0.0f);
+    $rig->frame($view, restLight(40.0f));
+    assert($rig->drawn() == 2, 'at once, both');
+    assert($rig->draws[3]->rests && $rig->draws[4]->rests && !$rig->draws[2]->rests, 'only past 500 m');
+    int32 $i = 0;
+    while ($i < 2 * SHADOW_PIECES) {
+        $rig->frame($view, restLight(40.0f));
+        assert($rig->drawn() == 1, 'one piece a frame');
+        $i = $i + 1;
+    }
+
+    $rig->frame($view, restLight(40.0f));
+    assert($rig->drawn() == 0, 'nothing while the light stands');
+    assert($rig->maps->renewed == 2 && $rig->maps->rushed == 2);
+}
+
+test a_turn_all_round_draws_nothing
+{
+    RestRig $rig = RestRig();
+    Vec3 $at = Vec3(120.0f, 280.0f, -60.0f);
+    $rig->settle(restView($at, 0.0f), restLight(8.0f));
+    float32 $yaw = 0.0f;
+    while ($yaw < 360.0f) {
+        CameraData $view = restView($at, $yaw);
+        $rig->frame($view, restLight(8.0f));
+        assert($rig->drawn() == 0, 'a turn costs nothing');
+        assert(shadowCovers($rig->reads[3], $rig->reads[3], $view) && shadowCovers($rig->reads[4], $rig->reads[4], $view), 'and leaves nothing out');
+        $yaw = $yaw + 7.0f;
+    }
+}
+
+test a_view_that_turns_right_after_a_jump_soon_has_all
+{
+    RestRig $rig = RestRig();
+    float32 $yaw = 0.0f;
+    int32 $f = 0;
+    while ($f < 20) {
+        // eleven degrees a frame: never over what the last one read
+        $rig->frame(restView(Vec3(0.0f, 200.0f, 0.0f), $yaw), restLight(12.0f));
+        if ($f >= 2) {
+            assert(!$rig->reads[3]->drawn && !$rig->reads[4]->drawn, 'drawn at once twice at most');
+        }
+
+        $yaw = $yaw + 11.0f;
+        $f = $f + 1;
+    }
+
+    assert($rig->drawn() == 0, 'and then they rest');
+}
+
+test a_turning_light_renews_aside_and_is_read_whole
+{
+    RestRig $rig = RestRig();
+    CameraData $view = restView(Vec3(0.0f, 200.0f, 0.0f), 30.0f);
+    $rig->settle($view, restLight(6.0f));
+    int32 $pieces = 0;
+    int32 $f = 0;
+    float32 $degrees = 6.0f;
+    while ($f < 120) {
+        // a sun that takes twenty minutes a day
+        $degrees = $degrees + 0.0046f;
+        ShadowCascade $before = $rig->reads[3];
+        $rig->frame($view, restLight($degrees));
+        $pieces = $pieces + $rig->drawn();
+        assert(!$rig->reads[3]->drawn && !$rig->reads[4]->drawn, 'never drawn into what is read');
+        if ($rig->draws[3]->piece >= 0 && $rig->draws[3]->piece < SHADOW_PIECES - 1) {
+            assert($rig->reads[3]->lightSpace->c0 == $before->lightSpace->c0, 'the old one is read until the new one is whole');
+        }
+
+        if ($rig->maps->landing == 3) {
+            assert($rig->reads[3]->lightSpace->c0 == $rig->draws[3]->lightSpace->c0, 'and then the new one, in the same frame');
+        }
+
+        $f = $f + 1;
+    }
+
+    assert($rig->maps->rushed == 2, 'only the first frame hurried');
+    assert($pieces > 20 && $pieces < 100, 'a part of the frames');
+}
+
+test a_change_in_the_middle_of_a_renewal_asks_for_another
+{
+    RestRig $rig = RestRig();
+    CameraData $view = restView(Vec3(0.0f, 200.0f, 0.0f), 0.0f);
+    Vec3 $light = restLight(40.0f);
+    $rig->settle($view, $light);
+    AABB $house = AABB(Vec3(900.0f, 200.0f, 0.0f), Vec3(912.0f, 209.0f, 10.0f));
+    $rig->boxes[] = $house;
+    $rig->frame($view, $light);
+    assert($rig->drawn() == 1, 'a house was put up');
+    $rig->boxes[] = $house;
+    int32 $i = 0;
+    while ($i < 40) {
+        $rig->frame($view, $light);
+        $i = $i + 1;
+    }
+
+    assert($rig->drawn() == 0, 'it comes to an end');
+    assert($rig->maps->renewed == 4, 'the map it stands in, twice; the farther one begins behind it');
+
+    // a chair, and a car beside the eye by day, show in neither
+    $rig->boxes[] = AABB(Vec3(900.0f, 200.0f, 0.0f), Vec3(900.5f, 201.0f, 0.5f));
+    $rig->boxes[] = AABB(Vec3(10.0f, 200.0f, 0.0f), Vec3(14.4f, 201.5f, 2.0f));
+    $rig->frame($view, $light);
+    assert($rig->drawn() == 0, 'too small, too near');
+}
+
+test a_walk_is_followed_and_a_jump_drawn_at_once
+{
+    RestRig $rig = RestRig();
+    Vec3 $light = restLight(40.0f);
+    Vec3 $at = Vec3(0.0f, 200.0f, 0.0f);
+    $rig->settle(restView($at, 0.0f), $light);
+    int32 $f = 0;
+    while ($f < 600) {
+        // 110 km/h
+        $at->x = $at->x + 0.51f;
+        $rig->frame(restView($at, 20.0f), $light);
+        $f = $f + 1;
+    }
+
+    assert($rig->maps->rushed == 2, 'a drive never outruns them');
+    assert($rig->maps->renewed > 6, 'and they come along');
+    // forward: what lies ahead is what the old ball does not have
+    $at->z = -900.0f;
+    $rig->frame(restView($at, 20.0f), $light);
+    assert($rig->reads[3]->drawn, 'a jump');
+    $rig->settle(restView($at, 20.0f), $light);
+    $rig->frame(restView($at, 20.0f), restLight(60.0f));
+    assert($rig->reads[3]->drawn && $rig->reads[4]->drawn, 'another hour');
+}
+
+test the_pieces_of_a_map_leave_nothing_out
+{
+    RestRig $rig = RestRig();
+    $rig->frame(restView(Vec3(0.0f, 200.0f, 0.0f), 0.0f), restLight(25.0f));
+    ShadowCascade $map = $rig->reads[3];
+    int32 $n = 0;
+    while ($n < 400) {
+        // over the whole square, its middle and its edges included
+        float32 $u = (($n % 20) as float32) / 9.5f - 1.0f;
+        float32 $v = (($n / 20) as float32) / 9.5f - 1.0f;
+        Vec4 $p = visu::math::inverse($map->lightSpace) * Vec4($u * 0.999f, $v * 0.999f, 0.5f, 1.0f);
+        int32 $held = 0;
+        int32 $k = 0;
+        while ($k < SHADOW_PIECES) {
+            if (shadowPiece($map->lightSpace, $k)->contains($p->xyz(), 0.0f)) {
+                $held = $held + 1;
+            }
+
+            $k = $k + 1;
+        }
+
+        assert($held >= 1, 'every spot is in a piece');
+        $n = $n + 1;
+    }
+}

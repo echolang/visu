@@ -6,8 +6,8 @@
 namespace visu::graphics;
 
 use json;
-use visu::asset::{AssetError, AssetRef, Assets, Vmat, parentId, vmatBool, vmatF32, vmatMap, vmatRgb, vmatVec2};
-use visu::math::{Vec2, Vec3};
+use visu::asset::{AssetError, AssetRef, Assets, Vmat, parentId, vmatBool, vmatF32, vmatMap, vmatRgb, vmatStr, vmatVec2};
+use visu::math::{Vec2, Vec3, Vec4};
 
 /**
  * March steps a grazing view takes when the sheet names none.
@@ -18,6 +18,11 @@ public const float32 MATERIAL_PARALLAX_STEPS = 16.0f;
  * Metres from the eye where the relief is gone when the sheet names none.
  */
 public const float32 MATERIAL_PARALLAX_FADE = 30.0f;
+
+/**
+ * Size of the breakup when the sheet names none.
+ */
+public const float32 MATERIAL_BREAKUP_METRES = 4.0f;
 
 public class Material
 {
@@ -55,6 +60,34 @@ public class Material
      * defaults to 0.5 when an `alpha` map is bound.
      */
     public float32 $alphaCutoff;
+    public float32 $opacity = 1.0f;
+    public bool $duskEmission = false;
+
+    /**
+     * Thin leaves: light wraps round them and shines through from behind. JSON `leaf`, default
+     * false. GPU scene only.
+     */
+    public bool $leaf = false;
+
+    /**
+     * How much light a leaf lets through, 0 to 1 (`LeafLight`). JSON `translucency`, default 0.5; kept
+     * in eighths.
+     */
+    public float32 $translucency = 0.5f;
+
+    /**
+     * Pictures along each side of the atlas when the maps show a whole model from all round and
+     * the mesh is one square standing for it (`gpu/impostor_pull`): albedo with cover in alpha,
+     * and `normal` in the model's frame with height toward the viewer in alpha. 0 is a plain
+     * material. JSON `impostor`. GPU scene only.
+     */
+    public int32 $impostor = 0;
+
+    /**
+     * Casts into the shadow and ray views and is never seen: the solid shape under an impostor,
+     * whose flat square would throw a wrong shadow. JSON `shadowOnly`. GPU scene only.
+     */
+    public bool $shadowOnly = false;
 
     public bool $backfaceCull;
 
@@ -65,7 +98,25 @@ public class Material
     public float32 $parallaxDepth;
 
     /**
-     * Most march steps a grazing view takes; a head-on view takes a quarter. JSON
+     * The height that lies on the mesh: what is higher stands out of it, what is lower sinks in. Take the
+     * middle one of the map, or the whole surface slides. JSON `parallaxMiddle`, default 0.5.
+     */
+    public float32 $parallaxMiddle = 0.5f;
+
+    /**
+     * How dark the shadows are that its heights throw, 0 for none. JSON `parallaxShadow`, default 1.
+     */
+    public float32 $parallaxShadow = 1.0f;
+
+    /**
+     * Metres from the lowest to the highest of the height map where a consumer raises it as
+     * geometry (a terrain's ground near the eye). Below 0 the sheet names none and the consumer
+     * goes by the parallax relief. JSON `reliefMetres`.
+     */
+    public float32 $reliefMetres = -1.0f;
+
+    /**
+     * Most march steps a grazing view takes; a head-on view takes two fifths. JSON
      * `parallaxSteps`.
      */
     public float32 $parallaxSteps;
@@ -96,13 +147,128 @@ public class Material
      */
     public Vec3 $emissiveFactor;
 
-    public AssetRef? $albedo;
+    /**
+     * Cut each copy of a model from its own spot of the texture (`SurfaceFrame.seed`): stock that
+     * repeats without a seam, like timber along its grain. Never a cut-out or an atlas. JSON
+     * `crop`, default false. GPU scene only, as is `breakup`.
+     */
+    public bool $crop = false;
+
+    /**
+     * Slow light and dark over the whole a model is part of (`SurfaceFrame`), as a share of the
+     * albedo; it runs on from part to part. JSON `breakup`, default 0.
+     */
+    public float32 $breakup = 0.0f;
+
+    /**
+     * A painted wall: `SurfaceWear.peel` takes its colour off down to the render. JSON `peels`,
+     * default false.
+     */
+    public bool $peels = false;
+
+    /**
+     * Metres from one light patch to the next. JSON `breakupMetres`.
+     */
+    public float32 $breakupMetres = MATERIAL_BREAKUP_METRES;
+
+    /**
+     * How far a rough surface keeps its highlight past the diffuse brightness: 0 caps it (dry
+     * wood, stone, plaster), 1 lets it shine (leather, satin, lacquer). JSON `specular`.
+     */
+    public float32 $specular = 0.0f;
+
+    /**
+     * Soft light the fibres of cloth catch at a grazing angle. JSON `sheen`, 0 to 1. A surface
+     * has a sheen or a released highlight, not both: sheen wins.
+     */
+    public float32 $sheen = 0.0f;
+
+    /**
+     * Tiles of the detail map in one tile of the other maps. JSON `detailScale`.
+     */
+    public float32 $detailScale = 8.0f;
+
+    /**
+     * How much of the detail map shows. JSON `detailStrength`, default 1.
+     */
+    public float32 $detailStrength = 1.0f;
+
+    /**
+     * Lay the detail map through the world as well, a tile this many metres wide, for the grain of
+     * stone looked at from a hand's breadth: the same size on every copy, whatever its scale, and
+     * without the texture's seams. For what stands still. JSON `grainMetres`, default 0, none.
+     */
+    public float32 $grainMetres = 0.0f;
+
+    /**
+     * A small tiling close-up layer over the other maps, for the weave or the grain a map spread
+     * over a whole prop cannot hold: rg a tangent-space normal, b cavity around 0.5. JSON
+     * `detail`. GPU scene only.
+     */
+    public AssetRef? $detail = null;
+
+    /**
+     * Cloth: the metres of it that one tile of its maps covers, which is what lets a pattern lie on
+     * it in its own size. JSON `clothMetres`, default 0, takes no pattern.
+     */
+    public float32 $clothMetres = 0.0f;
+
+    /**
+     * Cloth: a tiling pattern, red where its second colour lies, green where the third, blue how
+     * light the threads are around a half (`PeopleLook.second`, `third`, `repeat`). JSON `pattern`, or an app sets it.
+     */
+    public AssetRef? $pattern = null;
+
+    /**
+     * Cloth: folds that come where a pose pushes it together, a tile of slopes for four directions
+     * (visu/cloth.glsl), and how deep they get. Needs `clothMetres`. JSON `folds`, `foldStrength`.
+     */
+    public AssetRef? $folds = null;
+    public float32 $foldStrength = 1.0f;
+
+    /**
+     * Cloth: where its rows of stitches run (visu/cloth.glsl, `cloth_stitches`), and the colour of
+     * their thread, linear; none takes the cloth's own dye, lighter. JSON `stitches`, `thread`.
+     */
+    public AssetRef? $stitches = null;
+    public Vec3? $thread = null;
+    public AssetRef? $albedo = null;
+
+    /**
+     * A person's skin, hair, eye or cloth, and what it looks like. JSON `people`, `tint`.
+     */
+    public PeopleSurface $people = .none;
+    public PeopleLook $look;
+
+    /**
+     * Skin: where lips, lids, blush and brows lie (rgba). Eye: the iris, fibres in red, the ring
+     * round the pupil in green. JSON `mask`.
+     */
+    public AssetRef? $mask = null;
+
+    /**
+     * Skin: freckles, moles, stubble, and in alpha how much light comes through. JSON `marks`.
+     */
+    public AssetRef? $marks = null;
+
+    /**
+     * Skin: red and green how old skin leans (age lays it over any other), blue the share of the
+     * sky a place sees, alpha up to a half how oily it is and from there on how wet. JSON `form`.
+     */
+    public AssetRef? $form = null;
     public AssetRef? $normal;
     public AssetRef? $roughness;
     public AssetRef? $metal;
     public AssetRef? $height;
     public AssetRef? $ao;
     public AssetRef? $emissive;
+
+    /**
+     * A texture the app keeps drawing (`PixelCanvas`, a target of its own), shown in place of the
+     * emissive map: a screen in the world. Set it before the bank first sees the material. Its label
+     * has to be its own, and it has to live as long as the bank does. An app sets it.
+     */
+    public Texture? $live = null;
     public AssetRef? $alpha;
 
     public constructor(Vmat $sheet)
@@ -124,6 +290,7 @@ public class Material
         $this->depthBias = 0.0f;
         $this->depthSlope = 0.0f;
         $this->emissiveFactor = Vec3(0.0f, 0.0f, 0.0f);
+        $this->look = PeopleLook();
         $this->albedo = null;
         $this->normal = null;
         $this->roughness = null;
@@ -157,6 +324,7 @@ public class Material
         $this->depthBias = 0.0f;
         $this->depthSlope = 0.0f;
         $this->emissiveFactor = Vec3(0.0f, 0.0f, 0.0f);
+        $this->look = PeopleLook();
         $this->albedo = null;
         $this->normal = null;
         $this->roughness = null;
@@ -165,6 +333,49 @@ public class Material
         $this->ao = null;
         $this->emissive = null;
         $this->alpha = null;
+    }
+
+    /**
+     * `$base` once more under `$id`, over the same maps: a copy an app may give values of its own
+     * (one person's skin).
+     */
+    public constructor(variant: Material $base, string $id)
+    {
+        $this->id = $id;
+        $this->sheet = $base->sheet;
+        $this->root = $base->root;
+        $this->folder = $base->folder;
+        $this->textureScale = $base->textureScale;
+        $this->diffuseColor = $base->diffuseColor;
+        $this->roughnessFactor = $base->roughnessFactor;
+        $this->metallicFactor = $base->metallicFactor;
+        $this->alphaCutoff = $base->alphaCutoff;
+        $this->backfaceCull = $base->backfaceCull;
+        $this->parallaxDepth = $base->parallaxDepth;
+        $this->parallaxSteps = $base->parallaxSteps;
+        $this->parallaxFade = $base->parallaxFade;
+        $this->castShadow = $base->castShadow;
+        $this->depthBias = $base->depthBias;
+        $this->depthSlope = $base->depthSlope;
+        $this->emissiveFactor = $base->emissiveFactor;
+        $this->read();
+        $this->look = $base->look;
+        $this->albedo = $base->albedo;
+        $this->normal = $base->normal;
+        $this->roughness = $base->roughness;
+        $this->metal = $base->metal;
+        $this->height = $base->height;
+        $this->ao = $base->ao;
+        $this->emissive = $base->emissive;
+        $this->live = $base->live;
+        $this->alpha = $base->alpha;
+        $this->detail = $base->detail;
+        $this->mask = $base->mask;
+        $this->marks = $base->marks;
+        $this->form = $base->form;
+        $this->pattern = $base->pattern;
+        $this->folds = $base->folds;
+        $this->stitches = $base->stitches;
     }
 
     /**
@@ -183,13 +394,72 @@ public class Material
         }
 
         $this->alphaCutoff = vmatF32($this->root, 'alphaCutoff', $cutoff);
+        $this->opacity = std::math::max(0.0f, std::math::min(1.0f, vmatF32($this->root, 'opacity', 1.0f)));
+        $this->duskEmission = vmatBool($this->root, 'duskEmission', false)->or(false);
+        $this->leaf = vmatBool($this->root, 'leaf', false)->or(false);
+        $this->translucency = unitShare(vmatF32($this->root, 'translucency', 0.5f));
+        $this->impostor = vmatF32($this->root, 'impostor', 0.0f) as int32;
+        $this->shadowOnly = vmatBool($this->root, 'shadowOnly', false)->or(false);
         $this->parallaxDepth = vmatF32($this->root, 'parallaxDepth', 0.0f);
+        $this->reliefMetres = vmatF32($this->root, 'reliefMetres', -1.0f);
         $this->parallaxSteps = vmatF32($this->root, 'parallaxSteps', MATERIAL_PARALLAX_STEPS);
+        $this->parallaxMiddle = unitShare(vmatF32($this->root, 'parallaxMiddle', 0.5f));
+        $this->parallaxShadow = unitShare(vmatF32($this->root, 'parallaxShadow', 1.0f));
         $this->parallaxFade = vmatF32($this->root, 'parallaxFade', MATERIAL_PARALLAX_FADE);
         $this->castShadow = vmatBool($this->root, 'shadow', true)->or(true);
         $this->depthBias = vmatF32($this->root, 'depthBias', 0.0f);
         $this->depthSlope = vmatF32($this->root, 'depthSlope', 0.0f);
+        $this->crop = vmatBool($this->root, 'crop', false)->or(false);
+        $this->peels = vmatBool($this->root, 'peels', false)->or(false);
+        $this->breakup = vmatF32($this->root, 'breakup', 0.0f);
+        $this->specular = unitShare(vmatF32($this->root, 'specular', 0.0f));
+        $this->sheen = unitShare(vmatF32($this->root, 'sheen', 0.0f));
+        $this->detailScale = vmatF32($this->root, 'detailScale', 8.0f);
+        $this->detailStrength = std::math::max(0.0f, vmatF32($this->root, 'detailStrength', 1.0f));
+        $this->grainMetres = std::math::max(0.0f, vmatF32($this->root, 'grainMetres', 0.0f));
+        $this->clothMetres = std::math::max(0.0f, vmatF32($this->root, 'clothMetres', 0.0f));
+        $this->foldStrength = std::math::max(0.0f, vmatF32($this->root, 'foldStrength', 1.0f));
+        Vec3 $thread = vmatRgb($this->root, 'thread', Vec3(-1.0f));
+        if ($thread->x >= 0.0f) {
+            $this->thread = $thread;
+        }
+        $this->breakupMetres = std::math::max(0.01f, vmatF32($this->root, 'breakupMetres', MATERIAL_BREAKUP_METRES));
+        $this->people = PeopleSurface::of(vmatStr($this->root, 'people', ''));
+        $this->look = PeopleLook();
+        if ($this->people != PeopleSurface::none) {
+            $this->look->tint = vmatRgb($this->root, 'tint', vmatRgb($this->root, 'fallback', Vec3(1.0f)));
+        }
         $this->emissiveFactor = vmatRgb($this->root, 'emissiveFactor', Vec3(0.0f, 0.0f, 0.0f));
+    }
+
+    /**
+     * The material table's surface row (`ModelMaterialGpu.surface`). A cut-out never crops: its
+     * depth and shadow programs test the uncropped mask.
+     */
+    public const function surfaceRow() : Vec4
+    {
+        float32 $cropped = 0.0f;
+        if ($this->crop && !$this->cutout()) {
+            $cropped = 1.0f;
+        }
+        return Vec4($cropped, $this->breakup, 1.0f / $this->breakupMetres, 0.0f);
+    }
+
+    /**
+     * `specular` or `sheen` as the GBuffer's 8 bit finish channel holds it (visu/finish.glsl):
+     * 1 is plain, down to 128 / 255 the highlight cap released, below that the sheen. A leaf has
+     * neither: the shaders pack its `translucency` there (visu/leaf.glsl).
+     */
+    public const function finish() : float32
+    {
+        if ($this->leaf) {
+            return $this->translucency;
+        }
+        float32 $code = 255.0f - std::math::round($this->specular * 127.0f);
+        if ($this->sheen > 0.0f) {
+            $code = 127.0f - std::math::round($this->sheen * 127.0f);
+        }
+        return $code / 255.0f;
     }
 
     /**
@@ -226,6 +496,13 @@ public class Material
         $this->metal = materialSlot($assets, $folder, vmatMap($root, 'metal', 'metallic'));
         $this->height = materialSlot($assets, $folder, vmatMap($root, 'height'));
         $this->ao = materialSlot($assets, $folder, vmatMap($root, 'ao'));
+        $this->detail = materialSlot($assets, $folder, vmatMap($root, 'detail'));
+        $this->mask = materialSlot($assets, $folder, vmatMap($root, 'mask'));
+        $this->marks = materialSlot($assets, $folder, vmatMap($root, 'marks'));
+        $this->pattern = materialSlot($assets, $folder, vmatMap($root, 'pattern'));
+        $this->folds = materialSlot($assets, $folder, vmatMap($root, 'folds'));
+        $this->stitches = materialSlot($assets, $folder, vmatMap($root, 'stitches'));
+        $this->form = materialSlot($assets, $folder, vmatMap($root, 'form'));
         $this->emissive = materialSlot($assets, $folder, vmatMap($root, 'emissive'));
         $this->alpha = materialSlot($assets, $folder, vmatMap($root, 'alpha', 'opacity'));
     }
@@ -255,6 +532,11 @@ public class Material
     {
         return $this->parallaxDepth > 0.0f && $this->height != null;
     }
+}
+
+internal function unitShare(float32 $x) : float32
+{
+    return std::math::max(0.0f, std::math::min(1.0f, $x));
 }
 
 internal function materialSlot(Assets $assets, const string& $folder, string? $id) : AssetRef?

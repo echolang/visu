@@ -1,0 +1,186 @@
+/**
+ * The light inside buildings, solved on the GPU: two closed cells side by side with one wall
+ * between them. A sealed cell takes nothing, opening one leaves the other dark, taking the door
+ * away and closing it again gives the first answer to the bit, and a wall gone lets in more than
+ * a door does.
+ * Then the light that bounces: the sun through the door comes off a red floor red, a lamp lights
+ * its own cell, and neither reaches the cell beside it. A sun that moves takes the lamp's part from the
+ * solve before, and finds the light a solve of everything finds.
+ */
+
+use visu::geo::{AABB, Transform};
+use visu::graphics::{DirectionalLight, Enclosure, Enclosures, LightGpu, LightTable, Pipeline, darkLight};
+use visu::math::{Vec3, Vec4, normalize};
+
+private const int32 FRONT = 1;
+
+public function checkEnclosure(GpuContext $gpu) : void
+{
+    $all = Enclosures($gpu->device, true);
+    $pose = Transform();
+    Enclosure $e = guard $all->add($pose);
+    $slab = (float32 $y) : AABB => AABB(Vec3(-3.2f, $y - 0.2f, -1.7f), Vec3(3.2f, $y, 1.7f));
+    $e->grid->put(10, [$slab(0.0f), $slab(3.4f)]);
+    $e->grid->put(11, [
+        AABB(Vec3(-3.2f, 0.0f, -0.0f), Vec3(-2.8f, 3.2f, 1.7f)),
+        AABB(Vec3(-3.2f, 0.0f, -1.7f), Vec3(-2.8f, 3.2f, 0.0f)),
+        AABB(Vec3(2.8f, 0.0f, -1.7f), Vec3(3.2f, 3.2f, 1.7f)),
+        AABB(Vec3(-0.2f, 0.0f, -1.7f), Vec3(0.2f, 3.2f, 1.7f)),
+        AABB(Vec3(-3.2f, 0.0f, -1.7f), Vec3(3.2f, 3.2f, -1.3f)),
+        // the front of the right cell stays shut
+        AABB(Vec3(0.0f, 0.0f, 1.3f), Vec3(3.2f, 3.2f, 1.7f))
+    ]);
+    array<AABB> $shut = [AABB(Vec3(-3.2f, 0.0f, 1.3f), Vec3(0.0f, 3.2f, 1.7f))];
+    array<AABB> $door = [
+        AABB(Vec3(-3.2f, 0.0f, 1.3f), Vec3(-2.0f, 3.2f, 1.7f)),
+        AABB(Vec3(-1.0f, 0.0f, 1.3f), Vec3(0.0f, 3.2f, 1.7f)),
+        AABB(Vec3(-2.0f, 2.1f, 1.3f), Vec3(-1.0f, 3.2f, 1.7f))
+    ];
+
+    $left = Vec3(-1.5f, 1.2f, 0.0f);
+    $right = Vec3(1.5f, 1.2f, 0.0f);
+    float32 $sealed = settledShare($gpu, $all, $e, $shut, $left);
+    assert($sealed < 0.001f, 'enclosure: a sealed cell is dark');
+    assert($all->share($e, Vec3(-1.5f, 1.2f, 3.0f)) > 0.6f, 'enclosure: the open air is not');
+
+    float32 $opened = settledShare($gpu, $all, $e, $door, $left);
+    assert($opened > 0.02f && $opened < 0.6f, 'enclosure: a door lets some light in');
+    assert($all->share($e, $right) < 0.001f, 'enclosure: and none to the cell beside it');
+
+    float32 $gone = settledShare($gpu, $all, $e, array<AABB>(), $left);
+    assert($gone > $opened * 1.5f, 'enclosure: a missing wall lets in more than a door');
+    assert($all->share($e, $right) < 0.001f, 'enclosure: the other cell is still dark');
+
+    // an undo: the walls of before give the light of before, exactly
+    assert(settledShare($gpu, $all, $e, $door, $left) == $opened, 'enclosure: an undo restores the light');
+    echo "enclosure: sealed {$sealed}, door {$opened}, wall gone {$gone}";
+    checkBounce($gpu, $all, $e, $left, $right, [$slab(3.4f)], [$slab(0.0f)], $shut, $door);
+    $all->destroy();
+}
+
+private function checkBounce(
+    GpuContext $gpu,
+    Enclosures $all,
+    Enclosure $e,
+    Vec3 $left,
+    Vec3 $right,
+    array<AABB> $roof,
+    array<AABB> $floor,
+    array<AABB> $shut,
+    array<AABB> $door
+) : void
+{
+    $red = Vec3(0.6f, 0.05f, 0.05f);
+    $e->grid->put(10, $roof);
+    $e->grid->put(12, $floor, $red);
+    $lamps = LightTable($gpu->device);
+    $sun = DirectionalLight();
+    $sun->direction = normalize(Vec3(0.0f, -1.0f, -1.0f));
+    $sun->color = Vec3(1.0f);
+    $sun->intensity = 10.0f;
+    $all->bounce = true;
+    $all->light($sun, $lamps);
+
+    assert(brightest(settledGlow($gpu, $all, $e, $shut, $left)) == Vec3(0.0f), 'bounce: a sealed cell is dark');
+
+    $lit = settledGlow($gpu, $all, $e, $door, $left);
+    // what comes from below: straight off the red floor
+    $below = $lit[4];
+    assert($below->x > 0.05f, 'bounce: the sun on the floor lights the room');
+    assert($below->x > $below->y * 3.0f && $below->x > $below->z * 3.0f, 'bounce: in the colour of the floor');
+    assert($lit[1]->x > 0.0f && $lit[1]->x < $below->x, 'bounce: the ceiling gives some of it back');
+    assert(brightest($all->bounced($e, $right)) == Vec3(0.0f), 'bounce: none to the cell beside it');
+
+    // the floor in another tone and back again: the light of before, exactly
+    $e->grid->paint(12, Vec3(0.05f, 0.6f, 0.05f));
+    $green = settledGlow($gpu, $all, $e, $door, $left);
+    assert($green[4]->y > $green[4]->x * 3.0f, 'bounce: a painted floor changes the light');
+    $e->grid->paint(12, $red);
+    assert(same(settledGlow($gpu, $all, $e, $door, $left), $lit), 'bounce: an undo restores the light');
+
+    // the sun goes, and a lamp comes on in the sealed cell
+    $sun->intensity = 0.0f;
+    $all->light($sun, $lamps);
+    assert(brightest(settledGlow($gpu, $all, $e, $shut, $left)) == Vec3(0.0f), 'bounce: night in a sealed cell');
+    LightGpu $lamp = darkLight();
+    $lamp->positionRadius = Vec4(-1.5f, 2.0f, 0.0f, 6.0f);
+    $lamp->colorIntensity = Vec4(1.0f, 0.8f, 0.5f, 8.0f);
+    $lamps->add($lamp);
+    $glow = settledGlow($gpu, $all, $e, $shut, $left);
+    assert(brightest($glow)->x > 0.05f, 'bounce: a lamp lights its cell');
+    assert(brightest($all->bounced($e, $right)) == Vec3(0.0f), 'bounce: and not the one beside it');
+    echo "bounce: sun off the floor {$below->x:.3f} {$below->y:.3f} {$below->z:.3f}, up at the ceiling {$lit[1]->x:.3f}, lamp {$glow[4]->x:.3f}";
+
+    // the sun comes back and turns: the lamp's part is not solved again
+    $sun->intensity = 10.0f;
+    $all->light($sun, $lamps);
+    settledGlow($gpu, $all, $e, $door, $left);
+    $sun->direction = normalize(Vec3(0.2f, -1.0f, -0.9f));
+    $all->light($sun, $lamps);
+    $turned = settledGlow($gpu, $all, $e, $door, $left);
+    // an edit and back has all of it solved anew
+    $e->grid->paint(12, Vec3(0.05f, 0.6f, 0.05f));
+    settledGlow($gpu, $all, $e, $door, $left);
+    $e->grid->paint(12, $red);
+    $whole = settledGlow($gpu, $all, $e, $door, $left);
+    assert(same($whole, $turned), 'bounce: a turned sun keeps the lamp, to the bit');
+    assert($whole[4]->x > $below->x + $glow[4]->x * 0.5f, 'bounce: with the sun and the lamp in it');
+    $lamps->clear();
+}
+
+/**
+ * Stand `$front`, run frames until the bounced light is up, and read it at `$at`.
+ */
+private function settledGlow(GpuContext $gpu, Enclosures $all, Enclosure $e, array<AABB> $front, Vec3 $at) : array<Vec3>
+{
+    $e->grid->put(FRONT, $front);
+    $e->commit();
+    int32 $frames = 0;
+    while ($e->pending() || $all->bouncing()) {
+        $gpu->runFrame(function(Pipeline $p) : void { $all->solve($p); });
+        $frames++;
+        assert($frames < 400, 'bounce: the solve ends');
+    }
+
+    return $all->bounced($e, $at);
+}
+
+private function brightest(const array<Vec3>& $faces) : Vec3
+{
+    Vec3 $most = Vec3(0.0f);
+    foreach ($faces as $face) {
+        if ($face->x > $most->x) {
+            $most = $face;
+        }
+    }
+
+    return $most;
+}
+
+private function same(const array<Vec3>& $a, const array<Vec3>& $b) : bool
+{
+    foreach ($a as $i => $face) {
+        if ($face != $b[$i]) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
+ * Stand `$front`, run frames until its light is up, and read the share at `$at`.
+ */
+private function settledShare(GpuContext $gpu, Enclosures $all, Enclosure $e, array<AABB> $front, Vec3 $at) : float32
+{
+    $e->grid->put(FRONT, $front);
+    $e->commit();
+    int32 $frames = 0;
+    while ($e->pending()) {
+        $gpu->runFrame(function(Pipeline $p) : void { $all->solve($p); });
+        $frames++;
+        assert($frames < 200, 'enclosure: the queue drains');
+    }
+
+    return $all->share($e, $at);
+}

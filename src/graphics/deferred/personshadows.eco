@@ -1,0 +1,387 @@
+/**
+ * Shadow maps of their own for the people near the eye. The cascades' texels are centimetres wide
+ * and keep off what casts, and a skin has no place in the ray scene, so neither shows a collar on a
+ * neck or an arm on a chest. Here everybody gets a map fitted round them, lit by the key light: a
+ * layer for the nearest, a quarter of the second layer for each of the next four. `PeopleShadowPass`
+ * reads them for people and the traced shadow for the ground they stand on; with cascades alone the
+ * ground has its shadow from those.
+ *
+ * `ModelSystem` shows every skin that casts (`show`), `lay` fits the maps and hands their views to
+ * the GPU scene's cull, `PersonShadowPass` draws them. A frame without anybody near draws nothing.
+ */
+
+namespace visu::graphics;
+
+use visu::geo::{AABB, Frustum};
+use visu::math::{Mat4, Vec2, Vec3, Vec4, abs, clipZeroOne, dot, lookAt, normalize, ortho};
+
+/**
+ * People with a map at once (`visu/person_shadow.glsl`); a cull set has no room for more passes.
+ */
+public const int32 PERSON_SHADOW_TILES = 5;
+
+/**
+ * Metres before a body, toward the light, in which somebody else still throws a shadow on it.
+ */
+internal const float32 PERSON_SHADOW_FRONT = 6.0f;
+
+/**
+ * Metres of room round a body, and the steps its map's sides grow by, so it does not change its
+ * scale with every breath.
+ */
+private const float32 PERSON_SHADOW_ROOM = 0.06f;
+private const float32 PERSON_SHADOW_STEP = 0.125f;
+
+/**
+ * One over the half side of a map that is not drawn.
+ */
+private const float32 PERSON_SHADOW_SHUT = 1000000000.0f;
+
+/**
+ * One body's map: what the shaders read (`PersonTile`, std140), from the world's origin until
+ * `uniforms` moves it to the eye.
+ */
+internal struct PersonTileGpu
+{
+    public Vec4 $centre = Vec4(0.0f);
+    public Vec4 $across = Vec4(0.0f);
+    public Vec4 $up = Vec4(0.0f);
+    public Vec4 $along = Vec4(0.0f);
+    public Vec4 $rect = Vec4(0.0f);
+}
+
+/**
+ * `PersonShadowUniforms` (std140).
+ */
+internal struct PersonShadowUniforms
+{
+    public Vec4 $head = Vec4(0.0f);
+    public PersonTileGpu[5] $tiles;
+
+    public constructor()
+    {
+        int32 $i = 0;
+        while ($i < PERSON_SHADOW_TILES) {
+            $this->tiles[$i] = PersonTileGpu();
+            $i = $i + 1;
+        }
+    }
+}
+
+/**
+ * A body's map for the pass that draws it.
+ */
+internal struct PersonShadowView
+{
+    public PersonTileGpu $tile;
+    public CameraUniforms $camera;
+    public Frustum $frustum;
+
+    /**
+     * Its place among the views the GPU scene culls for, -1 for a map nothing reads this frame.
+     */
+    public int32 $slot = -1;
+}
+
+public class PersonShadows
+{
+    /**
+     * Off leaves people to the cascades (or, traced, without a shadow).
+     */
+    public bool $enabled = true;
+
+    /**
+     * Metres from the eye, as near as the lens brings them (`LensView`), somebody still gets a map.
+     */
+    public float32 $reach = 150.0f;
+
+    /**
+     * Texels a layer's side has.
+     */
+    public int32 $resolution = 2048;
+
+    private Device $device;
+    private Texture? $map = null;
+
+    /**
+     * This frame's nearest bodies, nearest first, and their maps.
+     */
+    private array<AABB> $bodies;
+    private array<float32> $distances;
+    private array<PersonShadowView> $views;
+
+    /**
+     * The tangent of the key light's angular radius.
+     */
+    private float32 $spread = 0.00465f;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->bodies = arr::room<AABB>((PERSON_SHADOW_TILES + 1) as usize);
+        $this->distances = arr::room<float32>((PERSON_SHADOW_TILES + 1) as usize);
+        $this->views = arr::room<PersonShadowView>(PERSON_SHADOW_TILES as usize);
+    }
+
+    /**
+     * How many people have a map this frame.
+     */
+    public const function count() : int32
+    {
+        return $this->views->count() as int32;
+    }
+
+    internal function begin() : void
+    {
+        $this->bodies->clear();
+        $this->distances->clear();
+        $this->views->clear();
+    }
+
+    /**
+     * Somebody who casts stands in `$bounds`, `$distance` metres from the eye as the lens brings them.
+     */
+    internal function show(const AABB& $bounds, float32 $distance) : void
+    {
+        if ($this->enabled) {
+            personShadowKeep($this->bodies, $this->distances, $bounds, $distance, $this->reach);
+        }
+    }
+
+    /**
+     * Fit a map round everybody shown, for light that travels `$along`, and give the GPU scene
+     * their views to cull. With the cascades (`$ground` false) the maps shade nobody but `$people`:
+     * one that reaches none of those in view is left out, one's own in first person mostly. Everybody
+     * else keeps the tile they have.
+     */
+    internal function lay(GpuScene $scene, Vec3 $along, const PeopleLight& $people, ground: bool $ground) : void
+    {
+        $scene->people->clear();
+        if (!$ground && !$people->active()) {
+            return;
+        }
+
+        int32 $i = 0;
+        foreach ($this->bodies as const &$body) {
+            PersonShadowView $view = personShadowView($body, normalize($along), $i, $this->resolution);
+            if ($ground || $people->within($view->tile)) {
+                $view->slot = $scene->people->count() as int32;
+                $scene->people[] = $view->frustum;
+            } else {
+                // no place lies within a map without a size
+                $view->tile->across->w = PERSON_SHADOW_SHUT;
+                $view->tile->up->w = PERSON_SHADOW_SHUT;
+            }
+
+            $this->views[] = $view;
+            $i = $i + 1;
+        }
+    }
+
+    internal const function view(int32 $i) : PersonShadowView
+    {
+        return $this->views[$i as usize];
+    }
+
+    /**
+     * The layers, made when somebody is first near.
+     */
+    internal function texture() : Texture
+    {
+        Texture $have = guard $this->map else {
+            TextureDesc $desc = TextureDesc($format: .depth32f, $width: $this->resolution, $height: $this->resolution);
+            $desc->kind = .array2D;
+            $desc->arrayLength = 2;
+            $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET;
+            Texture $fresh = Texture($this->device, 'deferred.person.shadow', $desc);
+            $this->map = $fresh;
+            return $fresh;
+        }
+        return $have;
+    }
+
+    /**
+     * The layers for a pass that reads them, asked for before it opens its encoder. Somebody may be in
+     * view before any map was ever drawn: no tile is in use then, but the slot is bound all the same.
+     */
+    internal function readable() : Texture
+    {
+        Texture $map = $this->texture();
+        if ($map->state == ResourceState::undefined) {
+            $this->device->transitionTexture($map, .shaderRead);
+        }
+
+        return $map;
+    }
+
+    /**
+     * What the shaders read, seen from `$eye`.
+     */
+    internal const function uniforms(Vec3 $eye) : PersonShadowUniforms
+    {
+        PersonShadowUniforms $u = PersonShadowUniforms();
+        $u->head = Vec4($this->count() as float32, $this->resolution as float32, $this->spread, 0.0f);
+        int32 $i = 0;
+        while ($i < $this->count()) {
+            PersonTileGpu $tile = $this->views[$i as usize]->tile;
+            $tile->centre = Vec4($tile->centre->x - $eye->x, $tile->centre->y - $eye->y, $tile->centre->z - $eye->z, $tile->centre->w);
+            $u->tiles[$i] = $tile;
+            $i = $i + 1;
+        }
+
+        return $u;
+    }
+
+    internal function destroy() : void
+    {
+        $this->map = dropTexture($this->map);
+    }
+}
+
+/**
+ * `$bounds` at `$distance` metres joins the nearest `PERSON_SHADOW_TILES` bodies, kept in order.
+ */
+internal function personShadowKeep(array<AABB>& $bodies, array<float32>& $distances, const AABB& $bounds, float32 $distance, float32 $reach) : void
+{
+    usize $at = $distances->count();
+    if ($distance > $reach || ($at == PERSON_SHADOW_TILES as usize && $distance >= $distances[$at - 1])) {
+        return;
+    }
+
+    if ($at == PERSON_SHADOW_TILES as usize) {
+        $at = $at - 1;
+    } else {
+        $bodies[] = $bounds;
+        $distances[] = $distance;
+    }
+
+    while ($at > 0 && $distances[$at - 1] > $distance) {
+        $bodies[$at] = $bodies[$at - 1];
+        $distances[$at] = $distances[$at - 1];
+        $at = $at - 1;
+    }
+
+    $bodies[$at] = $bounds;
+    $distances[$at] = $distance;
+}
+
+/**
+ * Tile `$i` as x, y, width and height in texels of its layer.
+ */
+internal function personShadowRect(int32 $i, int32 $resolution) : Vec4
+{
+    float32 $side = $resolution as float32;
+    if ($i == 0) {
+        return Vec4(0.0f, 0.0f, $side, $side);
+    }
+
+    float32 $half = $side * 0.5f;
+    int32 $k = $i - 1;
+    return Vec4((($k % 2) as float32) * $half, (($k / 2) as float32) * $half, $half, $half);
+}
+
+internal function personShadowView(const AABB& $body, Vec3 $along, int32 $i, int32 $resolution) : PersonShadowView
+{
+    Vec3 $centre = ($body->min + $body->max) * 0.5f;
+    Vec3 $half = ($body->max - $body->min) * 0.5f;
+    Vec3 $up = Vec3(0.0f, 1.0f, 0.0f);
+    if (std::math::abs($along->y) > 0.99f) {
+        $up = Vec3(0.0f, 0.0f, 1.0f);
+    }
+
+    Mat4 $look = lookAt(eye: $centre, center: $centre + $along, up: $up);
+    Vec3 $side = Vec3($look->c0->x, $look->c1->x, $look->c2->x);
+    Vec3 $top = Vec3($look->c0->y, $look->c1->y, $look->c2->y);
+    float32 $wide = personShadowSide(dot(abs($side), $half));
+    float32 $tall = personShadowSide(dot(abs($top), $half));
+    float32 $deep = personShadowSide(dot(abs($along), $half));
+    Mat4 $projection = clipZeroOne(ortho(
+        left: -$wide,
+        right: $wide,
+        bottom: -$tall,
+        top: $tall,
+        near: -($deep + PERSON_SHADOW_FRONT),
+        far: $deep
+    ));
+    Mat4 $space = $projection * $look;
+    Vec4 $rect = personShadowRect($i, $resolution);
+    float32 $texel = 1.0f / ($resolution as float32);
+    PersonTileGpu $tile = PersonTileGpu();
+    $tile->centre = Vec4($centre, $deep + PERSON_SHADOW_FRONT);
+    $tile->across = Vec4($side, 1.0f / $wide);
+    $tile->up = Vec4($top, 1.0f / $tall);
+    $tile->along = Vec4($along, $deep * 2.0f + PERSON_SHADOW_FRONT);
+    $tile->rect = Vec4(
+        ($rect->x + $rect->z * 0.5f) * $texel,
+        ($rect->y + $rect->w * 0.5f) * $texel,
+        $rect->z * 0.5f * $texel,
+        $rect->w * 0.5f * $texel
+    );
+    return PersonShadowView($tile, shadowUniforms($projection, $look, $space, $centre, $rect->z as int32), Frustum(zeroOne: $space));
+}
+
+/**
+ * Whether anything in `$box`, grown by `$room`, may lie in the shade of the body `$tile` is of. The map has
+ * no far end for the shaders (`person_gap`): somebody far down the light is shaded too.
+ */
+internal function personShadowMeets(const PersonTileGpu& $tile, const AABB& $box, float32 $room) : bool
+{
+    Vec3 $at = ($box->min + $box->max) * 0.5f - Vec3($tile->centre->x, $tile->centre->y, $tile->centre->z);
+    Vec3 $half = ($box->max - $box->min) * 0.5f + Vec3($room);
+    Vec3 $side = Vec3($tile->across->x, $tile->across->y, $tile->across->z);
+    Vec3 $top = Vec3($tile->up->x, $tile->up->y, $tile->up->z);
+    Vec3 $along = Vec3($tile->along->x, $tile->along->y, $tile->along->z);
+    return std::math::abs(dot($side, $at)) <= 1.0f / $tile->across->w + dot(abs($side), $half)
+        && std::math::abs(dot($top, $at)) <= 1.0f / $tile->up->w + dot(abs($top), $half)
+        && dot($along, $at) + dot(abs($along), $half) >= -$tile->centre->w;
+}
+
+private function personShadowSide(float32 $half) : float32
+{
+    return std::math::ceil(($half + PERSON_SHADOW_ROOM) / PERSON_SHADOW_STEP) * PERSON_SHADOW_STEP;
+}
+
+test the_nearest_people_get_the_maps_in_order
+{
+    AABB $body = AABB(Vec3(0.0f), Vec3(1.0f));
+    array<float32> $far = [9.0f, 3.0f, 7.0f, 1.0f, 8.0f, 2.0f, 200.0f, 5.0f];
+    array<float32> $kept = array<float32>();
+    array<AABB> $bodies = array<AABB>();
+    // the rule on its own: a device is not needed to sort
+    foreach ($far as $d) {
+        personShadowKeep($bodies, $kept, $body, $d, 150.0f);
+    }
+    array<float32> $want = [1.0f, 2.0f, 3.0f, 5.0f, 7.0f];
+    assert($kept->count() == 5);
+    foreach ($want as $i => $d) {
+        assert($kept[$i] == $d);
+    }
+}
+
+test a_map_holds_the_whole_body_whatever_way_the_light_falls
+{
+    AABB $body = AABB(Vec3(600.0f, 30.0f, 690.0f), Vec3(600.8f, 31.8f, 690.5f));
+    array<Vec3> $ways = [Vec3(0.0f, -1.0f, 0.0f), Vec3(1.0f, -0.1f, 0.0f), Vec3(-0.4f, -0.7f, 0.5f)];
+    foreach ($ways as $way) {
+        PersonShadowView $v = personShadowView($body, normalize($way), 2, 2048);
+        assert($v->frustum->contains($body));
+        assert($v->tile->rect->x == 0.75f && $v->tile->rect->y == 0.25f && $v->tile->rect->z == 0.25f);
+        // the depth of the middle is what the shader makes of `centre.w`
+        Vec4 $mid = $v->camera->projectionView * Vec4(($body->min + $body->max) * 0.5f, 1.0f);
+        assert(std::math::abs($mid->z - $v->tile->centre->w / $v->tile->along->w) < 0.001f);
+    }
+}
+
+test somebody_far_down_the_light_is_still_in_the_shade
+{
+    AABB $body = AABB(Vec3(0.0f, 0.0f, 0.0f), Vec3(0.6f, 1.8f, 0.6f));
+    // a low sun along x
+    PersonShadowView $v = personShadowView($body, normalize(Vec3(1.0f, -0.05f, 0.0f)), 0, 2048);
+    AABB $behind = AABB(Vec3(12.0f, 0.0f, 0.0f), Vec3(12.6f, 1.8f, 0.6f));
+    assert(!$v->frustum->contains($behind));
+    assert(personShadowMeets($v->tile, $behind, 0.25f));
+    assert(personShadowMeets($v->tile, $body, 0.0f));
+    // toward the sun, past where the map begins, and beside it
+    assert(!personShadowMeets($v->tile, AABB(Vec3(-12.0f, 0.0f, 0.0f), Vec3(-11.4f, 1.8f, 0.6f)), 0.25f));
+    assert(!personShadowMeets($v->tile, AABB(Vec3(2.0f, 0.0f, 4.0f), Vec3(2.6f, 1.8f, 4.6f)), 0.25f));
+}

@@ -1,0 +1,107 @@
+/**
+ * Labels in a sheet, and finding assets by them.
+ */
+
+use json;
+use visu::asset::{Assembly, AssetIndex, AssetQuery, encodeAssembly, parseAssembly};
+
+private function sheet(const string& $id, const string& $text) : Assembly
+{
+    json::Value $root = guard json::parse($text);
+    Assembly $all = guard parseAssembly($id, $root, 'one');
+    foreach ($all->parts as $part) {
+        if ($part->model->empty()) {
+            $part->model = "{$id}/{$part->name}";
+        }
+    }
+
+    return $all;
+}
+
+private function shelf() : AssetIndex
+{
+    AssetIndex $index = AssetIndex();
+    $index->add(sheet('rocks/lime', '{"type":"stone","tags":["rock"],"parts":{"boulder":{"label":"Boulder"},"slab":{"tags":["flat"]}},"nodes":[{"name":"boulder"},{"name":"slab"}]}'));
+    $index->add(sheet('props/jar', '{"label":"Tomato sauce","type":"food","tags":["jar","glass"]}'));
+    $index->add(sheet('props/olives', '{"label":"Olives","type":"food","tags":["jar","glass"]}'));
+    $index->add(sheet('props/olives_broken', '{"label":"Olives","type":"food","tags":["jar","glass"],"of":"props/olives"}'));
+    $index->add(sheet('props/mill', '{"label":"Mill","type":"building","parts":{"tower":{},"sails":{}},"nodes":[{"name":"tower"},{"name":"sails","position":[0,5,0]}]}'));
+    $index->add(sheet('props/table', '{"label":"Laid table","type":"furniture","parts":{"table":{},"jar":{"use":"props/jar/one"}},"nodes":[{"name":"table"},{"name":"jar","position":[0,1,0]}]}'));
+    $index->sort();
+    return $index;
+}
+
+private function found(const string& $text, bool $forms = false) : string
+{
+    AssetIndex $index = shelf();
+    AssetQuery $query = AssetQuery($text);
+    $query->forms = $forms;
+    array<usize> $rows = array<usize>();
+    $index->list($query, $rows);
+    string $out = '';
+    foreach ($rows as $row) {
+        $out->append("{$index->entries[$row]->id} ");
+    }
+
+    return $out;
+}
+
+test a_label_survives_the_cook
+{
+    Assembly $first = sheet('a/b', '{"type":"stone","tags":["x","y"],"of":"a/c","parts":{"p":{"label":"P","tags":["z"]},"q":{}},"nodes":[]}');
+    json::Value $root = guard json::parse(encodeAssembly($first)->bytes);
+    Assembly $again = guard parseAssembly('a/b', $root, '');
+    assert($again->label->type == 'stone' && $again->label->tags->count() == 2 && $again->label->of == 'a/c', 'of the whole');
+    $part = guard $again->findPart('p');
+    assert($part->label->label == 'P' && $part->label->has('z') && $part->label->type->empty(), 'and of a part');
+}
+
+test tags_that_are_no_words_are_refused
+{
+    json::Value $root = guard json::parse('{"tags":"jar"}');
+    assert(parseAssembly('a/b', $root, 'b')->failed(), 'not a list');
+    json::Value $number = guard json::parse('{"tags":[3]}');
+    assert(parseAssembly('a/b', $number, 'b')->failed(), 'not words');
+}
+
+test a_kit_is_a_row_a_part_and_a_thing_of_parts_one_more
+{
+    assert(found('') == 'props/jar props/mill props/mill/sails props/mill/tower props/olives props/table rocks/lime/boulder rocks/lime/slab ', 'what is there');
+}
+
+test a_part_is_what_its_kit_is_unless_it_says_other
+{
+    AssetIndex $index = shelf();
+    $slab = $index->entries[$index->row('rocks/lime/slab') ?? 0];
+    assert($slab->label->type == 'stone' && $slab->label->has('flat') && !$slab->label->has('rock'));
+    assert($slab->title() == 'slab' && $slab->model == 'rocks/lime/slab');
+}
+
+test one_looks_by_type_tag_and_word
+{
+    assert(found('type:food') == 'props/jar props/olives ');
+    assert(found('tag:glass TOMATO') == 'props/jar ');
+    assert(found('tag:glass tag:flat') == '');
+    assert(found('stone') == 'rocks/lime/boulder rocks/lime/slab ', 'a plain word looks at the type too');
+    assert(found('olives') == 'props/olives ', 'a form of it stays away');
+    assert(found('olives', true) == 'props/olives props/olives_broken ');
+}
+
+test tags_are_counted_among_what_is_listed
+{
+    AssetIndex $index = shelf();
+    array<usize> $rows = array<usize>();
+    $index->list(AssetQuery(''), $rows);
+    $tags = $index->tally($rows);
+    assert($tags[0]->tag == 'glass' && $tags[0]->count == 2 && $tags[1]->tag == 'jar', 'the commonest first, then by the alphabet');
+    assert($index->types()->count() == 4);
+}
+
+test a_word_finds_the_id_then_the_name_then_the_label
+{
+    AssetIndex $index = shelf();
+    assert($index->entries[$index->find('props/jar') ?? 99]->id == 'props/jar');
+    assert($index->entries[$index->find('boulder') ?? 99]->id == 'rocks/lime/boulder');
+    assert($index->entries[$index->find('sauce') ?? 99]->id == 'props/jar');
+    assert($index->find('nothing') == null && $index->find('') == null);
+}

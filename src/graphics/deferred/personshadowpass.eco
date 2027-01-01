@@ -1,0 +1,99 @@
+/**
+ * Draws the shadow maps of the people near the eye (`PersonShadows`), after the scene's cull and
+ * before whatever reads them. dcapture: `pool:person.shadow`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * This frame's maps, for the passes that read them.
+ */
+internal class PersonShadowData
+{
+    public const TextureRef $map;
+
+    public constructor(TextureRef $map)
+    {
+        $this->map = $map;
+    }
+}
+
+internal class PersonShadowPass : Pass
+{
+    private GpuScene $scene;
+    private PersonShadows $shadows;
+
+    public constructor(GpuScene $scene, PersonShadows $shadows)
+    {
+        $this->scene = $scene;
+        $this->shadows = $shadows;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.person.shadow';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        TextureRef $map = $pipeline->importTexture('person.shadow', $this->shadows->texture());
+        $frame->set(PersonShadowData($map));
+        $io->writes($map);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        Texture $map = $this->shadows->texture();
+        int32 $count = $this->shadows->count();
+        $this->layer($ctx->device, $map, 0, 0, std::math::min($count, 1));
+        if ($count > 1) {
+            $this->layer($ctx->device, $map, 1, 1, $count);
+        }
+
+        $ctx->device->transitionTexture($map, .shaderRead);
+        return .ok;
+    }
+
+    /**
+     * The tiles from `$first` up to `$end` into layer `$layer`.
+     */
+    private function layer(Device $device, Texture $map, int32 $layer, int32 $first, int32 $end) : void
+    {
+        bool $any = false;
+        for (int32 $k = $first; $k < $end; $k++) {
+            $any = $any || $this->shadows->view($k)->slot >= 0;
+        }
+
+        // nobody reads what an earlier frame left there
+        if (!$any) {
+            return;
+        }
+
+        DepthTarget $depth = DepthTarget($map, face: $layer);
+        $depth->load = .clear;
+        $depth->store = .store;
+        $depth->clearDepth = 1.0f;
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->depth = $depth;
+        RenderEncoder $enc = $device->beginRender($desc);
+        int32 $i = $first;
+        while ($i < $end) {
+            PersonShadowView $view = $this->shadows->view($i);
+            if ($view->slot < 0) {
+                $i = $i + 1;
+                continue;
+            }
+
+            Vec4 $rect = personShadowRect($i, $this->shadows->resolution);
+            $enc->setViewport($rect->x as int32, $rect->y as int32, $rect->z as int32, $rect->w as int32);
+            $enc->setScissor($rect->x as int32, $rect->y as int32, $rect->z as int32, $rect->w as int32);
+            $enc->upload($view->camera, slot: 1);
+            $this->scene->drawPerson($enc, $view->slot);
+            $i = $i + 1;
+        }
+
+        $enc->endRender();
+    }
+}

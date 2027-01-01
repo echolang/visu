@@ -1,0 +1,89 @@
+/**
+ * Several poses as one, each by its weight, whatever their order. Where the weights come to less than one the
+ * rest pose makes up for it. One mixer serves every body, one after the other: its arrays are sized once.
+ */
+
+namespace visu::animation;
+
+use visu::math::{Quat, Vec3, normalize};
+
+public class PoseMixer
+{
+    private array<Vec3> $position;
+    private array<Quat> $orientation;
+    private array<Vec3> $scale;
+    private float32 $total = 0.0f;
+
+    public constructor(int32 $joints = SKIN_MAX_JOINTS)
+    {
+        $this->position = arr::room<Vec3>($joints as usize);
+        $this->orientation = arr::room<Quat>($joints as usize);
+        $this->scale = arr::room<Vec3>($joints as usize);
+        for (int32 $j = 0; $j < $joints; $j++) {
+            $this->position[] = Vec3(0.0f);
+            $this->orientation[] = Quat();
+            $this->scale[] = Vec3(0.0f);
+        }
+    }
+
+    /**
+     * Forget the last body.
+     */
+    public function begin() : void
+    {
+        $this->total = 0.0f;
+    }
+
+    /**
+     * Add the joint locals `$pose` holds.
+     */
+    public function add(const SkinPose& $pose, float32 $weight) : void
+    {
+        $this->mix($pose->position, $pose->orientation, $pose->scale, $weight);
+    }
+
+    /**
+     * Write what came of it into `$pose`.
+     */
+    public function finish(SkinPose $pose) : void
+    {
+        if ($this->total < 0.9999f) {
+            const Skeleton& $body = $pose->skeleton;
+            $this->mix($body->restPosition, $body->restOrientation, $body->restScale, 1.0f - $this->total);
+        }
+
+        float32 $by = 1.0f / $this->total;
+        usize $n = $pose->position->count();
+        for (usize $j = 0; $j < $n; $j++) {
+            $pose->position[$j] = $this->position[$j] * $by;
+            $pose->orientation[$j] = normalize($this->orientation[$j]);
+            $pose->scale[$j] = $this->scale[$j] * $by;
+        }
+    }
+
+    private function mix(const array<Vec3>& $at, const array<Quat>& $turn, const array<Vec3>& $scale, float32 $weight) : void
+    {
+        bool $first = $this->total <= 0.0f;
+        usize $n = $at->count();
+        for (usize $j = 0; $j < $n; $j++) {
+            Quat $q = $turn[$j];
+            if ($first) {
+                $this->position[$j] = $at[$j] * $weight;
+                $this->scale[$j] = $scale[$j] * $weight;
+                $this->orientation[$j] = Quat($q->x * $weight, $q->y * $weight, $q->z * $weight, $q->w * $weight);
+                continue;
+            }
+
+            Quat $o = $this->orientation[$j];
+            // the same turn has two signs: take the one on this side
+            float32 $w = $weight;
+            if ($o->x * $q->x + $o->y * $q->y + $o->z * $q->z + $o->w * $q->w < 0.0f) {
+                $w = -$weight;
+            }
+            $this->orientation[$j] = Quat($o->x + $q->x * $w, $o->y + $q->y * $w, $o->z + $q->z * $w, $o->w + $q->w * $w);
+            $this->position[$j] = $this->position[$j] + $at[$j] * $weight;
+            $this->scale[$j] = $this->scale[$j] + $scale[$j] * $weight;
+        }
+        $this->total = $this->total + $weight;
+    }
+}

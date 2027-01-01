@@ -1,8 +1,15 @@
 /**
  * Draws every `StaticModel`, `DynamicModel` and `SkinnedModel` into the GBuffer and the shadow
- * cascades. Statics are placed once into an octree with a baked world matrix and culled by it;
- * dynamics and skins read their `Transform` every frame and are culled per instance by the
- * draw-call assembler. All pick a LOD by distance and batch by material. Rigid models go through
+ * cascades. Every model instance holds one GPU scene row for its whole life, written only when
+ * what it shows changes: components that arrive are queued by their attach hook and acquired in
+ * `fill` (at most `MODEL_ACQUIRE_BUDGET` a frame, so a million statics ramp in rather than
+ * flood one frame), a hand move or an edit (`changed<Transform>`, `changed<StaticModel>`) is
+ * rewritten exactly, and a per-update mover comes from the move log (`Entities.move`): its row
+ * gets the previous and the current pose once per update it moved and the GPU resolves between
+ * them, and one exact write once an update runs without it. A still or resting model costs
+ * nothing per frame. Statics also sit in an octree the CPU main view culls through; dynamics in
+ * a dense draw list whose worlds are recomputed only while they move. All pick a LOD by distance
+ * and batch by material. Rigid models go through
  * one `ModelLane`, skinned ones through a second whose programs read the frame's joint palette
  * at slot 2: `fill` packs every posed skin within reach into one array, and the first pass that
  * draws a skin copies it into the frame's ring once. Models and textures come from the
@@ -10,7 +17,8 @@
  * with it.
  * `highlight` marks entities for the renderer's outline: `fill` resubmits just those into each
  * lane's outline assembler and opts the system into `OutlineData`, so nothing highlighted costs
- * nothing.
+ * nothing. `preview` draws a `PreviewForm` into the same outline mask for one frame, and nowhere
+ * else: no GBuffer, no shadow, no GPU scene row, no entity. A placement ghost is one.
  * GPU acquisition happens in `fill`, never inside the pass: an open encoder allows no uploads.
  * `fill` is the only graph entry: Quickstart runs `$opt->render` before `Systems.render`, so this
  * system opts out of the render phase.
@@ -18,109 +26,34 @@
 
 namespace visu::system;
 
+use visu::animation::SkinPose;
 use visu::app::{FlagValue, Flags, flags, info};
-use visu::asset::MODEL_MAX_LODS;
-use visu::components::{AssemblyInstance, DynamicModel, SkinPose, SkinnedModel, StaticModel};
-use visu::ecs::{Entities, Entity, Schedule, System};
-use visu::geo::{AABB, Frustum, Plane, Transform};
+use visu::asset::{Assembly, AssemblyNode, AssemblyPart, MODEL_MAX_LODS};
+use visu::components::{
+    AssemblyInstance, Carried, DynamicModel, SkinnedModel, StaticModel, SurfaceWear, assemblyParts,
+    assemblyRootOf, carriedAt
+};
+use visu::ecs::{Entities, Entity, EntityHook, Schedule, System, View};
+use std::time;
+use visu::geo::{AABB, Frustum, Plane, Pose, Transform, decomposePose, poseBounds};
 use visu::graphics::{
-    CUBE_FACE_COUNT, CallbackPass, CameraData, DebugLines, DeferredRenderer, DrawCallAssembler, Frame, GBufferData, GeometryFiller, GeometryFillers,
-    GpuPass, IoSink, Model, ModelBank, ModelInstanceData, OUTLINE_STYLES, OutlineCaster, OutlineData,
-    Pipeline, PipelineError, PointFace, PointLightFrame, PointShadowCaster, PointShadowData, RenderContext,
+    SCENE_CHUNK_METRES, SCENE_PASS_CAMERA, SCENE_PASS_MIRROR, SCENE_PASS_OUTLINE,
+    CallbackPass, CameraData, DebugLines, DeferredRenderer, DrawCallAssembler, Frame, GBufferData, GeometryFiller, GeometryFillers,
+    GpuPass, GpuScene, IoSink, LensView, Model, ModelBank, PeopleSurface, ModelInstanceData, OUTLINE_STYLES, OutlineCaster, OutlineData,
+    SceneRow,
+    Pipeline, PipelineError, RenderContext,
     RenderEncoder, SHADOW_CASCADES, SKIN_PALETTE_ROWS, SKIN_PALETTE_SLOT, ShaderProgram,
-    ReflectionCaster, ShadowCascade, ShadowCaster, ShadowMapData, SkinInstanceData, TransientSlice,
-    WaterDraw, WaterFrame, debugLinePass, lodIndex, modelLayout, pointSphereHits, skinnedLayout, waterAbove
+    KeyLightData, ReflectionCaster, SCENE_VIEW_CASCADES, SCENE_VIEW_GBUFFER, SCENE_VIEW_MIRROR, SCENE_VIEW_OUTLINE,
+    SCENE_VIEW_BEHIND, SCENE_VIEW_TRANSPARENT, GlassFoundData, SceneDrawList, SceneDrawer,
+    SceneViews, ShadowCascade, ShadowCaster, ShadowMapData, SkinInstanceData, TransientSlice, TransparentCaster,
+    WaterDraw, WaterFrame, debugLinePass, lodIndex, modelLayout, shadowReach, skinnedLayout,
+    waterAbove
 };
 use visu::console::lodColor;
-use visu::math::{Mat4, Vec3, Vec4, length};
+use visu::math::{Mat4, Quat, Vec3, Vec4, length, scale, translate};
 use visu::runtime::DebugConsole;
 
-/**
- * One model's assembler handles, lod-major: level `l` is `$handles[$lodStart[l] .. $lodStart[l + 1])`.
- */
-internal class ModelHandles
-{
-    public Model $model;
-    public array<visu::graphics::MeshHandle> $handles;
-    public array<int32> $lodStart;
-
-    /**
-     * Per handle: its material casts a shadow. `$anyCast` is false when none does, so the
-     * cascades skip the model before its LOD is even picked.
-     */
-    public array<bool> $casts;
-    public bool $anyCast;
-
-    /**
-     * Placed statics, dynamics and skins drawing this model. `evict` waits for zero.
-     */
-    public int32 $users;
-
-    /**
-     * Evicted: the handles went back to the mesh table and the slot waits for reuse.
-     */
-    public bool $dead;
-
-    public constructor(Model $model)
-    {
-        $this->model = $model;
-        $this->handles = array<visu::graphics::MeshHandle>();
-        $this->lodStart = array<int32>();
-        $this->casts = array<bool>();
-        $this->anyCast = false;
-        $this->users = 0;
-        $this->dead = false;
-    }
-}
-
-/**
- * Evictions `drainEvictions` may hold at once before the queue grows.
- */
-internal const int32 MODEL_EVICT_RESERVE = 64;
-
-/**
- * One skin this frame: where it stands and where its joints start in the frame palette.
- * `fill` writes these; the GBuffer pass and every cascade read the same list.
- */
-internal struct SkinDraw
-{
-    public Entity $entity;
-    public int32 $handles;
-    public Mat4 $world;
-    public AABB $bounds;
-    public Vec4 $tint;
-    public float32 $lodBias;
-    public float32 $base;
-}
-
-/**
- * One dynamic this frame: its handles, interpolated world and bounds. `fill` packs these once;
- * the cascades and the GBuffer pass both read the list, so no parent chain is walked twice.
- */
-internal struct DynamicDraw
-{
-    public int32 $handles;
-    public Mat4 $world;
-    public AABB $bounds;
-    public Vec4 $tint;
-    public float32 $lodBias;
-}
-
-/**
- * Model entities `highlight` may hold at once. An assembly root counts each part it expands to.
- */
-public const int32 MODEL_HIGHLIGHTS = 16;
-
-/**
- * One highlighted model entity and the outline style slot it glows in.
- */
-internal struct ModelHighlight
-{
-    public Entity $entity;
-    public int32 $style;
-}
-
-public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, PointShadowCaster, ReflectionCaster
+public class ModelSystem : System, SceneDrawer, GeometryFiller, ShadowCaster, OutlineCaster, ReflectionCaster, TransparentCaster
 {
     public ModelBank $bank;
 
@@ -128,6 +61,16 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      * The world `fill` saw this frame, drawn when the geometry pass reaches `record`.
      */
     private Entities? $filling;
+
+    /**
+     * The world `register` bound, which `prepare` works over.
+     */
+    private Entities? $world;
+
+    /**
+     * The world box of what this frame's outline mask draws (`outlineBounds`).
+     */
+    private AABB $outlined;
     public DeferredRenderer $renderer;
 
     /**
@@ -155,9 +98,8 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
     private int32 $flagsSeen;
 
     /**
-     * Counts from the last draw, for the console and tests.
+     * Skins posed in the last fill, for the console and tests.
      */
-    public int32 $dynamicCount;
     public int32 $skinnedCount;
 
     /**
@@ -165,14 +107,13 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      */
     public int32 $paletteRows;
     public int32 $paletteDropped;
-    public int32 $submitted;
-    public int32 $distanceCulled;
-    public array<int32> $lodHistogram;
-    private StaticSet $statics;
-    private ModelLane<ModelInstanceData> $rigid;
-    private ModelLane<SkinInstanceData> $skinned;
     private map<string, int32> $modelIndex;
-    private array<ModelHandles> $models;
+
+    /**
+     * The handle slots, the dynamic draw list and this frame's skins, shared with the CPU main
+     * views when they draw.
+     */
+    private ModelTables $tables;
 
     /**
      * Handle slots an eviction freed, reused by the next `acquire`.
@@ -184,15 +125,71 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      * outline lists, built in `fill`, still name their handles until the pipeline has run.
      */
     private array<string> $evictions;
-    private map<Entity, int32> $dynamicOf;
-    private map<Entity, int32> $skinnedOf;
+
+    /**
+     * One record per acquired model entity, paged by entity index.
+     */
+    private View<ModelRecord> $records;
+
+    /**
+     * Model components attached since the last fill, in order, and entities whose component or
+     * transform was edited (`changed<T>`); both read in `fill`. A skinned model is acquired
+     * once and stays in `skinned`.
+     */
+    private array<Entity> $arrivals;
+    private usize $arrivalsRead;
+
+    /**
+     * Skins, and whatever was attached inside a frame, since the last fill. They never wait behind a
+     * scatter of plants.
+     */
+    private array<Entity> $urgent;
+    private usize $urgentRead = 0;
+    private array<Entity> $refreshes;
+    private array<Entity> $skins;
+
+    /**
+     * The move log reader, what it read this fill, and the entities whose rows are resolving on
+     * the GPU.
+     */
+    private int32 $moveReader;
+    private array<Entity> $moved;
+    private array<Entity> $movingRecords;
+
+    /**
+     * The update each moving list entry last moved in, beside it: the rest check reads this array
+     * alone.
+     */
+    private array<uint32> $movingUpdates;
+
+    /**
+     * The fill each assembly root was last expanded in, so an assembly with many moving nodes
+     * (a windmill's hub and sails) walks its parts once a fill.
+     */
+    private View<int32> $expanded;
+
+    /**
+     * Scratch for `partsOf`.
+     */
+    private array<Entity> $parts;
 
     /**
      * This frame's skins and their palette rows, kept across frames so the capacity survives.
      */
-    private array<SkinDraw> $skinDraws;
-    private array<DynamicDraw> $dynamicDraws;
-    private array<Vec4> $palette;
+    private SkinRows $palette;
+
+    /**
+     * Last frame's palette rows, which ride after this frame's while the GPU scene asks
+     * for motion, so it can skin each vertex where it was; and each skin's trail in `skins`
+     * order.
+     */
+    private SkinRows $previousPalette;
+    private array<SkinTrail> $skinTrails;
+
+    /**
+     * Where last frame's palette starts in this frame's, -1 when it is not packed.
+     */
+    private int32 $previousOffset;
 
     /**
      * Highlighted model entities, room for `MODEL_HIGHLIGHTS` taken at construction.
@@ -200,75 +197,119 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
     private array<ModelHighlight> $highlights;
 
     /**
-     * The palette's slice in this frame's ring, copied by the first pass that draws a skin.
-     * `packSkins` clears it every frame.
+     * This frame's `preview` calls, room for `MODEL_PREVIEWS` taken at construction. Emptied at
+     * the end of every `fill`, so a ghost nobody submits is gone the next frame.
      */
-    private TransientSlice? $paletteSlice;
+    private array<ModelPreview> $previews;
+
     private bool $paletteWarned;
     private DebugLines $lines;
     private GpuPass? $linePass;
-    private int32 $detachStatic;
-    private int32 $detachDynamic;
-    private int32 $detachSkinned;
+
+    /**
+     * The single hairs of the skins that are near.
+     */
+    public HairStrands $strands;
+    private array<EntityHook> $hooks;
+
+    /**
+     * The renderer's GPU scene: model rows on acquire, static rows on place and release, and
+     * this frame's movers. The shadow cascades draw every model from it (culled, levelled and
+     * batched on the GPU).
+     */
+    private GpuScene $scene;
+
+    /**
+     * Each casting mover's shadow bookkeeping, paged by entity index, so a still one changes no
+     * shadow and a moving one hashes nothing.
+     */
+    private View<MoverTrack> $tracks;
+    private int32 $moverFrame;
+
+    /**
+     * The CPU main views (`CpuModelViews`): null when the main views come from the GPU scene
+     * (`--flag models.gpu`, on by default where the device has bindless textures), so the camera,
+     * the mirror and the outline are culled and drawn on the GPU and no CPU structure is kept for
+     * them. Decided once, at construction.
+     */
+    private CpuModelViews? $cpu;
+    private ScenePasses $passes;
+
+    /**
+     * Rows the GPU main views draw previews with, pinned to the active set; the first
+     * `previewRowsUsed` are this frame's, the rest wait hidden.
+     */
+    private array<int32> $previewRows;
+    private int32 $previewRowsUsed;
+
+    /**
+     * Static model entities acquired, for the console in GPU mode (the octree counts its own).
+     */
+    private int32 $staticRecords;
 
     public constructor(ModelBank $bank, DeferredRenderer $renderer, const AABB& $world)
     {
         $this->bank = $bank;
         $this->renderer = $renderer;
+        $this->scene = $renderer->scene;
+        $this->tracks = View<MoverTrack>();
+        $this->moverFrame = 0;
+        // a bank that already dropped its classic meshes can only feed GPU views
+        bool $wanted = flags()->bool('models.gpu', true) || !$bank->keepsClassicMeshes();
+        bool $gpuViews = $wanted && $bank->device->limits()->bindless;
+        $this->scene->own($bank, $gpuViews);
+        if ($this->scene->rowCount() == 0) {
+            $this->scene->layout($world, flags()->float('scene.chunk', SCENE_CHUNK_METRES as float64) as float32);
+        }
+
+        $this->passes = ScenePasses($bank->device);
+        $this->scene->table = $this->passes;
+        $this->previewRows = arr::room<int32>((MODEL_PREVIEWS * 8) as usize);
+        $this->previewRowsUsed = 0;
+        $this->staticRecords = 0;
         $this->filling = null;
+        $this->world = null;
+        $this->outlined = AABB(Vec3(0.0f), Vec3(0.0f));
         $this->lodBias = flags()->float('model.lod', 1.0) as float32;
         $this->wireframe = flags()->bool('model.wire', false);
         $this->showBounds = flags()->bool('model.bounds', false);
         $this->showOctree = flags()->bool('model.octree', false);
         $this->flagsSeen = flags()->version;
-        $this->dynamicCount = 0;
         $this->skinnedCount = 0;
         $this->paletteRows = 0;
         $this->paletteDropped = 0;
-        $this->submitted = 0;
-        $this->distanceCulled = 0;
-        $this->lodHistogram = array<int32>();
-        int32 $i = 0;
-        while ($i < MODEL_MAX_LODS) {
-            $this->lodHistogram[] = 0;
-            $i = $i + 1;
-        }
-
-        $this->statics = StaticSet($world);
-        $this->rigid = ModelLane<ModelInstanceData>(
-            $bank->device,
-            modelLayout(),
-            'model',
-            'model+parallax',
-            'shadow',
-            'outline_mask'
-        );
-        $this->skinned = ModelLane<SkinInstanceData>(
-            $bank->device,
-            skinnedLayout(),
-            'model+skinned',
-            'model+skinned_parallax',
-            'shadow+skinned',
-            'outline_mask+skinned'
-        );
         $this->modelIndex = map<string, int32>();
-        $this->models = array<ModelHandles>();
+        $this->tables = ModelTables();
         $this->freeModels = array<int32>();
         $this->evictions = arr::room<string>(MODEL_EVICT_RESERVE as usize);
-        $this->dynamicOf = map<Entity, int32>();
-        $this->skinnedOf = map<Entity, int32>();
-        $this->skinDraws = array<SkinDraw>();
-        $this->dynamicDraws = array<DynamicDraw>();
-        $this->palette = array<Vec4>();
-        $this->palette->reserve(SKIN_PALETTE_ROWS as usize);
+        $this->records = View<ModelRecord>();
+        $this->arrivals = array<Entity>();
+        $this->urgent = arr::room<Entity>(64);
+        $this->arrivalsRead = 0;
+        $this->refreshes = array<Entity>();
+        $this->skins = array<Entity>();
+        $this->moveReader = -1;
+        $this->moved = array<Entity>();
+        $this->movingRecords = array<Entity>();
+        $this->movingUpdates = array<uint32>();
+        $this->parts = arr::room<Entity>(64);
+        $this->expanded = View<int32>();
+        $this->palette = SkinRows(SKIN_PALETTE_ROWS);
+        $this->previousPalette = SkinRows(SKIN_PALETTE_ROWS);
+        $this->skinTrails = array<SkinTrail>();
+        $this->previousOffset = -1;
         $this->highlights = arr::room<ModelHighlight>(MODEL_HIGHLIGHTS as usize);
-        $this->paletteSlice = null;
+        $this->previews = arr::room<ModelPreview>(MODEL_PREVIEWS as usize);
         $this->paletteWarned = false;
         $this->lines = DebugLines($bank->device);
         $this->linePass = null;
-        $this->detachStatic = -1;
-        $this->detachDynamic = -1;
-        $this->detachSkinned = -1;
+        $this->strands = HairStrands($bank->device);
+        $this->hooks = array<EntityHook>();
+        $this->cpu = cpuViewsFor($gpuViews, $bank, $world, $this->tables);
+        if ($gpuViews) {
+            // the GPU scene reads only the arena: the classic meshes would be a second, unread copy
+            $bank->dropClassicMeshes();
+        }
     }
 
     /**
@@ -276,27 +317,101 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      */
     public const function staticCount() : int32
     {
-        return $this->statics->count;
+        CpuModelViews $cpu = guard $this->cpu else {
+            return $this->staticRecords;
+        }
+        return $cpu->statics->count;
     }
 
     /**
-     * A detached static leaves the octree at once, before its entity is reused.
+     * Whether the main views come from the GPU scene.
+     */
+    public const function gpuViews() : bool
+    {
+        return $this->cpu == null;
+    }
+
+    /**
+     * Arrivals queue from the attach hooks (and one sweep here of what was attached before the
+     * system was bound), edits from the change hooks; a detach releases at once, before the
+     * entity is reused. Continuous movers come from the move log. An arrival outside a frame
+     * (the sweep, a scene's load-time spawns) decodes its model there, so the first frames only
+     * place rows.
      */
     public function register(Entities $entities) : void
     {
+        $this->world = $entities;
         ModelSystem $sys = $this;
-        $this->detachStatic = $entities->onDetach<StaticModel>(function(Entities $w, Entity $e, const StaticModel& $c) : void {
+        $this->hooks[] = $entities->onAttach<StaticModel>(function(Entities $w, Entity $e, const StaticModel& $c) : void {
+            $sys->arrive($e, $c->model);
+        });
+        $this->hooks[] = $entities->onAttach<DynamicModel>(function(Entities $w, Entity $e, const DynamicModel& $c) : void {
+            $sys->arrive($e, $c->model);
+        });
+        $this->hooks[] = $entities->onAttach<SkinnedModel>(function(Entities $w, Entity $e, const SkinnedModel& $c) : void {
+            $sys->arrive($e, $c->model, first: true);
+        });
+        $this->hooks[] = $entities->onChange<Transform>(function(Entities $w, Entity $e, const Transform& $t) : void {
+            $sys->refresh($e);
+        });
+        $this->hooks[] = $entities->onChange<StaticModel>(function(Entities $w, Entity $e, const StaticModel& $c) : void {
+            $sys->refresh($e);
+        });
+        $this->hooks[] = $entities->onChange<DynamicModel>(function(Entities $w, Entity $e, const DynamicModel& $c) : void {
+            $sys->refresh($e);
+        });
+        $this->hooks[] = $entities->onChange<SkinnedModel>(function(Entities $w, Entity $e, const SkinnedModel& $c) : void {
+            $sys->refresh($e);
+        });
+        $this->hooks[] = $entities->onDetach<StaticModel>(function(Entities $w, Entity $e, const StaticModel& $c) : void {
             $sys->release($e);
             $sys->dropHighlight($e);
         });
-        $this->detachDynamic = $entities->onDetach<DynamicModel>(function(Entities $w, Entity $e, const DynamicModel& $c) : void {
-            $sys->forgetDynamic($e);
+        $this->hooks[] = $entities->onDetach<DynamicModel>(function(Entities $w, Entity $e, const DynamicModel& $c) : void {
+            $sys->release($e);
             $sys->dropHighlight($e);
         });
-        $this->detachSkinned = $entities->onDetach<SkinnedModel>(function(Entities $w, Entity $e, const SkinnedModel& $c) : void {
-            $sys->forgetSkinned($e);
+        $this->hooks[] = $entities->onDetach<SkinnedModel>(function(Entities $w, Entity $e, const SkinnedModel& $c) : void {
+            $sys->release($e);
             $sys->dropHighlight($e);
         });
+        $this->moveReader = $entities->moveReader();
+
+        // what moves first: there are few, and a country of plants takes seconds
+        foreach ($entities->view<DynamicModel>() as $id => &$dynamic) {
+            $this->arrive($id, $dynamic->model);
+        }
+
+        foreach ($entities->view<StaticModel>() as $id => &$static) {
+            $this->arrive($id, $static->model);
+        }
+
+        foreach ($entities->view<SkinnedModel>() as $id => &$skin) {
+            $this->arrive($id, $skin->model, first: true);
+        }
+    }
+
+    /**
+     * Room for `$models` model entities and `$movers` moving at once, so the queues, the records
+     * and the GPU scene's rows are sized at load.
+     */
+    public function reserve(int32 $models, int32 $movers) : void
+    {
+        $this->records->reserve($models as usize);
+        $this->arrivals->reserve($models as usize);
+        $this->urgent->reserve($movers as usize);
+        $this->refreshes->reserve($models as usize);
+        $this->moved->reserve(($movers * 2) as usize);
+        $this->movingRecords->reserve($movers as usize);
+        $this->movingUpdates->reserve($movers as usize);
+        $this->tables->dynamics->reserve($movers as usize);
+        CpuModelViews? $cpu = $this->cpu;
+        if ($cpu != null) {
+            CpuModelViews $views = guard $cpu;
+            $views->statics->reserve($models as usize);
+        }
+
+        $this->scene->reserve($models, $movers);
     }
 
     /**
@@ -304,34 +419,43 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      */
     public function unregister(Entities $entities) : void
     {
-        if ($this->detachStatic >= 0) {
-            $entities->releaseOnDetach($this->detachStatic);
-            $this->detachStatic = -1;
+        $this->world = null;
+        foreach ($this->hooks as $hook) {
+            $entities->release($hook);
         }
 
-        if ($this->detachDynamic >= 0) {
-            $entities->releaseOnDetach($this->detachDynamic);
-            $this->detachDynamic = -1;
-        }
+        $this->hooks->clear();
+        $entities->releaseMoveReader($this->moveReader);
+        $this->moveReader = -1;
 
-        if ($this->detachSkinned >= 0) {
-            $entities->releaseOnDetach($this->detachSkinned);
-            $this->detachSkinned = -1;
-        }
-
-        $this->rigid->clear();
-        $this->skinned->clear();
-        $this->models->clear();
+        $this->scene->clear();
+        $this->tracks = View<MoverTrack>();
+        $this->previewRows->clear();
+        $this->previewRowsUsed = 0;
+        $this->staticRecords = 0;
+        $this->cpu?->clear();
+        $this->tables->models->clear();
         $this->freeModels->clear();
         $this->evictions->clear();
         $this->modelIndex->clear();
-        $this->statics->clear();
-        $this->dynamicOf->clear();
-        $this->skinnedOf->clear();
-        $this->skinDraws->clear();
-        $this->dynamicDraws->clear();
-        $this->palette->clear();
+        $this->records = View<ModelRecord>();
+        $this->arrivals->clear();
+        $this->arrivalsRead = 0;
+        $this->urgent->clear();
+        $this->refreshes->clear();
+        $this->skins->clear();
+        $this->skinTrails->clear();
+        $this->moved->clear();
+        $this->movingRecords->clear();
+        $this->movingUpdates->clear();
+        $this->expanded = View<int32>();
+        $this->tables->skins->clear();
+        $this->tables->dynamics->clear();
+        $this->palette->rows->clear();
+        $this->previousPalette->rows->clear();
+        $this->previousOffset = -1;
         $this->highlights->clear();
+        $this->previews->clear();
         $this->lines->clear();
     }
 
@@ -356,8 +480,8 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
             bool $wire = $bag->bool('model.wire', $this->wireframe);
             if ($wire != $this->wireframe) {
                 $this->wireframe = $wire;
-                $this->rigid->reset();
-                $this->skinned->reset();
+                $this->cpu?->reset();
+                $this->passes->reset($wire);
             }
         }
 
@@ -378,18 +502,18 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      * Outline `$root` in style slot `$style` until `unhighlight`. An assembly root (the windmill)
      * expands to every part that carries a model, once, here; the frame never walks the nodes.
      * Highlighting again only changes the style. Past `MODEL_HIGHLIGHTS` entities the rest are
-     * left out. Call it on a change (hover in, hover out), not every frame.
+     * left out. With `$alone` only `$root` itself is outlined, not what is mounted on it. Call it on a change
+     * (hover in, hover out), not every frame.
      */
-    public function highlight(Entities $entities, Entity $root, int32 $style) : void
+    public function highlight(Entities $entities, Entity $root, int32 $style, alone: bool $alone = false) : void
     {
         assert($style >= 0 && $style < OUTLINE_STYLES, 'highlight style slot out of range');
         if (!$entities->valid($root)) {
             return;
         }
 
-        if ($entities->has<AssemblyInstance>($root)) {
-            AssemblyInstance& $inst = $entities->get<AssemblyInstance>($root);
-            foreach ($inst->nodes as $name => $node) {
+        if (!$alone) {
+            foreach ($this->partsOf($entities, $root) as $node) {
                 if ($this->drawsModel($entities, $node)) {
                     $this->mark($node, $style);
                 }
@@ -406,11 +530,8 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      */
     public function unhighlight(Entities $entities, Entity $root) : void
     {
-        if ($entities->valid($root) && $entities->has<AssemblyInstance>($root)) {
-            AssemblyInstance& $inst = $entities->get<AssemblyInstance>($root);
-            foreach ($inst->nodes as $name => $node) {
-                $this->dropHighlight($node);
-            }
+        foreach ($this->partsOf($entities, $root) as $node) {
+            $this->dropHighlight($node);
         }
 
         $this->dropHighlight($root);
@@ -418,7 +539,9 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
 
     public function clearHighlights() : void
     {
-        $this->highlights->clear();
+        while ($this->highlights->count() > 0) {
+            $this->dropHighlight($this->highlights[0]->entity);
+        }
     }
 
     /**
@@ -445,28 +568,78 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      */
     public function mask(RenderContext $ctx, RenderEncoder $enc) : void
     {
-        $this->rigid->outline($enc, $this->bank);
-        if ($this->skinned->outlines()) {
-            $this->bindPalette($enc);
-            $this->skinned->outline($enc, $this->bank);
+        CpuModelViews $cpu = guard $this->cpu else {
+            $this->scene->drawMain($enc, SCENE_PASS_OUTLINE, $this->passes, .outline);
+            return;
+        }
+        $cpu->mask($enc, $this->bank, $this->scene->palette);
+    }
+
+    /**
+     * An editor starts moving `$root` (and, for an assembly, every part): their rows leave their
+     * chunks for the active set and stay there through every exact rewrite of the drag, so no
+     * chunk is touched while it lasts. O(parts). Pair with `endEdit`, also after a cancel that put
+     * the old transform back.
+     */
+    public function beginEdit(Entities $entities, Entity $root) : void
+    {
+        $this->editParts($entities, $root, true);
+    }
+
+    /**
+     * The edit of `$root` is over: each part's row rests in the chunk of where it now stands, so
+     * only that chunk and the one it left changed. O(parts).
+     */
+    public function endEdit(Entities $entities, Entity $root) : void
+    {
+        $this->editParts($entities, $root, false);
+    }
+
+    /**
+     * Rows held in the active set by an edit now.
+     */
+    public function editing(Entity $e) : bool
+    {
+        return $this->records->contains($e) && $this->records->get($e)->editing;
+    }
+
+    private function editParts(Entities $entities, Entity $root, bool $on) : void
+    {
+        if (!$entities->valid($root)) {
+            return;
+        }
+
+        $this->editPart($root, $on);
+        foreach ($this->partsOf($entities, $root) as $node) {
+            $this->editPart($node, $on);
         }
     }
 
     /**
-     * Re-place a static whose Transform moved. It rejoins the octree on the next fill. An
-     * assembly root (a moved prop) re-places every part node under it, so the caller never walks
-     * the tree; a dynamic or skinned part reads its Transform each frame and is left alone.
+     * Every part under `$root`, mounted assemblies included, in the one scratch array.
      */
-    public function restatic(Entities $entities, Entity $e) : void
+    private function partsOf(Entities $entities, Entity $root) : array<Entity>&
     {
-        if ($entities->valid($e) && $entities->has<AssemblyInstance>($e)) {
-            AssemblyInstance& $inst = $entities->get<AssemblyInstance>($e);
-            foreach ($inst->nodes as $name => $node) {
-                $this->release($node);
-            }
+        $this->parts->clear();
+        assemblyParts($entities, $root, $this->parts);
+        return $this->parts;
+    }
+
+    private function editPart(Entity $e, bool $on) : void
+    {
+        if (!$this->records->contains($e)) {
+            return;
         }
 
-        $this->release($e);
+        ModelRecord& $rec = $this->records->get($e);
+        if ($rec->kind == ModelKind::skinned || $rec->editing == $on) {
+            return;
+        }
+
+        $rec->editing = $on;
+        $this->scene->pin($rec->row, $on);
+        // the next fill rewrites it exactly, which places it by the pin
+        $this->queueRefresh($e);
     }
 
     /**
@@ -489,51 +662,150 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
     }
 
     /**
-     * Acquire new components, then one pass that writes the GBuffer with every visible instance.
+     * Acquire what arrived, apply edits and moves to the GPU scene rows, then one pass that
+     * writes the GBuffer with every visible instance.
      */
-    public function fill(Entities $entities, RenderContext $ctx, GBufferData $gbuffer) : void
+    public function prepare(RenderContext $ctx, SceneViews $views) : int32
     {
+        Entities $entities = guard $this->world else {
+            return 0;
+        }
         $this->ensurePasses();
         $this->drainEvictions();
-        $this->acquireAll($entities);
-        $this->packDynamics($entities, $ctx->compensation);
+        $this->moverFrame = $this->moverFrame + 1;
+        Vec3 $eye = Vec3(0.0f);
+        float32 $zoom = 1.0f;
+        LensView $lens = LensView();
+        CameraData? $view = $ctx->frame->find<CameraData>();
+        if ($view != null) {
+            CameraData $held = guard $view;
+            $eye = $held->cullPosition;
+            $zoom = std::math::abs($held->projection->c1->y);
+            $lens = $held->lens;
+        }
+        // where there are fewer pixels every level is good enough sooner, all round the eye
+        $this->scene->frameInputs($this->lodBias * $lens->coarse, $ctx->compensation);
+
+        visu::profile::begin('acquire');
+        $this->acquireArrivals($entities);
+        $this->scene->arriving = $this->arrivals->count() > $this->arrivalsRead || $this->urgent->count() > $this->urgentRead;
+        $this->applyRefreshes($entities);
+        visu::profile::end();
+        visu::profile::begin('dynamics');
+        visu::profile::begin('moves');
+        $this->applyMoves($entities, $eye);
+        visu::profile::end();
+        if ($this->cpu != null) {
+            visu::profile::begin('interpolate');
+            $this->interpolateMoving($entities, $ctx->compensation, $eye);
+            visu::profile::end();
+        }
+
+        visu::profile::end();
+        $this->passes->motion = $views->motion;
+        $this->passes->parallax = $this->renderer->parallax->enabled;
         $this->packSkins($entities, $ctx);
+        $this->packMovers($ctx, $eye, $zoom, $lens);
+        $this->packCarried($entities, $ctx->compensation, $eye);
+        if ($this->cpu == null) {
+            $this->passes->ensure($this->bank);
+            $this->writePreviews();
+            $this->scene->outlines($this->highlights->count() > 0 || $this->previewRowsUsed > 0);
+        }
         $this->filling = $entities;
-        $ctx->frame->get<GeometryFillers>()->add($this);
-        ShadowMapData? $shadows = $ctx->frame->find<ShadowMapData>();
-        if ($shadows != null) {
-            ShadowMapData $data = guard $shadows;
-            $this->prepareShadows($entities, $ctx, $data->cascades);
-            $data->add($this);
-        }
-
-        PointShadowData? $points = $ctx->frame->find<PointShadowData>();
-        if ($points != null) {
-            PointShadowData $mailbox = guard $points;
-            PointLightFrame? $lights = $ctx->frame->find<PointLightFrame>();
-            if ($lights != null) {
-                PointLightFrame $packed = guard $lights;
-                $this->preparePointShadows($entities, $ctx, $packed);
-                $mailbox->add($this);
-            }
-        }
-
-        WaterFrame? $water = $ctx->frame->find<WaterFrame>();
+        int32 $wants = SCENE_VIEW_GBUFFER | SCENE_VIEW_CASCADES;
+        WaterFrame? $water = $views->mirror;
         if ($water != null) {
             WaterFrame $mirror = guard $water;
-            if ($mirror->active && $mirror->mirror) {
-                $this->prepareReflection($entities, $ctx, $mirror);
-                $mirror->casters[] = $this;
+            $this->prepareReflection($entities, $ctx, $mirror);
+            $wants = $wants | SCENE_VIEW_MIRROR;
+        }
+
+        if ($views->outline && ($this->highlights->count() > 0 || $this->previews->count() > 0)) {
+            if ($this->prepareOutline($entities, $ctx)) {
+                $wants = $wants | SCENE_VIEW_OUTLINE;
             }
         }
 
-        if ($this->highlights->count() > 0) {
-            OutlineData? $outline = $ctx->frame->find<OutlineData>();
-            if ($outline != null) {
-                OutlineData $mailbox = guard $outline;
-                $this->prepareOutline($entities, $ctx, $mailbox);
-            }
+        if ($this->cpu == null && $this->passes->glassClasses != 0) {
+            $wants = $wants | $this->prepareGlass();
         }
+
+        $this->previews->clear();
+        return $wants;
+    }
+
+    /**
+     * The views glass needs, and its order: far to near.
+     */
+    private function prepareGlass() : int32
+    {
+        $this->scene->blending = $this->passes->glassClasses;
+        if ($this->renderer->glazing->blurs($this->bank->roughestGlass)) {
+            return SCENE_VIEW_TRANSPARENT | SCENE_VIEW_BEHIND;
+        }
+        return SCENE_VIEW_TRANSPARENT;
+    }
+
+    public function outlineBounds() : AABB
+    {
+        return $this->outlined;
+    }
+
+    /**
+     * Pose `$assembly` for `preview`: every non-skinned part's model and its pose under the root,
+     * composed through the node parents. Warms each model in the bank, so a load step, never the
+     * displayed frame, pays for a model the scene has not drawn yet.
+     */
+    public function previewForm(Assembly $assembly) : PreviewForm
+    {
+        PreviewForm $form = PreviewForm();
+
+        foreach ($assembly->nodes as $node) {
+            if ($node->part->empty()) {
+                continue;
+            }
+
+            AssemblyPart $part = guard $assembly->findPart($node->part) else {
+                continue;
+            }
+
+            if ($part->skinned) {
+                continue;
+            }
+
+            $this->bank->acquire($part->model);
+            $form->add($part->model, previewPose($assembly, $node));
+        }
+
+        return $form;
+    }
+
+    /**
+     * `previewForm` for one model at the root.
+     */
+    public function previewForm(model: string $id) : PreviewForm
+    {
+        PreviewForm $form = PreviewForm();
+        $this->bank->acquire($id);
+        $form->add($id, Mat4(1.0f));
+        return $form;
+    }
+
+    /**
+     * Draw `$form` at `$root` into the outline mask for this frame only, in style slot `$style`
+     * (a style with a `fill` tints its silhouette). Call it every frame the ghost should show;
+     * past `MODEL_PREVIEWS` a call is dropped. O(parts) in the next `fill`.
+     */
+    public function preview(PreviewForm $form, const Mat4& $root, int32 $style) : void
+    {
+        assert($style >= 0 && $style < OUTLINE_STYLES, 'preview style slot out of range');
+
+        if (($this->previews->count() as int32) >= MODEL_PREVIEWS) {
+            return;
+        }
+
+        $this->previews[] = ModelPreview($form, $root, $style);
     }
 
     /**
@@ -541,14 +813,18 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      * picks, so the mask traces the same surface the scene depth holds. O(highlighted); statics
      * resolve through the set's entity map, skins through this frame's short skin list.
      */
-    private function prepareOutline(Entities $entities, RenderContext $ctx, OutlineData $mailbox) : void
+    private function prepareOutline(Entities $entities, RenderContext $ctx) : bool
     {
         CameraData $view = guard $ctx->frame->find<CameraData>() else {
-            return;
+            return false;
         }
+        CpuModelViews $cpu = guard $this->cpu else {
+            return $this->outlineBox($entities);
+        }
+
         visu::profile::begin('outline');
-        $this->rigid->outlineDca->clearInstances();
-        $this->skinned->outlineDca->clearInstances();
+        $cpu->outlineBegin();
+        CpuDrawTuning $tuning = $this->tuning();
         Vec3 $eye = $view->cullPosition;
         float32 $alpha = $ctx->compensation;
         bool $any = false;
@@ -557,12 +833,12 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
             // the mask program reads the style slot from the tint's red channel
             Vec4 $tag = Vec4($mark->style as float32, 0.0f, 0.0f, 1.0f);
             Entity $e = $mark->entity;
-            int32 $slot = $this->statics->find($e);
+            int32 $slot = $cpu->statics->find($e);
             if ($slot >= 0) {
-                StaticInstance $inst = $this->statics->get($slot as uint32);
+                StaticInstance $inst = $cpu->statics->get($slot as uint32);
                 if ($inst->live) {
-                    ModelHandles $h = $this->models[$inst->handles as usize];
-                    $this->submitVisible($this->rigid->outlineDca, $h, $inst->world, $inst->bounds, ModelInstanceData($tag), $inst->lodBias, $eye, false);
+                    ModelHandles $h = $this->tables->models[$inst->handles as usize];
+                    $cpu->outlineRigid($h, $inst->world, $inst->bounds, ModelInstanceData($tag), $inst->lodBias, $eye, $tuning);
                     $box = outlineUnion($box, $inst->bounds, $any);
                     $any = true;
                 }
@@ -570,37 +846,84 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
                 continue;
             }
 
-            if ($this->dynamicOf->has($e) && $entities->has<DynamicModel>($e)) {
-                ModelHandles $h = $this->models[$this->dynamicOf[$e] as usize];
-                DynamicModel& $dynamic = $entities->get<DynamicModel>($e);
-                Transform& $t = $entities->get<Transform>($e);
-                Mat4 $world = $t->world($entities, $alpha);
-                AABB $bounds = $h->model->bounds->transformed($world);
-                $this->submitVisible($this->rigid->outlineDca, $h, $world, $bounds, ModelInstanceData($tag), $dynamic->lodBias, $eye, false);
-                $box = outlineUnion($box, $bounds, $any);
-                $any = true;
+            if ($this->records->contains($e) && $this->records->get($e)->kind == ModelKind::dynamic) {
+                ModelRecord $rec = $this->records->get($e);
+                DynamicDraw $dyn = $this->tables->dynamics[$rec->slot as usize];
+                if (!$dyn->hidden) {
+                    ModelHandles $h = $this->tables->models[$rec->handles as usize];
+                    $cpu->outlineRigid($h, $dyn->world, $dyn->bounds, ModelInstanceData($tag), $dyn->lodBias, $eye, $tuning);
+                    $box = outlineUnion($box, $dyn->bounds, $any);
+                    $any = true;
+                }
+
                 continue;
             }
 
-            foreach ($this->skinDraws as $skin) {
+            foreach ($this->tables->skins as $skin) {
                 if ($skin->entity != $e) {
                     continue;
                 }
 
-                ModelHandles $h = $this->models[$skin->handles as usize];
+                ModelHandles $h = $this->tables->models[$skin->handles as usize];
                 SkinInstanceData $payload = SkinInstanceData($tag, Vec4($skin->base, 0.0f, 0.0f, 0.0f));
-                $this->submitVisible($this->skinned->outlineDca, $h, $skin->world, $skin->bounds, $payload, $skin->lodBias, $eye, false);
+                $cpu->outlineSkinned($h, $skin->world, $skin->bounds, $payload, $skin->lodBias, $eye, $tuning);
                 $box = outlineUnion($box, $skin->bounds, $any);
                 $any = true;
             }
         }
 
-        $this->rigid->buildOutline($view->cullFrustum, $eye);
-        $this->skinned->buildOutline($view->cullFrustum, $eye);
-        visu::profile::end();
-        if ($any && ($this->rigid->outlines() || $this->skinned->outlines())) {
-            $mailbox->add($this, $box);
+        foreach ($this->previews as $ghost) {
+            Vec4 $tag = Vec4($ghost->style as float32, 0.0f, 0.0f, 1.0f);
+            int32 $n = $ghost->form->count();
+            int32 $i = 0;
+
+            while ($i < $n) {
+                int32 $handles = $this->previewHandles($ghost->form, $i);
+                $i = $i + 1;
+
+                if ($handles < 0) {
+                    continue;
+                }
+
+                ModelHandles $h = $this->tables->models[$handles as usize];
+
+                if ($h->model->skinned()) {
+                    continue;
+                }
+
+                Mat4 $world = $ghost->root * $ghost->form->locals[($i - 1) as usize];
+                AABB $bounds = $h->model->bounds->transformed($world);
+                $cpu->outlineRigid($h, $world, $bounds, ModelInstanceData($tag), 1.0f, $eye, $tuning);
+                $box = outlineUnion($box, $bounds, $any);
+                $any = true;
+            }
         }
+
+        bool $drawn = $cpu->outlineBuild($view->cullFrustum, $eye);
+        visu::profile::end();
+        if ($any && $drawn) {
+            $this->outlined = $box;
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Part `$i`'s handle slot, looked up once per form. Called in `fill`, after `ensurePasses`,
+     * where `acquire` may register a model; the bank already holds it from `previewForm`.
+     */
+    private function previewHandles(PreviewForm $form, int32 $i) : int32
+    {
+        int32 $h = $form->handles[$i as usize];
+
+        if ($h != PREVIEW_UNRESOLVED) {
+            return $h;
+        }
+
+        $h = $this->acquire($form->models[$i as usize]);
+        $form->handles[$i as usize] = $h;
+        return $h;
     }
 
     public function name() : string
@@ -609,295 +932,90 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
     }
 
     /**
+     * The glass the camera's cull kept, over the lit scene.
+     */
+    public function blend(RenderContext $ctx, RenderEncoder $enc) : void
+    {
+        SceneDrawList $list = .pane;
+        if ($ctx->frame->find<GlassFoundData>() != null) {
+            $list = .paneTraced;
+        }
+
+        $this->scene->drawMain($enc, SCENE_PASS_CAMERA, $this->passes, $list);
+    }
+
+    /**
+     * Where that glass is, for the rays off it.
+     */
+    public function form(RenderContext $ctx, RenderEncoder $enc) : void
+    {
+        $this->scene->drawMain($enc, SCENE_PASS_CAMERA, $this->passes, .paneForm);
+    }
+
+    /**
      * Cull, pick LODs, build the batches and record them into the geometry pass's encoder.
      * No-op before CameraSystem published.
      */
     public function record(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
     {
-        Entities $entities = guard $this->filling else {
-            return .ok;
-        }
         CameraData $camera = guard $ctx->frame->find<CameraData>() else {
             return .ok;
         }
-        if (!$this->rigid->ready()) {
+        $enc->upload($this->renderer->parallax->uniforms($ctx->frame->find<KeyLightData>()), slot: 3);
+        CpuModelViews? $views = $this->cpu;
+        if ($views != null) {
+            CpuModelViews $cpu = guard $views;
+            if (!$cpu->rigid->ready()) {
+                return .ok;
+            }
+
+            $this->lines->clear();
+            $cpu->record($enc, $this->bank, $camera, $this->lines, $this->tuning(), $this->scene->palette);
+            $this->drawLines($enc);
             return .ok;
         }
 
-        visu::profile::begin('cull');
-        $this->submitAll($entities, $camera->cullFrustum, $camera->cullPosition, $ctx->compensation);
-        $this->rigid->dca->build($camera->cullFrustum, $camera->cullPosition);
-        $this->skinned->dca->build($camera->cullFrustum, $camera->cullPosition);
+        $this->lines->clear();
         if ($camera->cullFrozen) {
             $this->lines->frustum($camera->cullCorners(), Vec4(1.00f, 0.85f, 0.15f, 1.0f));
             $this->lines->cross($camera->cullPosition, 4.0f);
         }
 
-        visu::profile::end();
-        bool $geometry = $this->rigid->dca->commandCount() > 0;
-        bool $skins = $this->skinned->dca->commandCount() > 0;
-        if (!$geometry && !$skins && $this->lines->empty()) {
-            return .ok;
+        if ($this->scene->showChunks) {
+            $this->drawChunks();
         }
 
         visu::profile::begin('draw');
-        if ($geometry) {
-            $this->rigid->draw($enc, $this->bank);
-        }
-
-        if ($skins) {
-            visu::profile::begin('skinned');
-            $this->bindPalette($enc);
-            $this->skinned->draw($enc, $this->bank);
-            visu::profile::end();
-        }
-
+        // the cut-out classes' depth first, then every class shades
+        $this->scene->drawMain($enc, SCENE_PASS_CAMERA, $this->passes, .cameraDepth);
+        $this->scene->drawMain($enc, SCENE_PASS_CAMERA, $this->passes, .camera);
+        $this->strands->record($enc, $this->bank, $this->scene->palette, $this->passes->motion);
         $this->drawLines($enc);
         visu::profile::end();
         return .ok;
     }
 
     /**
-     * Cull against each cascade frustum, pick LODs from the play camera. The light eye sits far
-     * up the sun ray, so distance from there would put every model at its coarsest level.
-     * Statics are octree-queried per cascade; dynamics are walked once.
+     * The CPU views' knobs as this system holds them.
      */
-    public function prepareShadows(
-        Entities $entities,
-        RenderContext $ctx,
-        const ShadowCascade[5]& $cascades
-    ) : void
+    private const function tuning() : CpuDrawTuning
     {
-        $this->ensurePasses();
-        CameraData $view = guard $ctx->frame->find<CameraData>() else {
-            return;
-        }
-        visu::profile::begin('cull');
-        $this->rigid->clearShadows();
-        $this->skinned->clearShadows();
-        Vec3 $eye = $view->cullPosition;
-        float32 $alpha = $ctx->compensation;
-        int32 $i = 0;
-        while ($i < SHADOW_CASCADES) {
-            ShadowCascade $cascade = $cascades[$i];
-            DrawCallAssembler<ModelInstanceData> $dca = $this->rigid->shadowDca[$i as usize];
-            $this->statics->query($cascade->frustum);
-            array<uint32> $ids = $this->statics->visible();
-            foreach ($ids as $id) {
-                StaticInstance $inst = $this->statics->get($id);
-                if (!$inst->live) {
-                    continue;
-                }
-
-                ModelHandles $h = $this->models[$inst->handles as usize];
-                if (!$h->anyCast) {
-                    continue;
-                }
-
-                $this->submitVisible($dca, $h, $inst->world, $inst->bounds, ModelInstanceData($inst->tint), $inst->lodBias, $eye, false, shadow: true);
-            }
-
-            $i = $i + 1;
-        }
-
-        foreach ($this->dynamicDraws as $dyn) {
-            ModelHandles $h = $this->models[$dyn->handles as usize];
-            if (!$h->anyCast) {
-                continue;
-            }
-
-            $i = 0;
-            while ($i < SHADOW_CASCADES) {
-                if ($cascades[$i]->frustum->contains($dyn->bounds)) {
-                    $this->submitVisible(
-                        $this->rigid->shadowDca[$i as usize],
-                        $h,
-                        $dyn->world,
-                        $dyn->bounds,
-                        ModelInstanceData($dyn->tint),
-                        $dyn->lodBias,
-                        $eye,
-                        false,
-                        shadow: true
-                    );
-                }
-
-                $i = $i + 1;
-            }
-        }
-
-        foreach ($this->skinDraws as $skin) {
-            ModelHandles $h = $this->models[$skin->handles as usize];
-            SkinInstanceData $payload = SkinInstanceData($skin->tint, Vec4($skin->base, 0.0f, 0.0f, 0.0f));
-            $i = 0;
-            while ($i < SHADOW_CASCADES) {
-                if ($cascades[$i]->frustum->contains($skin->bounds)) {
-                    $this->submitVisible(
-                        $this->skinned->shadowDca[$i as usize],
-                        $h,
-                        $skin->world,
-                        $skin->bounds,
-                        $payload,
-                        $skin->lodBias,
-                        $eye,
-                        false,
-                        shadow: true
-                    );
-                }
-
-                $i = $i + 1;
-            }
-        }
-
-        $this->rigid->buildShadows($cascades, $eye);
-        $this->skinned->buildShadows($cascades, $eye);
-        visu::profile::end();
+        return CpuDrawTuning($this->lodBias, $this->showBounds, $this->showOctree, $this->renderer->parallax->enabled);
     }
 
     /**
-     * Models whose bounds meet each shadow lamp, binned into that lamp's six faces.
-     * LOD stays on the play camera, the same rule as the sun cascades. Grass is not
-     * in this system.
-     */
-    public function preparePointShadows(Entities $entities, RenderContext $ctx, PointLightFrame $lights) : void
-    {
-        if ($lights->pack->shadows <= 0) {
-            return;
-        }
-
-        $this->ensurePasses();
-        CameraData $view = guard $ctx->frame->find<CameraData>() else {
-            return;
-        }
-        visu::profile::begin('cull');
-        $this->rigid->clearPoints();
-        $this->skinned->clearPoints();
-        Vec3 $eye = $view->cullPosition;
-        int32 $lamps = $lights->pack->shadows;
-        int32 $s = 0;
-        while ($s < $lamps) {
-            Vec3 $center = $lights->pack->shadowAt[$s];
-            float32 $radius = $lights->pack->shadowFar[$s];
-            Vec3 $extent = Vec3($radius, $radius, $radius);
-            AABB $box = AABB($center - $extent, $center + $extent);
-            $this->statics->query($box);
-            array<uint32> $ids = $this->statics->visible();
-            foreach ($ids as $id) {
-                StaticInstance $inst = $this->statics->get($id);
-                if (!$inst->live) {
-                    continue;
-                }
-
-                ModelHandles $h = $this->models[$inst->handles as usize];
-                if (!$h->anyCast || !pointSphereHits($inst->bounds, $center, $radius)) {
-                    continue;
-                }
-
-                $this->submitPoint($this->rigid, $h, $inst->world, $inst->bounds, ModelInstanceData($inst->tint), $inst->lodBias, $eye, $lights, $s);
-            }
-
-            foreach ($this->dynamicDraws as $dyn) {
-                ModelHandles $h = $this->models[$dyn->handles as usize];
-                if (!$h->anyCast || !pointSphereHits($dyn->bounds, $center, $radius)) {
-                    continue;
-                }
-
-                $this->submitPoint($this->rigid, $h, $dyn->world, $dyn->bounds, ModelInstanceData($dyn->tint), $dyn->lodBias, $eye, $lights, $s);
-            }
-
-            foreach ($this->skinDraws as $skin) {
-                ModelHandles $h = $this->models[$skin->handles as usize];
-                if (!$h->anyCast || !pointSphereHits($skin->bounds, $center, $radius)) {
-                    continue;
-                }
-
-                SkinInstanceData $payload = SkinInstanceData($skin->tint, Vec4($skin->base, 0.0f, 0.0f, 0.0f));
-                $this->submitPoint($this->skinned, $h, $skin->world, $skin->bounds, $payload, $skin->lodBias, $eye, $lights, $s);
-            }
-
-            $s = $s + 1;
-        }
-
-        int32 $layers = $lamps * CUBE_FACE_COUNT;
-        int32 $layer = 0;
-        while ($layer < $layers) {
-            PointFace $face = $lights->cameras[$layer];
-            $this->rigid->buildPoint($layer, $face->frustum, $eye);
-            $this->skinned->buildPoint($layer, $face->frustum, $eye);
-            $layer = $layer + 1;
-        }
-
-        visu::profile::end();
-    }
-
-    /**
-     * Models inside the mirror sphere and above the plane. LOD stays on the play camera.
+     * The CPU views' mirror lists for `$water`; the GPU views cull the mirror themselves.
      */
     public function prepareReflection(Entities $entities, RenderContext $ctx, WaterFrame $water) : void
     {
-        if ($water->mirrorIndex < 0) {
+        CpuModelViews $cpu = guard $this->cpu else {
             return;
         }
-
         $this->ensurePasses();
         CameraData $view = guard $ctx->frame->find<CameraData>() else {
             return;
         }
-        visu::profile::begin('reflect/cull');
-        $this->rigid->clearReflect();
-        $this->skinned->clearReflect();
-        WaterDraw $chosen = $water->draws[$water->mirrorIndex as usize];
-        Vec3 $eye = $view->cullPosition;
-        Vec3 $origin = $chosen->origin;
-        float32 $radius = $chosen->radius;
-        Plane $plane = $chosen->plane;
-        Frustum $frustum = $water->camera->cullFrustum;
-        $this->statics->query($frustum);
-        array<uint32> $ids = $this->statics->visible();
-        foreach ($ids as $id) {
-            StaticInstance $inst = $this->statics->get($id);
-            if (!$inst->live || !waterAbove($inst->bounds, $plane)) {
-                continue;
-            }
-
-            if (length($inst->bounds->closest($origin) - $origin) > $radius) {
-                continue;
-            }
-
-            ModelHandles $h = $this->models[$inst->handles as usize];
-            $this->submitVisible($this->rigid->reflectDca, $h, $inst->world, $inst->bounds, ModelInstanceData($inst->tint), $inst->lodBias, $eye, false);
-        }
-
-        foreach ($this->dynamicDraws as $dyn) {
-            if (!waterAbove($dyn->bounds, $plane)) {
-                continue;
-            }
-
-            if (length($dyn->bounds->closest($origin) - $origin) > $radius) {
-                continue;
-            }
-
-            ModelHandles $h = $this->models[$dyn->handles as usize];
-            $this->submitVisible($this->rigid->reflectDca, $h, $dyn->world, $dyn->bounds, ModelInstanceData($dyn->tint), $dyn->lodBias, $eye, false);
-        }
-
-        foreach ($this->skinDraws as $skin) {
-            if (!waterAbove($skin->bounds, $plane)) {
-                continue;
-            }
-
-            if (length($skin->bounds->closest($origin) - $origin) > $radius) {
-                continue;
-            }
-
-            ModelHandles $h = $this->models[$skin->handles as usize];
-            SkinInstanceData $payload = SkinInstanceData($skin->tint, Vec4($skin->base, 0.0f, 0.0f, 0.0f));
-            $this->submitVisible($this->skinned->reflectDca, $h, $skin->world, $skin->bounds, $payload, $skin->lodBias, $eye, false);
-        }
-
-        $this->rigid->buildReflect($frustum, $eye);
-        $this->skinned->buildReflect($frustum, $eye);
-        visu::profile::end();
+        $cpu->prepareReflection($view, $water, $this->tuning());
     }
 
     /**
@@ -905,115 +1023,20 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      */
     public function reflect(RenderContext $ctx, RenderEncoder $enc) : void
     {
-        if ($this->rigid->reflects()) {
-            $this->rigid->drawReflect($enc, $this->bank);
+        CpuModelViews $cpu = guard $this->cpu else {
+            $this->scene->drawMain($enc, SCENE_PASS_MIRROR, $this->passes, .mirror);
+            return;
         }
-
-        if ($this->skinned->reflects()) {
-            $this->bindPalette($enc);
-            $this->skinned->drawReflect($enc, $this->bank);
-        }
+        $cpu->reflect($enc, $this->bank, $this->scene->palette);
     }
 
     /**
-     * Draw the list `prepareShadows` built into an open cascade encoder.
+     * Draw this cascade's casters from the GPU scene into an open cascade encoder.
      */
     public function cast(RenderContext $ctx, RenderEncoder $enc, const ShadowCascade& $cascade) : void
     {
-        int32 $index = $cascade->index;
-        bool $rigid = $this->rigid->casts($index);
-        bool $skins = $this->skinned->casts($index);
-        if (!$rigid && !$skins) {
-            return;
-        }
-
         $enc->upload($cascade->uniforms, slot: 1);
-        if ($rigid) {
-            $this->rigid->cast($enc, $this->bank, $index);
-        }
-
-        if ($skins) {
-            $this->bindPalette($enc);
-            $this->skinned->cast($enc, $this->bank, $index);
-        }
-    }
-
-    /**
-     * Draw one lamp face from the lists `preparePointShadows` built.
-     */
-    public function castPoint(RenderContext $ctx, RenderEncoder $enc, int32 $layer, const PointFace& $face) : void
-    {
-        bool $rigid = $this->rigid->castsPoint($layer);
-        bool $skins = $this->skinned->castsPoint($layer);
-        if (!$rigid && !$skins) {
-            return;
-        }
-
-        $enc->upload($face->uniforms, slot: 1);
-        if ($rigid) {
-            $this->rigid->castPoint($enc, $this->bank, $layer);
-        }
-
-        if ($skins) {
-            $this->bindPalette($enc);
-            $this->skinned->castPoint($enc, $this->bank, $layer);
-        }
-    }
-
-    private function submitPoint<P>(
-        ModelLane<P> $lane,
-        ModelHandles $h,
-        const Mat4& $world,
-        const AABB& $bounds,
-        P $payload,
-        float32 $lodBias,
-        Vec3 $eye,
-        PointLightFrame $lights,
-        int32 $lamp
-    ) : void
-    {
-        int32 $f = 0;
-        while ($f < CUBE_FACE_COUNT) {
-            int32 $layer = $lamp * CUBE_FACE_COUNT + $f;
-            PointFace $face = $lights->cameras[$layer];
-            if ($face->frustum->contains($bounds)) {
-                $this->submitVisible(
-                    $lane->pointDca[$layer as usize],
-                    $h,
-                    $world,
-                    $bounds,
-                    $payload,
-                    $lodBias,
-                    $eye,
-                    false,
-                    shadow: true
-                );
-            }
-
-            $f = $f + 1;
-        }
-    }
-
-    /**
-     * Copy this frame's palette into the ring the first time a pass needs it, then bind that
-     * slice at slot 2. Later passes of the frame rebind the same slice.
-     */
-    private function bindPalette(RenderEncoder $enc) : void
-    {
-        if ($this->palette->count() == 0) {
-            return;
-        }
-
-        TransientSlice $slice = guard $this->paletteSlice else {
-            uint64 $bytes = ($this->palette->count() as uint64) * (mem::size<Vec4>() as uint64);
-            TransientSlice $fresh = $this->bank->device->allocTransient($bytes, $this->bank->device->limits()->uniformAlign);
-            ptr<const uint8> $src = ptr<const uint8>(&$this->palette[0]);
-            mem::copy<uint8>(ptr<uint8>($fresh->data:$), ptr<uint8>($src:$), $bytes);
-            $this->paletteSlice = $fresh;
-            $enc->bindUniform(SKIN_PALETTE_SLOT, $fresh);
-            return;
-        }
-        $enc->bindUniform(SKIN_PALETTE_SLOT, $slice);
+        $this->scene->drawCascade($enc, $cascade->index);
     }
 
     /**
@@ -1035,12 +1058,18 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
 
     public const function commandCount() : int32
     {
-        return $this->rigid->dca->commandCount() + $this->skinned->dca->commandCount();
+        CpuModelViews $cpu = guard $this->cpu else {
+            return 0;
+        }
+        return $cpu->commandCount();
     }
 
     public const function frustumCulled() : int32
     {
-        return $this->rigid->dca->culledCount() + $this->skinned->dca->culledCount();
+        CpuModelViews $cpu = guard $this->cpu else {
+            return 0;
+        }
+        return $cpu->frustumCulled();
     }
 
     /**
@@ -1048,172 +1077,800 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      */
     internal function printStatus(DebugConsole $console) : void
     {
-        int32 $commands = $this->commandCount();
-        int32 $culled = $this->frustumCulled();
-        int32 $models = $this->models->count() as int32;
-        int32 $statics = $this->statics->count;
-        $console->writeLine("model: {$models} models, {$statics} static, {$this->dynamicCount} dynamic, {$this->skinnedCount} skinned");
+        int32 $models = $this->tables->models->count() as int32;
+        int32 $statics = $this->staticCount();
         int32 $rowCap = SKIN_PALETTE_ROWS;
+        CpuModelViews? $views = $this->cpu;
+        if ($views == null) {
+            int32 $rows = $this->scene->rowCount();
+            int32 $active = $this->scene->activeCount();
+            int32 $moving = $this->scene->moverCount();
+            $console->writeLine("model: {$models} models, {$statics} static, {$this->tables->dynamics->count()} dynamic, {$this->skinnedCount} skinned");
+            $console->writeLine("model: gpu views, {$rows} scene rows, {$active} active, {$moving} moving (see `scene`)");
+            $console->writeLine("model: palette {$this->paletteRows}/{$rowCap} rows, {$this->paletteDropped} skins dropped");
+            $console->writeLine("model: bias {$this->lodBias}, overlay {$this->lines->count()} segments");
+            $console->writeLine("model: {$this->bank->lateModels} models decoded in a displayed frame");
+            return;
+        }
+
+        CpuModelViews $cpu = guard $views;
+        int32 $commands = $cpu->commandCount();
+        int32 $culled = $cpu->frustumCulled();
+        $console->writeLine("model: {$models} models, {$statics} static, {$cpu->dynamicCount} dynamic, {$this->skinnedCount} skinned");
         $console->writeLine("model: palette {$this->paletteRows}/{$rowCap} rows, {$this->paletteDropped} skins dropped");
-        $console->writeLine("model: {$this->submitted} submitted, {$this->distanceCulled} past cull distance, {$culled} frustum culled, {$commands} draws");
+        $console->writeLine("model: {$cpu->submitted} submitted, {$cpu->distanceCulled} past cull distance, {$culled} frustum culled, {$commands} draws");
         string $hist = '';
         int32 $i = 0;
         while ($i < MODEL_MAX_LODS) {
-            int32 $n = $this->lodHistogram[$i as usize];
+            int32 $n = $cpu->lodHistogram[$i as usize];
             $hist->append(" lod{$i}={$n}");
             $i = $i + 1;
         }
 
         $console->writeLine("model: bias {$this->lodBias}{$hist}");
         int32 $segments = $this->lines->count();
-        int32 $cells = $this->statics->nodeCount();
+        int32 $cells = $cpu->statics->nodeCount();
         $console->writeLine("model: octree {$cells} cells, overlay {$segments} segments");
+        $console->writeLine("model: {$this->bank->lateModels} models decoded in a displayed frame");
     }
 
-    internal function setBounds(DebugConsole $console, bool $on) : void
+    internal function setBounds(bool $on) : void
     {
         $this->showBounds = $on;
         flags()->set('model.bounds', FlagValue::boolean($on));
         $this->flagsSeen = flags()->version;
-        if ($on) {
-            $console->writeLine('model: bounds on, green lod0 through magenta lod4');
-            return;
-        }
-
-        $console->writeLine('model: bounds off');
     }
 
-    internal function setOctree(DebugConsole $console, bool $on) : void
+    internal function setOctree(bool $on) : void
     {
         $this->showOctree = $on;
         flags()->set('model.octree', FlagValue::boolean($on));
         $this->flagsSeen = flags()->version;
-        if ($on) {
-            $console->writeLine('model: octree on');
-            return;
-        }
-
-        $console->writeLine('model: octree off');
     }
 
-    internal function setLodBias(DebugConsole $console, float32 $bias) : void
+    internal function setLodBias(float32 $bias) : void
     {
         if ($bias <= 0.0f) {
-            $console->writeLine('model: lod bias must be positive');
             return;
         }
 
         $this->lodBias = $bias;
         flags()->set('model.lod', FlagValue::floating($bias as float64));
         $this->flagsSeen = flags()->version;
-        $console->writeLine("model: lod bias {$bias}");
     }
 
-    internal function setWireframe(DebugConsole $console, bool $on) : void
+    public function setWireframe(bool $on) : void
     {
         $this->wireframe = $on;
-        $this->rigid->reset();
-        $this->skinned->reset();
+        $this->cpu?->reset();
+        $this->passes->reset($on);
         flags()->set('model.wire', FlagValue::boolean($on));
         $this->flagsSeen = flags()->version;
-        if ($on) {
-            $console->writeLine('model: wire');
-            return;
-        }
-
-        $console->writeLine('model: fill');
     }
 
     /**
-     * Load models for components that arrived since last fill, and place new statics.
+     * `$e` gained a model component drawing `$model`: its row is placed at the next fill. Outside a
+     * frame the model is decoded now (a map hit after the first); inside one it waits for the
+     * fill, where the bank logs it as a late decode. `$first` places it ahead of everything that
+     * waits, and so does arriving inside a frame: somebody just put it there.
      */
-    private function acquireAll(Entities $entities) : void
+    internal function arrive(Entity $e, const string& $model, first: bool $first = false) : void
     {
-        foreach ($entities->view<StaticModel>() as $id => &$static) {
-            if ($this->statics->has($id)) {
-                continue;
+        if ($first || $this->bank->device->inFrame()) {
+            $this->urgent[] = $e;
+        } else {
+            $this->arrivals[] = $e;
+        }
+
+        if (!$this->bank->device->inFrame()) {
+            $this->acquire($model);
+        }
+    }
+
+    /**
+     * `$e`'s transform or model component was edited: its row is rewritten exactly at the next
+     * fill. A burst of edits of one entity is one rewrite.
+     */
+    internal function refresh(Entity $e) : void
+    {
+        $this->queueRefresh($e);
+    }
+
+    /**
+     * Queue `$e` for an exact rewrite at the next fill, once. An entity not acquired yet is
+     * queued without the mark; `applyRefreshes` skips it if it never arrives.
+     */
+    private function queueRefresh(Entity $e) : void
+    {
+        if ($this->records->contains($e)) {
+            ModelRecord& $rec = $this->records->get($e);
+            if ($rec->refreshQueued) {
+                return;
             }
 
+            $rec->refreshQueued = true;
+        }
+
+        $this->refreshes[] = $e;
+    }
+
+    /**
+     * Have the model just attached to `$e` drawn with the next frame, whatever else still waits: it
+     * takes the place of one that is on screen.
+     */
+    public function hasten(Entity $e) : void
+    {
+        $this->urgent[] = $e;
+    }
+
+    /**
+     * Models that were placed and are not drawn yet: they come in over the next frames.
+     */
+    public const function waiting() : int32
+    {
+        return (($this->arrivals->count() - $this->arrivalsRead) + ($this->urgent->count() - $this->urgentRead)) as int32;
+    }
+
+    /**
+     * Acquire up to `MODEL_ACQUIRE_BUDGET` arrivals: a row, the model's handles, and the static
+     * set or the dynamic draw list. An arrival that is gone, or already acquired, is skipped.
+     */
+    private function acquireArrivals(Entities $entities) : void
+    {
+        usize $n = $this->arrivals->count();
+        usize $ahead = $this->urgent->count();
+        if ($this->arrivalsRead >= $n && $ahead == 0) {
+            return;
+        }
+
+        int32 $taken = 0;
+        bool $timed = !visu::runtime::clockPinned();
+        time::instant $start = time::instant::now();
+        while (($this->urgentRead < $ahead || $this->arrivalsRead < $n) && $taken < MODEL_ACQUIRE_BUDGET) {
+            Entity $e = Entity::none();
+            if ($this->urgentRead < $ahead) {
+                $e = $this->urgent[$this->urgentRead];
+                $this->urgentRead = $this->urgentRead + 1;
+            } else {
+                $e = $this->arrivals[$this->arrivalsRead];
+                $this->arrivalsRead = $this->arrivalsRead + 1;
+            }
+
+            if ($entities->valid($e) && !$this->records->contains($e)) {
+                $this->acquireEntity($entities, $e);
+                $taken = $taken + 1;
+                if ($timed && ($taken % MODEL_ACQUIRE_CHECK) == 0) {
+                    time::instant $now = time::instant::now();
+                    float64 $ms = (($now - $start)->as_nanos() as float64) / 1000000.0;
+                    if ($ms > MODEL_ACQUIRE_MS) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if ($this->urgentRead >= $ahead) {
+            $this->urgent->clear();
+            $this->urgentRead = 0;
+        }
+
+        if ($this->arrivalsRead >= $n) {
+            $this->arrivals->clear();
+            $this->arrivalsRead = 0;
+        }
+    }
+
+    private function acquireEntity(Entities $entities, Entity $e) : void
+    {
+        if ($entities->has<StaticModel>($e)) {
+            StaticModel& $static = $entities->get<StaticModel>($e);
             int32 $handles = $this->acquire($static->model);
             if ($handles < 0) {
-                continue;
+                return;
             }
 
-            Transform& $t = $entities->get<Transform>($id);
-            ModelHandles $h = $this->models[$handles as usize];
-            $h->users = $h->users + 1;
-            Mat4 $world = $t->world($entities);
-            $this->statics->place(
-                $id,
-                $handles,
-                $world,
-                $h->model->bounds->transformed($world),
-                $static->tint,
-                $static->lodBias
-            );
+            ModelHandles $h = $this->tables->models[$handles as usize];
+            $this->addUser($handles);
+            Mat4 $world = $entities->get<Transform>($e)->world($entities);
+            AABB $bounds = $h->model->bounds->transformed($world);
+            int32 $slot = -1;
+            CpuModelViews? $cpu = $this->cpu;
+            if ($cpu != null) {
+                CpuModelViews $views = guard $cpu;
+                $slot = $views->statics->place($e, $handles, $world, $bounds, $static->tint, $static->lodScale());
+            }
+
+            int32 $row = $this->scene->acquire();
+            ModelRecord $rec = ModelRecord($row, $handles, ModelKind::statics, $slot, 0, false, true, 0, $this->outlineOf($e));
+            SceneRow $shown = $this->staticRow($rec, $static, $bounds, $h->anyCast);
+            $this->scene->write($row, $shown, $world);
+            $this->scene->change($bounds);
+            $this->records->attach($e, $rec);
+            $this->staticRecords = $this->staticRecords + 1;
+            return;
         }
 
-        foreach ($entities->view<DynamicModel>() as $id => &$dynamic) {
-            if ($this->dynamicOf->has($id)) {
-                continue;
-            }
-
+        if ($entities->has<DynamicModel>($e)) {
+            DynamicModel& $dynamic = $entities->get<DynamicModel>($e);
             int32 $handles = $this->acquire($dynamic->model);
             if ($handles < 0) {
-                continue;
+                return;
             }
 
-            $this->dynamicOf[$id] = $handles;
+            ModelHandles $h = $this->tables->models[$handles as usize];
             $this->addUser($handles);
+            Mat4 $world = $entities->get<Transform>($e)->world($entities);
+            AABB $bounds = $h->model->bounds->transformed($world);
+            int32 $slot = $this->tables->dynamics->count() as int32;
+            $this->tables->dynamics[] = DynamicDraw($e, $handles, $world, $bounds, $dynamic->tint, $dynamic->lodScale(), $dynamic->hidden);
+            int32 $row = $this->scene->acquire();
+            ModelRecord $rec = ModelRecord($row, $handles, ModelKind::dynamic, $slot, 0, false, !$dynamic->hidden, 0, $this->outlineOf($e));
+            $rec->linked = moverLinked($entities, $e);
+            // what is carried has no place of its own: `packCarried` shows it
+            bool $live = !$dynamic->hidden && !$entities->has<Carried>($e);
+            $this->scene->write($row, $this->rowFor($rec, $bounds, $dynamic->lodScale(), $dynamic->tint, 0.0f, $h->anyCast, false, $live), $world);
+            $this->records->attach($e, $rec);
+            if (!$dynamic->hidden && $h->anyCast) {
+                $this->scene->change($bounds);
+            }
+
+            return;
         }
 
-        foreach ($entities->view<SkinnedModel>() as $id => &$skin) {
-            if ($this->skinnedOf->has($id)) {
-                continue;
-            }
-
+        if ($entities->has<SkinnedModel>($e)) {
+            SkinnedModel& $skin = $entities->get<SkinnedModel>($e);
             int32 $handles = $this->acquire($skin->model);
             if ($handles < 0) {
-                continue;
+                return;
             }
 
-            if (!$this->models[$handles as usize]->model->skinned()) {
+            if (!$this->tables->models[$handles as usize]->model->skinned()) {
                 info("model: '{$skin->model}' has no skeleton; a SkinnedModel needs one");
-                $this->skinnedOf[$id] = -1;
-                continue;
+                return;
             }
 
-            $this->skinnedOf[$id] = $handles;
             $this->addUser($handles);
+            int32 $row = $this->scene->acquire();
+            // a skin is posed every frame: it lives in the active set
+            $this->scene->pin($row, true);
+            $this->records->attach($e, ModelRecord($row, $handles, ModelKind::skinned, $this->skins->count() as int32, 0, false, false, 0, $this->outlineOf($e)));
+            $this->skins[] = $e;
+            $this->skinTrails[] = SkinTrail(Mat4(), 0, -1);
         }
     }
 
     /**
-     * This frame's dynamics: each visible one's interpolated world and bounds, once. The
-     * cascades and the GBuffer pass read the list instead of walking the parent chains again.
-     * O(dynamics); the array keeps its capacity.
+     * Rewrite each edited entity's row exactly: a changed model id reacquires, a teleport or a
+     * retint rewrites in place. O(edits).
      */
-    private function packDynamics(Entities $entities, float32 $alpha) : void
+    private function applyRefreshes(Entities $entities) : void
     {
-        $this->dynamicDraws->clear();
-        if ($this->dynamicOf->count() == 0) {
+        if ($this->refreshes->count() == 0) {
             return;
         }
 
-        visu::profile::begin('dynamics');
-        foreach ($entities->view<DynamicModel>() as $id => &$dynamic) {
-            if ($dynamic->hidden || !$this->dynamicOf->has($id)) {
+        foreach ($this->refreshes as $e) {
+            if (!$entities->valid($e)) {
                 continue;
             }
 
-            int32 $handles = $this->dynamicOf[$id];
-            ModelHandles $h = $this->models[$handles as usize];
-            Transform& $t = $entities->get<Transform>($id);
-            Mat4 $world = $t->world($entities, $alpha);
-            $this->dynamicDraws[] = DynamicDraw($handles, $world, $h->model->bounds->transformed($world), $dynamic->tint, $dynamic->lodBias);
+            if (!$this->records->contains($e)) {
+                continue;
+            }
+
+            ModelRecord& $rec = $this->records->get($e);
+            $rec->refreshQueued = false;
+            if ($rec->kind == ModelKind::statics) {
+                $this->refreshStatic($entities, $e);
+            } else if ($rec->kind == ModelKind::dynamic) {
+                $this->refreshDynamic($entities, $e);
+            }
+        }
+
+        $this->refreshes->clear();
+    }
+
+    private function refreshStatic(Entities $entities, Entity $e) : void
+    {
+        ModelRecord $rec = $this->records->get($e);
+        StaticModel& $static = $entities->get<StaticModel>($e);
+        ModelHandles $h = $this->tables->models[$rec->handles as usize];
+        if (!$h->model->id->equals($static->model)) {
+            $this->release($e);
+            $this->acquireEntity($entities, $e);
+            return;
+        }
+
+        Mat4 $world = $entities->get<Transform>($e)->world($entities);
+        AABB $bounds = $h->model->bounds->transformed($world);
+        AABB $old = $bounds;
+        int32 $slot = -1;
+        CpuModelViews? $cpu = $this->cpu;
+        if ($cpu == null) {
+            $old = $this->scene->homeBox($rec->row);
+        } else {
+            CpuModelViews $views = guard $cpu;
+            $old = $views->statics->get($rec->slot as uint32)->bounds;
+            $views->statics->release($e);
+            $slot = $views->statics->place($e, $rec->handles, $world, $bounds, $static->tint, $static->lodScale());
+        }
+
+        SceneRow $shown = $this->staticRow($rec, $static, $bounds, $h->anyCast);
+        $this->scene->write($rec->row, $shown, $world);
+        // one that only looks different throws the shadow it threw
+        if ($old->min != $bounds->min || $old->max != $bounds->max) {
+            $this->scene->change($old);
+            $this->scene->change($bounds);
+        }
+        ModelRecord& $held = $this->records->get($e);
+        $held->slot = $slot;
+        $this->leaveMovingList($e);
+        $this->forgetMover($e);
+    }
+
+    private function refreshDynamic(Entities $entities, Entity $e) : void
+    {
+        ModelRecord $rec = $this->records->get($e);
+        DynamicModel& $dynamic = $entities->get<DynamicModel>($e);
+        ModelHandles $h = $this->tables->models[$rec->handles as usize];
+        if (!$h->model->id->equals($dynamic->model)) {
+            $this->release($e);
+            $this->acquireEntity($entities, $e);
+            return;
+        }
+
+        Mat4 $world = $entities->get<Transform>($e)->world($entities);
+        AABB $bounds = $h->model->bounds->transformed($world);
+        DynamicDraw& $draw = $this->tables->dynamics->at($rec->slot as usize);
+        bool $wasShown = !$draw->hidden;
+        AABB $old = $draw->bounds;
+        $draw->world = $world;
+        $draw->bounds = $bounds;
+        $draw->tint = $dynamic->tint;
+        $draw->lodBias = $dynamic->lodScale();
+        $draw->hidden = $dynamic->hidden;
+        bool $live = !$dynamic->hidden && !$entities->has<Carried>($e);
+        SceneRow $row = $this->rowFor($rec, $bounds, $dynamic->lodScale(), $dynamic->tint, 0.0f, $h->anyCast, false, $live);
+        $this->scene->write($rec->row, $row, $world);
+        // a mount or an unmount arrives as a move
+        $this->records->get($e)->linked = moverLinked($entities, $e);
+        $this->leaveMovingList($e);
+        // an exact move: every shadow it cast where it was and where it is now changes
+        $this->forgetMover($e);
+        if ($h->anyCast && $wasShown) {
+            $this->scene->change($old);
+        }
+
+        if ($h->anyCast && !$dynamic->hidden) {
+            $this->scene->change($bounds);
+        }
+    }
+
+    /**
+     * The move log since the last fill: each dynamic that moved in the latest update gets its
+     * row's previous and current world pose, once; one that moved only in an earlier update, and
+     * every moving row an update has run without, gets its exact pose and leaves the moving
+     * list. A moved entity inside an assembly brings every part of that assembly, since a part
+     * moves with any node above it (a sail with its hub). O(moved + parts of moved assemblies +
+     * stopped).
+     */
+    private function applyMoves(Entities $entities, Vec3 $eye) : void
+    {
+        $this->moved->clear();
+        $entities->moves($this->moveReader, $this->moved);
+        uint32 $update = $entities->updateIndex();
+        foreach ($this->moved as $e) {
+            if (!$entities->valid($e)) {
+                continue;
+            }
+
+            // a body or a car root (no parent, no assembly) is the whole move
+            if (!$this->movePart($entities, $e, $update, $eye)) {
+                continue;
+            }
+
+            Entity $root = assemblyRootOf($entities, $e);
+            if ($root == Entity::none()) {
+                continue;
+            }
+
+            if (!$this->expanded->contains($root)) {
+                $this->expanded->attach($root, -1);
+            }
+
+            int32& $seen = $this->expanded->get($root);
+            if ($seen == $this->moverFrame) {
+                continue;
+            }
+
+            $seen = $this->moverFrame;
+            $this->movePart($entities, $root, $update, $eye);
+            foreach ($this->partsOf($entities, $root) as $node) {
+                $this->movePart($entities, $node, $update, $eye);
+            }
+        }
+
+        // a row that moved in an older update than the one that just ran has come to rest
+        usize $i = 0;
+        while ($i < $this->movingUpdates->count()) {
+            if ($this->movingUpdates[$i] >= $update) {
+                $i = $i + 1;
+                continue;
+            }
+
+            $this->stopMoving($entities, $this->movingRecords[$i]);
+            $this->dropMoving($i);
+        }
+    }
+
+    /**
+     * One entity the log names, or a part of an assembly root it names: a dynamic that is
+     * shown takes its row's two poses. Statics and skins are written elsewhere.
+     */
+    private function movePart(Entities $entities, Entity $e, uint32 $update, Vec3 $eye) : bool
+    {
+        if (!$this->records->contains($e)) {
+            return true;
+        }
+
+        ModelRecord& $rec = $this->records->get($e);
+        if ($rec->kind == ModelKind::statics && $rec->movedIn != $update) {
+            $this->moveStatic($entities, $e, $update, $eye);
+            return $rec->linked;
+        }
+
+        if ($rec->kind != ModelKind::dynamic || $rec->movedIn == $update) {
+            return $rec->linked;
+        }
+
+        DynamicDraw& $draw = $this->tables->dynamics->at($rec->slot as usize);
+        if ($draw->hidden) {
+            return $rec->linked;
+        }
+
+        Transform& $t = $entities->get<Transform>($e);
+        ModelHandles $h = $this->tables->models[$rec->handles as usize];
+        // a root's world pose is its own; only a part under a parent needs the chain and a
+        // decomposition
+        Pose $wasPose = $t->previousPose();
+        Pose $nowPose = $t->pose();
+        AABB $bounds = poseBounds($h->model->bounds, $wasPose);
+        if ($t->parent != Entity::none()) {
+            Mat4 $was = $t->world($entities, 0.0f);
+            Mat4 $now = $t->world($entities);
+            $wasPose = decomposePose($was);
+            $nowPose = decomposePose($now);
+            $bounds = $h->model->bounds->transformed($was);
+            $bounds->extend($h->model->bounds->transformed($now));
+        } else {
+            $bounds->extend(poseBounds($h->model->bounds, $nowPose));
+        }
+        SceneRow $row = $this->rowFor($rec, $bounds, $draw->lodBias, $draw->tint, 0.0f, $h->anyCast, false, true);
+        $this->scene->write($rec->row, $row, moving: $wasPose, $nowPose);
+        $rec->movedIn = $update;
+        if ($this->cpu == null) {
+            // the GPU views read the swept box; the shadows change where the row was rewritten
+            $draw->bounds = $bounds;
+            $this->noteMover($e, $bounds, $h->anyCast, $eye, still: $this->scene->still);
+        }
+
+        $this->keepMoving($e, $rec, $update);
+        return $rec->linked;
+    }
+
+    /**
+     * Keep `$e` on the moving list for `$update`.
+     */
+    private function keepMoving(Entity $e, ModelRecord& $rec, uint32 $update) : void
+    {
+        if ($rec->moving) {
+            $this->movingUpdates[$rec->movingAt as usize] = $update;
+            return;
+        }
+
+        $rec->moving = true;
+        $rec->movingAt = $this->movingRecords->count() as int32;
+        $this->movingRecords[] = $e;
+        $this->movingUpdates[] = $update;
+    }
+
+    /**
+     * A placed model that is knocked over or carried off, moved through `Entities.move`: its row takes
+     * the two poses as a dynamic's does, in the look it was placed with, until an update leaves it
+     * alone. The CPU views know statics by their octree and place it anew each time.
+     */
+    private function moveStatic(Entities $entities, Entity $e, uint32 $update, Vec3 $eye) : void
+    {
+        ModelRecord& $rec = $this->records->get($e);
+        $rec->movedIn = $update;
+        if ($this->cpu != null) {
+            $this->refreshStatic($entities, $e);
+            return;
+        }
+
+        StaticModel& $static = $entities->get<StaticModel>($e);
+        ModelHandles $h = $this->tables->models[$rec->handles as usize];
+        if (!$h->model->id->equals($static->model)) {
+            // the queued refresh takes the new model first
+            return;
+        }
+
+        if (!$rec->moving) {
+            // the shadow it threw where it stood goes
+            $this->scene->change($this->scene->homeBox($rec->row));
+        }
+
+        Transform& $t = $entities->get<Transform>($e);
+        Mat4 $was = $t->world($entities, 0.0f);
+        Mat4 $now = $t->world($entities);
+        AABB $bounds = $h->model->bounds->transformed($was);
+        $bounds->extend($h->model->bounds->transformed($now));
+        SceneRow $row = $this->staticRow($rec, $static, $bounds, $h->anyCast);
+        $this->scene->write($rec->row, $row, moving: decomposePose($was), decomposePose($now));
+        $this->noteMover($e, $bounds, $h->anyCast, $eye, still: $this->scene->still);
+        $this->keepMoving($e, $rec, $update);
+    }
+
+    /**
+     * The row of a placed model in `$bounds`, look included.
+     */
+    private const function staticRow(const ModelRecord& $rec, const StaticModel& $static, const AABB& $bounds, bool $casts) : SceneRow
+    {
+        SceneRow $row = $this->rowFor($rec, $bounds, $static->lodScale(), $static->tint, 0.0f, $casts, false, true);
+        $row->surface = $static->surface;
+        $row->wear = $this->wearCode($static->wear);
+        $row->main = $static->shown;
+        $row->occludes = $static->occludes;
+        return $row;
+    }
+
+    /**
+     * A moving row comes to rest: its exact pose, one last shadow change where it stopped.
+     */
+    private function stopMoving(Entities $entities, Entity $e) : void
+    {
+        ModelRecord& $rec = $this->records->get($e);
+        $rec->moving = false;
+        ModelHandles $h = $this->tables->models[$rec->handles as usize];
+        Mat4 $world = $entities->get<Transform>($e)->world($entities);
+        AABB $bounds = $h->model->bounds->transformed($world);
+        if ($rec->kind == ModelKind::statics) {
+            $this->scene->write($rec->row, $this->staticRow($rec, $entities->get<StaticModel>($e), $bounds, $h->anyCast), $world);
+            $this->settleMover($e, $bounds, $h->anyCast);
+            return;
+        }
+
+        DynamicDraw& $draw = $this->tables->dynamics->at($rec->slot as usize);
+        $draw->world = $world;
+        $draw->bounds = $bounds;
+        $this->scene->write($rec->row, $this->rowFor($rec, $bounds, $draw->lodBias, $draw->tint, 0.0f, $h->anyCast, false, !$draw->hidden), $world);
+        $this->settleMover($e, $bounds, $h->anyCast);
+    }
+
+    /**
+     * Take `$e` off the moving list, if it is on it (an exact rewrite overtook its motion).
+     */
+    private function leaveMovingList(Entity $e) : void
+    {
+        ModelRecord& $rec = $this->records->get($e);
+        if (!$rec->moving) {
+            return;
+        }
+
+        $rec->moving = false;
+        $this->dropMoving($rec->movingAt as usize);
+    }
+
+    /**
+     * Swap-remove moving list entry `$i`, whose record has already left it; the entry moved into
+     * its place learns its new index. O(1).
+     */
+    private function dropMoving(usize $i) : void
+    {
+        Entity $gone = $this->movingRecords[$i];
+        $this->records->get($gone)->movingAt = -1;
+        usize $last = $this->movingRecords->count() - 1;
+        if ($i != $last) {
+            Entity $kept = $this->movingRecords[$last];
+            $this->movingRecords[$i] = $kept;
+            $this->movingUpdates[$i] = $this->movingUpdates[$last];
+            $this->records->get($kept)->movingAt = $i as int32;
+        }
+
+        $this->movingRecords->pop();
+        $this->movingUpdates->pop();
+    }
+
+    /**
+     * The CPU main view's worlds for the dynamics that are moving, at this frame's alpha, and
+     * their shadow change boxes. A resting dynamic keeps the world it was left with. O(moving).
+     */
+    private function interpolateMoving(Entities $entities, float32 $alpha, Vec3 $eye) : void
+    {
+        foreach ($this->movingRecords as $e) {
+            ModelRecord $rec = $this->records->get($e);
+            ModelHandles $h = $this->tables->models[$rec->handles as usize];
+            Mat4 $world = $entities->get<Transform>($e)->world($entities, $alpha);
+            AABB $bounds = $h->model->bounds->transformed($world);
+            DynamicDraw& $draw = $this->tables->dynamics->at($rec->slot as usize);
+            $draw->world = $world;
+            $draw->bounds = $bounds;
+            $this->noteMover($e, $bounds, $h->anyCast, $eye, still: $this->scene->still);
+        }
+    }
+
+    /**
+     * This frame's palette in the ring, and each posed skin's row. O(skins).
+     */
+    private function packMovers(RenderContext $ctx, Vec3 $eye, float32 $zoom, const LensView& $lens) : void
+    {
+        visu::profile::begin('movers');
+        $this->scene->palette = null;
+        $this->strands->begin();
+        if ($this->palette->rows->count() > 0) {
+            uint64 $row = mem::size<Vec4>() as uint64;
+            uint64 $own = ($this->palette->rows->count() as uint64) * $row;
+            uint64 $bytes = $own;
+            if ($this->previousOffset >= 0) {
+                $bytes = $own + ($this->previousPalette->rows->count() as uint64) * $row;
+            }
+            TransientSlice $slice = $this->bank->device->allocTransient($bytes, $this->bank->device->limits()->storageAlign);
+            $slice->write<Vec4>(ptr<const Vec4>(&$this->palette->rows[0]), $this->palette->rows->count());
+            if ($this->previousOffset >= 0) {
+                $slice->write<Vec4>(ptr<const Vec4>(&$this->previousPalette->rows[0]), $this->previousPalette->rows->count(), at: $own);
+            }
+            $this->scene->palette = $slice;
+        }
+
+        foreach ($this->tables->skins as $skin) {
+            ModelHandles $h = $this->tables->models[$skin->handles as usize];
+            ModelRecord& $rec = $this->records->get($skin->entity);
+            SceneRow $row = $this->rowFor($rec, $skin->bounds, $skin->lodBias, $skin->tint, $skin->base, $h->anyCast, true, true);
+            $row->main = $skin->shown;
+            if ($skin->shown) {
+                Mat4 $before = $skin->world;
+                uint32 $earlier = 0;
+                if ($skin->previousBase >= 0.0f) {
+                    $before = $skin->previousWorld;
+                    if ($this->previousOffset >= 0) {
+                        $earlier = ($this->previousOffset + ($skin->previousBase as int32) + 1) as uint32;
+                    }
+                }
+                $this->strands->collect($this->bank, $h->model, $skin->bounds, $eye, $zoom, $lens, $this->lodBias * $lens->coarse * $skin->lodBias, $skin->world, $before, $skin->base as uint32, $earlier);
+            }
+            if ($this->passes->motion && $skin->previousBase >= 0.0f) {
+                // last frame's palette rides after this frame's when it fitted; else only the root moved
+                if ($this->previousOffset >= 0) {
+                    $row->previousPalette = ($this->previousOffset as float32) + $skin->previousBase;
+                }
+                $this->scene->write($rec->row, $row, $skin->world, previous: $skin->previousWorld);
+            } else {
+                $this->scene->write($rec->row, $row, $skin->world);
+            }
+            $rec->shown = true;
+            $rec->frame = $this->moverFrame;
+            float32 $still = $this->scene->still;
+            if ($skin->close) {
+                $still = 0.0f;
+            }
+
+            $this->noteMover($skin->entity, $skin->bounds, $h->anyCast, $eye, still: $still);
+        }
+
+        // a skin that dropped out of the palette this frame draws nothing until it is back
+        foreach ($this->skins as $e) {
+            ModelRecord& $rec = $this->records->get($e);
+            if (!$rec->shown || $rec->frame == $this->moverFrame) {
+                continue;
+            }
+
+            $rec->shown = false;
+            ModelHandles $h = $this->tables->models[$rec->handles as usize];
+            $this->scene->restyle($rec->row, SceneRow($rec->handles, AABB(Vec3(0.0f), Vec3(0.0f)), 1.0f, Vec4(1.0f), 0.0f, $h->anyCast, true, false));
+            $this->forgetMover($e);
         }
 
         visu::profile::end();
+    }
+
+    /**
+     * What is carried, in the hands as this frame's skins hold them: its row exactly, with where it
+     * stood last frame. It goes with its bearer, out of the picture or into the shadows alone.
+     * O(carried).
+     */
+    private function packCarried(Entities $entities, float32 $alpha, Vec3 $eye) : void
+    {
+        foreach ($entities->view<Carried>() as $id => &$what) {
+            if (!$this->records->contains($id) || !$this->records->contains($what->skin)) {
+                continue;
+            }
+
+            ModelRecord& $rec = $this->records->get($id);
+            if ($rec->kind != ModelKind::dynamic) {
+                continue;
+            }
+
+            DynamicDraw& $draw = $this->tables->dynamics->at($rec->slot as usize);
+            ModelHandles $h = $this->tables->models[$rec->handles as usize];
+            ModelRecord $bearer = $this->records->get($what->skin);
+            SkinnedModel& $skin = $entities->get<SkinnedModel>($what->skin);
+            SkinPose? $pose = $skin->pose;
+            if ($draw->hidden || $pose == null || !$bearer->shown || $bearer->frame != $this->moverFrame) {
+                if ($what->seen >= 0) {
+                    $what->seen = -1;
+                    $this->scene->pin($rec->row, false);
+                    $this->scene->write($rec->row, $this->rowFor($rec, $draw->bounds, $draw->lodBias, $draw->tint, 0.0f, $h->anyCast, false, false), $draw->world);
+                    $this->scene->change($draw->bounds);
+                    $this->forgetMover($id);
+                }
+
+                continue;
+            }
+
+            SkinPose $held = guard $pose;
+            Mat4 $body = $entities->get<Transform>($what->skin)->world($entities, $alpha);
+            Mat4 $world = carriedAt($what, $body, $held->world[$what->joint as usize]);
+            AABB $bounds = $h->model->bounds->transformed($world);
+            SceneRow $row = $this->rowFor($rec, $bounds, $draw->lodBias, $draw->tint, 0.0f, $h->anyCast, false, true);
+            $row->main = $skin->shown;
+            $this->scene->pin($rec->row, true);
+            if ($this->passes->motion && $what->seen == $this->moverFrame - 1) {
+                $this->scene->write($rec->row, $row, $world, previous: $what->stood);
+            } else {
+                $this->scene->write($rec->row, $row, $world);
+            }
+
+            $draw->world = $world;
+            $draw->bounds = $bounds;
+            $what->stood = $world;
+            $what->seen = $this->moverFrame;
+            $this->noteMover($id, $bounds, $h->anyCast, $eye, still: $this->scene->still);
+        }
+    }
+
+    /**
+     * A caster that moved changes the point-light shadows under where it was drawn and where
+     * it is: at once near the eye, every `MOVER_SHADOW_EVERY` frames farther out (the flame
+     * flicker hides the lag) and every `MOVER_SHADOW_IDLE` while it hardly moves, then over the whole
+     * sweep so no stale shadow is left. `$still` is how far it may go and still count as hardly
+     * moving. O(1) a mover.
+     */
+    private function noteMover(Entity $e, const AABB& $bounds, bool $casts, Vec3 $eye, still: float32 $still) : void
+    {
+        if (!$casts) {
+            return;
+        }
+
+        if (!$this->tracks->contains($e)) {
+            $this->scene->change($bounds);
+            $this->tracks->attach($e, MoverTrack($bounds, $bounds, false, $this->moverFrame));
+            return;
+        }
+
+        MoverTrack& $track = $this->tracks->get($e);
+        if (!$track->moved) {
+            if ($track->drawn == $bounds) {
+                return;
+            }
+
+            $track->swept = $track->drawn;
+            $track->moved = true;
+        }
+
+        $track->swept->extend($bounds);
+
+        // each mover takes its turn on its own frame of the cycle, so the redraws spread out
+        bool $turn = (($this->moverFrame + ($e->fold() as int32)) % MOVER_SHADOW_EVERY) == 0;
+        bool $near = length($bounds->center() - $eye) < MOVER_SHADOW_NEAR;
+        bool $strays = $track->strayed($bounds, $still);
+        bool $waited = $this->moverFrame - $track->at >= MOVER_SHADOW_IDLE;
+        if (($turn && ($strays || $waited)) || ($near && $strays)) {
+            $this->scene->move($track->swept);
+            $track->drawn = $bounds;
+            $track->swept = $bounds;
+            $track->moved = false;
+            $track->at = $this->moverFrame;
+        }
     }
 
     /**
@@ -1224,13 +1881,17 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      */
     private function packSkins(Entities $entities, RenderContext $ctx) : void
     {
-        $this->skinDraws->clear();
-        $this->palette->clear();
-        $this->paletteSlice = null;
+        $this->tables->skins->clear();
+        // last frame's rows become the previous palette; the two trade places
+        SkinRows $was = $this->palette;
+        $this->palette = $this->previousPalette;
+        $this->previousPalette = $was;
+        $this->palette->rows->clear();
+        $this->previousOffset = -1;
         $this->skinnedCount = 0;
         $this->paletteDropped = 0;
         $this->paletteRows = 0;
-        if ($this->skinnedOf->count() == 0) {
+        if ($this->skins->count() == 0) {
             return;
         }
 
@@ -1238,31 +1899,30 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
             return;
         }
         visu::profile::begin('palette');
-        Vec3 $eye = $view->cullPosition;
+        LensView $lens = $view->lens;
         float32 $alpha = $ctx->compensation;
-        foreach ($entities->view<SkinnedModel>() as $id => &$skin) {
-            if (!$this->skinnedOf->has($id)) {
+        foreach ($this->skins as $id) {
+            SkinnedModel& $skin = $entities->get<SkinnedModel>($id);
+            // a hidden skin drops out like one past the palette: its row goes dark below
+            if ($skin->hidden) {
                 continue;
             }
 
-            int32 $handles = $this->skinnedOf[$id];
-            if ($handles < 0) {
-                continue;
-            }
+            int32 $handles = $this->records->get($id)->handles;
 
             SkinPose $pose = guard $skin->pose else {
                 continue;
             }
-            ModelHandles $h = $this->models[$handles as usize];
+            ModelHandles $h = $this->tables->models[$handles as usize];
             Transform& $t = $entities->get<Transform>($id);
             Mat4 $world = $t->world($entities, $alpha);
-            AABB $bounds = $h->model->bounds->transformed($world);
-            if ($h->model->cullDistance > 0.0f && length($bounds->closest($eye) - $eye) > $h->model->cullDistance) {
+            AABB $bounds = $h->model->posed($pose->palette)->transformed($world);
+            if ($h->model->cullDistance > 0.0f && $lens->seen($bounds) > $h->model->cullDistance) {
                 continue;
             }
 
             int32 $rows = $pose->palette->count() as int32;
-            int32 $base = $this->palette->count() as int32;
+            int32 $base = $this->palette->rows->count() as int32;
             if ($base + $rows > SKIN_PALETTE_ROWS) {
                 $this->paletteDropped = $this->paletteDropped + 1;
                 if (!$this->paletteWarned) {
@@ -1275,124 +1935,39 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
             }
 
             foreach ($pose->palette as $row) {
-                $this->palette[] = $row;
+                $this->palette->rows[] = $row;
             }
 
-            $this->skinDraws[] = SkinDraw($id, $handles, $world, $bounds, $skin->tint, $skin->lodBias, $base as float32);
+            SkinDraw $draw = SkinDraw($id, $handles, $world, $bounds, $skin->tint, $skin->lodBias, $base as float32, $world);
+            $draw->shown = $skin->shown;
+            $draw->close = $h->person && $lens->seen($bounds) < PERSON_SHADOW_CLOSE;
+            if ($h->person && $skin->shown) {
+                $this->renderer->people->show($view, $bounds);
+            }
+
+            // in first person one's own body is not drawn, its shadow is
+            if ($h->anyCast) {
+                $this->renderer->personShadows->show($bounds, $lens->seen($bounds));
+            }
+
+            SkinTrail& $trail = $this->skinTrails[$this->records->get($id)->slot as usize];
+            if ($trail->frame == $this->moverFrame - 1) {
+                $draw->previousWorld = $trail->world;
+                $draw->previousBase = $trail->base as float32;
+            }
+            $trail->world = $world;
+            $trail->base = $base;
+            $trail->frame = $this->moverFrame;
+            $this->tables->skins[] = $draw;
             $this->skinnedCount = $this->skinnedCount + 1;
         }
 
-        $this->paletteRows = $this->palette->count() as int32;
+        $this->paletteRows = $this->palette->rows->count() as int32;
+        // while the G-buffer wants motion, last frame's palette follows this frame's in the ring
+        if ($this->passes->motion && $this->previousPalette->rows->count() > 0 && $this->paletteRows > 0) {
+            $this->previousOffset = $this->paletteRows;
+        }
         visu::profile::end();
-    }
-
-    /**
-     * Query the octree for statics inside `$frustum`, walk the dynamics, submit each at the LOD
-     * its distance from `$eye` earns. Records console counters and debug lines.
-     */
-    private function submitAll(
-        Entities $entities,
-        const Frustum& $frustum,
-        Vec3 $eye,
-        float32 $alpha
-    ) : void
-    {
-        $this->rigid->dca->clearInstances();
-        $this->skinned->dca->clearInstances();
-        $this->submitted = 0;
-        $this->distanceCulled = 0;
-        $this->dynamicCount = 0;
-        int32 $i = 0;
-        while ($i < MODEL_MAX_LODS) {
-            $this->lodHistogram[$i as usize] = 0;
-            $i = $i + 1;
-        }
-
-        $this->lines->clear();
-        if ($this->showOctree) {
-            $this->statics->draw($this->lines);
-        }
-
-        $this->statics->query($frustum);
-        array<uint32> $ids = $this->statics->visible();
-        foreach ($ids as $id) {
-            StaticInstance $inst = $this->statics->get($id);
-            if (!$inst->live) {
-                continue;
-            }
-
-            ModelHandles $h = $this->models[$inst->handles as usize];
-            $this->submitVisible($this->rigid->dca, $h, $inst->world, $inst->bounds, ModelInstanceData($inst->tint), $inst->lodBias, $eye, true);
-        }
-
-        foreach ($this->dynamicDraws as $dyn) {
-            $this->dynamicCount = $this->dynamicCount + 1;
-            ModelHandles $h = $this->models[$dyn->handles as usize];
-            $this->submitVisible($this->rigid->dca, $h, $dyn->world, $dyn->bounds, ModelInstanceData($dyn->tint), $dyn->lodBias, $eye, true);
-        }
-
-        foreach ($this->skinDraws as $skin) {
-            ModelHandles $h = $this->models[$skin->handles as usize];
-            SkinInstanceData $payload = SkinInstanceData($skin->tint, Vec4($skin->base, 0.0f, 0.0f, 0.0f));
-            $this->submitVisible($this->skinned->dca, $h, $skin->world, $skin->bounds, $payload, $skin->lodBias, $eye, true);
-        }
-    }
-
-    private function submitVisible<P>(
-        DrawCallAssembler<P> $dca,
-        ModelHandles $h,
-        const Mat4& $world,
-        const AABB& $bounds,
-        P $payload,
-        float32 $lodBias,
-        Vec3 $eye,
-        bool $record,
-        shadow: bool $shadow = false
-    ) : void
-    {
-        float32 $dist = length($bounds->closest($eye) - $eye);
-        if ($h->model->cullDistance > 0.0f && $dist > $h->model->cullDistance) {
-            if ($record) {
-                $this->distanceCulled = $this->distanceCulled + 1;
-            }
-
-            return;
-        }
-
-        int32 $lod = lodIndex($h->model->lods, $dist, $h->model->lodBias * $lodBias * $this->lodBias);
-        if ($record && $this->showBounds) {
-            $this->lines->box($bounds, lodColor($lod));
-        }
-
-        int32 $last = ($h->lodStart->count() as int32) - 2;
-        if ($last < 0) {
-            return;
-        }
-
-        int32 $level = $lod;
-        if ($level < 0) {
-            $level = 0;
-        }
-
-        if ($level > $last) {
-            $level = $last;
-        }
-
-        if ($record) {
-            $this->lodHistogram[$level as usize] = $this->lodHistogram[$level as usize] + 1;
-            $this->submitted = $this->submitted + 1;
-        }
-
-        int32 $start = $h->lodStart[$level as usize];
-        int32 $end = $h->lodStart[($level + 1) as usize];
-        int32 $n = $start;
-        while ($n < $end) {
-            if (!$shadow || $h->casts[$n as usize]) {
-                $dca->submit($h->handles[$n as usize], $world, $payload, 0.0f);
-            }
-
-            $n = $n + 1;
-        }
     }
 
     /**
@@ -1412,24 +1987,29 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
             return -1;
         }
         ModelHandles $h = ModelHandles($model);
-        if ($model->skinned()) {
-            $this->skinned->register($this->bank, $model, $h);
+        $h->person = $model->skinned() && modelIsPerson($this->bank, $model);
+        CpuModelViews? $cpu = $this->cpu;
+        if ($cpu != null) {
+            CpuModelViews $views = guard $cpu;
+            $views->register($this->bank, $h);
         } else {
-            $this->rigid->register($this->bank, $model, $h);
+            $h->anyCast = modelCasts($this->bank, $model);
         }
 
         if ($this->freeModels->count() > 0) {
             usize $last = $this->freeModels->count() - 1;
             int32 $reused = $this->freeModels[$last];
             $this->freeModels->pop();
-            $this->models[$reused as usize] = $h;
+            $this->tables->models[$reused as usize] = $h;
             $this->modelIndex[$id] = $reused;
+            $this->scene->setModel($reused, $model);
             return $reused;
         }
 
-        int32 $index = $this->models->count() as int32;
-        $this->models[] = $h;
+        int32 $index = $this->tables->models->count() as int32;
+        $this->tables->models[] = $h;
         $this->modelIndex[$id] = $index;
+        $this->scene->setModel($index, $model);
         return $index;
     }
 
@@ -1474,17 +2054,12 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
             return true;
         }
 
-        ModelHandles $h = $this->models[$index as usize];
+        ModelHandles $h = $this->tables->models[$index as usize];
         if ($h->users > 0) {
             return false;
         }
 
-        if ($h->model->skinned()) {
-            $this->skinned->unregister($h);
-        } else {
-            $this->rigid->unregister($h);
-        }
-
+        $this->cpu?->unregister($h);
         $h->dead = true;
         $this->modelIndex->remove($id);
         $this->freeModels[] = $index;
@@ -1497,7 +2072,7 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
             return;
         }
 
-        ModelHandles $h = $this->models[$handles as usize];
+        ModelHandles $h = $this->tables->models[$handles as usize];
         $h->users = $h->users + 1;
     }
 
@@ -1507,23 +2082,63 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
             return;
         }
 
-        ModelHandles $h = $this->models[$handles as usize];
+        ModelHandles $h = $this->tables->models[$handles as usize];
         if ($h->users > 0) {
             $h->users = $h->users - 1;
         }
     }
 
+    /**
+     * `$e` stops drawing: its row goes back to the scene (its shadows change where it stood), it
+     * leaves the static set, the dynamic draw list (the last entry moves into its place) or the
+     * skin list, and its model loses a user. O(1) but for the moving list.
+     */
     internal function release(Entity $e) : void
     {
-        $this->dropUser($this->statics->release($e));
-    }
-
-    internal function forgetDynamic(Entity $e) : void
-    {
-        if ($this->dynamicOf->has($e)) {
-            $this->dropUser($this->dynamicOf[$e]);
-            $this->dynamicOf->remove($e);
+        if (!$this->records->contains($e)) {
+            return;
         }
+
+        ModelRecord $rec = $this->records->get($e);
+        $this->leaveMovingList($e);
+        $this->forgetMover($e);
+        if ($rec->kind == ModelKind::statics) {
+            CpuModelViews? $cpu = $this->cpu;
+            if ($cpu == null) {
+                $this->scene->release($rec->row, $this->scene->homeBox($rec->row));
+            } else {
+                CpuModelViews $views = guard $cpu;
+                $this->scene->release($rec->row, $views->statics->get($rec->slot as uint32)->bounds);
+                $views->statics->release($e);
+            }
+
+            $this->staticRecords = $this->staticRecords - 1;
+        } else if ($rec->kind == ModelKind::dynamic) {
+            $this->scene->release($rec->row, $this->tables->dynamics[$rec->slot as usize]->bounds);
+            usize $last = $this->tables->dynamics->count() - 1;
+            if (($rec->slot as usize) != $last) {
+                DynamicDraw $moved = $this->tables->dynamics[$last];
+                $this->tables->dynamics[$rec->slot as usize] = $moved;
+                $this->records->get($moved->entity)->slot = $rec->slot;
+            }
+
+            $this->tables->dynamics->pop();
+        } else {
+            $this->scene->release($rec->row, AABB(Vec3(0.0f), Vec3(0.0f)));
+            usize $last = $this->skins->count() - 1;
+            if (($rec->slot as usize) != $last) {
+                Entity $moved = $this->skins[$last];
+                $this->skins[$rec->slot as usize] = $moved;
+                $this->skinTrails[$rec->slot as usize] = $this->skinTrails[$last];
+                $this->records->get($moved)->slot = $rec->slot;
+            }
+
+            $this->skins->pop();
+            $this->skinTrails->pop();
+        }
+
+        $this->dropUser($rec->handles);
+        $this->records->erase($e);
     }
 
     /**
@@ -1536,6 +2151,7 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
         while ($i < $n) {
             if ($this->highlights[$i]->entity == $e) {
                 $this->highlights->at($i)->style = $style;
+                $this->restyleOutline($e, $style);
                 return;
             }
 
@@ -1547,6 +2163,193 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
         }
 
         $this->highlights[] = ModelHighlight($e, $style);
+        $this->restyleOutline($e, $style);
+    }
+
+    /**
+     * In GPU mode the outline is a bit of `$e`'s row: record the style and rewrite the row at
+     * the next fill (a skin's row is rewritten every fill anyway).
+     */
+    private function restyleOutline(Entity $e, int32 $style) : void
+    {
+        if ($this->cpu != null || !$this->records->contains($e)) {
+            return;
+        }
+
+        ModelRecord& $rec = $this->records->get($e);
+        if ($rec->outline == $style) {
+            return;
+        }
+
+        $rec->outline = $style;
+        if ($rec->kind != ModelKind::skinned) {
+            $this->queueRefresh($e);
+        }
+    }
+
+    /**
+     * The style `$e` is highlighted in, -1 when it is not. O(highlights).
+     */
+    private const function outlineOf(Entity $e) : int32
+    {
+        foreach ($this->highlights as $h) {
+            if ($h->entity == $e) {
+                return $h->style;
+            }
+        }
+
+        return -1;
+    }
+
+    /**
+     * `$wear` for a row, nothing while the scene shows none (`--flag wear=false`).
+     */
+    private const function wearCode(const SurfaceWear& $wear) : uint32
+    {
+        if (!$this->scene->showWear) {
+            return 0;
+        }
+
+        return $wear->code();
+    }
+
+    /**
+     * A row of `$rec`'s model with its outline style.
+     */
+    private const function rowFor(
+        const ModelRecord& $rec,
+        const AABB& $bounds,
+        float32 $lodBias,
+        Vec4 $tint,
+        float32 $palette,
+        bool $casts,
+        bool $skinned,
+        bool $live
+    ) : SceneRow
+    {
+        SceneRow $row = SceneRow($rec->handles, $bounds, $lodBias, $tint, $palette, $casts, $skinned, $live);
+        $row->outline = $rec->outline;
+        if (!$skinned) {
+            $row->sway = $this->tables->models[$rec->handles as usize]->model->sway;
+        }
+
+        return $row;
+    }
+
+    /**
+     * GPU mode: the outline mailbox's box this frame, the union of what glows. Statics from their
+     * transform, dynamics from their swept box, skins from this frame's list, previews from their
+     * form. O(highlights + preview parts).
+     */
+    private function outlineBox(Entities $entities) : bool
+    {
+        bool $any = false;
+        AABB $box = AABB(Vec3(0.0f), Vec3(0.0f));
+        foreach ($this->highlights as $mark) {
+            Entity $e = $mark->entity;
+            if (!$this->records->contains($e) || !$entities->valid($e)) {
+                continue;
+            }
+
+            ModelRecord $rec = $this->records->get($e);
+            ModelHandles $h = $this->tables->models[$rec->handles as usize];
+            AABB $bounds = $box;
+            if ($rec->kind == ModelKind::statics) {
+                $bounds = $h->model->bounds->transformed($entities->get<Transform>($e)->world($entities));
+            } else if ($rec->kind == ModelKind::dynamic) {
+                DynamicDraw $dyn = $this->tables->dynamics[$rec->slot as usize];
+                if ($dyn->hidden) {
+                    continue;
+                }
+
+                $bounds = $dyn->bounds;
+            } else {
+                bool $posed = false;
+                foreach ($this->tables->skins as $skin) {
+                    if ($skin->entity == $e) {
+                        $bounds = $skin->bounds;
+                        $posed = true;
+                    }
+                }
+
+                if (!$posed) {
+                    continue;
+                }
+            }
+
+            $box = outlineUnion($box, $bounds, $any);
+            $any = true;
+        }
+
+        foreach ($this->previews as $ghost) {
+            int32 $n = $ghost->form->count();
+            int32 $i = 0;
+            while ($i < $n) {
+                int32 $handles = $ghost->form->handles[$i as usize];
+                if ($handles >= 0) {
+                    Mat4 $world = $ghost->root * $ghost->form->locals[$i as usize];
+                    $box = outlineUnion($box, $this->tables->models[$handles as usize]->model->bounds->transformed($world), $any);
+                    $any = true;
+                }
+
+                $i = $i + 1;
+            }
+        }
+
+        if ($any) {
+            $this->outlined = $box;
+        }
+
+        return $any;
+    }
+
+    /**
+     * GPU mode: this frame's `preview` calls as rows of their own, pinned to the active set,
+     * drawn only into the outline view; rows a previous frame used and this one did not are
+     * hidden. O(preview parts); rows are acquired once and kept.
+     */
+    private function writePreviews() : void
+    {
+        int32 $used = 0;
+        foreach ($this->previews as $ghost) {
+            int32 $n = $ghost->form->count();
+            int32 $i = 0;
+            while ($i < $n) {
+                int32 $handles = $this->previewHandles($ghost->form, $i);
+                $i = $i + 1;
+                if ($handles < 0) {
+                    continue;
+                }
+
+                ModelHandles $h = $this->tables->models[$handles as usize];
+                if ($h->model->skinned()) {
+                    continue;
+                }
+
+                if ($used == ($this->previewRows->count() as int32)) {
+                    int32 $fresh = $this->scene->acquire();
+                    $this->scene->pin($fresh, true);
+                    $this->previewRows[] = $fresh;
+                }
+
+                Mat4 $world = $ghost->root * $ghost->form->locals[($i - 1) as usize];
+                SceneRow $row = SceneRow($handles, $h->model->bounds->transformed($world), 1.0f, Vec4(1.0f), 0.0f, false, false, true);
+                $row->main = false;
+                $row->outline = $ghost->style;
+                $row->sway = $h->model->sway;
+                $this->scene->write($this->previewRows[$used as usize], $row, $world);
+                $used = $used + 1;
+            }
+        }
+
+        int32 $k = $used;
+        while ($k < $this->previewRowsUsed) {
+            SceneRow $gone = SceneRow(0, AABB(Vec3(0.0f), Vec3(0.0f)), 1.0f, Vec4(1.0f), 0.0f, false, false, false);
+            $this->scene->restyle($this->previewRows[$k as usize], $gone);
+            $k = $k + 1;
+        }
+
+        $this->previewRowsUsed = $used;
     }
 
     /**
@@ -1560,6 +2363,7 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
             if ($this->highlights[$i]->entity == $e) {
                 $this->highlights[$i] = $this->highlights[$n - 1];
                 $this->highlights->truncate($n - 1);
+                $this->restyleOutline($e, -1);
                 return;
             }
 
@@ -1574,11 +2378,66 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
             || $entities->has<SkinnedModel>($e);
     }
 
-    internal function forgetSkinned(Entity $e) : void
+    /**
+     * A mover came to rest in `$bounds`: its shadows change once more over everything it swept
+     * and where it stopped, then it stops being tracked. Nothing more is reported while it rests.
+     */
+    private function settleMover(Entity $e, const AABB& $bounds, bool $casts) : void
     {
-        if ($this->skinnedOf->has($e)) {
-            $this->dropUser($this->skinnedOf[$e]);
-            $this->skinnedOf->remove($e);
+        if (!$casts) {
+            return;
+        }
+
+        if (!$this->tracks->contains($e)) {
+            $this->scene->change($bounds);
+            return;
+        }
+
+        MoverTrack $gone = $this->tracks->get($e);
+        AABB $all = $gone->swept;
+        $all->extend($gone->drawn);
+        $all->extend($bounds);
+        $this->scene->change($all);
+        $this->tracks->erase($e);
+    }
+
+    /**
+     * A mover that stops drawing changes the shadows everywhere it was last drawn and swept.
+     */
+    private function forgetMover(Entity $e) : void
+    {
+        if (!$this->tracks->contains($e)) {
+            return;
+        }
+
+        MoverTrack $gone = $this->tracks->get($e);
+        AABB $all = $gone->swept;
+        $all->extend($gone->drawn);
+        $this->scene->change($all);
+        $this->tracks->erase($e);
+    }
+
+    /**
+     * Every occupied chunk's box, green with a few members through magenta with thousands (the
+     * LOD ramp by the log of the count). The `gpuscene chunks` view.
+     */
+    private function drawChunks() : void
+    {
+        visu::graphics::SceneChunks $c = $this->scene->chunks;
+        int32 $n = $c->occupiedCount();
+        int32 $i = 0;
+        while ($i < $n) {
+            int32 $row = $c->occupiedRow($i);
+            int32 $members = $c->members($row);
+            int32 $shade = 0;
+            int32 $m = $members;
+            while ($m > 4) {
+                $m = $m / 4;
+                $shade = $shade + 1;
+            }
+
+            $this->lines->box($c->box($row), lodColor($shade));
+            $i = $i + 1;
         }
     }
 
@@ -1587,8 +2446,7 @@ public class ModelSystem : System, GeometryFiller, ShadowCaster, OutlineCaster, 
      */
     private function ensurePasses() : void
     {
-        $this->rigid->ensure($this->renderer, $this->wireframe);
-        $this->skinned->ensure($this->renderer, $this->wireframe);
+        $this->cpu?->ensure($this->renderer, $this->wireframe);
         if ($this->linePass != null) {
             return;
         }
@@ -1610,4 +2468,89 @@ internal function outlineUnion(const AABB& $box, const AABB& $add, bool $started
     }
 
     return $box->union($add);
+}
+
+/**
+ * `$node`'s pose under the assembly root: its TRS times each parent's up the chain. A node whose
+ * parent is missing stops the walk there.
+ */
+internal function previewPose(Assembly $assembly, AssemblyNode $node) : Mat4
+{
+    Mat4 $pose = translate($node->position) * Mat4($node->orientation) * scale($node->scale);
+    string $parent = $node->parent;
+    int32 $guard = 0;
+    int32 $n = $assembly->nodes->count() as int32;
+
+    while (!$parent->empty() && $guard < $n) {
+        AssemblyNode? $found = null;
+
+        foreach ($assembly->nodes as $each) {
+            if ($each->name->equals($parent)) {
+                $found = $each;
+                break;
+            }
+        }
+
+        AssemblyNode $up = guard $found else {
+            break;
+        }
+        $pose = translate($up->position) * Mat4($up->orientation) * scale($up->scale) * $pose;
+        $parent = $up->parent;
+        $guard = $guard + 1;
+    }
+
+    return $pose;
+}
+
+/**
+ * Whether some material of `$model` casts a shadow: its GPU scene rows join the shadow views.
+ */
+internal function modelCasts(ModelBank $bank, Model $model) : bool
+{
+    foreach ($model->lods as $lod) {
+        foreach ($lod->primitives as $prim) {
+            if ($bank->materialOf($model, $prim->slot)->material->castShadow) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+/**
+ * Whether `$model` shows skin, hair or eyes.
+ */
+private function modelIsPerson(ModelBank $bank, Model $model) : bool
+{
+    foreach ($model->lods as $lod) {
+        foreach ($lod->primitives as $prim) {
+            PeopleSurface $kind = $bank->materialOf($model, $prim->slot)->material->people;
+            if ($kind != PeopleSurface::none && $kind != PeopleSurface::cloth) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+/**
+ * The CPU main views when the main views do not come from the GPU scene; null when they do.
+ */
+internal function cpuViewsFor(bool $gpuViews, ModelBank $bank, const AABB& $world, ModelTables $tables) : CpuModelViews?
+{
+    if ($gpuViews) {
+        return null;
+    }
+
+    return CpuModelViews($bank->device, $world, $tables);
+}
+
+/**
+ * Whether more may move with `$e` than its own model: it hangs on something or is an assembly.
+ */
+private function moverLinked(Entities $entities, Entity $e) : bool
+{
+    return $entities->get<Transform>($e)->parent != Entity::none() || $entities->has<AssemblyInstance>($e);
 }

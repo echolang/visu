@@ -1,0 +1,192 @@
+/**
+ * The kernel that moves a mesh by its weights lays every vertex where `MorphMesh.lay` does: those its shapes move, those
+ * that hang on points, and nothing else of the arena. A mesh whose weights rest is left alone.
+ */
+
+use std::math::sin;
+use visu::animation::{JointTree, MorphBuilder, MorphSet, Skeleton};
+use visu::asset::{Assets, ModelLodDesc, ModelPrimitive};
+use visu::graphics::{
+    ArenaModel, Buffer, CallbackPass, ComputeEncoder, Device, Frame, IoSink, Material, Model, ModelBank, MorphMesh, Pipeline, PipelineError,
+    RenderContext, SkinMesh, buildSkin
+};
+use visu::math::{Mat4, Quat, Vec3};
+
+internal const int32 MORPH_SKIN = 900;
+internal const int32 MORPH_HAIR = 300;
+internal const int32 MORPH_STRIDE = 16;
+
+/**
+ * Moves of every third vertex, from shape to shape others.
+ */
+private function morphSkinShapes() : MorphSet
+{
+    MorphBuilder $b = MorphBuilder();
+    for (int32 $shape = 0; $shape < 5; $shape++) {
+        array<Vec3> $places = array<Vec3>();
+        array<Vec3> $turns = array<Vec3>();
+        for (int32 $v = 0; $v < MORPH_SKIN; $v++) {
+            float32 $k = ($v * 7 + $shape * 13) as float32;
+            float32 $on = 0.0f;
+            if (($v + $shape) % 3 == 0) {
+                $on = 1.0f;
+            }
+            $places[] = Vec3(sin($k), sin($k * 1.7f), sin($k * 2.3f)) * (0.02f * $on);
+            $turns[] = Vec3(sin($k * 0.3f), sin($k * 0.9f), sin($k * 1.1f)) * $on;
+        }
+        $b->dense($shape * 3, $places, $turns);
+    }
+    return $b->build();
+}
+
+private function morphHairShapes() : MorphSet
+{
+    MorphBuilder $b = MorphBuilder();
+    array<Vec3> $lift = array<Vec3>();
+    for (int32 $p = 0; $p < 40; $p++) {
+        $lift[] = Vec3(0.001f * ($p as float32), 0.01f, -0.0005f * ($p as float32));
+    }
+    $b->dense(3, $lift, array<Vec3>());
+    array<uint32> $ties = array<uint32>();
+    for (int32 $v = 0; $v < MORPH_HAIR; $v++) {
+        uint32 $p = ($v % 37) as uint32;
+        $ties[] = $p | (($p + 1) << 8) | (($p + 2) << 16) | (($p + 3) << 24);
+        $ties[] = 0x20405F40;
+    }
+    return $b->build(40, $ties);
+}
+
+private function morphBones() : Skeleton
+{
+    return Skeleton(JointTree(['root'], [-1]), [Vec3(0.0f)], [Quat::identity()], [Vec3(1.0f)], [Mat4(1.0f)], Mat4(1.0f));
+}
+
+/**
+ * One level of triangles that uses every vertex.
+ */
+private function morphTriangles(SkinMesh $skin, int32 $vertices) : void
+{
+    ModelPrimitive $prim = ModelPrimitive();
+    for (int32 $v = 0; $v + 2 < $vertices; $v++) {
+        $skin->indices[] = $v as uint32;
+        $skin->indices[] = ($v + 1) as uint32;
+        $skin->indices[] = ($v + 2) as uint32;
+    }
+    $prim->indexCount = $skin->indices->count() as int32;
+    ModelLodDesc $lod = ModelLodDesc();
+    $lod->primitives[] = $prim;
+    $skin->lods[] = $lod;
+    $skin->materials[] = Material(id: 'morph');
+}
+
+public function checkMorph(GpuContext $gpu) : void
+{
+    Device $device = $gpu->device;
+    Assets $assets = Assets($device);
+    ModelBank $bank = ModelBank($device, $assets);
+    int32 $all = MORPH_SKIN + MORPH_HAIR;
+    array<float32> $rest = array<float32>();
+    SkinMesh $skin = SkinMesh(morphBones());
+    for (int32 $v = 0; $v < $all; $v++) {
+        float32 $k = $v as float32;
+        array<float32> $one = [sin($k), $k * 0.001f, sin($k * 0.5f), 0.0f, 0.9f, 0.1f];
+        foreach ($one as $f) {
+            $rest[] = $f;
+        }
+        for (int32 $w = 0; $w < MORPH_STRIDE; $w++) {
+            uint32 $word = ($v * 100 + $w) as uint32;
+            if ($w < 3) {
+                $word = mem::bit_cast<uint32, float32>($one[$w as usize]);
+            }
+            if ($w == 12) {
+                $word = 0;
+            }
+            $skin->words[] = $word;
+        }
+    }
+    morphTriangles($skin, $all);
+    Model $first = buildSkin('morph/before', $skin);
+    Model $model = buildSkin('morph/one', $skin);
+    $bank->adopt($first);
+    $bank->adopt($model);
+    MorphMesh $mesh = $bank->morphs->begin($model, 16);
+    $bank->morphs->part($mesh, morphSkinShapes(), $rest, 0, MORPH_SKIN - 100);
+    $bank->morphs->part($mesh, morphHairShapes(), $rest, MORPH_SKIN, MORPH_HAIR - 50);
+    ArenaModel $placed = guard $model->arena;
+
+    // at rest nothing runs
+    runMorph($gpu, $bank);
+    assert($bank->morphs->meshes == 0, 'morph: nothing to do at rest');
+    morphAgrees($device, $bank, $skin->words, $placed->firstWord);
+
+    array<uint32> $want = $skin->words->clone();
+    for (int32 $round = 0; $round < 3; $round++) {
+        $mesh->weigh(0, 0.7f - ($round as float32) * 0.35f);
+        $mesh->weigh(3, 0.4f * ($round as float32));
+        $mesh->weigh(12, -0.3f);
+        $mesh->lay($rest, $want, 0, $all, MORPH_STRIDE);
+        runMorph($gpu, $bank);
+        assert($bank->morphs->meshes == 1, 'morph: one mesh worked out');
+        morphAgrees($device, $bank, $want, $placed->firstWord);
+    }
+    runMorph($gpu, $bank);
+    assert($bank->morphs->meshes == 0, 'morph: once for a change');
+    $bank->drop('morph/one');
+    assert($model->morph == null, 'morph: gone with its model');
+    $device->waitIdle();
+    $bank->destroy();
+}
+
+private function runMorph(GpuContext $gpu, ModelBank $bank) : void
+{
+    $gpu->runFrame(function(Pipeline $p) : void {
+        $p->add(CallbackPass(
+            'morph',
+            setup: function(Pipeline $pipe, Frame $frame, IoSink $io) : void {
+            },
+            execute: function(RenderContext $ctx) : status<PipelineError> {
+                $bank->morphs->ready($bank->arena);
+                ComputeEncoder $enc = $ctx->beginCompute();
+                $bank->morphs->run($enc, $bank->arena);
+                $enc->endCompute();
+                return .ok;
+            }
+        ));
+    });
+}
+
+/**
+ * The arena's words from `$at` on are `$want`: floats to within a rounding, the rest to the bit.
+ */
+private function morphAgrees(Device $device, ModelBank $bank, const array<uint32>& $want, int32 $at) : void
+{
+    Buffer $words = $bank->arena->vertices();
+    usize $n = $want->count();
+    array<uint8> $bytes = guard $device->readbackBuffer($words, ($at as uint64) * 4, ($n as uint64) * 4) else ($e) {
+        die($e->message());
+    }
+    for (usize $i = 0; $i < $n; $i++) {
+        uint32 $have = 0;
+        for (usize $b = 0; $b < 4; $b++) {
+            $have = $have | (($bytes[$i * 4 + $b] as uint32) << (($b * 8) as uint32));
+        }
+        usize $w = $i % (MORPH_STRIDE as usize);
+        bool $float = $w < 3 || ($w > 4 && $w < 8);
+        if ($have == $want[$i]) {
+            continue;
+        }
+        assert($float, 'morph: a word that is not its own');
+        float32 $off = mem::bit_cast<float32, uint32>($have) - mem::bit_cast<float32, uint32>($want[$i]);
+        assert($off < 0.000005f && $off > -0.000005f, 'morph: the kernel and the CPU agree');
+    }
+}
+
+#[if: os != darwin]
+#[group: "glfw"]
+test gpu_morph
+{
+    GpuContext $gpu = gpuHidden('morph');
+    checkMorph($gpu);
+    $gpu->end();
+}
+#[end]

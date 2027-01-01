@@ -1,0 +1,94 @@
+/**
+ * Lays the particles in view over the resolved frame: after TAA, which would wipe out a spark. First the frame with
+ * the soft ones of `ParticleSoftPass` in it, along the edges of what is there, then the sharp ones on top. Farthest
+ * emitter first. dcapture: `pool:particles.attachment.color_output`.
+ */
+
+namespace visu::graphics;
+
+internal class ParticlePass : Pass
+{
+    private DeferredGpu $gpu;
+    private ParticleField $field;
+    private ParticleDrawer $drawer;
+    private TextureRef? $source = null;
+    private TargetRef? $target = null;
+    private TextureRef? $soft = null;
+
+    public constructor(DeferredGpu $gpu, ParticleField $field, ParticleDrawer $drawer)
+    {
+        $this->gpu = $gpu;
+        $this->field = $field;
+        $this->drawer = $drawer;
+    }
+
+    /**
+     * Point it at this frame; `$soft` is the smaller picture, when there is one.
+     */
+    public function over(TextureRef $source, TargetRef $target, TextureRef? $soft) : void
+    {
+        $this->source = $source;
+        $this->target = $target;
+        $this->soft = $soft;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.particles';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        TextureRef $source = guard $this->source;
+        TargetRef $target = guard $this->target;
+        $io->reads($source);
+        $io->reads($frame->get<GBufferData>()->position);
+        readSkyShadow($frame, $io);
+        TextureRef? $soft = $this->soft;
+        if ($soft != null) {
+            TextureRef $held = guard $soft;
+            $io->reads($held);
+        }
+
+        $io->writes($target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        ShaderProgram $compose = guard $this->gpu->shaders->program('particle_compose') else ($e) {
+            return .error(.shader($e));
+        }
+        TargetRef $target = guard $this->target;
+        RenderEncoder $enc = guard $ctx->beginRender($target, overwrite: true) else ($e) {
+            return .error($e);
+        }
+        status<PipelineError> $laid = $this->lay($ctx, $enc, $compose, $target);
+        $enc->endRender();
+        return $laid;
+    }
+
+    private function lay(RenderContext $ctx, RenderEncoder $enc, ShaderProgram $compose, TargetRef $target) : status<PipelineError>
+    {
+        TextureRef $source = guard $this->source;
+        ParticleUniforms $u = ParticleUniforms(visu::math::Mat4());
+        $this->gpu->quadPass($compose, Raster::none())->bind($enc);
+        try bindPooled($ctx, $enc, 0, $source, $this->gpu->linear);
+        try bindPooled($ctx, $enc, 1, $ctx->frame->get<GBufferData>()->position, $this->gpu->point);
+        TextureRef? $soft = $this->soft;
+        if ($soft != null) {
+            TextureRef $held = guard $soft;
+            $u->ambient->w = 1.0f;
+            try bindPooled($ctx, $enc, 2, $held, $this->gpu->point);
+        } else {
+            $enc->bindTexture(2, $this->gpu->white, $this->gpu->point);
+        }
+
+        $enc->upload($u, slot: 0);
+        $this->gpu->quad->draw($enc);
+        if ($this->field->sharp->empty()) {
+            return .ok;
+        }
+
+        return $this->drawer->draw($ctx, $enc, $target, soft: false);
+    }
+}

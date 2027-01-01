@@ -1,64 +1,55 @@
 /**
- * Console verb `flag`: list, read, and set process flags. Host registers this on the console
- * so it is available without a dcapture script.
+ * `flag`: the app's flags, read by systems when `Flags.version` moves.
  */
 
 namespace visu::console;
 
 use visu::app::{FlagValue, Flags, flags};
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{Arg, Args, DebugConsole, Verb, VerbSet, VerbSource};
 
-public class FlagConsole : ConsoleCommandHandler
+public class FlagConsole : VerbSource
 {
+
     public constructor()
     {
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('flag', $this, '<name> [<value>]');
-        array<string> $names = array<string>();
-        $names[] = 'flag';
-        return $names;
-    }
+        Verb $v = $set->verb('flag', 'Read or set a flag', .system);
+        $v->bare([Arg::live('name', function() : array<string> {
+            return flags()->names();
+        })->maybe(), Arg::text('value')->maybe()], function(Args $a, DebugConsole $c) : void {
+            Flags $bag = flags();
+            if (!$a->has('name')) {
+                array<string> $names = $bag->names();
+                if ($names->empty()) {
+                    $c->writeLine('flag: none set');
+                    return;
+                }
 
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        if (!$cmd->isAction('flag')) {
-            return;
-        }
+                foreach ($names as const &$each) {
+                    string $shown = $bag->str($each, '');
+                    $c->writeLine("{$each} = {$shown}");
+                }
 
-        Flags $bag = flags();
-        if ($cmd->parts->count() < 2) {
-            array<string> $names = $bag->names();
-            if ($names->empty()) {
-                $console->writeLine('flag: none set');
                 return;
             }
 
-            foreach ($names as $name) {
-                string $shown = $bag->str($name, '');
-                $console->writeLine("{$name} = {$shown}");
-            }
-
-            return;
-        }
-
-        string $name = $cmd->parts[1];
-        if ($cmd->parts->count() < 3) {
-            FlagValue $v = guard $bag->get($name) else {
-                $console->writeLine("{$name} is not set");
+            string $name = $a->text('name');
+            if (!$a->has('value')) {
+                FlagValue $held = guard $bag->get($name) else {
+                    $c->writeLine("{$name} is not set");
+                    return;
+                }
+                string $shown = $held->label();
+                $c->writeLine("{$name} = {$shown}");
                 return;
             }
-            string $shown = $v->label();
-            $console->writeLine("{$name} = {$shown}");
-            return;
-        }
 
-        string $raw = $cmd->parts[2];
-        $bag->parse($name, $raw);
-        string $now = $bag->str($name, '');
-        $console->writeLine("{$name} = {$now}");
+            $bag->parse($name, $a->text('value'));
+            string $now = $bag->str($name, '');
+            $c->writeLine("{$name} = {$now}");
+        });
     }
 }

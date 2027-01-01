@@ -1,0 +1,301 @@
+/**
+ * One building's enclosure: its voxels, where it stands, and which state of it the light shows.
+ * The owner puts and drops pieces and calls `commit` once an edit is whole; `Enclosures` solves
+ * it over the next frames. Made by `Enclosures.add`.
+ */
+
+namespace visu::graphics;
+
+use visu::geo::{AABB, Transform};
+use visu::math::{Vec3, Vec4, conjugate};
+
+/**
+ * Probes round what stands that are solved too, so the shade on the ground outside a wall has
+ * room to fade out.
+ */
+private const int32 ENCLOSURE_MARGIN = 4;
+
+/**
+ * A box of probes: the first one and the end, past the last.
+ */
+internal struct EnclosureRegion
+{
+    public int32 $x = 0;
+    public int32 $y = 0;
+    public int32 $z = 0;
+    public int32 $endX = 0;
+    public int32 $endY = 0;
+    public int32 $endZ = 0;
+
+    public const function same(const EnclosureRegion& $o) : bool
+    {
+        return $this->x == $o->x && $this->y == $o->y && $this->z == $o->z
+            && $this->endX == $o->endX && $this->endY == $o->endY && $this->endZ == $o->endZ;
+    }
+
+    public const function count() : int32
+    {
+        return ($this->endX - $this->x) * ($this->endY - $this->y) * ($this->endZ - $this->z);
+    }
+}
+
+public class Enclosure
+{
+    public const int32 $slot;
+    public EnclosureGrid $grid;
+
+    /**
+     * Moves on with every commit that changed a voxel.
+     */
+    public int64 $wanted = 0;
+
+    /**
+     * The state the light shows, 0 before the first solve is through.
+     */
+    public int64 $shown = 0;
+
+    /**
+     * How much of `Enclosures.response` this building takes: below 1 its rooms read lighter, for
+     * one that is cut open to look into.
+     */
+    public float32 $shade = 1.0f;
+
+    /**
+     * Frame the oldest state still waited for was asked in.
+     */
+    internal int64 $since = 0;
+    internal Transform $pose;
+
+    /**
+     * Probes to solve, and the ones solved last with the corner they were counted from.
+     */
+    internal EnclosureRegion $region;
+    internal EnclosureRegion $lit;
+    internal Vec3 $litCorner;
+
+    /**
+     * The light that bounces inside: what is wanted, and under which lights it was solved last.
+     */
+    internal GlowState $glow;
+
+    /**
+     * What its rooms reflect.
+     */
+    internal RoomState $rooms;
+
+    /**
+     * Handed to another building whose pieces are still being put: nothing of it goes to the GPU before
+     * the next `commit`.
+     */
+    internal bool $filling = false;
+
+    public constructor(int32 $slot)
+    {
+        $this->slot = $slot;
+        $this->grid = EnclosureGrid();
+        $this->pose = Transform();
+        $this->region = EnclosureRegion();
+        $this->lit = EnclosureRegion();
+        $this->litCorner = Vec3(0.0f);
+        $this->glow = GlowState();
+        $this->rooms = RoomState();
+    }
+
+    /**
+     * Stand the building at `$pose`. Its light is its own and comes along.
+     */
+    public function place(const Transform& $pose) : void
+    {
+        $this->pose = $pose;
+    }
+
+    /**
+     * Become the enclosure of another building at `$pose`, dark and with nothing shown before that one's
+     * first `commit`. The owner drops the old pieces and puts the new ones, over as many frames as it likes.
+     */
+    internal function vacate(const Transform& $pose) : void
+    {
+        $this->pose = $pose;
+        $this->filling = true;
+        $this->wanted = 0;
+        $this->shown = 0;
+        $this->since = 0;
+        $this->shade = 1.0f;
+        $this->region = EnclosureRegion();
+        $this->lit = EnclosureRegion();
+        $this->glow->lit = false;
+        $this->glow->solved = -1;
+        $this->glow->lamps = -1;
+        $this->rooms->stage = .idle;
+        $this->rooms->drawn = -1;
+        $this->rooms->lit = -1;
+        $this->rooms->at = 0;
+        $this->rooms->step = 0;
+        $this->rooms->named = false;
+    }
+
+    /**
+     * An edit is whole: ask for the light of the building as it stands now. Nothing happens when
+     * the same voxels are solid as before, and only the bounced light is asked for when they
+     * merely changed their tone.
+     */
+    public function commit() : void
+    {
+        $this->filling = false;
+        bool $settled = $this->grid->settle();
+        if ($this->grid->repainted()) {
+            $this->glow->wanted++;
+        }
+
+        if (!$settled) {
+            return;
+        }
+
+        $this->region = $this->around();
+        $this->ask();
+    }
+
+    /**
+     * Something in its rooms looks different and no wall did: a chair moved, a cupboard painted.
+     * Its light stands, the pictures its reflections come from are drawn again.
+     */
+    public function redraw() : void
+    {
+        $this->rooms->asked++;
+    }
+
+    /**
+     * The state the pictures of its rooms are wanted in: every edit and every `redraw` moves it on.
+     */
+    internal const function look() : int64
+    {
+        return $this->glow->wanted + $this->rooms->asked;
+    }
+
+    /**
+     * Whether `$at` in the world is inside the box round its pieces. O(pieces), for an edit.
+     */
+    public const function holds(Vec3 $at) : bool
+    {
+        AABB $box = guard $this->grid->box() else {
+            return false;
+        }
+        return $box->contains(conjugate($this->pose->orientation) * ($at - $this->pose->position));
+    }
+
+    /**
+     * Whether a state of it is still to be solved or shown.
+     */
+    public const function pending() : bool
+    {
+        return $this->wanted != $this->shown;
+    }
+
+    internal function ask() : void
+    {
+        $this->wanted++;
+        $this->glow->wanted++;
+    }
+
+    /**
+     * World box of the probes shown.
+     */
+    internal const function box() : AABB
+    {
+        return $this->reach()->transformed($this->pose->local());
+    }
+
+    /**
+     * How much its light matters to `$view`: 0 with the eye inside, 1 in view, 2 out of it. 0 without a view.
+     */
+    internal const function nearness(CameraData? $view) : int32
+    {
+        CameraData $camera = guard $view else {
+            return 0;
+        }
+        if ($this->holds($camera->position)) {
+            return 0;
+        }
+
+        if ($camera->frustum->contains($this->box())) {
+            return 1;
+        }
+
+        return 2;
+    }
+
+    /**
+     * The same box in the building's own frame.
+     */
+    internal const function reach() : AABB
+    {
+        $probe = Vec3(ENCLOSURE_VOXEL, ENCLOSURE_VOXEL_HIGH, ENCLOSURE_VOXEL) * (ENCLOSURE_STEP as float32);
+        $r = $this->lit;
+        return AABB(
+            $this->litCorner + Vec3($r->x as float32, $r->y as float32, $r->z as float32) * $probe,
+            $this->litCorner + Vec3($r->endX as float32, $r->endY as float32, $r->endZ as float32) * $probe
+        );
+    }
+
+    /**
+     * `$bounced`: shade by the bounced light too, once there is some for the probes shown.
+     * `$rooms`: its pixels may read the pictures of its rooms.
+     */
+    internal const function view(float32 $response, bool $bounced, rooms: bool $rooms) : EnclosureView
+    {
+        float32 $mirrors = 0.0f;
+        if ($rooms) {
+            $mirrors = 1.0f;
+        }
+
+        float32 $glows = 0.0f;
+        if ($bounced && $this->glowing()) {
+            $glows = 1.0f;
+        }
+
+        $turn = conjugate($this->pose->orientation);
+        $r = $this->lit;
+        return EnclosureView(
+            Vec4($this->pose->position, $this->slot as float32),
+            Vec4($turn->x, $turn->y, $turn->z, $turn->w),
+            Vec4($this->litCorner, $response * $this->shade),
+            Vec4($r->x as float32, $r->y as float32, $r->z as float32, $glows),
+            Vec4($r->endX as float32, $r->endY as float32, $r->endZ as float32, $mirrors)
+        );
+    }
+
+    /**
+     * Whether bounced light was solved for the probes shown.
+     */
+    internal const function glowing() : bool
+    {
+        return $this->glow->lit && $this->glow->corner == $this->litCorner;
+    }
+
+    /**
+     * The probes round everything that stands.
+     */
+    private const function around() : EnclosureRegion
+    {
+        $out = EnclosureRegion();
+        AABB $box = guard $this->grid->box() else {
+            return $out;
+        }
+        $probe = ENCLOSURE_VOXEL * (ENCLOSURE_STEP as float32);
+        $high = ENCLOSURE_VOXEL_HIGH * (ENCLOSURE_STEP as float32);
+        $corner = $this->grid->corner;
+        reach($box->min->x - $corner->x, $box->max->x - $corner->x, $probe, ENCLOSURE_WIDE, $out->x, $out->endX);
+        reach($box->min->y - $corner->y, $box->max->y - $corner->y, $high, ENCLOSURE_HIGH, $out->y, $out->endY);
+        reach($box->min->z - $corner->z, $box->max->z - $corner->z, $probe, ENCLOSURE_WIDE, $out->z, $out->endZ);
+        return $out;
+    }
+}
+
+private function reach(float32 $from, float32 $to, float32 $probe, int32 $voxels, int32& $lo, int32& $hi) : void
+{
+    int32 $last = $voxels / ENCLOSURE_STEP;
+    int32 $a = (std::math::floor($from / $probe) as int32) - ENCLOSURE_MARGIN;
+    int32 $b = (std::math::ceil($to / $probe) as int32) + ENCLOSURE_MARGIN;
+    $lo = std::math::min(std::math::max($a, 0), $last);
+    $hi = std::math::min(std::math::max($b, $lo), $last);
+}

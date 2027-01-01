@@ -81,19 +81,17 @@ def register():
         min=0.0,
         unit="LENGTH",
     )
-    bpy.types.Collection.visu_lod_bias = FloatProperty(
-        name="Switch LODs closer",
-        description=(
-            "1 uses the distances you typed. 2 makes the game switch to the simpler mesh "
-            "at half the distance (it looks cheaper sooner). Leave at 1 unless you are tuning."
-        ),
-        default=1.0,
+    bpy.types.Collection.visu_sway = FloatProperty(
+        name="Sway",
+        description="How far the top leans in a full gust, as a share of the height; 0 is rigid",
+        default=0.0,
         min=0.0,
+        max=0.25,
     )
     bpy.types.Collection.visu_lod_distances = StringProperty(
         name="Switch at metres",
         description=(
-            "When to swap to the simpler meshes, in metres, comma-separated. "
+            "When to swap to the simpler meshes, in metres, comma-separated, as seen at 45 degrees on 1440 lines. "
             "First number is when _L1_ takes over, then _L2_, and so on. "
             "Example: 30, 60, 110, 200. Empty uses engine defaults (20, 50, 100, …)."
         ),
@@ -112,8 +110,8 @@ def register():
         name="Include this object in export",
         description=(
             "Mark this mesh so Export writes it to disk. Then click Export to folder "
-            "and save under the game's resources/source directory, e.g. "
-            "resources/source/props/robot/robot.glb. That folder is what the game "
+            "and save under the game's assets/cook directory, e.g. "
+            "assets/cook/props/robot/robot.glb. That folder is what the game "
             "loads after you run 'echoc run --target cook'. Child objects named "
             "_L1_… _L5_… (simpler versions for far away) are included automatically."
         ),
@@ -220,7 +218,7 @@ def unregister():
         "visu_part",
         "visu_dynamic",
         "visu_cull_distance",
-        "visu_lod_bias",
+        "visu_sway",
         "visu_lod_distances",
         "visu_impostor",
     ):

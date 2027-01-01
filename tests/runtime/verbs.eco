@@ -1,0 +1,231 @@
+/**
+ * The console's grammar, suggestions and tables over declared verbs. No window, no renderer.
+ */
+
+use visu::math::{Vec2, Vec3};
+use visu::runtime::{
+    Arg, Args, DebugConsole, Knob, KnobValue, Span, Suggestion, TweakBoard, Verb, VerbAction, VerbCall, VerbSet,
+    VerbTable, consoleWords, helpRows, numberText, parseVerb, signatureAt, suggest, tableText, valueRows
+};
+
+class Mist
+{
+    public bool $on = true;
+    public float32 $density = 0.00005f;
+    public string $curve = 'aces';
+    public Vec3 $tint = Vec3(1.0f, 0.5f, 0.25f);
+    public Vec2 $wind = Vec2(8.0f, 3.5f);
+    public int32 $steps = 12;
+    public float32 $fade = 30.0f;
+}
+
+function mistVerb(VerbSet $set, Mist $m) : Verb
+{
+    Verb $v = $set->verb('fog', 'The haze near the ground', .look);
+    $v->enabled(() => $m->on, function(bool $on) : void { $m->on = $on; });
+    $v->number('density', 'Thickness of the mist', Span(0.0f, 0.02f), () => $m->density, function(float32 $x) : void { $m->density = $x; })->atLeast(0.0f)->atMost(1.0f);
+    $v->choice('curve', 'How bright becomes white', ['aces', 'filmic'], () => $m->curve, function(string $w) : void { $m->curve = $w; });
+    $v->color('tint', 'What it scatters', () => $m->tint, function(Vec3 $c) : void { $m->tint = $c; });
+    $v->vector('wind', 'Drift', Span(-20.0f, 20.0f), () => $m->wind, function(Vec2 $w) : void { $m->wind = $w; })->in('m/s');
+    $v->whole('steps', 'Samples', Span(1.0f, 64.0f), () => $m->steps, function(int32 $n) : void { $m->steps = $n; });
+    $v->toggle('parallax', 'Relief', () => $m->fade > 0.0f, function(bool $on) : void { $m->fade = 0.0f; });
+    $v->number('parallax fade', 'Where relief ends', Span(0.0f, 100.0f), () => $m->fade, function(float32 $x) : void { $m->fade = $x; })->in('m');
+    $v->action('preset', 'Load a stock fog', [Arg::choice('name', ['clear', 'heavy'])], function(Args $a, DebugConsole $c) : void { $m->density = 0.5f; });
+    $v->action('at', 'Look at a place', [Arg::number('x'), Arg::number('z'), Arg::whole('count')->maybe()], function(Args $a, DebugConsole $c) : void {});
+    $v->action('path', 'Along points', [Arg::live('kind', () => ['road', 'white road']), Arg::number('points')->repeating()], function(Args $a, DebugConsole $c) : void {});
+    return $v;
+}
+
+/**
+ * The call in words, so a test compares one string.
+ */
+function called(const string& $line, const VerbTable& $table) : string
+{
+    return match (parseVerb($line, $table)) {
+        VerbCall::nothing => 'nothing',
+        VerbCall::show($verb) => "show {$verb->name}",
+        VerbCall::read($verb, $knob) => "read {$knob->name}",
+        VerbCall::write($verb, $knob, $value) => "write {$knob->name} {$value->number->x} {$value->number->y} {$value->number->z} {$value->word}",
+        VerbCall::run($verb, $action, $args) => "run {$action->name}",
+        VerbCall::wrong($why) => $why,
+    };
+}
+
+function labels(const string& $line, const VerbTable& $table) : string
+{
+    array<string> $out = array<string>();
+    foreach (suggest($line, $line->size(), $table) as const &$s) {
+        $out[] = $s->label;
+    }
+
+    return str::join($out, ',');
+}
+
+test console_words_keep_quotes_together_and_stop_at_a_comment
+{
+    assert(consoleWords('')->empty(), 'none');
+    assert(consoleWords('  a   bc ')->count() == 2, 'runs of spaces');
+    assert(consoleWords('load "my map" x')[1]->text == 'my map', 'quoted');
+    assert(consoleWords('fog density 1  // was 2')->count() == 3, 'comment');
+    assert(consoleWords('load var/a//b')->count() == 2, 'a path is no comment');
+}
+
+test verb_parse_reads_writes_and_runs
+{
+    VerbTable $t = VerbTable();
+    VerbSet $set = VerbSet($t);
+    mistVerb($set, Mist());
+    assert(called('', $t) == 'nothing', 'empty');
+    assert(called('fog', $t) == 'show fog', 'bare');
+    assert(called('fog density', $t) == 'read density', 'read');
+    assert(called('fog density 0.5', $t) == 'write density 0.5 0 0 ', 'write');
+    assert(called('fog off', $t) == 'write enabled 0 0 0 ', 'leading');
+    assert(called('fog toggle', $t) == 'write enabled 0 0 0 ', 'toggle flips what is on');
+    assert(called('fog curve filmic', $t) == 'write curve 0 0 0 filmic', 'choice');
+    assert(called('fog tint 1 2 3', $t) == 'write tint 1 2 3 ', 'colour');
+    assert(called('fog wind -1 2', $t) == 'write wind -1 2 0 ', 'vector');
+    assert(called('fog at 1 2', $t) == 'run at', 'optional left out');
+    assert(called('fog path road 1 2 3 4', $t) == 'run path', 'repeating');
+}
+
+test verb_parse_takes_the_longest_name
+{
+    VerbTable $t = VerbTable();
+    VerbSet $set = VerbSet($t);
+    mistVerb($set, Mist());
+    assert(called('fog parallax off', $t) == 'write parallax 0 0 0 ', 'one word');
+    assert(called('fog parallax fade 9', $t) == 'write parallax fade 9 0 0 ', 'two words');
+    assert(called('fog parallax fade', $t) == 'read parallax fade', 'two words read');
+}
+
+test verb_parse_says_which_word_is_wrong
+{
+    VerbTable $t = VerbTable();
+    VerbSet $set = VerbSet($t);
+    mistVerb($set, Mist());
+    $set->moved('haze', to: 'fog');
+    $set->moved('fog colour', to: 'fog tint');
+    assert(called('fogg', $t) == 'unknown command: fogg. did you mean fog?', 'guess');
+    assert(called('zzzzzz', $t) == 'unknown command: zzzzzz. type help', 'no guess');
+    assert(called('haze on', $t) == 'haze is now fog', 'moved verb');
+    assert(called('fog colour 1 1 1', $t) == 'fog colour is now fog tint', 'moved member');
+    assert(called('fog densty 1', $t) == "fog: no 'densty'. did you mean density?", 'member guess');
+    assert(called('fog density abc', $t) == "fog density: 'abc' is not a number (0 to 1)", 'number');
+    assert(called('fog density nan', $t)->starts('fog density:'), 'nan is no number');
+    assert(called('fog density 2', $t) == 'fog density: 2 is over the most, 1', 'most');
+    assert(called('fog density -1', $t) == 'fog density: -1 is under the least, 0', 'least');
+    assert(called('fog density 1 2', $t) == "fog density: '2' is one word too many", 'too many');
+    assert(called('fog curve x', $t) == "fog curve: 'x' is not one of aces|filmic", 'choice');
+    assert(called('fog tint 1 2', $t) == 'fog tint: wants 3 numbers, got 2', 'too few');
+    assert(called('fog steps 1.5', $t) == "fog steps: '1.5' is not a whole number", 'whole');
+    assert(called('fog at 1', $t) == 'fog at: z is missing (fog at <x> <z> [count])', 'missing');
+    assert(called('fog at 1 b', $t) == "fog at: z 'b' is not a number", 'bad argument');
+    assert(called('fog preset big', $t) == "fog preset: 'big' is not one of clear|heavy", 'bad choice');
+}
+
+test suggest_offers_every_word_of_a_line
+{
+    VerbTable $t = VerbTable();
+    VerbSet $set = VerbSet($t);
+    mistVerb($set, Mist());
+    assert(labels('', $t) == '', 'nothing typed');
+    assert(labels('f', $t) == 'fog', 'verb');
+    assert(labels('mist', $t) == 'fog density', 'help of a member');
+    assert(labels('fog de', $t) == 'density,parallax fade', 'a start comes before a middle');
+    assert(labels('fog parallax f', $t) == 'parallax fade,off', 'second word of a name');
+    assert(labels('fog curve ', $t) == 'aces,filmic', 'choices');
+    assert(labels('fog curve f', $t) == 'filmic', 'choice stem');
+    assert(labels('fog preset h', $t) == 'heavy', 'argument choice');
+    assert(labels('fog path ', $t) == 'road,white road', 'live words');
+    assert(labels('fog path road ', $t) == '', 'a number has no words');
+    assert(labels('nope ', $t) == '', 'unknown verb');
+    array<Suggestion> $s = suggest('fog path wh', 11, $t);
+    assert($s[0]->insert == '"white road" ', 'a word with a space goes in quotes');
+    assert($s[0]->from == 9, 'and replaces the stem');
+}
+
+test signature_shows_what_is_being_typed
+{
+    VerbTable $t = VerbTable();
+    VerbSet $set = VerbSet($t);
+    mistVerb($set, Mist());
+    assert(signatureAt('fog at 1', 8, $t) == 'fog at <x> <z> [count]: Look at a place', 'action');
+    assert(signatureAt('fog density ', 12, $t) == 'fog density <0 to 1>, now 0.00005', 'value');
+    assert(signatureAt('fo', 2, $t) == '', 'no verb yet');
+}
+
+test number_text_is_short_and_never_an_exponent
+{
+    assert(numberText(0.0f) == '0', 'zero');
+    assert(numberText(0.00005f) == '0.00005', 'small');
+    assert(numberText(1.216f) == '1.216', 'plain');
+    assert(numberText(0.1f) == '0.1', 'no float noise');
+    assert(numberText(-2.5f) == '-2.5', 'negative');
+    assert(numberText(100000.0f) == '100000', 'large');
+    assert(numberText(1234567.0f) == '1234567', 'whole numbers keep every digit');
+    assert(numberText(640.125f) == '640.125', 'metres');
+    assert(numberText(9.999999f) == '10', 'rounds up');
+}
+
+test table_columns_line_up
+{
+    array<array<string>> $rows = [['a', '1', 'x'], ['long', '22', '']];
+    array<string> $t = tableText($rows);
+    assert($t[0] == '  a     1   x', 'first');
+    assert($t[1] == '  long  22', 'no trailing spaces');
+}
+
+test knob_reset_goes_back_to_the_first_value
+{
+    Mist $m = Mist();
+    VerbTable $t = VerbTable();
+    VerbSet $set = VerbSet($t);
+    Verb $v = mistVerb($set, $m);
+    Knob $k = guard $v->knob('density');
+    assert(!$k->changed(), 'untouched');
+    assert(!$k->reset(), 'nothing to do');
+    $k->set(KnobValue(0.5f));
+    $k->set(KnobValue(0.7f));
+    assert($k->changed(), 'changed');
+    assert($k->reset(), 'reset');
+    assert($m->density == 0.00005f, 'the value before the first write');
+    assert(!$k->changed(), 'clean again');
+}
+
+test verb_set_takes_back_only_its_own
+{
+    VerbTable $t = VerbTable();
+    VerbSet $host = VerbSet($t);
+    VerbSet $scene = VerbSet($t);
+    $host->verb('flag', 'x', .system);
+    mistVerb($scene, Mist());
+    $scene->extend('fog')->action('pin', 'x', array<Arg>(), function(Args $a, DebugConsole $c) : void {});
+    assert(called('fog pin', $t) == 'run pin', 'extended');
+    $scene->clear();
+    assert($t->names()->count() == 1, 'the scene took its verbs along');
+    assert($t->find('flag') != null, 'the host kept its own');
+    mistVerb($scene, Mist());
+    assert($t->find('fog') != null, 'and it can come again');
+}
+
+#[tests: expects death]
+test verb_declared_twice_dies
+{
+    VerbSet $set = VerbSet(VerbTable());
+    $set->verb('fog', 'x', .look);
+    $set->verb('fog', 'x', .look);
+}
+
+test tweak_board_pins_once_and_narrows
+{
+    TweakBoard $b = TweakBoard();
+    $b->pin('fog', 'density');
+    $b->pin('fog', 'tint');
+    assert($b->pins->count() == 1, 'one panel a verb');
+    assert($b->pins[0]->shows('tint') && !$b->pins[0]->shows('wind'), 'only the named');
+    $b->pin('fog');
+    assert($b->pins[0]->shows('wind'), 'the verb alone shows all');
+    $b->pin('wind');
+    assert($b->close('fog') == 1, 'one down');
+    assert($b->close('') == 1, 'all down');
+}

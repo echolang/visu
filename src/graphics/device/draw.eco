@@ -1,6 +1,6 @@
 /**
- * CPU-side draw accounting for the instrument overlay.
- * Encoders increment `$frame`; `roll` at endFrame publishes it as `$last`.
+ * CPU-side draw and upload accounting for the instrument overlay and the profiler.
+ * Encoders and in-frame uploads increment `$frame`; `roll` at endFrame publishes it as `$last`.
  */
 
 namespace visu::graphics;
@@ -9,10 +9,22 @@ public struct DrawStats
 {
     public int32 $draws = 0;
     public int32 $indexed = 0;
+
+    /**
+     * Draws whose arguments the GPU wrote; their vertices and triangles are not counted.
+     */
+    public int32 $indirect = 0;
     public int32 $pipelineBinds = 0;
     public int64 $vertices = 0;
     public int64 $triangles = 0;
     public int32 $patches = 0;
+
+    /**
+     * Texture and buffer uploads made inside the frame, and their bytes. Loads belong in a load
+     * step: a frame that uploads megabytes hitches.
+     */
+    public int32 $uploads = 0;
+    public int64 $uploadBytes = 0;
 
     /**
      * Counts since `$start` (this minus start), clamped at zero.
@@ -22,10 +34,13 @@ public struct DrawStats
         DrawStats $d = DrawStats();
         $d->draws = sub32($this->draws, $start->draws);
         $d->indexed = sub32($this->indexed, $start->indexed);
+        $d->indirect = sub32($this->indirect, $start->indirect);
         $d->pipelineBinds = sub32($this->pipelineBinds, $start->pipelineBinds);
         $d->vertices = sub64($this->vertices, $start->vertices);
         $d->triangles = sub64($this->triangles, $start->triangles);
         $d->patches = sub32($this->patches, $start->patches);
+        $d->uploads = sub32($this->uploads, $start->uploads);
+        $d->uploadBytes = sub64($this->uploadBytes, $start->uploadBytes);
         return $d;
     }
 }
@@ -65,6 +80,33 @@ public class DrawCounters
     public function drawIndexed(Topology $top, int32 $count, int32 $instances, int32 $cps = 0) : void
     {
         $this->add($top, $count, $instances, $cps, true);
+    }
+
+    /**
+     * An upload of `$bytes` made inside the frame. `Texture.upload` and `bufferUpload` call this
+     * from the shared device layer; the backends only copy.
+     */
+    public function upload(uint64 $bytes) : void
+    {
+        DrawStats $s = $this->frame;
+        $s->uploads = $s->uploads + 1;
+        $s->uploadBytes = $s->uploadBytes + ($bytes as int64);
+        $this->frame = $s;
+    }
+
+    /**
+     * A draw the GPU sized: counted as a draw (and indexed when it is), never as vertices.
+     */
+    public function drawIndirect(Topology $top, bool $indexed) : void
+    {
+        DrawStats $s = $this->frame;
+        $s->draws = $s->draws + 1;
+        $s->indirect = $s->indirect + 1;
+        if ($indexed) {
+            $s->indexed = $s->indexed + 1;
+        }
+
+        $this->frame = $s;
     }
 
     private function add(

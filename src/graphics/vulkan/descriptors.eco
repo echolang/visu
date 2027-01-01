@@ -1,7 +1,9 @@
 /**
  * Framework pipeline layout: set 0 = dynamic UBOs, set 1 = combined image samplers, set 2 =
- * storage buffers. One layout for graphics and compute. One set 0 per frame slot, written
- * against that slot's ring; sets 1 and 2 are minted per distinct binding tuple.
+ * storage buffers, set 3 = the bindless texture table (samplers at binding 0, sampled images at
+ * 16, update after bind; an empty layout without descriptor indexing). One layout for graphics
+ * and compute. One set 0 per frame slot, written against that slot's ring; sets 1 and 2 are
+ * minted per distinct binding tuple; a set 3 belongs to its `TextureTable`.
  */
 
 namespace visu::graphics;
@@ -68,7 +70,9 @@ internal function vkCreateDrawStack(Device $device) : status<DeviceError>
         return .error($e);
     }
 
-    vk::DescriptorSetLayoutBinding[8] $ssbo;
+    // set 2: storage buffers, the writable images after them, and the acceleration structure
+    // where ray queries are on (the descriptor type only exists with the extension)
+    vk::DescriptorSetLayoutBinding[17] $ssbo;
     $i = 0;
 
     while ($i < STORAGE_SLOTS) {
@@ -80,8 +84,29 @@ internal function vkCreateDrawStack(Device $device) : status<DeviceError>
         $i = $i + 1;
     }
 
+    uint32 $set2N = STORAGE_SLOTS;
+    uint32 $img = 0;
+    while ($img < STORAGE_TEXTURE_SLOTS) {
+        $ssbo[$set2N] = vk::DescriptorSetLayoutBinding();
+        $ssbo[$set2N]->binding = STORAGE_TEXTURE_BASE + $img;
+        $ssbo[$set2N]->descriptorType = vk::DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        $ssbo[$set2N]->descriptorCount = 1;
+        $ssbo[$set2N]->stageFlags = vk::SHADER_STAGE_COMPUTE_BIT;
+        $set2N = $set2N + 1;
+        $img = $img + 1;
+    }
+
+    if ($device->limits->rayQuery) {
+        $ssbo[$set2N] = vk::DescriptorSetLayoutBinding();
+        $ssbo[$set2N]->binding = RAY_SCENE_BINDING;
+        $ssbo[$set2N]->descriptorType = vk::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        $ssbo[$set2N]->descriptorCount = 1;
+        $ssbo[$set2N]->stageFlags = vk::SHADER_STAGE_COMPUTE_BIT | vk::SHADER_STAGE_FRAGMENT_BIT;
+        $set2N = $set2N + 1;
+    }
+
     vk::DescriptorSetLayoutCreateInfo $s2 = vk::DescriptorSetLayoutCreateInfo();
-    $s2->bindingCount = STORAGE_SLOTS;
+    $s2->bindingCount = $set2N;
     $s2->pBindings:$ = &$ssbo[0];
     guard vkCheck(
         vk::CreateDescriptorSetLayout($device->logical, &$s2, null, &$device->setLayout2),
@@ -90,12 +115,17 @@ internal function vkCreateDrawStack(Device $device) : status<DeviceError>
         return .error($e);
     }
 
-    vk::DescriptorSetLayout[3] $layouts;
+    guard vkCreateTableLayout($device) else ($e) {
+        return .error($e);
+    }
+
+    vk::DescriptorSetLayout[4] $layouts;
     $layouts[0] = $device->setLayout0;
     $layouts[1] = $device->setLayout1;
     $layouts[2] = $device->setLayout2;
+    $layouts[3] = $device->setLayout3;
     vk::PipelineLayoutCreateInfo $plci = vk::PipelineLayoutCreateInfo();
-    $plci->setLayoutCount = 3;
+    $plci->setLayoutCount = 4;
     $plci->pSetLayouts:$ = &$layouts[0];
     guard vkCheck(
         vk::CreatePipelineLayout($device->logical, &$plci, null, &$device->pipeLayout),
@@ -150,7 +180,11 @@ internal function vkCreateDrawStack(Device $device) : status<DeviceError>
 
     while ($i < FRAMES_IN_FLIGHT) {
         FrameSlot $slot = $device->slots[$i];
-        guard $slot->ring->allocate($device, RING_BYTES) else ($e) {
+        guard $slot->ring->allocate($device, RING_BYTES, RING_USAGE) else ($e) {
+            return .error($e);
+        }
+
+        guard $slot->staging->reserve($device) else ($e) {
             return .error($e);
         }
 
@@ -180,13 +214,25 @@ internal function vkCreateDrawStack(Device $device) : status<DeviceError>
             return .error($e);
         }
 
-        vk::DescriptorPoolSize $ps2 = vk::DescriptorPoolSize();
-        $ps2->type = vk::DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        $ps2->descriptorCount = STORAGE_SLOTS * SET2_MAX_SETS;
+        vk::DescriptorPoolSize[3] $ps2;
+        $ps2[0] = vk::DescriptorPoolSize();
+        $ps2[0]->type = vk::DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        $ps2[0]->descriptorCount = STORAGE_SLOTS * SET2_MAX_SETS;
+        $ps2[1] = vk::DescriptorPoolSize();
+        $ps2[1]->type = vk::DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        $ps2[1]->descriptorCount = STORAGE_TEXTURE_SLOTS * SET2_MAX_SETS;
+        $ps2[2] = vk::DescriptorPoolSize();
+        $ps2[2]->type = vk::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        $ps2[2]->descriptorCount = SET2_MAX_SETS;
+        uint32 $sizes2 = 2;
+        if ($device->limits->rayQuery) {
+            $sizes2 = 3;
+        }
+
         vk::DescriptorPoolCreateInfo $pci2 = vk::DescriptorPoolCreateInfo();
         $pci2->maxSets = SET2_MAX_SETS;
-        $pci2->poolSizeCount = 1;
-        $pci2->pPoolSizes:$ = &$ps2;
+        $pci2->poolSizeCount = $sizes2;
+        $pci2->pPoolSizes:$ = &$ps2[0];
         guard vkCheck(
             vk::CreateDescriptorPool($device->logical, &$pci2, null, &$slot->set2pool),
             'CreateDescriptorPool'
@@ -202,7 +248,72 @@ internal function vkCreateDrawStack(Device $device) : status<DeviceError>
     }
 
     $device->limits->vertexTextures = true;
+    $device->limits->bindless = $device->descriptorIndexing;
     return .ok;
+}
+
+/**
+ * Set 3: `TEXTURE_TABLE_CAPACITY` sampled images and `TEXTURE_TABLE_SAMPLERS` samplers, partially
+ * bound and written after bind, so a table fills slot by slot while frames that read other slots
+ * are in flight. Without descriptor indexing the layout is empty and no program may declare it.
+ */
+internal function vkCreateTableLayout(Device $device) : status<DeviceError>
+{
+    vk::DescriptorSetLayoutCreateInfo $s3 = vk::DescriptorSetLayoutCreateInfo();
+    if (!$device->descriptorIndexing) {
+        $s3->bindingCount = 0;
+        return vkCheck(
+            vk::CreateDescriptorSetLayout($device->logical, &$s3, null, &$device->setLayout3),
+            'CreateDescriptorSetLayout'
+        );
+    }
+
+    vk::DescriptorSetLayoutBinding[2] $table;
+    $table[0] = vk::DescriptorSetLayoutBinding();
+    $table[0]->binding = 0;
+    $table[0]->descriptorType = vk::DESCRIPTOR_TYPE_SAMPLER;
+    $table[0]->descriptorCount = TEXTURE_TABLE_SAMPLERS as uint32;
+    $table[0]->stageFlags = VK_ALL_STAGES;
+    $table[1] = vk::DescriptorSetLayoutBinding();
+    $table[1]->binding = TEXTURE_TABLE_TEXTURE_BINDING;
+    $table[1]->descriptorType = vk::DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    $table[1]->descriptorCount = TEXTURE_TABLE_CAPACITY as uint32;
+    $table[1]->stageFlags = VK_ALL_STAGES;
+    uint32[2] $flags;
+    $flags[0] = vk::DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
+        | vk::DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
+        | vk::DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+    $flags[1] = $flags[0];
+    vk::DescriptorSetLayoutBindingFlagsCreateInfo $bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo();
+    $bf->bindingCount = 2;
+    $bf->pBindingFlags:$ = &$flags[0];
+    $s3->pNext:$ = ptr<const uint8>(&$bf);
+    $s3->flags = vk::DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+    $s3->bindingCount = 2;
+    $s3->pBindings:$ = &$table[0];
+    return vkCheck(
+        vk::CreateDescriptorSetLayout($device->logical, &$s3, null, &$device->setLayout3),
+        'CreateDescriptorSetLayout'
+    );
+}
+
+/**
+ * Bind `$table` as set 3 at `$bindPoint` on the frame's command buffer.
+ */
+internal function vkBindTable(Device $device, TextureTable $table, uint32 $bindPoint) : void
+{
+    $table->refresh();
+    vk::DescriptorSet $set = $table->handle->set;
+    vk::CmdBindDescriptorSets(
+        $device->currentCmd(),
+        $bindPoint,
+        $device->pipeLayout,
+        TEXTURE_TABLE_SET,
+        1,
+        &$set,
+        0,
+        null
+    );
 }
 
 internal function vkCreateDummy(Device $device) : status<DeviceError>
@@ -264,6 +375,7 @@ internal function vkDestroyDrawStack(Device $device) : void
     }
 
     $device->psos = map<string, PipelineHandle>();
+    $device->psoCache->clear();
 
     foreach ($device->computePsos as $pipeline) {
         if ($pipeline->handle != 0) {
@@ -283,6 +395,7 @@ internal function vkDestroyDrawStack(Device $device) : void
 
     foreach ($device->slots as $slot) {
         $slot->ring->destroy($device);
+        $slot->staging->destroy($device);
         $slot->set0 = vk::DescriptorSet::none();
 
         if ($slot->set1pool->handle != 0) {
@@ -319,6 +432,11 @@ internal function vkDestroyDrawStack(Device $device) : void
     if ($device->setLayout2->handle != 0) {
         vk::DestroyDescriptorSetLayout($device->logical, $device->setLayout2, null);
         $device->setLayout2 = vk::DescriptorSetLayout::none();
+    }
+
+    if ($device->setLayout3->handle != 0) {
+        vk::DestroyDescriptorSetLayout($device->logical, $device->setLayout3, null);
+        $device->setLayout3 = vk::DescriptorSetLayout::none();
     }
 
     if ($device->set0pool->handle != 0) {
@@ -440,23 +558,56 @@ internal function vkFlushStorage(Device $device, VkBindings& $b, uint32 $bindPoi
         die($e->message());
     }
 
-    vk::DescriptorBufferInfo[8] $infos;
-    vk::WriteDescriptorSet[8] $writes;
+    vk::DescriptorBufferInfo[12] $infos;
+    vk::DescriptorImageInfo[4] $images;
+    vk::WriteDescriptorSet[17] $writes;
+    vk::WriteDescriptorSetAccelerationStructureKHR $accelWrite = vk::WriteDescriptorSetAccelerationStructureKHR();
+    vk::AccelerationStructureKHR $accel = $b->accel;
     uint32 $n = 0;
     uint32 $i = 0;
 
+    while ($i < STORAGE_TEXTURE_SLOTS) {
+        if ($b->imageSet[$i]) {
+            $images[$i] = vk::DescriptorImageInfo();
+            $images[$i]->imageView = $b->images[$i]->view;
+            $images[$i]->imageLayout = vk::IMAGE_LAYOUT_GENERAL;
+            $writes[$n] = vk::WriteDescriptorSet();
+            $writes[$n]->dstSet = $set;
+            $writes[$n]->dstBinding = STORAGE_TEXTURE_BASE + $i;
+            $writes[$n]->descriptorCount = 1;
+            $writes[$n]->descriptorType = vk::DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            $writes[$n]->pImageInfo:$ = &$images[$i];
+            $n = $n + 1;
+        }
+
+        $i = $i + 1;
+    }
+
+    if ($b->accelSet) {
+        $accelWrite->accelerationStructureCount = 1;
+        $accelWrite->pAccelerationStructures:$ = &$accel;
+        $writes[$n] = vk::WriteDescriptorSet();
+        $writes[$n]->pNext:$ = ptr<const uint8>(&$accelWrite);
+        $writes[$n]->dstSet = $set;
+        $writes[$n]->dstBinding = RAY_SCENE_BINDING;
+        $writes[$n]->descriptorCount = 1;
+        $writes[$n]->descriptorType = vk::DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        $n = $n + 1;
+    }
+
+    $i = 0;
     while ($i < STORAGE_SLOTS) {
         if ($b->storageSet[$i]) {
-            $infos[$n] = vk::DescriptorBufferInfo();
-            $infos[$n]->buffer = $b->storage[$i];
-            $infos[$n]->offset = $b->storageOff[$i];
-            $infos[$n]->range = vk::WHOLE_SIZE;
+            $infos[$i] = vk::DescriptorBufferInfo();
+            $infos[$i]->buffer = $b->storage[$i];
+            $infos[$i]->offset = $b->storageOff[$i];
+            $infos[$i]->range = vk::WHOLE_SIZE;
             $writes[$n] = vk::WriteDescriptorSet();
             $writes[$n]->dstSet = $set;
             $writes[$n]->dstBinding = $i;
             $writes[$n]->descriptorCount = 1;
             $writes[$n]->descriptorType = vk::DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            $writes[$n]->pBufferInfo:$ = &$infos[$n];
+            $writes[$n]->pBufferInfo:$ = &$infos[$i];
             $n = $n + 1;
         }
 

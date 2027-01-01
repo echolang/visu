@@ -1,0 +1,1171 @@
+/**
+ * Every model's arena form in storage buffers the GPU-driven views read by index: vertex words,
+ * the meshlet detail (each meshlet's vertex list, the word offset of each of its vertices, then
+ * its packed triangles, one buffer so a pulling program binds one), the meshlet records, and the
+ * material runs every LOD level is cut into. The `ModelBank` owns
+ * one and adds a model when it loads or adopts it, so nothing here runs in a frame that did not
+ * load something. The vertex words are on the GPU alone: when their buffer grows, the old one is
+ * carried over. The rest has a CPU mirror, which finishes and ray levels are cut from. A removed
+ * model's ranges wait out the frames in flight (a frame
+ * still on the GPU reads them), then go back on a free list that merges neighbours, so a road
+ * rebuilt many times does not fragment it and a fresh model never overwrites words a frame in
+ * flight draws. The buffers a frame in flight read are released by the device once no frame
+ * reads them.
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::math::{Vec3, Vec4};
+
+/**
+ * Meshlet flag: the model is skinned, so its vertices carry joints and weights and its bind
+ * pose bounds say nothing about where the posed triangles are.
+ */
+public const uint32 SCENE_MESHLET_SKINNED = 1;
+
+/**
+ * A meshlet of a leaf material: its vertices flutter in the wind.
+ */
+public const uint32 SCENE_MESHLET_LEAF = 2;
+
+/**
+ * Of a skin that names the joints that move it in `cone`, by which a view tells whether it is in there.
+ */
+public const uint32 SCENE_MESHLET_JOINTED = 4;
+
+/**
+ * Metres `MeshArena.rewrite` may take a vertex from where it was built with its meshlet still found
+ * by its joints (`SKIN_STRAY` in scene_meshlets.comp). A blink stays under it.
+ */
+public const float32 SKIN_STRAY = 0.03f;
+
+/**
+ * Bucket of a meshlet whose material casts no shadow: every depth view skips it.
+ */
+public const uint32 SCENE_BUCKET_NONE = 0xFFFFFFFF;
+
+/**
+ * Entries up to which an arena buffer doubles when it is full.
+ */
+private const int32 ARENA_DOUBLES = 16777216;
+
+/**
+ * One meshlet as the kernels and the pulling programs read it, 64 bytes (std430 `vec4, vec4,
+ * uvec4, uvec4`). `sphere` is the model-space centre and radius, `cone` the normal cone (axis,
+ * sine cutoff, `MESHLET_CONE_OPEN` never culls), or a skin's joints as raw bytes; `range` its first vertex-list entry and its
+ * first triangle word (both in the detail buffer), its triangles and flags; `material` its
+ * shadow bucket, material index, G-buffer class and vertex count.
+ */
+public struct SceneMeshletGpu
+{
+    public Vec4 $sphere;
+    public Vec4 $cone;
+    public uint32 $firstVertex;
+    public uint32 $firstTriangle;
+    public uint32 $triangles;
+    public uint32 $flags;
+    public uint32 $bucket;
+    public uint32 $material;
+    public uint32 $gclass;
+    public uint32 $vertices;
+}
+
+/**
+ * One material run (std430 `uvec4`): consecutive meshlets of one LOD level that share their
+ * G-buffer class and their shadow bucket, so one (instance, view) pair walks one run and every
+ * item it keeps lands in one draw segment.
+ */
+public struct SceneRunGpu
+{
+    public uint32 $firstMeshlet;
+    public uint32 $meshlets;
+    public uint32 $gclass;
+    public uint32 $bucket;
+}
+
+/**
+ * What the bank knows about one material slot of a model when the arena takes it: the shadow
+ * bucket, the material's dense index, its G-buffer class and whether it draws both faces (which
+ * turns the meshlet cone off).
+ */
+public struct ArenaSlot
+{
+    public uint32 $bucket;
+    public int32 $material;
+    public int32 $gclass;
+    public bool $doubleSided;
+    public bool $leaf = false;
+}
+
+/**
+ * One stretch of a level's triangles that shares a material and a shadow bucket, as
+ * `MeshArena.rayLevel` cuts it: `$triangles` triangles from index `$first` (three indices each).
+ */
+public struct ArenaTriangles
+{
+    public uint32 $material;
+    public uint32 $bucket;
+    public int32 $first;
+    public int32 $triangles;
+}
+
+/**
+ * Whether a meshlet of `$material` and `$bucket` extends the last stretch of `$runs` rather than
+ * opening one: only a stretch of the level being cut (from `$levelStart` on) is extended, so each
+ * level keeps its own stretches even when it repeats the previous level's material.
+ */
+internal function arenaJoins(const array<ArenaTriangles>& $runs, usize $levelStart, uint32 $material, uint32 $bucket) : bool
+{
+    usize $open = $runs->count();
+    if ($open <= $levelStart) {
+        return false;
+    }
+
+    return $runs[$open - 1]->material == $material && $runs[$open - 1]->bucket == $bucket;
+}
+
+test arena_joins_only_within_a_level
+{
+    array<ArenaTriangles> $runs = array<ArenaTriangles>();
+    assert(!arenaJoins($runs, 0, 3, 1));
+    $runs[] = ArenaTriangles(3, 1, 0, 12);
+    assert(arenaJoins($runs, 0, 3, 1));
+    assert(!arenaJoins($runs, 0, 4, 1));
+    assert(!arenaJoins($runs, 0, 3, 2));
+    // the next level starts after the first stretch: the same material opens its own
+    assert(!arenaJoins($runs, 1, 3, 1));
+}
+
+/**
+ * Where one model sits in the arena. Level `l` is runs `lodRun[l] .. lodRun[l + 1]`, global run
+ * indices.
+ */
+public struct ArenaModel
+{
+    public int32 $firstWord;
+    public int32 $words;
+    public int32 $firstDetail;
+    public int32 $details;
+
+    /**
+     * Where the words its `StrandSet`s count from lie among the details.
+     */
+    public int32 $firstStrand = 0;
+    public int32 $firstMeshlet;
+    public int32 $meshlets;
+    public int32 $firstRun;
+    public int32 $runs;
+    public int32 $stride;
+    public bool $skinned;
+    public array<int32> $lodRun;
+
+    /**
+     * Where each level's meshlets start, counted from `firstMeshlet`, then the end of the last.
+     */
+    public array<int32> $lodStart;
+
+    /**
+     * The vertices and triangles are another model's (`MeshArena.refinish`).
+     */
+    public bool $borrowed = false;
+}
+
+public class MeshArena
+{
+    private Device $device;
+    private array<uint32> $detail;
+    private array<SceneMeshletGpu> $meshlets;
+    private array<SceneRunGpu> $runs;
+    private ArenaRanges $wordRanges;
+    private ArenaRanges $detailRanges;
+    private ArenaRanges $meshletRanges;
+    private ArenaRanges $runRanges;
+    private Buffer? $wordBuffer;
+    private Buffer? $detailBuffer;
+    private Buffer? $meshletBuffer;
+    private Buffer? $runBuffer;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->detail = array<uint32>();
+        $this->meshlets = array<SceneMeshletGpu>();
+        $this->runs = array<SceneRunGpu>();
+        $this->wordRanges = ArenaRanges();
+        $this->detailRanges = ArenaRanges();
+        $this->meshletRanges = ArenaRanges();
+        $this->runRanges = ArenaRanges();
+        $this->wordBuffer = null;
+        $this->detailBuffer = null;
+        $this->meshletBuffer = null;
+        $this->runBuffer = null;
+    }
+
+    /**
+     * Room for skins of `$vertices` vertices and `$triangles` triangles in all, over what is there:
+     * the buffers grow now, at a load step, and not when one is adopted in a displayed frame.
+     */
+    public function reserve(int32 $vertices, int32 $triangles) : void
+    {
+        // a meshlet repeats some of its neighbours' vertices, and few are full
+        $this->wordRanges->reserve($vertices * ARENA_SKINNED_WORDS);
+        $this->detailRanges->reserve($triangles * 2 + $triangles / 2);
+        $this->meshletRanges->reserve($triangles / 24);
+        $this->runRanges->reserve($triangles / 256);
+        $this->detail->reserve($this->detailRanges->capacity as usize);
+        $this->meshlets->reserve($this->meshletRanges->capacity as usize);
+        $this->runs->reserve($this->runRanges->capacity as usize);
+        $this->sync();
+    }
+
+    /**
+     * Copy `$form` in and upload it. `$slots` describes each material slot. Within each level the
+     * meshlets are ordered by (class, bucket, slot), keeping their order otherwise, and cut into
+     * runs where class or bucket changes.
+     */
+    public function add(const ModelForm& $form, const array<ArenaSlot>& $slots, bool $skinned) : ArenaModel
+    {
+        uint64 $now = $this->device->frameIndex();
+        $this->wordRanges->reclaim($now);
+        $this->detailRanges->reclaim($now);
+        $this->meshletRanges->reclaim($now);
+        $this->runRanges->reclaim($now);
+        int32 $wordCount = $form->words->count() as int32;
+        int32 $vertexCount = $form->vertexList->count() as int32;
+        int32 $triangleCount = $form->triangles->count() as int32;
+        int32 $detailCount = $vertexCount + $triangleCount + ($form->strands->count() as int32);
+        int32 $meshletCount = $form->meshlets->count() as int32;
+        array<int32> $order = arenaOrder($form, $slots);
+        int32 $runCount = arenaRunCount($form, $slots, $order);
+        int32 $firstWord = $this->wordRanges->take($wordCount);
+        int32 $firstDetail = $this->detailRanges->take($detailCount);
+        int32 $firstVertex = $firstDetail;
+        int32 $firstTriangle = $firstDetail + $vertexCount;
+        int32 $firstMeshlet = $this->meshletRanges->take($meshletCount);
+        int32 $firstRun = $this->runRanges->take($runCount);
+        arenaRoom<uint32>($this->detail, $this->detailRanges->top);
+        arenaRoom<SceneMeshletGpu>($this->meshlets, $this->meshletRanges->top);
+        arenaRoom<SceneRunGpu>($this->runs, $this->runRanges->top);
+
+        arenaCopy<uint32>($form->triangles, $this->detail, $firstTriangle);
+        arenaCopy<uint32>($form->strands, $this->detail, $firstTriangle + $triangleCount);
+        uint32 $stride = $form->stride as uint32;
+        int32 $i = 0;
+        while ($i < $vertexCount) {
+            $this->detail[($firstVertex + $i) as usize] = ($firstWord as uint32) + $form->vertexList[$i as usize] * $stride;
+            $i = $i + 1;
+        }
+
+        uint32 $flags = 0;
+        if ($skinned) {
+            $flags = SCENE_MESHLET_SKINNED;
+        }
+
+        // meshlets in run order
+        int32 $level = 0;
+        int32 $levels = ($form->lodStart->count() as int32) - 1;
+        while ($level < $levels) {
+            int32 $start = $form->lodStart[$level as usize];
+            int32 $end = $form->lodStart[($level + 1) as usize];
+            int32 $k = $start;
+            while ($k < $end) {
+                FormMeshlet $m = $form->meshlets[$order[$k as usize] as usize];
+                ArenaSlot $slot = arenaSlotOf($slots, $m->slot);
+                float32 $cutoff = $m->cutoff;
+                if ($slot->doubleSided) {
+                    $cutoff = MESHLET_CONE_OPEN;
+                }
+
+                uint32 $marks = $flags;
+                if ($slot->leaf) {
+                    $marks = $marks | SCENE_MESHLET_LEAF;
+                }
+
+                Vec4 $cone = Vec4($m->axis->x, $m->axis->y, $m->axis->z, $cutoff);
+                if ($m->jointed) {
+                    $marks = $marks | SCENE_MESHLET_JOINTED;
+                    $cone = Vec4(
+                        mem::bit_cast<float32, uint32>($m->joints[0]),
+                        mem::bit_cast<float32, uint32>($m->joints[1]),
+                        mem::bit_cast<float32, uint32>($m->joints[2]),
+                        mem::bit_cast<float32, uint32>($m->joints[3])
+                    );
+                }
+
+                $this->meshlets[($firstMeshlet + $k) as usize] = SceneMeshletGpu(
+                    $sphere: Vec4($m->center->x, $m->center->y, $m->center->z, $m->radius),
+                    $cone: $cone,
+                    $firstVertex: ($firstVertex + $m->firstVertex) as uint32,
+                    $firstTriangle: ($firstTriangle + $m->firstTriangle) as uint32,
+                    $triangles: $m->triangles as uint32,
+                    $flags: $marks,
+                    $bucket: $slot->bucket,
+                    $material: $slot->material as uint32,
+                    $gclass: $slot->gclass as uint32,
+                    $vertices: $m->vertices as uint32
+                );
+                $k = $k + 1;
+            }
+
+            $level = $level + 1;
+        }
+
+        array<int32> $lodRun = $this->cutRuns($firstMeshlet, $form->lodStart, $firstRun);
+        $this->sync();
+        arenaUpload<uint32>($this->wordBuffer, $form->words, 0, $wordCount, into: $firstWord);
+        arenaUpload<uint32>($this->detailBuffer, $this->detail, $firstDetail, $detailCount);
+        arenaUpload<SceneMeshletGpu>($this->meshletBuffer, $this->meshlets, $firstMeshlet, $meshletCount);
+        arenaUpload<SceneRunGpu>($this->runBuffer, $this->runs, $firstRun, $runCount);
+        return ArenaModel(
+            $firstWord: $firstWord,
+            $words: $wordCount,
+            $firstDetail: $firstDetail,
+            $details: $detailCount,
+            $firstStrand: $firstTriangle + $triangleCount,
+            $firstMeshlet: $firstMeshlet,
+            $meshlets: $meshletCount,
+            $firstRun: $firstRun,
+            $runs: $runCount,
+            $stride: $form->stride,
+            $skinned: $skinned,
+            $lodRun: $lodRun,
+            $lodStart: $form->lodStart
+        );
+    }
+
+    /**
+     * `$base` once more with other materials: its own meshlet records and runs over the same
+     * vertices and triangles, 64 bytes a meshlet. `$swaps` says what each of the base's materials,
+     * by dense index, becomes; one it leaves out stays. Class and bucket may change with the
+     * material (an opaque pane turned to glass), so every level is sorted and cut again. The base
+     * must outlive it.
+     */
+    public function refinish(const ArenaModel& $base, const map<int32, ArenaSlot>& $swaps) : ArenaModel
+    {
+        uint64 $now = $this->device->frameIndex();
+        $this->meshletRanges->reclaim($now);
+        $this->runRanges->reclaim($now);
+        array<SceneMeshletGpu> $fresh = arr::room<SceneMeshletGpu>($base->meshlets as usize);
+        for (int32 $i = 0; $i < $base->meshlets; $i++) {
+            SceneMeshletGpu $m = $this->meshlets[($base->firstMeshlet + $i) as usize];
+            int32 $was = $m->material as int32;
+            if ($swaps->has($was)) {
+                ArenaSlot $slot = $swaps[$was];
+                $m->material = $slot->material as uint32;
+                $m->bucket = $slot->bucket;
+                $m->gclass = $slot->gclass as uint32;
+                $m->flags = $m->flags & (SCENE_MESHLET_SKINNED | SCENE_MESHLET_JOINTED);
+                if ($slot->leaf) {
+                    $m->flags = $m->flags | SCENE_MESHLET_LEAF;
+                }
+
+                if ($slot->doubleSided && ($m->flags & SCENE_MESHLET_JOINTED) == 0) {
+                    $m->cone->w = MESHLET_CONE_OPEN;
+                }
+            }
+
+            $fresh[] = $m;
+        }
+
+        int32 $levels = ($base->lodStart->count() as int32) - 1;
+        for (int32 $level = 0; $level < $levels; $level++) {
+            arenaSortLevel($fresh, $base->lodStart[$level as usize], $base->lodStart[($level + 1) as usize]);
+        }
+
+        int32 $firstMeshlet = $this->meshletRanges->take($base->meshlets);
+        arenaRoom<SceneMeshletGpu>($this->meshlets, $this->meshletRanges->top);
+        foreach ($fresh as $i => const &$m) {
+            $this->meshlets[($firstMeshlet as usize) + $i] = $m;
+        }
+
+        int32 $runCount = arenaRunCount($fresh, $base->lodStart);
+        int32 $firstRun = $this->runRanges->take($runCount);
+        arenaRoom<SceneRunGpu>($this->runs, $this->runRanges->top);
+        array<int32> $lodRun = $this->cutRuns($firstMeshlet, $base->lodStart, $firstRun);
+        $this->sync();
+        arenaUpload<SceneMeshletGpu>($this->meshletBuffer, $this->meshlets, $firstMeshlet, $base->meshlets);
+        arenaUpload<SceneRunGpu>($this->runBuffer, $this->runs, $firstRun, $runCount);
+        ArenaModel $out = $base;
+        $out->firstMeshlet = $firstMeshlet;
+        $out->firstRun = $firstRun;
+        $out->runs = $runCount;
+        $out->lodRun = $lodRun;
+        $out->borrowed = true;
+        return $out;
+    }
+
+    /**
+     * Take vertices `$first` to `$first + $count` of `$model` from `$words`, which holds the whole
+     * model's, and upload just those. A frame in flight may read some of both shapes, so this is
+     * for small steps of the same surface. The meshlets keep their bounds, so one that takes a vertex
+     * more than `SKIN_STRAY` from where it was built (`$stray` metres) has every view draw them all
+     * from then on.
+     */
+    public function rewrite(const ArenaModel& $model, const array<uint32>& $words, int32 $first, int32 $count, float32 $stray) : void
+    {
+        assert(!$model->borrowed && $model->skinned, 'arena: only a skin with vertices of its own is rewritten');
+        assert($first >= 0 && ($first + $count) * $model->stride <= $model->words, 'arena: past the vertices of the model');
+        int32 $from = $first * $model->stride;
+        int32 $n = $count * $model->stride;
+        arenaUpload<uint32>($this->wordBuffer, $words, $from, $n, into: $model->firstWord + $from);
+        if ($stray > SKIN_STRAY) {
+            $this->loosen($model);
+        }
+    }
+
+    /**
+     * Forget which joints move the meshlets of `$model`. O(meshlets), and uploads them the first time.
+     */
+    internal function loosen(const ArenaModel& $model) : void
+    {
+        bool $any = false;
+        for (int32 $i = $model->firstMeshlet; $i < $model->firstMeshlet + $model->meshlets; $i++) {
+            uint32 $flags = $this->meshlets[$i as usize]->flags;
+            if (($flags & SCENE_MESHLET_JOINTED) != 0) {
+                $this->meshlets[$i as usize]->flags = $flags & (SCENE_MESHLET_SKINNED | SCENE_MESHLET_LEAF);
+                $any = true;
+            }
+        }
+
+        if ($any) {
+            arenaUpload<SceneMeshletGpu>($this->meshletBuffer, $this->meshlets, $model->firstMeshlet, $model->meshlets);
+        }
+    }
+
+    /**
+     * Cut the levels of the meshlets from `$first` on into runs from `$firstRun` on: a new one per
+     * level and wherever class or bucket changes. Returns each level's first run, then the end.
+     */
+    private function cutRuns(int32 $first, const array<int32>& $lodStart, int32 $firstRun) : array<int32>
+    {
+        array<int32> $lodRun = array<int32>();
+        int32 $run = $firstRun;
+        int32 $levels = ($lodStart->count() as int32) - 1;
+        for (int32 $level = 0; $level < $levels; $level++) {
+            $lodRun[] = $run;
+            int32 $start = $lodStart[$level as usize];
+            for (int32 $k = $start; $k < $lodStart[($level + 1) as usize]; $k++) {
+                usize $at = ($first + $k) as usize;
+                SceneMeshletGpu $m = $this->meshlets[$at];
+                if ($k == $start || $this->meshlets[$at - 1]->gclass != $m->gclass || $this->meshlets[$at - 1]->bucket != $m->bucket) {
+                    $this->runs[$run as usize] = SceneRunGpu($at as uint32, 0, $m->gclass, $m->bucket);
+                    $run = $run + 1;
+                }
+
+                SceneRunGpu& $open = $this->runs->at(($run - 1) as usize);
+                $open->meshlets = $open->meshlets + 1;
+            }
+        }
+
+        $lodRun[] = $run;
+        return $lodRun;
+    }
+
+    /**
+     * Give a model's ranges back once no frame in flight reads them. Its words stay until
+     * something reuses them; no view points at them once the model has no users, but the frames
+     * already submitted were recorded against them, so a range freed in frame `F` is reused from
+     * frame `F + FRAMES_IN_FLIGHT + 1` on.
+     */
+    public function remove(const ArenaModel& $model) : void
+    {
+        uint64 $frame = $this->device->frameIndex();
+        if (!$model->borrowed) {
+            $this->wordRanges->retire($model->firstWord, $model->words, $frame);
+            $this->detailRanges->retire($model->firstDetail, $model->details, $frame);
+        }
+
+        $this->meshletRanges->retire($model->firstMeshlet, $model->meshlets, $frame);
+        $this->runRanges->retire($model->firstRun, $model->runs, $frame);
+    }
+
+    /**
+     * Forget every model and free the buffers. The bank calls this when it drops its models.
+     */
+    public function clear() : void
+    {
+        // fresh ones: cleared, they would keep a map's worth of room in the menu
+        $this->detail = array<uint32>();
+        $this->meshlets = array<SceneMeshletGpu>();
+        $this->runs = array<SceneRunGpu>();
+        $this->wordRanges = ArenaRanges();
+        $this->detailRanges = ArenaRanges();
+        $this->meshletRanges = ArenaRanges();
+        $this->runRanges = ArenaRanges();
+        $this->wordBuffer = dropBuffer($this->wordBuffer);
+        $this->detailBuffer = dropBuffer($this->detailBuffer);
+        $this->meshletBuffer = dropBuffer($this->meshletBuffer);
+        $this->runBuffer = dropBuffer($this->runBuffer);
+        $this->device->ledger->hold('arena.mirror', 0);
+    }
+
+    public const function empty() : bool
+    {
+        return $this->wordBuffer == null;
+    }
+
+    /**
+     * Words, vertex list, triangles, meshlets and runs held, for the `scene` verb.
+     */
+    public const function bytes() : int64
+    {
+        int64 $words = ($this->wordRanges->top + $this->detailRanges->top) as int64;
+        int64 $meshlets = ($this->meshletRanges->top as int64) * (mem::size<SceneMeshletGpu>() as int64);
+        int64 $runs = ($this->runRanges->top as int64) * (mem::size<SceneRunGpu>() as int64);
+        return $words * 4 + $meshlets + $runs;
+    }
+
+    public const function meshletCount() : int32
+    {
+        return $this->meshletRanges->top;
+    }
+
+    /**
+     * Level `$level` of `$model` as triangles for a ray tracing bottom level, read from the
+     * mirror: three vertex indices each (into the model's own vertices, `firstWord` on at
+     * `stride` words a vertex) appended to `$indices`, in arena order, and one `ArenaTriangles` a
+     * stretch of one material and bucket appended to `$runs`. A load step: it walks the level.
+     */
+    public const function rayLevel(
+        const ArenaModel& $model,
+        int32 $level,
+        array<uint32>& $indices,
+        array<ArenaTriangles>& $runs
+    ) : void
+    {
+        uint32 $base = $model->firstWord as uint32;
+        uint32 $stride = $model->stride as uint32;
+        int32 $run = $model->lodRun[$level as usize];
+        int32 $end = $model->lodRun[($level + 1) as usize];
+        // a stretch joins only one this level opened; `$runs` may hold earlier levels' stretches
+        usize $levelStart = $runs->count();
+        while ($run < $end) {
+            SceneRunGpu $r = $this->runs[$run as usize];
+            uint32 $m = $r->firstMeshlet;
+            uint32 $mEnd = $r->firstMeshlet + $r->meshlets;
+            while ($m < $mEnd) {
+                SceneMeshletGpu $meshlet = $this->meshlets[$m as usize];
+                if (!arenaJoins($runs, $levelStart, $meshlet->material, $meshlet->bucket)) {
+                    $runs[] = ArenaTriangles($meshlet->material, $meshlet->bucket, $indices->count() as int32, 0);
+                }
+
+                uint32 $t = 0;
+                while ($t < $meshlet->triangles) {
+                    uint32 $packed = $this->detail[($meshlet->firstTriangle + $t) as usize];
+                    uint32 $k = 0;
+                    while ($k < 3) {
+                        uint32 $corner = ($packed >> (8 * $k)) & 0xFF;
+                        uint32 $word = $this->detail[($meshlet->firstVertex + $corner) as usize];
+                        $indices[] = ($word - $base) / $stride;
+                        $k = $k + 1;
+                    }
+
+                    $t = $t + 1;
+                }
+
+                ArenaTriangles& $last = $runs->at($runs->count() - 1);
+                $last->triangles = $last->triangles + ($meshlet->triangles as int32);
+                $m = $m + 1;
+            }
+
+            $run = $run + 1;
+        }
+    }
+
+    /**
+     * The vertex words. Only valid when not `empty`; so for every buffer below.
+     */
+    public function vertices() : Buffer
+    {
+        return arenaHeld($this->wordBuffer);
+    }
+
+    /**
+     * Every meshlet's vertex list and packed triangles.
+     */
+    public function detailBuffer() : Buffer
+    {
+        return arenaHeld($this->detailBuffer);
+    }
+
+    public function meshletBuffer() : Buffer
+    {
+        return arenaHeld($this->meshletBuffer);
+    }
+
+    public function runBuffer() : Buffer
+    {
+        return arenaHeld($this->runBuffer);
+    }
+
+    /**
+     * Replace every buffer whose range outgrew it with one sized to its capacity, with what the old
+     * one held.
+     */
+    private function sync() : void
+    {
+        $this->wordBuffer = arenaCarryBuffer($this->device, $this->wordBuffer, $this->wordRanges, 4, 'arena.words');
+        $this->detailBuffer = arenaFitBuffer<uint32>($this->device, $this->detailBuffer, $this->detail, $this->detailRanges, 'arena.detail');
+        $this->meshletBuffer = arenaFitBuffer<SceneMeshletGpu>($this->device, $this->meshletBuffer, $this->meshlets, $this->meshletRanges, 'arena.meshlets');
+        $this->runBuffer = arenaFitBuffer<SceneRunGpu>($this->device, $this->runBuffer, $this->runs, $this->runRanges, 'arena.runs');
+        $this->device->ledger->hold('arena.mirror', $this->mirrorBytes());
+    }
+
+    /**
+     * Bytes of the CPU's copy.
+     */
+    private const function mirrorBytes() : int64
+    {
+        usize $words = $this->detail->capacity();
+        usize $rows = $this->meshlets->capacity() * mem::size<SceneMeshletGpu>() + $this->runs->capacity() * mem::size<SceneRunGpu>();
+        return ($words * 4 + $rows) as int64;
+    }
+}
+
+/**
+ * `$have`, or a fresh buffer sized to `$ranges`' capacity filled from `$mirror` when it outgrew it.
+ */
+internal function arenaFitBuffer<T>(Device $device, Buffer? $have, const array<T>& $mirror, ArenaRanges $ranges, string $label) : Buffer?
+{
+    int64 $bytes = ($ranges->capacity as int64) * (mem::size<T>() as int64);
+    if (!arenaNeeds($have, $bytes)) {
+        return $have;
+    }
+
+    dropBuffer($have);
+    Buffer? $fresh = arenaBuffer($device, $bytes, $label);
+    arenaUpload<T>($fresh, $mirror, 0, $ranges->top);
+    return $fresh;
+}
+
+/**
+ * `$have`, or a fresh buffer sized to `$ranges`' capacity that holds what `$have` did, for entries of
+ * `$size` bytes nobody keeps on the CPU.
+ */
+internal function arenaCarryBuffer(Device $device, Buffer? $have, ArenaRanges $ranges, int32 $size, string $label) : Buffer?
+{
+    int64 $bytes = ($ranges->capacity as int64) * ($size as int64);
+    if (!arenaNeeds($have, $bytes)) {
+        return $have;
+    }
+
+    Buffer $fresh = arenaBuffer($device, $bytes, $label);
+    Buffer $old = guard $have else {
+        return $fresh;
+    }
+    $device->carryBuffer($old, $fresh, $old->handle->bytes);
+    $old->destroy();
+    return $fresh;
+}
+
+/**
+ * All of `$from` into `$into`, which holds that much, from entry `$at` on.
+ */
+internal function arenaCopy<T>(const array<T>& $from, array<T>& $into, int32 $at) : void
+{
+    usize $n = $from->count();
+    if ($n == 0) {
+        return;
+    }
+
+    assert(($at as usize) + $n <= $into->count(), 'arena: a copy past the mirror');
+    mem::copy<T>(ptr<T>(&$into[$at as usize]), ptr<const T>(&$from[0]), $n);
+}
+
+/**
+ * Upload `$count` mirror entries from `$first` into the same place of `$into`.
+ */
+internal function arenaUpload<T>(Buffer? $into, const array<T>& $mirror, int32 $first, int32 $count) : void
+{
+    arenaUpload<T>($into, $mirror, $first, $count, into: $first);
+}
+
+/**
+ * Upload `$count` entries of `$from` from `$first` on to `$at` in `$into`.
+ */
+internal function arenaUpload<T>(Buffer? $into, const array<T>& $from, int32 $first, int32 $count, into: int32 $at) : void
+{
+    Buffer $b = guard $into else {
+        return;
+    }
+    if ($count <= 0) {
+        return;
+    }
+
+    uint64 $size = mem::size<T>() as uint64;
+    ptr<const T> $src = ptr<const T>(&$from[$first as usize]);
+    $b->upload(ptr<const uint8>($src:$), ($count as uint64) * $size, ($at as uint64) * $size);
+}
+
+/**
+ * First-fit ranges over one arena buffer, in elements. `top` is the high-water mark the entries
+ * span, `capacity` what the GPU buffer holds; a take past it grows the capacity (`arenaGrown`). Free
+ * ranges
+ * stay sorted by start and a range given back merges with the free ones it touches.
+ */
+internal class ArenaRanges
+{
+    public int32 $top;
+    public int32 $capacity;
+    private array<int32> $freeStart;
+    private array<int32> $freeCount;
+
+    /**
+     * Ranges given back while frames in flight may still read them, and the frame each was
+     * given back in. `reclaim` moves them to the free list once those frames are done.
+     */
+    private array<int32> $retiredStart;
+    private array<int32> $retiredCount;
+    private array<uint64> $retiredFrame;
+
+    public constructor()
+    {
+        $this->top = 0;
+        $this->capacity = 0;
+        $this->freeStart = array<int32>();
+        $this->freeCount = array<int32>();
+        $this->retiredStart = array<int32>();
+        $this->retiredCount = array<int32>();
+        $this->retiredFrame = array<uint64>();
+    }
+
+    /**
+     * Give `$n` back from `$start` as of frame `$frame`: free once every frame up to it has
+     * finished on the GPU (`reclaim`).
+     */
+    public function retire(int32 $start, int32 $n, uint64 $frame) : void
+    {
+        if ($n <= 0) {
+            return;
+        }
+
+        $this->retiredStart->push($start);
+        $this->retiredCount->push($n);
+        $this->retiredFrame->push($frame);
+    }
+
+    /**
+     * Free every retired range no frame in flight can read at frame `$now`. A frame waits for
+     * the one `FRAMES_IN_FLIGHT` before it, so a range retired in frame `F` is safe from
+     * `F + FRAMES_IN_FLIGHT + 1`.
+     */
+    public function reclaim(uint64 $now) : void
+    {
+        usize $i = 0;
+        while ($i < $this->retiredFrame->count()) {
+            if ($now <= $this->retiredFrame[$i] + (FRAMES_IN_FLIGHT as uint64)) {
+                $i = $i + 1;
+                continue;
+            }
+
+            $this->give($this->retiredStart[$i], $this->retiredCount[$i]);
+            $this->retiredStart->remove($i);
+            $this->retiredCount->remove($i);
+            $this->retiredFrame->remove($i);
+        }
+    }
+
+    /**
+     * Ranges still waiting out the frames in flight, for tests.
+     */
+    public const function retiredRanges() : int32
+    {
+        return $this->retiredStart->count() as int32;
+    }
+
+    /**
+     * Capacity for `$n` elements past the high-water mark.
+     */
+    public function reserve(int32 $n) : void
+    {
+        $this->capacity = math::max($this->capacity, $this->top + $n);
+    }
+
+    public function take(int32 $n) : int32
+    {
+        if ($n <= 0) {
+            return $this->top;
+        }
+
+        usize $i = 0;
+        while ($i < $this->freeStart->count()) {
+            if ($this->freeCount[$i] >= $n) {
+                int32 $start = $this->freeStart[$i];
+                $this->freeStart[$i] = $start + $n;
+                $this->freeCount[$i] = $this->freeCount[$i] - $n;
+                if ($this->freeCount[$i] == 0) {
+                    $this->freeStart->remove($i);
+                    $this->freeCount->remove($i);
+                }
+
+                return $start;
+            }
+
+            $i = $i + 1;
+        }
+
+        int32 $start = $this->top;
+        $this->top = $this->top + $n;
+        if ($this->top > $this->capacity) {
+            $this->capacity = arenaGrown($this->capacity, $this->top);
+        }
+
+        return $start;
+    }
+
+    public function give(int32 $start, int32 $n) : void
+    {
+        if ($n <= 0) {
+            return;
+        }
+
+        // the first free range past `$start`
+        usize $at = 0;
+        usize $count = $this->freeStart->count();
+        while ($at < $count && $this->freeStart[$at] < $start) {
+            $at = $at + 1;
+        }
+
+        bool $joinsLeft = $at > 0 && $this->freeStart[$at - 1] + $this->freeCount[$at - 1] == $start;
+        bool $joinsRight = $at < $count && $start + $n == $this->freeStart[$at];
+        if ($joinsLeft && $joinsRight) {
+            $this->freeCount[$at - 1] = $this->freeCount[$at - 1] + $n + $this->freeCount[$at];
+            $this->freeStart->remove($at);
+            $this->freeCount->remove($at);
+        } else if ($joinsLeft) {
+            $this->freeCount[$at - 1] = $this->freeCount[$at - 1] + $n;
+        } else if ($joinsRight) {
+            $this->freeStart[$at] = $start;
+            $this->freeCount[$at] = $this->freeCount[$at] + $n;
+        } else {
+            arenaInsert($this->freeStart, $at, $start);
+            arenaInsert($this->freeCount, $at, $n);
+        }
+    }
+
+    /**
+     * Free ranges, for tests: a give that touches a neighbour leaves one range.
+     */
+    public const function freeRanges() : int32
+    {
+        return $this->freeStart->count() as int32;
+    }
+}
+
+/**
+ * The capacity after `$have` that holds `$want`: twice as much while it is small, an eighth more once
+ * half of it standing empty would be a hundred megabytes.
+ */
+internal function arenaGrown(int32 $have, int32 $want) : int32
+{
+    int32 $grown = math::max($have, 4096);
+    while ($grown < $want) {
+        int32 $step = $grown;
+        if ($grown >= ARENA_DOUBLES) {
+            $step = $grown / 8;
+        }
+
+        $grown = $grown + $step;
+    }
+
+    return $grown;
+}
+
+test an_arena_doubles_while_small_and_leaves_little_empty_when_large
+{
+    assert(arenaGrown(0, 1) == 4096);
+    assert(arenaGrown(4096, 4097) == 8192);
+    assert(arenaGrown(4096, 20000) == 32768);
+    int32 $large = ARENA_DOUBLES * 4;
+    int32 $next = arenaGrown($large, $large + 1);
+    assert($next > $large && $next <= $large + $large / 8);
+}
+
+/**
+ * The meshlet order of `$form`: level by level, by (class, bucket, slot), the build order kept
+ * among equals. A level of a person has two thousand meshlets of a dozen materials in turns, so each
+ * is counted into the place of its key: O(meshlets x keys), and there are as many keys as materials.
+ */
+internal function arenaOrder(const ModelForm& $form, const array<ArenaSlot>& $slots) : array<int32>
+{
+    usize $n = $form->meshlets->count();
+    array<int32> $order = arr::room<int32>($n);
+    array<int64> $keys = array<int64>();
+    array<int32> $rank = arr::room<int32>($n);
+    for (usize $m = 0; $m < $n; $m++) {
+        arenaNote($keys, arenaKey($form, $slots, $m as int32));
+        $order[] = 0;
+        $rank[] = 0;
+    }
+
+    for (usize $m = 0; $m < $n; $m++) {
+        int64 $key = arenaKey($form, $slots, $m as int32);
+        int32 $r = 0;
+        while ($keys[$r as usize] != $key) {
+            $r = $r + 1;
+        }
+        $rank[$m] = $r;
+    }
+
+    array<int32> $next = arr::room<int32>($keys->count() + 1);
+    int32 $levels = ($form->lodStart->count() as int32) - 1;
+    for (int32 $level = 0; $level < $levels; $level++) {
+        int32 $start = $form->lodStart[$level as usize];
+        int32 $end = $form->lodStart[($level + 1) as usize];
+        // where each key's meshlets begin
+        $next->clear();
+        for (usize $r = 0; $r <= $keys->count(); $r++) {
+            $next[] = 0;
+        }
+        for (int32 $k = $start; $k < $end; $k++) {
+            usize $r = ($rank[$k as usize] + 1) as usize;
+            $next[$r] = $next[$r] + 1;
+        }
+        $next[0] = $start;
+        for (usize $r = 1; $r < $next->count(); $r++) {
+            $next[$r] = $next[$r] + $next[$r - 1];
+        }
+        for (int32 $k = $start; $k < $end; $k++) {
+            usize $r = $rank[$k as usize] as usize;
+            $order[$next[$r] as usize] = $k;
+            $next[$r] = $next[$r] + 1;
+        }
+    }
+
+    return $order;
+}
+
+/**
+ * `$key` among `$keys`, which stay in order, unless it is there.
+ */
+private function arenaNote(array<int64>& $keys, int64 $key) : void
+{
+    usize $at = 0;
+    while ($at < $keys->count() && $keys[$at] < $key) {
+        $at = $at + 1;
+    }
+
+    if ($at < $keys->count() && $keys[$at] == $key) {
+        return;
+    }
+
+    $keys[] = $key;
+    usize $i = $keys->count() - 1;
+    while ($i > $at) {
+        $keys[$i] = $keys[$i - 1];
+        $i = $i - 1;
+    }
+
+    $keys[$at] = $key;
+}
+
+/**
+ * The sort key of meshlet `$m`: class, then bucket (none last), then slot.
+ */
+internal function arenaKey(const ModelForm& $form, const array<ArenaSlot>& $slots, int32 $m) : int64
+{
+    int32 $slotIndex = $form->meshlets[$m as usize]->slot;
+    ArenaSlot $slot = arenaSlotOf($slots, $slotIndex);
+    int64 $bucket = 0xFFFF;
+    if ($slot->bucket != SCENE_BUCKET_NONE) {
+        $bucket = ($slot->bucket & 0xFFFF) as int64;
+    }
+
+    return (($slot->gclass as int64) << 40) | ($bucket << 20) | (($slotIndex & 0xFFFFF) as int64);
+}
+
+/**
+ * Runs `$order` cuts into: one per level per change of class or bucket.
+ */
+internal function arenaRunCount(const ModelForm& $form, const array<ArenaSlot>& $slots, const array<int32>& $order) : int32
+{
+    int32 $runs = 0;
+    int32 $levels = ($form->lodStart->count() as int32) - 1;
+    int32 $level = 0;
+    while ($level < $levels) {
+        int32 $start = $form->lodStart[$level as usize];
+        int32 $end = $form->lodStart[($level + 1) as usize];
+        int32 $k = $start;
+        while ($k < $end) {
+            ArenaSlot $slot = arenaSlotOf($slots, $form->meshlets[$order[$k as usize] as usize]->slot);
+            bool $opens = $k == $start;
+            if (!$opens) {
+                ArenaSlot $was = arenaSlotOf($slots, $form->meshlets[$order[($k - 1) as usize] as usize]->slot);
+                $opens = $was->gclass != $slot->gclass || $was->bucket != $slot->bucket;
+            }
+
+            if ($opens) {
+                $runs = $runs + 1;
+            }
+
+            $k = $k + 1;
+        }
+
+        $level = $level + 1;
+    }
+
+    return $runs;
+}
+
+/**
+ * Runs the sorted `$meshlets` cut into: one per level per change of class or bucket.
+ */
+internal function arenaRunCount(const array<SceneMeshletGpu>& $meshlets, const array<int32>& $lodStart) : int32
+{
+    int32 $runs = 0;
+    int32 $levels = ($lodStart->count() as int32) - 1;
+    for (int32 $level = 0; $level < $levels; $level++) {
+        usize $start = $lodStart[$level as usize] as usize;
+        for (usize $k = $start; $k < ($lodStart[($level + 1) as usize] as usize); $k++) {
+            if ($k == $start || $meshlets[$k - 1]->gclass != $meshlets[$k]->gclass || $meshlets[$k - 1]->bucket != $meshlets[$k]->bucket) {
+                $runs = $runs + 1;
+            }
+        }
+    }
+
+    return $runs;
+}
+
+/**
+ * Sort meshlets `$start` to `$end` by class, bucket (none last) and material, keeping the order
+ * among equals. Insertion sort: a level holds tens to hundreds.
+ */
+internal function arenaSortLevel(array<SceneMeshletGpu>& $meshlets, int32 $start, int32 $end) : void
+{
+    for (int32 $i = $start + 1; $i < $end; $i++) {
+        SceneMeshletGpu $m = $meshlets[$i as usize];
+        int32 $j = $i;
+        while ($j > $start && arenaSorts($m, $meshlets[($j - 1) as usize])) {
+            $meshlets[$j as usize] = $meshlets[($j - 1) as usize];
+            $j = $j - 1;
+        }
+
+        $meshlets[$j as usize] = $m;
+    }
+}
+
+private function arenaSorts(const SceneMeshletGpu& $a, const SceneMeshletGpu& $b) : bool
+{
+    if ($a->gclass != $b->gclass) {
+        return $a->gclass < $b->gclass;
+    }
+
+    if ($a->bucket != $b->bucket) {
+        return $a->bucket < $b->bucket;
+    }
+
+    return $a->material < $b->material;
+}
+
+/**
+ * Slot `$index`'s entry, or one that casts nothing and draws in class 0 for a slot past the list.
+ */
+internal function arenaSlotOf(const array<ArenaSlot>& $slots, int32 $index) : ArenaSlot
+{
+    if ($index >= 0 && ($index as usize) < $slots->count()) {
+        return $slots[$index as usize];
+    }
+
+    return ArenaSlot(SCENE_BUCKET_NONE, 0, 0, false);
+}
+
+internal function arenaHeld(Buffer? $buffer) : Buffer
+{
+    Buffer $b = guard $buffer else {
+        die('mesh arena: no buffers yet');
+    }
+    return $b;
+}
+
+/**
+ * Put `$value` at `$at`, the entries from there one further on.
+ */
+internal function arenaInsert(array<int32>& $list, usize $at, int32 $value) : void
+{
+    $list[] = $value;
+    usize $i = $list->count() - 1;
+    while ($i > $at) {
+        $list[$i] = $list[$i - 1];
+        $i = $i - 1;
+    }
+
+    $list[$at] = $value;
+}
+
+/**
+ * Room for `$count` entries in `$mirror`. The new ones hold whatever lay there: who took the range
+ * writes all of it, and a person has a million words, a push each was most of their adoption.
+ */
+internal function arenaRoom<T>(array<T>& $mirror, int32 $count) : void where T : plain
+{
+    usize $want = $count as usize;
+    if ($mirror->count() >= $want) {
+        return;
+    }
+
+    if ($mirror->capacity() < $want) {
+        $mirror->reserve(math::max($want, $mirror->capacity() * 2));
+    }
+
+    $mirror->commit($want - $mirror->count());
+}
+
+/**
+ * Grow `$mirror` to `$count` entries with `$fill`.
+ */
+internal function arenaFit<T>(array<T>& $mirror, int32 $count, T $fill) : void
+{
+    while (($mirror->count() as int32) < $count) {
+        $mirror[] = $fill;
+    }
+}
+
+internal function arenaNeeds(Buffer? $have, int64 $bytes) : bool
+{
+    if ($bytes <= 0) {
+        return false;
+    }
+
+    Buffer $b = guard $have else {
+        return true;
+    }
+    return ($b->handle->bytes as int64) < $bytes;
+}
+
+/**
+ * A fresh storage buffer of `$bytes`.
+ */
+internal function arenaBuffer(Device $device, int64 $bytes, string $label) : Buffer
+{
+    // a ray tracing bottom level reads its vertices from the words in place
+    uint32 $usage = BUFFER_STORAGE;
+    if ($device->limits()->rayQuery) {
+        $usage = $usage | BUFFER_RAY_INPUT;
+    }
+
+    return Buffer($device, BufferDesc($usage, $bytes as uint64, $label));
+}
+
+test meshlets_stand_by_class_bucket_and_slot_level_by_level_in_the_order_they_were_cut
+{
+    ModelForm $form = ModelForm(ARENA_RIGID_WORDS);
+    array<ArenaSlot> $slots = [
+        ArenaSlot(1, 0, 2, false),
+        ArenaSlot(SCENE_BUCKET_NONE, 1, 0, false),
+        ArenaSlot(0, 2, 2, false),
+        ArenaSlot(0, 3, 0, false)
+    ];
+    // two levels of materials in turns
+    $form->lodStart = [0, 7, 11];
+    foreach ([0, 1, 2, 3, 0, 1, 2, 2, 0, 3, 0] as $slot) {
+        $form->meshlets[] = FormMeshlet(0, 0, 0, 0, $slot, Vec3(0.0f), 0.0f, Vec3(0.0f), 0.0f);
+    }
+
+    array<int32> $order = arenaOrder($form, $slots);
+    array<int32> $want = [3, 1, 5, 2, 6, 0, 4, 9, 7, 8, 10];
+    assert($order->count() == $want->count());
+    foreach ($want as $i => $k) {
+        assert($order[$i] == $k);
+    }
+}

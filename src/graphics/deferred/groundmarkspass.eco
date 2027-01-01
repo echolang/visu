@@ -1,0 +1,55 @@
+/**
+ * Lays `GroundMarks` over the finished frame, after the tone map, so they show in their own colours at
+ * any hour. Added only while there are any.
+ */
+
+namespace visu::graphics;
+
+public class GroundMarksPass : Pass
+{
+    private DeferredGpu $gpu;
+    private GroundMarks $marks;
+    private TargetRef $output;
+
+    public constructor(DeferredGpu $gpu, GroundMarks $marks, TargetRef $output)
+    {
+        $this->gpu = $gpu;
+        $this->marks = $marks;
+        $this->output = $output;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.groundmarks';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        $io->reads($frame->get<GBufferData>()->position);
+        $io->writes($this->output);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        ShaderProgram $program = guard $this->gpu->shaders->program('groundmarks') else ($e) {
+            return .error(.shader($e));
+        }
+        RenderEncoder $enc = guard $ctx->beginRender($this->output) else ($e) {
+            return .error($e);
+        }
+        Raster $raster = Raster::none();
+        $raster->depthWrite = false;
+        $raster->blend = .alpha;
+        $this->gpu->quadPass($program, $raster)->bind($enc);
+        $this->gpu->camera->bind($enc);
+        $enc->upload($this->marks->uniforms(), slot: 0);
+        guard bindPooled($ctx, $enc, 0, $gbuffer->position, $this->gpu->point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+}

@@ -1,7 +1,7 @@
 /**
  * Scene lighting the deferred renderer owns. A directional sun and moon, the brighter
- * of them owning the shadow cascades, the night hemisphere ambient, plus the packed
- * point lamps the light pass shades per tile.
+ * of them owning the shadow cascades, and the night hemisphere ambient. Point lights are
+ * GPU table rows culled into clusters (`LightClusterData`); the light pass reads them there.
  */
 
 namespace visu::graphics;
@@ -27,13 +27,156 @@ internal function lightingOf(Environment? $env) : Lighting
     return $held->lighting();
 }
 
-internal function lightProgram(DeferredGpu $gpu, Lighting $mode) : result<ShaderProgram, ShaderError>
+/**
+ * The light-pass program for `$mode`, with the spot cone when the light table holds a lit spot
+ * and the traced key light shadow when the frame has one (`RayShadowData`). `$around`: the frame
+ * has traced light (`GiAmbientData`), and `$lamps`: it has traced lamp shadows (`LampShareData`), both
+ * of which only `Lighting::ibl` reads.
+ */
+internal function lightProgram(DeferredGpu $gpu, Lighting $mode, bool $spots, bool $traced = false, bool $people = false, bool $around = false, bool $lamps = false) : result<ShaderProgram, ShaderError>
 {
+    if ($lamps) {
+        return $gpu->shaders->program(lampProgram($spots, $traced, $people, $around));
+    }
+
+    if ($around) {
+        return tracedProgram($gpu, $spots, $traced, $people);
+    }
+
+    if ($people) {
+        return peopleProgram($gpu, $spots);
+    }
+
+    if ($traced && $spots) {
+        return match ($mode) {
+            Lighting::ibl => $gpu->shaders->program('lightpass+ibl_spot_rtshadow'),
+            Lighting::environment => $gpu->shaders->program('lightpass+env_cubemap_spot_rtshadow'),
+            Lighting::sun => $gpu->shaders->program('lightpass+spot_rtshadow'),
+        };
+    }
+
+    if ($traced) {
+        return match ($mode) {
+            Lighting::ibl => $gpu->shaders->program('lightpass+ibl_rtshadow'),
+            Lighting::environment => $gpu->shaders->program('lightpass+env_cubemap_rtshadow'),
+            Lighting::sun => $gpu->shaders->program('lightpass+rtshadow'),
+        };
+    }
+
+    if ($spots) {
+        return match ($mode) {
+            Lighting::ibl => $gpu->shaders->program('lightpass+ibl_spot'),
+            Lighting::environment => $gpu->shaders->program('lightpass+env_cubemap_spot'),
+            Lighting::sun => $gpu->shaders->program('lightpass+spot'),
+        };
+    }
+
     return match ($mode) {
         Lighting::ibl => $gpu->shaders->program('lightpass+ibl'),
         Lighting::environment => $gpu->shaders->program('lightpass+env_cubemap'),
         Lighting::sun => $gpu->shaders->program('lightpass'),
     };
+}
+
+private function peopleProgram(DeferredGpu $gpu, bool $spots) : result<ShaderProgram, ShaderError>
+{
+    if ($spots) {
+        return $gpu->shaders->program('lightpass+people_ibl_spot');
+    }
+
+    return $gpu->shaders->program('lightpass+people_ibl');
+}
+
+/**
+ * The light-pass programs that take the lamps' shadows from `LampShareData`.
+ */
+private function lampProgram(bool $spots, bool $shadow, bool $people, bool $around) : string
+{
+    if ($people) {
+        if ($spots && $around) {
+            return 'lightpass+people_ibl_spot_rtgi_lamps';
+        }
+
+        if ($around) {
+            return 'lightpass+people_ibl_rtgi_lamps';
+        }
+
+        if ($spots) {
+            return 'lightpass+people_ibl_spot_lamps';
+        }
+
+        return 'lightpass+people_ibl_lamps';
+    }
+
+    if ($around) {
+        if ($spots && $shadow) {
+            return 'lightpass+ibl_spot_rtshadow_rtgi_lamps';
+        }
+
+        if ($shadow) {
+            return 'lightpass+ibl_rtshadow_rtgi_lamps';
+        }
+
+        if ($spots) {
+            return 'lightpass+ibl_spot_rtgi_lamps';
+        }
+
+        return 'lightpass+ibl_rtgi_lamps';
+    }
+
+    if ($spots && $shadow) {
+        return 'lightpass+ibl_spot_rtshadow_lamps';
+    }
+
+    if ($shadow) {
+        return 'lightpass+ibl_rtshadow_lamps';
+    }
+
+    if ($spots) {
+        return 'lightpass+ibl_spot_lamps';
+    }
+
+    return 'lightpass+ibl_lamps';
+}
+
+/**
+ * The light-pass programs that take the light of the surroundings from `GiAmbientData`.
+ */
+private function tracedProgram(DeferredGpu $gpu, bool $spots, bool $shadow, bool $people) : result<ShaderProgram, ShaderError>
+{
+    if ($people && $spots) {
+        return $gpu->shaders->program('lightpass+people_ibl_spot_rtgi');
+    }
+
+    if ($people) {
+        return $gpu->shaders->program('lightpass+people_ibl_rtgi');
+    }
+
+    if ($shadow && $spots) {
+        return $gpu->shaders->program('lightpass+ibl_spot_rtshadow_rtgi');
+    }
+
+    if ($shadow) {
+        return $gpu->shaders->program('lightpass+ibl_rtshadow_rtgi');
+    }
+
+    if ($spots) {
+        return $gpu->shaders->program('lightpass+ibl_spot_rtgi');
+    }
+
+    return $gpu->shaders->program('lightpass+ibl_rtgi');
+}
+
+/**
+ * Whether this frame's light table holds a lit spot.
+ */
+internal function frameSpots(LightClusterData? $clusters) : bool
+{
+    LightClusterData $held = guard $clusters else {
+        return false;
+    }
+
+    return $held->table->spots > 0;
 }
 
 internal function iblParams(Environment? $env) : Vec4
@@ -93,7 +236,12 @@ internal function lightUniforms(
         $debug = 1.0f;
     }
 
-    $u->shadow = Vec4($cascades[4]->splitViewZ, 1.0f, $debug, 0.0f);
+    float32 $on = 1.0f;
+    if ($held->smooth) {
+        $on = 2.0f;
+    }
+
+    $u->shadow = Vec4($cascades[4]->splitViewZ, $on, $debug, 0.0f);
     return $u;
 }
 
@@ -123,9 +271,9 @@ public struct DirectionalLight
 }
 
 /**
- * Mirrors LightUniforms in resources/shaders/pbr/lightpass.frag at uniform slot 2.
- * std140: the sun block (three vec4s, five mat4s, splits, shadow), then the point
- * head, 64 lamps, 24 face matrices, and the moon block (direction, colour, night ambient).
+ * Mirrors LightUniforms in resources/shaders/pbr/lightpass.frag (and water.frag) at uniform
+ * slot 2. std140: the sun block (three vec4s, five mat4s, splits, shadow), the moon block
+ * (direction, colour, night ambient), then the clustered lights' head, bins and atlas.
  */
 public struct LightUniforms
 {
@@ -153,13 +301,6 @@ public struct LightUniforms
     public Vec4 $shadow;
 
     /**
-     * Point count in x, tile size in y, tiles across in z, index stride in w.
-     */
-    public Vec4 $pointsHead;
-    public PointGpu[64] $points;
-    public Mat4[24] $pointFace;
-
-    /**
      * Moon direction in xyz, intensity in w.
      */
     public Vec4 $moonDirection;
@@ -173,6 +314,41 @@ public struct LightUniforms
      * Night hemisphere ambient from above in rgb, ground bounce share in w.
      */
     public Vec4 $nightAmbient;
+
+    /**
+     * Clustered lights: anything culled, tile pixels, tiles across, mask words. Zero (no
+     * `LightClusterData` this frame) skips every point-light read.
+     */
+    public Vec4 $clusterHead;
+
+    /**
+     * Clustered lights: bin near, slices per log2 metre, slices, flicker seconds.
+     */
+    public Vec4 $clusterZ;
+
+    /**
+     * Clustered lights' shadow atlas (`ShadowAtlas.lookup`): 1 in x when bound, the mip bias
+     * in y, 1 in z for the debug paint, the shadow distance in w.
+     */
+    public Vec4 $vsm;
+
+    /**
+     * 1 in x when occlusion dims the ambient light only (`DeferredRenderer.occludeDirect` off),
+     * in y when ambient reflections take their own share of it. How much light leaves let through
+     * in z and the metres their own crown reaches in w (`LeafLight`).
+     */
+    public Vec4 $shade;
+
+    /**
+     * Where the clouds' shadow is read (`CloudShadeUniforms`), for the water; the light pass finds
+     * it in the G-buffer. All zero without clouds.
+     */
+    public CloudShadeUniforms $clouds;
+
+    /**
+     * How much of the occlusion counts on traced light in x (`TracedLight.creases`).
+     */
+    public Vec4 $traced;
 
     public constructor(Vec4 $sunDirection, Vec4 $sunColor, Vec4 $ibl)
     {
@@ -189,54 +365,15 @@ public struct LightUniforms
         $this->lightSpace = $space;
         $this->splits = Vec4(0.0f);
         $this->shadow = Vec4(0.0f);
-        $this->pointsHead = Vec4(0.0f);
-        PointGpu $zero = PointGpu(Vec4(0.0f), Vec4(0.0f), Vec4(0.0f, -1.0f, 0.0f, 0.0f));
-        PointGpu[64] $points;
-        $i = 0;
-        while ($i < POINT_LIGHT_MAX) {
-            $points[$i] = $zero;
-            $i = $i + 1;
-        }
-
-        $this->points = $points;
-        Mat4[24] $faces;
-        $i = 0;
-        while ($i < POINT_SHADOW_LAYERS) {
-            $faces[$i] = Mat4();
-            $i = $i + 1;
-        }
-
-        $this->pointFace = $faces;
         $this->moonDirection = Vec4(0.0f, -1.0f, 0.0f, 0.0f);
         $this->moonColor = Vec4(0.0f);
         $this->nightAmbient = Vec4(0.0f);
-    }
-}
-
-/**
- * Copy a packed lamp list onto `$u`. Count zero leaves the head at zero so the
- * light pass skips the tile lookup.
- */
-public function packPointUniforms(LightUniforms& $u, PointLightFrame $frame) : void
-{
-    PointPack $pack = $frame->pack;
-    $u->pointsHead = Vec4(
-        $pack->count as float32,
-        POINT_TILE as float32,
-        $frame->tilesX as float32,
-        POINT_TILE_STRIDE as float32
-    );
-    int32 $i = 0;
-    while ($i < $pack->count) {
-        $u->points[$i] = $pack->gpu[$i];
-        $i = $i + 1;
-    }
-
-    int32 $n = $pack->shadows * CUBE_FACE_COUNT;
-    $i = 0;
-    while ($i < $n) {
-        $u->pointFace[$i] = $frame->space[$i];
-        $i = $i + 1;
+        $this->traced = Vec4(0.0f);
+        $this->clusterHead = Vec4(0.0f);
+        $this->clusterZ = Vec4(1.0f);
+        $this->vsm = Vec4(0.0f);
+        $this->shade = Vec4(0.0f);
+        $this->clouds = CloudShadeUniforms();
     }
 }
 

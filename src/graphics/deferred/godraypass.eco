@@ -7,111 +7,6 @@
 
 namespace visu::graphics;
 
-use visu::math::{Mat4, Vec3};
-
-/**
- * Two rgba16f textures at the shaft size, written in turn, and what the next frame needs to
- * reproject into the one just written.
- */
-internal class GodRayHistory
-{
-    private Device $device;
-    private Texture $a;
-    private Texture $b;
-    public GodRaySize $size;
-
-    /**
-     * 0 when this frame writes `a`.
-     */
-    public int32 $current;
-
-    /**
-     * The texture this frame will read holds a resolve from the frame before.
-     */
-    public bool $filled;
-    public Mat4 $prevProjectionView;
-    public Vec3 $prevEye;
-
-    /**
-     * The moon, not the sun, lit the history last written.
-     */
-    public bool $moonKey;
-    public int64 $frame;
-
-    public constructor(Device $device, GodRaySize $size)
-    {
-        $this->device = $device;
-        $this->a = godRayHistoryTexture($device, $size, 'deferred.godrays.a');
-        $this->b = godRayHistoryTexture($device, $size, 'deferred.godrays.b');
-        $this->size = $size;
-        $this->current = 0;
-        $this->filled = false;
-        $this->prevProjectionView = Mat4();
-        $this->prevEye = Vec3(0.0f, 0.0f, 0.0f);
-        $this->moonKey = false;
-        $this->frame = 0;
-    }
-
-    /**
-     * Recreate both textures when the size changed. The device buries the old ones until no
-     * frame in flight samples them.
-     */
-    public function fit(GodRaySize $size) : void
-    {
-        if ($size == $this->size) {
-            return;
-        }
-
-        $this->a->destroy();
-        $this->b->destroy();
-        $this->a = godRayHistoryTexture($this->device, $size, 'deferred.godrays.a');
-        $this->b = godRayHistoryTexture($this->device, $size, 'deferred.godrays.b');
-        $this->size = $size;
-        $this->filled = false;
-    }
-
-    /**
-     * Swap which texture is written; the one written last frame becomes the one read.
-     */
-    public function flip() : void
-    {
-        $this->current = 1 - $this->current;
-    }
-
-    public function written() : Texture
-    {
-        if ($this->current == 0) {
-            return $this->a;
-        }
-
-        return $this->b;
-    }
-
-    public function read() : Texture
-    {
-        if ($this->current == 0) {
-            return $this->b;
-        }
-
-        return $this->a;
-    }
-
-    public function destroy() : void
-    {
-        $this->a->destroy();
-        $this->b->destroy();
-    }
-}
-
-internal function godRayHistoryTexture(Device $device, GodRaySize $size, string $label) : Texture
-{
-    TextureDesc $desc = TextureDesc($format: .rgba16f, $width: $size->width, $height: $size->height);
-    // transfer so dcapture can read a history back; the play path never copies it
-    $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET | TEXTURE_TRANSFER_SRC;
-    $desc->label = $label;
-    return Texture($device, $label, $desc);
-}
-
 /**
  * Marches every shaft texel: out `(S, visible share, distance, 1)`, where `S` is the
  * shadowed, transmitted optical depth of the marched segment and the visible share is the
@@ -120,16 +15,16 @@ internal function godRayHistoryTexture(Device $device, GodRaySize $size, string 
 public class GodRayPass : Pass
 {
     private DeferredGpu $gpu;
-    private GodRayHistory $history;
+    private TemporalHistory $history;
     private GodRays $rays;
     private HeightFog $fog;
     private DirectionalLight $sun;
     private Moon $moon;
     private float32 $strength;
 
-    internal constructor(
+    public constructor(
         DeferredGpu $gpu,
-        GodRayHistory $history,
+        TemporalHistory $history,
         GodRays $rays,
         HeightFog $fog,
         DirectionalLight $sun,
@@ -158,11 +53,12 @@ public class GodRayPass : Pass
         CameraData $camera = $frame->get<CameraData>();
         $io->reads($gbuffer->position);
         $io->reads($shadows->map);
+        readCloudShade($io, $frame);
 
-        GodRayHistory $history = $this->history;
-        GodRaySize $size = $history->size;
+        TemporalHistory $history = $this->history;
+        GodRaySize $size = GodRaySize($history->width, $history->height);
         bool $moonKey = moonKeyed($this->sun, $this->moon);
-        bool $kept = godRayHistoryKept($history->filled, $history->moonKey, $moonKey, $history->prevEye, $camera->position);
+        bool $kept = $history->kept($camera, $moonKey);
         GodRayUniforms $uniforms = godRayUniforms(
             $this->rays,
             $shadows->cascades,
@@ -175,12 +71,7 @@ public class GodRayPass : Pass
             $history->prevProjectionView,
             $history->prevEye
         );
-        $history->flip();
-        $history->prevProjectionView = $camera->projectionView;
-        $history->prevEye = $camera->position;
-        $history->moonKey = $moonKey;
-        $history->frame = $history->frame + 1;
-        $history->filled = true;
+        $history->advance($camera, $moonKey);
 
         TargetRef $target = $pipeline->createTarget('godrays', $size->width, $size->height);
         TextureRef $raw = $pipeline->createColor($target, 'raw', TextureOptions($format: .rgba16f));
@@ -203,18 +94,21 @@ public class GodRayPass : Pass
     {
         GodRayData $data = $ctx->frame->get<GodRayData>();
         GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
-        ShaderProgram $program = guard $this->gpu->shaders->program('godrays') else ($e) {
+        bool $clouded = $ctx->frame->find<CloudData>() != null;
+        string $name = 'godrays';
+        if ($clouded) {
+            $name = 'godrays+clouds';
+        }
+
+        ShaderProgram $program = guard $this->gpu->shaders->program($name) else ($e) {
             return .error(.shader($e));
         }
 
         RenderEncoder $enc = guard $ctx->beginRender($data->target, overwrite: true) else ($e) {
             return .error($e);
         }
-        Device $device = $ctx->device;
-        Mesh $mesh = $ctx->pool->cache<Mesh>('quad', function() : Mesh {
-            return .quad($device);
-        });
-        GpuPass $pass = GpuPass($program, VertexLayout::pos3uv2(), Raster::none());
+        Mesh $mesh = $this->gpu->quad;
+        GpuPass $pass = $this->gpu->quadPass($program, Raster::none());
         $pass->bind($enc);
         $this->gpu->camera->bind($enc);
         $enc->upload($data->uniforms, slot: 0);
@@ -222,6 +116,10 @@ public class GodRayPass : Pass
             $enc->endRender();
             return .error($e);
         }
+        if ($clouded) {
+            $enc->upload(bindCloudShade($ctx, $enc, $this->gpu, 1), slot: 2);
+        }
+
         guard bindShadowOrDummy($ctx, $enc, $this->gpu) else ($e) {
             $enc->endRender();
             return .error($e);
@@ -240,7 +138,7 @@ public class GodRayResolvePass : Pass
 {
     private DeferredGpu $gpu;
 
-    internal constructor(DeferredGpu $gpu)
+    public constructor(DeferredGpu $gpu)
     {
         $this->gpu = $gpu;
     }
@@ -274,11 +172,8 @@ public class GodRayResolvePass : Pass
         RenderPassDesc $desc = RenderPassDesc();
         $desc->colors[] = $color;
         RenderEncoder $enc = $ctx->device->beginRender($desc);
-        Device $device = $ctx->device;
-        Mesh $mesh = $ctx->pool->cache<Mesh>('quad', function() : Mesh {
-            return .quad($device);
-        });
-        GpuPass $pass = GpuPass($program, VertexLayout::pos3uv2(), Raster::none());
+        Mesh $mesh = $this->gpu->quad;
+        GpuPass $pass = $this->gpu->quadPass($program, Raster::none());
         $pass->bind($enc);
         $this->gpu->camera->bind($enc);
         $enc->upload($data->uniforms, slot: 0);

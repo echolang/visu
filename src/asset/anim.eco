@@ -1,94 +1,13 @@
 /**
- * Node TRS clip: named tracks sampled onto a `Transform`. Cooked into the assembly JSON, not a
- * separate catalog kind. GPU skinning is a later consumer of the same tracks.
+ * Clips as the assembly's JSON has them, and a track written onto a node's `Transform`. The clip itself
+ * and how it is sampled are `visu::animation`'s.
  */
 
 namespace visu::asset;
 
 use json;
+use visu::animation::{AnimInterp, AnimPath, AnimTrack, Clip, ClipMark, ClipSet, blendSample};
 use visu::geo::Transform;
-use visu::math::{Quat, Vec3, mix, slerp};
-
-public enum AnimPath
-{
-    case translation;
-    case rotation;
-    case scale;
-}
-
-public enum AnimInterp
-{
-    case step;
-    case linear;
-}
-
-/**
- * One channel: times in seconds, values packed 3 (translation / scale) or 4 (rotation) floats per key.
- */
-public class AnimTrack
-{
-    public string $node;
-    public AnimPath $path;
-    public AnimInterp $interp;
-    public array<float32> $times;
-    public array<float32> $values;
-
-    public constructor(
-        string $node,
-        AnimPath $path,
-        AnimInterp $interp,
-        array<float32> $times,
-        array<float32> $values
-    )
-    {
-        $this->node = $node;
-        $this->path = $path;
-        $this->interp = $interp;
-        $this->times = $times;
-        $this->values = $values;
-    }
-
-    public const function keys() : int32
-    {
-        return $this->times->count() as int32;
-    }
-
-    public const function stride() : int32
-    {
-        return match ($this->path) {
-            AnimPath::rotation => 4,
-            else => 3,
-        };
-    }
-}
-
-/**
- * Shared clip. Many `AnimationPlayer`s hold this handle.
- */
-public class Clip
-{
-    public const string $name;
-    public const float32 $duration;
-    public const array<AnimTrack> $tracks;
-
-    public constructor(string $name, float32 $duration, array<AnimTrack> $tracks)
-    {
-        $this->name = $name;
-        $this->duration = $duration;
-        $this->tracks = $tracks;
-    }
-}
-
-public function clipNamed(const array<Clip>& $clips, const string& $name) : Clip?
-{
-    foreach ($clips as $clip) {
-        if ($clip->name->equals($name)) {
-            return $clip;
-        }
-    }
-
-    return null;
-}
 
 /**
  * Write translation, rotation or scale at `$time` onto `$t`. Missing keys leave that channel.
@@ -107,129 +26,66 @@ public function blendTrack(const AnimTrack& $track, float32 $time, float32 $weig
 }
 
 /**
- * Sample `$track` at `$time` into whichever of the three channels it drives. `$weight` 1
- * overwrites; below 1 it moves that far from the value the channel already holds. Missing
- * keys leave the channel. Node transforms and skin joints both land here.
+ * One entry of a `.vmod` `animations` list: a clip to keep, and what the file cannot say of it.
  */
-public function blendSample(
-    const AnimTrack& $track,
-    float32 $time,
-    float32 $weight,
-    Vec3& $position,
-    Quat& $orientation,
-    Vec3& $scale
-) : void
+public struct ClipPick
 {
-    if ($track->path == AnimPath::rotation) {
-        Quat $r = guard sampleQuat($track, $time) else {
-            return;
-        }
-        if ($weight >= 1.0f) {
-            $orientation = $r;
-        } else {
-            $orientation = slerp($orientation, $r, $weight);
-        }
-        return;
-    }
+    public string $name;
+    public float32 $speed;
+    public array<ClipMark> $marks;
 
-    Vec3 $v = guard sampleVec3($track, $time) else {
-        return;
-    }
-    if ($track->path == AnimPath::translation) {
-        $position = blendVec3($position, $v, $weight);
-        return;
-    }
-
-    $scale = blendVec3($scale, $v, $weight);
-}
-
-internal function blendVec3(Vec3 $from, Vec3 $to, float32 $weight) : Vec3
-{
-    if ($weight >= 1.0f) {
-        return $to;
-    }
-
-    return mix($from, $to, $weight);
-}
-
-public function sampleVec3(const AnimTrack& $track, float32 $time) : Vec3?
-{
-    int32 $i0 = 0;
-    int32 $i1 = 0;
-    float32 $u = 0.0f;
-    if (!trackSpan($track, $time, $i0, $i1, $u)) {
-        return null;
-    }
-
-    Vec3 $a = trackVec3($track, $i0);
-    if ($track->interp == AnimInterp::step || $i0 == $i1) {
-        return $a;
-    }
-
-    return mix($a, trackVec3($track, $i1), $u);
-}
-
-public function sampleQuat(const AnimTrack& $track, float32 $time) : Quat?
-{
-    int32 $i0 = 0;
-    int32 $i1 = 0;
-    float32 $u = 0.0f;
-    if (!trackSpan($track, $time, $i0, $i1, $u)) {
-        return null;
-    }
-
-    Quat $a = trackQuat($track, $i0);
-    if ($track->interp == AnimInterp::step || $i0 == $i1) {
-        return $a;
-    }
-
-    return slerp($a, trackQuat($track, $i1), $u);
+    /**
+     * The most metres anything may be off after packing. 0 takes `CLIP_ERROR`.
+     */
+    public float32 $error = 0.0f;
 }
 
 /**
- * Fold `$time` into `[0, $duration)` for looping. Zero duration stays at 0.
+ * A name alone, or `{"name", "speed", "marks": {"left": 0.0, "right": 0.5}, "error": 0.2}`: metres a second,
+ * shares of the clip's length, and millimetres packing may cost.
  */
-public function loopTime(float32 $time, float32 $duration) : float32
+internal function parsePick(const string& $id, json::Value $v) : result<ClipPick, AssetError>
 {
-    if ($duration <= 0.0f) {
-        return 0.0f;
+    string? $plain = $v->asStr();
+    if ($plain != null) {
+        string $name = guard $plain;
+        return .ok(ClipPick($name, 0.0f, array<ClipMark>(), 0.0f));
     }
 
-    float32 $m = $time - $duration * (std::math::floor(($time / $duration) as float64) as float32);
-    if ($m < 0.0f) {
-        $m = $m + $duration;
+    string $name = vmatStr($v, 'name', '');
+    if (!$v->isObject() || $name->empty()) {
+        return .error(.decode($id, 'an animation is a clip name or an object with one'));
     }
-
-    if ($m >= $duration) {
-        return 0.0f;
+    array<ClipMark> $marks = guard parseMarks($id, $v) else ($e) {
+        return .error($e);
     }
-
-    return $m;
+    return .ok(ClipPick($name, vmatF32($v, 'speed', 0.0f), $marks, vmatF32($v, 'error', 0.0f) * 0.001f));
 }
 
-/**
- * Triangle-wave fold into `[0, $duration]` for ping-pong seek.
- */
-public function pingpongTime(float32 $time, float32 $duration) : float32
+private function parseMarks(const string& $id, json::Value $v) : result<array<ClipMark>, AssetError>
 {
-    if ($duration <= 0.0f) {
-        return 0.0f;
+    array<ClipMark> $out = array<ClipMark>();
+    json::Value $marks = guard $v->get('marks') else {
+        return .ok($out);
     }
-
-    float32 $cycle = $duration * 2.0f;
-    float32 $m = loopTime($time, $cycle);
-    if ($m > $duration) {
-        return $duration - ($m - $duration);
+    if (!$marks->isObject()) {
+        return .error(.decode($id, 'marks must be an object of shares'));
     }
-
-    return $m;
+    foreach ($marks->keys() as const &$name) {
+        float32 $at = vmatF32($marks, $name, -1.0f);
+        if ($at < 0.0f || $at > 1.0f) {
+            return .error(.decode($id, "mark '{$name}' must be a share, 0 to 1"));
+        }
+        $out[] = ClipMark($name, $at);
+    }
+    return .ok($out);
 }
 
-public function parseClips(const string& $id, json::Value $root) : result<array<Clip>, AssetError>
+public function parseClips(const string& $id, json::Value $root) : result<ClipSet, AssetError>
 {
     json::Value? $got = $root->get('clips');
     json::Value $arrVal = guard $got else {
-        return .ok(array<Clip>());
+        return .ok(ClipSet());
     }
     array<json::Value>? $list = $arrVal->asArray();
     array<json::Value> $items = guard $list else {
@@ -243,7 +99,7 @@ public function parseClips(const string& $id, json::Value $root) : result<array<
         $out[] = $clip;
     }
 
-    return .ok($out);
+    return .ok(ClipSet($out));
 }
 
 public function parseClip(const string& $id, json::Value $v) : result<Clip, AssetError>
@@ -272,13 +128,19 @@ public function parseClip(const string& $id, json::Value $v) : result<Clip, Asse
             return .error($e);
         }
         $tracks[] = $track;
-        float32 $last = trackEnd($track);
+        float32 $last = $track->end();
         if ($last > $duration) {
             $duration = $last;
         }
     }
 
-    return .ok(Clip($name, $duration, $tracks));
+    array<ClipMark> $marks = guard parseMarks($id, $v) else ($e) {
+        return .error($e);
+    }
+    Clip $clip = Clip($name, $duration, $tracks);
+    $clip->speed = vmatF32($v, 'speed', 0.0f);
+    $clip->marks = $marks;
+    return .ok($clip);
 }
 
 public function clipsJson(const array<Clip>& $clips) : json::Value
@@ -296,6 +158,17 @@ internal function clipJson(const Clip& $clip) : json::Value
     json::Value $v = json::object();
     $v['name'] = json::str($clip->name);
     $v['duration'] = json::float($clip->duration as float64);
+    if ($clip->speed != 0.0f) {
+        $v['speed'] = json::float($clip->speed as float64);
+    }
+    if (!$clip->marks->empty()) {
+        json::Value $marks = json::object();
+        foreach ($clip->marks as const &$mark) {
+            $marks[$mark->name] = json::float($mark->at as float64);
+        }
+        $v['marks'] = $marks;
+    }
+
     json::Value $tracks = json::arr();
     foreach ($clip->tracks as $track) {
         json::Value $rec = json::object();
@@ -423,89 +296,4 @@ internal function floatsJson(const array<float32>& $vals) : json::Value
     }
 
     return $a;
-}
-
-internal function trackEnd(const AnimTrack& $track) : float32
-{
-    int32 $n = $track->keys();
-    if ($n < 1) {
-        return 0.0f;
-    }
-
-    return $track->times[($n - 1) as usize];
-}
-
-internal function trackSpan(
-    const AnimTrack& $track,
-    float32 $time,
-    int32& $i0,
-    int32& $i1,
-    float32& $u
-) : bool
-{
-    int32 $n = $track->keys();
-    if ($n < 1) {
-        return false;
-    }
-
-    int32 $stride = $track->stride();
-    if (($track->values->count() as int32) < $n * $stride) {
-        return false;
-    }
-
-    if ($n == 1 || $time <= $track->times[0]) {
-        $i0 = 0;
-        $i1 = 0;
-        $u = 0.0f;
-        return true;
-    }
-
-    int32 $last = $n - 1;
-    if ($time >= $track->times[$last as usize]) {
-        $i0 = $last;
-        $i1 = $last;
-        $u = 0.0f;
-        return true;
-    }
-
-    int32 $lo = 0;
-    int32 $hi = $last;
-    while ($lo + 1 < $hi) {
-        int32 $mid = ($lo + $hi) / 2;
-        if ($track->times[$mid as usize] <= $time) {
-            $lo = $mid;
-        } else {
-            $hi = $mid;
-        }
-    }
-
-    $i0 = $lo;
-    $i1 = $hi;
-    float32 $t0 = $track->times[$lo as usize];
-    float32 $t1 = $track->times[$hi as usize];
-    float32 $dt = $t1 - $t0;
-    if ($dt <= 0.0000001f) {
-        $u = 0.0f;
-    } else {
-        $u = ($time - $t0) / $dt;
-    }
-
-    return true;
-}
-
-internal function trackVec3(const AnimTrack& $track, int32 $i) : Vec3
-{
-    int32 $s = $i * 3;
-    return Vec3($track->values[$s as usize], $track->values[($s + 1) as usize], $track->values[($s + 2) as usize]);
-}
-
-internal function trackQuat(const AnimTrack& $track, int32 $i) : Quat
-{
-    int32 $s = $i * 4;
-    return Quat(
-        $track->values[$s as usize],
-        $track->values[($s + 1) as usize],
-        $track->values[($s + 2) as usize],
-        $track->values[($s + 3) as usize]
-    );
 }

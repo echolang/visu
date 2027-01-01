@@ -1,0 +1,109 @@
+/**
+ * What light finds of each material in the ray scene, where nobody reads its maps: its mean colour,
+ * how much of it is there past its cut-outs, and whether it has a back. By the bank's dense index.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec3;
+
+/**
+ * `RayGeometryGpu.look`: seen from both sides, and thin enough to pass light on (a leaf).
+ */
+public const uint32 RAY_LOOK_BOTH_SIDES = 1;
+public const uint32 RAY_LOOK_LEAF = 2;
+
+/**
+ * On it: a picture of a whole model on a card, for far off.
+ */
+public const uint32 RAY_LOOK_CARD = 4;
+
+internal struct MaterialTone
+{
+    /**
+     * The colour as square roots in three bytes, the share of it that is there in the fourth.
+     */
+    public uint32 $tone = 0xFFBBBBBB;
+
+    /**
+     * `RAY_LOOK_*`.
+     */
+    public uint32 $look = 0;
+}
+
+internal class MaterialTones
+{
+    private array<MaterialTone> $rows;
+
+    public constructor()
+    {
+        $this->rows = array<MaterialTone>();
+    }
+
+    public function set(int32 $material, Vec3 $color, float32 $cover, bothSides: bool $bothSides, leaf: bool $leaf, card: bool $card = false) : void
+    {
+        MaterialTone $row = MaterialTone();
+        $row->tone = packTone($color, $cover);
+        if ($bothSides) {
+            $row->look = $row->look | RAY_LOOK_BOTH_SIDES;
+        }
+
+        if ($leaf) {
+            $row->look = $row->look | RAY_LOOK_LEAF;
+        }
+
+        if ($card) {
+            $row->look = $row->look | RAY_LOOK_CARD;
+        }
+
+        while (($this->rows->count() as int32) <= $material) {
+            $this->rows[] = MaterialTone();
+        }
+
+        $this->rows[$material as usize] = $row;
+    }
+
+    /**
+     * That of `$material`, a plain mid grey for one nobody gave.
+     */
+    public const function of(uint32 $material) : MaterialTone
+    {
+        if (($material as usize) >= $this->rows->count()) {
+            return MaterialTone();
+        }
+
+        return $this->rows[$material as usize];
+    }
+}
+
+/**
+ * `$color` (linear, 0 to 1) and `$cover` in four bytes; `ray_tone` in `visu/ray_surface.glsl`
+ * squares them back.
+ */
+internal function packTone(Vec3 $color, float32 $cover) : uint32
+{
+    return toneByte(std::math::sqrt(std::math::max($color->x, 0.0f)))
+        | (toneByte(std::math::sqrt(std::math::max($color->y, 0.0f))) << 8)
+        | (toneByte(std::math::sqrt(std::math::max($color->z, 0.0f))) << 16)
+        | (toneByte($cover) << 24);
+}
+
+private function toneByte(float32 $x) : uint32
+{
+    return (std::math::clamp($x, 0.0f, 1.0f) * 255.0f + 0.5f) as uint32;
+}
+
+test a_tone_is_packed_as_roots_with_its_cover_over_them
+{
+    assert(packTone(Vec3(1.0f, 0.25f, 0.0f), 0.5f) == 0x800080FF);
+}
+
+test an_unknown_material_is_grey_and_whole
+{
+    MaterialTones $tones = MaterialTones();
+    $tones->set(2, Vec3(0.0f), 1.0f, bothSides: true, leaf: false);
+    assert($tones->of(2)->tone == 0xFF000000);
+    assert($tones->of(2)->look == RAY_LOOK_BOTH_SIDES);
+    assert($tones->of(1)->tone == MaterialTone()->tone);
+    assert($tones->of(9)->look == 0);
+}

@@ -1,0 +1,109 @@
+/**
+ * The clips a kind of body moves by. All its players hold the same set, a clip is its row in it, and
+ * which joint each track drives is worked out once for every tree of joints, not for every body.
+ */
+
+namespace visu::animation;
+
+/**
+ * The tracks of every clip of a set, resolved to the joints of one tree.
+ */
+public class ClipBinding
+{
+    public const int32 $tree;
+
+    /**
+     * `joints[c][t]` is the joint clip `c`'s track `t` drives, or -1.
+     */
+    public const array<array<int32>> $joints;
+
+    internal constructor(int32 $tree, array<array<int32>> $joints)
+    {
+        $this->tree = $tree;
+        $this->joints = $joints;
+    }
+}
+
+public class ClipSet
+{
+    /**
+     * Tells this set from every other of the process.
+     */
+    public const int32 $id;
+    public const array<Clip> $all;
+    private const map<string, int32> $rows;
+    private array<ClipBinding> $bindings;
+
+    public constructor(array<Clip> $all = array<Clip>())
+    {
+        $this->id = serial();
+        map<string, int32> $rows = map<string, int32>();
+        foreach ($all as $i => const &$clip) {
+            if (!$rows->has($clip->name)) {
+                $rows[$clip->name] = $i as int32;
+            }
+        }
+        $this->rows = $rows;
+        $this->all = $all;
+        $this->bindings = array<ClipBinding>();
+    }
+
+    #[inline]
+    public const function count() : int32
+    {
+        return $this->all->count() as int32;
+    }
+
+    #[inline]
+    public const function has(int32 $row) : bool
+    {
+        return $row >= 0 && $row < $this->count();
+    }
+
+    /**
+     * The row of the clip named `$name`, or -1.
+     */
+    public const function find(const string& $name) : int32
+    {
+        if (!$this->rows->has($name)) {
+            return -1;
+        }
+
+        return $this->rows[$name];
+    }
+
+    public const function clip(const string& $name) : Clip?
+    {
+        int32 $row = $this->find($name);
+        if ($row < 0) {
+            return null;
+        }
+
+        return $this->all[$row as usize];
+    }
+
+    /**
+     * Its tracks on the joints of `$tree`. The first body of a kind works it out, at load; the rest
+     * share it. For the main thread alone.
+     */
+    public function bound(const JointTree& $tree) : ClipBinding
+    {
+        foreach ($this->bindings as $binding) {
+            if ($binding->tree == $tree->id) {
+                return $binding;
+            }
+        }
+
+        array<array<int32>> $joints = arr::room<array<int32>>($this->all->count());
+        foreach ($this->all as $clip) {
+            array<int32> $row = arr::room<int32>($clip->tracks->count());
+            foreach ($clip->tracks as $track) {
+                $row[] = $tree->find($track->node);
+            }
+            $joints[] = $row;
+        }
+        ClipBinding $binding = ClipBinding($tree->id, $joints);
+        $this->bindings[] = $binding;
+        return $binding;
+    }
+}

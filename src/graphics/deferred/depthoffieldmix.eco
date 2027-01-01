@@ -1,0 +1,104 @@
+/**
+ * A real lens (`DepthOfField.even`) at half the size: the points are spread and gathered there and
+ * dof_mix.frag lays the soft picture over the sharp one. Blur this wide has no detail to lose, and it
+ * costs a quarter.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+internal class DepthOfFieldMixPass : Pass
+{
+    private DeferredGpu $gpu;
+    private const DepthOfField $lens;
+    private TextureRef $sharp;
+    private TextureRef $soft;
+    private TargetRef $target;
+
+    public constructor(DeferredGpu $gpu, const DepthOfField& $lens, TextureRef $sharp, TextureRef $soft, TargetRef $target)
+    {
+        $this->gpu = $gpu;
+        $this->lens = $lens;
+        $this->sharp = $sharp;
+        $this->soft = $soft;
+        $this->target = $target;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.dof.mix';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        $io->reads($this->sharp);
+        $io->reads($this->soft);
+        $io->reads($frame->get<GBufferData>()->position);
+        $io->writes($this->target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        ShaderProgram $program = guard $this->gpu->shaders->program('dof_mix') else ($e) {
+            return .error(.shader($e));
+        }
+        RenderEncoder $enc = guard $ctx->beginRender($this->target, overwrite: true) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        $this->gpu->camera->bind($enc);
+        float32 $wide = $this->lens->radius($this->target->height);
+        $enc->upload(DepthOfFieldUniforms(Vec4($this->lens->focus, $this->lens->strength, $wide, $this->lens->margin)), slot: 0);
+        guard $this->bindInputs($ctx, $enc) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+
+    private function bindInputs(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    {
+        try bindPooled($ctx, $enc, 0, $this->sharp, $this->gpu->point);
+        try bindPooled($ctx, $enc, 1, $ctx->frame->get<GBufferData>()->position, $this->gpu->point);
+        return bindPooled($ctx, $enc, 2, $this->soft, $this->gpu->linear);
+    }
+}
+
+/**
+ * Put `$lens` over `$scene` and return the picture it leaves.
+ */
+internal function addLens(
+    Pipeline $pipeline,
+    DeferredGpu $gpu,
+    const DepthOfField& $lens,
+    TextureRef $scene,
+    int32 $width,
+    int32 $height
+) : TextureRef
+{
+    TextureOptions $hdr = TextureOptions($format: .rgba16f);
+    TargetRef $out = $pipeline->createTarget('dof', $width, $height);
+    TextureRef $output = $pipeline->createColor($out, 'output', $hdr);
+    if (!$lens->even) {
+        $pipeline->add(DepthOfFieldPass($gpu, $lens, $scene, $out, full: $height));
+        return $output;
+    }
+
+    int32 $w = ($width + 1) / 2;
+    int32 $h = ($height + 1) / 2;
+    // halved first: a glint one pixel wide lies between the samples of the full picture
+    TargetRef $halved = $pipeline->createTarget('dof.half', $w, $h);
+    TextureRef $half = $pipeline->createColor($halved, 'output', $hdr);
+    $gpu->blit->pass($pipeline, $halved, $scene);
+    TargetRef $spread = $pipeline->createTarget('dof.fill', $w, $h);
+    TextureRef $filled = $pipeline->createColor($spread, 'output', $hdr);
+    $pipeline->add(DepthOfFieldPass($gpu, $lens, $half, $spread, full: $h, fill: true));
+    TargetRef $soft = $pipeline->createTarget('dof.soft', $w, $h);
+    TextureRef $blurred = $pipeline->createColor($soft, 'output', $hdr);
+    $pipeline->add(DepthOfFieldPass($gpu, $lens, $filled, $soft, full: $h));
+    $pipeline->add(DepthOfFieldMixPass($gpu, $lens, $scene, $blurred, $out));
+    return $output;
+}

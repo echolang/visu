@@ -1,0 +1,56 @@
+#version 450
+
+// visu::graphics::ShadowAtlas, after the scene culled this frame's pages: when any of its lists ran
+// over, some page lacks casters and nobody knows which, so none of them counts as done. Each is
+// marked for a whole redraw in place, and next frame draws fewer (VSM_STATE_LIMIT), until all fit
+layout(local_size_x = 64) in;
+
+#include "visu/vsmcull.glsl"
+#include "visu/scenecull_counters.glsl"
+
+layout(std430, set = 2, binding = 0) readonly buffer Dirty {
+    // physical page, light slot, page index
+    uvec4 dirty[];
+};
+
+layout(std430, set = 2, binding = 1) buffer PageTable {
+    uint table[];
+};
+
+layout(std430, set = 2, binding = 2) buffer State {
+    uint state[];
+};
+
+layout(std430, set = 2, binding = 3) readonly buffer Counters {
+    uint counters[];
+};
+
+layout(std430, set = 2, binding = 4) buffer Physical {
+    uvec2 phys[];
+};
+
+void main()
+{
+    uint k = gl_GlobalInvocationID.x;
+    uint taken = state[VSM_STATE_DIRTY];
+    bool over = counters[SCENE_COUNTER_DROPPED_CHUNK_PAIRS] + counters[SCENE_COUNTER_DROPPED_PAIRS]
+        + counters[SCENE_COUNTER_DROPPED_ITEMS] > 0u;
+    if (k == 0u) {
+        uint limit = state[VSM_STATE_LIMIT];
+        if (over) {
+            state[VSM_STATE_LIMIT] = max(taken / 4u, VSM_LIMIT_LEAST);
+        } else if (limit != 0u && taken >= limit) {
+            state[VSM_STATE_LIMIT] = limit * 2u >= u_vsm_counts.z ? 0u : limit * 2u;
+        }
+    }
+    if (!over || k >= taken) {
+        return;
+    }
+
+    uint key = dirty[k].y * VSM_LIGHT_PAGES + dirty[k].z;
+    uint entry = table[key];
+    if (entry != VSM_NONE && (entry & VSM_ENTRY_PAGE) == dirty[k].x) {
+        table[key] = entry | VSM_CHANGED;
+        phys[dirty[k].x].x = key | VSM_OWNER_STALE;
+    }
+}

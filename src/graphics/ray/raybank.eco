@@ -1,0 +1,944 @@
+/**
+ * Every model's ray tracing bottom levels, one per LOD level, built from the mesh arena's mirror
+ * when the model reaches the arena (or, when ray tracing is switched on, for every model already
+ * there), so nothing here runs in a frame that did not load something. A bottom level reads its
+ * vertices from the arena's words in place and its triangles from the bank's index buffer, one
+ * geometry per stretch of one material and shadow bucket. Three tables let a kernel go from a hit
+ * back to its surface: the bottom rows (`RayBottomGpu`, the structure's handle and its geometries),
+ * the geometry rows (`RayGeometryGpu`, material, first index, first word, flags) and the indices
+ * themselves; `visu/ray.glsl` reads them to alpha test a cut-out hit and later features to shade
+ * one. Ranges a removed model held wait out the frames in flight, as the arena's do.
+ */
+
+namespace visu::graphics;
+
+use visu::app::info;
+
+/**
+ * A geometry's flags beside its vertex stride (low 16 bits, in words): cut-out (its hits run the
+ * material's alpha test) and casting no shadow (shadow rays pass through it).
+ */
+public const uint32 RAY_GEOMETRY_STRIDE = 0xFFFF;
+public const uint32 RAY_GEOMETRY_CUTOUT = 0x10000;
+public const uint32 RAY_GEOMETRY_NO_SHADOW = 0x20000;
+
+/**
+ * On a bottom row's geometry count: some of them are cut out of a mask. Its top-level rows carry
+ * `RAY_MASK_CUTOUT`, so a ray for solid things never enters them.
+ */
+public const uint32 RAY_BOTTOM_CUTOUT = 0x80000000;
+
+/**
+ * LOD levels a model's bottom levels cover; the GPU scene picks at most this many levels.
+ */
+public const int32 RAY_LEVELS_MAX = 7;
+
+/**
+ * One bottom level row (std430 `RayBottom`, 16 bytes): its handle as two words (Metal resource
+ * id, Vulkan device address; both zero for an empty level), its first geometry row and count, with
+ * `RAY_BOTTOM_CUTOUT`.
+ */
+public struct RayBottomGpu
+{
+    public uint32 $lo;
+    public uint32 $hi;
+    public uint32 $firstGeometry;
+    public uint32 $geometries;
+}
+
+/**
+ * One geometry row (std430 `RayGeometry`, 32 bytes): its material's dense index, its first index
+ * in the bank's index buffer (three a triangle), the model's first arena word and the stride and
+ * flags (`RAY_GEOMETRY_*`), then what light finds of it (`MaterialTones`).
+ */
+public struct RayGeometryGpu
+{
+    public uint32 $material;
+    public uint32 $firstIndex;
+    public uint32 $firstWord;
+    public uint32 $flags;
+    public uint32 $tone = 0;
+    public uint32 $look = 0;
+    public uint32 $spare0 = 0;
+    public uint32 $spare1 = 0;
+}
+
+/**
+ * The rows a build took in the bank's three tables: indices, geometry rows and bottom rows.
+ */
+public struct RayRanges
+{
+    public int32 $firstIndex = 0;
+    public int32 $indices = 0;
+    public int32 $firstGeometry = 0;
+    public int32 $geometries = 0;
+    public int32 $firstBottom = 0;
+    public int32 $bottoms = 0;
+}
+
+/**
+ * Where one model's bottom levels sit: level `l` is bottom row `ranges.firstBottom + l`.
+ */
+public class RayModel
+{
+    public const RayRanges $ranges;
+    public array<AccelStructure?> $bottoms;
+
+    /**
+     * The model whose structures and indices these are (`RayBank.borrow`), null when they are its own.
+     */
+    internal RayModel? $origin;
+
+    /**
+     * Its solid stand-in while that is not traced yet.
+     */
+    internal RayStandIn? $standIn;
+
+    /**
+     * Models that trace this one's structures, and whether it was removed before them.
+     */
+    internal int32 $borrowers;
+    internal bool $gone;
+
+    public constructor(RayRanges $ranges)
+    {
+        $this->ranges = $ranges;
+        $this->origin = null;
+        $this->standIn = null;
+        $this->borrowers = 0;
+        $this->gone = false;
+        $this->bottoms = arr::room<AccelStructure?>($ranges->bottoms as usize);
+    }
+}
+
+/**
+ * An app's own triangles as a bottom level (`RayTracing.addMesh`), opaque only: no material, no
+ * alpha test. The app keeps it for as long as it traces the mesh; the bank fills `bottom` and
+ * `handle` each time it builds it (ray tracing switched on, a new bank) and frees what it built.
+ */
+public class RayMesh
+{
+    /**
+     * Its number in the `RayTracing` that made it.
+     */
+    public const int32 $id;
+    public const string $name;
+    public const array<float32> $positions;
+    public const array<uint32> $indices;
+
+    /**
+     * The bottom row a top-level row names as its user id, and the handle that row carries, as
+     * `bottomBuffer` holds them. Only valid while `built`.
+     */
+    public int32 $bottom;
+    public uint64 $handle;
+    internal RayRanges $ranges;
+    internal AccelStructure? $accel;
+    internal Buffer? $vertices;
+
+    public constructor(int32 $id, string $name, array<float32> $positions, array<uint32> $indices)
+    {
+        assert($positions->count() >= 9 && $positions->count() % 3 == 0, 'ray mesh: xyz vertices');
+        assert($indices->count() >= 3 && $indices->count() % 3 == 0, 'ray mesh: whole triangles');
+        $this->id = $id;
+        $this->name = $name;
+        $this->positions = $positions;
+        $this->indices = $indices;
+        $this->bottom = 0;
+        $this->handle = 0;
+        $this->ranges = RayRanges();
+        $this->accel = null;
+        $this->vertices = null;
+    }
+
+    public const function built() : bool
+    {
+        return $this->accel != null;
+    }
+}
+
+public class RayBank
+{
+    private Device $device;
+    private MaterialTones $tones;
+    private array<RayGeometryGpu> $geometries;
+    private array<RayBottomGpu> $bottoms;
+    private ArenaRanges $indexRanges;
+    private ArenaRanges $geometryRanges;
+    private ArenaRanges $bottomRanges;
+    private Buffer? $indexBuffer;
+    private Buffer? $geometryBuffer;
+    private Buffer? $bottomBuffer;
+
+    /**
+     * Build scratch, grown at a load step to the largest build so far.
+     */
+    private Buffer? $scratch;
+
+    /**
+     * One level's triangles and material stretches while it is cut; reused, so a second model
+     * allocates only when it is bigger than any before.
+     */
+    private array<uint32> $levelIndices;
+    private array<ArenaTriangles> $levelRuns;
+    private BlasDesc $desc;
+
+    /**
+     * The app meshes built here, freed with the bank.
+     */
+    private array<RayMesh> $meshes;
+
+    /**
+     * Stand-ins not traced yet, oldest first, and how many of them are built.
+     */
+    private array<RayStandIn> $waiting;
+    private uint64 $structureBytes;
+    private int32 $structures;
+
+    public constructor(Device $device, MaterialTones $tones)
+    {
+        $this->tones = $tones;
+        assert($device->limits()->rayQuery, 'RayBank on a device without ray queries');
+        $this->device = $device;
+        $this->geometries = array<RayGeometryGpu>();
+        $this->bottoms = array<RayBottomGpu>();
+        $this->indexRanges = ArenaRanges();
+        $this->geometryRanges = ArenaRanges();
+        $this->bottomRanges = ArenaRanges();
+        $this->indexBuffer = null;
+        $this->geometryBuffer = null;
+        $this->bottomBuffer = null;
+        $this->scratch = null;
+        $this->levelIndices = array<uint32>();
+        $this->levelRuns = array<ArenaTriangles>();
+        $this->desc = BlasDesc();
+        $this->meshes = array<RayMesh>();
+        $this->waiting = array<RayStandIn>();
+        $this->structureBytes = 0;
+        $this->structures = 0;
+    }
+
+    /**
+     * Build `$model`'s bottom levels from its arena form, one per LOD level, and give it its rows.
+     * A skinned model is skipped: its bind pose says nothing about where its triangles are.
+     */
+    public function add(Model $model, MeshArena $arena) : void
+    {
+        if ($model->ray != null) {
+            return;
+        }
+
+        ArenaModel $placed = guard $model->arena else {
+            return;
+        }
+        if ($placed->skinned || $arena->empty()) {
+            return;
+        }
+
+        visu::profile::begin('ray/bank');
+        $this->noteLate($model->id);
+        int32 $levels = ($placed->lodRun->count() as int32) - 1;
+        if ($levels > RAY_LEVELS_MAX) {
+            $levels = RAY_LEVELS_MAX;
+        }
+
+        // cut every level into the scratch arrays: indices of all levels in a row, then one run
+        // list per level, so the ranges below are taken once
+        $this->levelIndices->clear();
+        $this->levelRuns->clear();
+        array<int32> $runStart = arr::room<int32>(($levels + 1) as usize);
+        int32 $level = 0;
+        while ($level < $levels) {
+            $runStart[] = $this->levelRuns->count() as int32;
+            $arena->rayLevel($placed, $level, $this->levelIndices, $this->levelRuns);
+            $level = $level + 1;
+        }
+
+        $runStart[] = $this->levelRuns->count() as int32;
+        RayRanges $at = $this->claim($this->levelIndices->count() as int32, $this->levelRuns->count() as int32, $levels + 1);
+        RayModel $ray = RayModel($at);
+        uint32 $stride = $placed->stride as uint32;
+        int32 $i = 0;
+        while ($i < $at->geometries) {
+            ArenaTriangles $run = $this->levelRuns[$i as usize];
+            MaterialTone $tone = $this->tones->of($run->material);
+            $this->geometries[($at->firstGeometry + $i) as usize] = RayGeometryGpu(
+                $run->material,
+                ($at->firstIndex + $run->first) as uint32,
+                $placed->firstWord as uint32,
+                $stride | rayGeometryFlags($run->bucket),
+                $tone->tone,
+                $tone->look
+            );
+            $i = $i + 1;
+        }
+
+        $this->upload($at);
+        arenaUpload<uint32>($this->indexBuffer, $this->levelIndices, 0, $at->indices, into: $at->firstIndex);
+
+        // one bottom level per level, built one after another on the shared scratch
+        Buffer $words = $arena->vertices();
+        Buffer $indexBuffer = arenaHeld($this->indexBuffer);
+        array<bool> $cards = arr::room<bool>($levels as usize);
+        bool $leaves = false;
+        uint32 $vertexCount = ($placed->words / $placed->stride) as uint32;
+        AccelEncoder? $open = null;
+        $level = 0;
+        while ($level < $levels) {
+            int32 $first = $runStart[$level as usize];
+            int32 $end = $runStart[($level + 1) as usize];
+            $this->desc->clear();
+            bool $cutOut = false;
+            bool $card = false;
+            int32 $r = $first;
+            while ($r < $end) {
+                ArenaTriangles $run = $this->levelRuns[$r as usize];
+                $cutOut = $cutOut || rayGeometryFlags($run->bucket) == RAY_GEOMETRY_CUTOUT;
+                $card = $card || ($this->tones->of($run->material)->look & RAY_LOOK_CARD) != 0;
+                $this->desc->add(RayTriangles(
+                    $vertices: $words,
+                    $vertexCount: $vertexCount,
+                    $indices: $indexBuffer,
+                    $triangles: $run->triangles as uint32,
+                    $vertexStride: $stride * 4,
+                    $vertexOffset: ($placed->firstWord as uint64) * 4,
+                    $indexOffset: (($at->firstIndex + $run->first) as uint64) * 4,
+                    $opaque: $run->bucket == SCENE_BUCKET_OPAQUE
+                ));
+                $r = $r + 1;
+            }
+
+            uint64 $address = 0;
+            AccelStructure? $built = null;
+            if ($this->desc->count() > 0) {
+                AccelSizes $sizes = $this->device->accelSizes($this->desc);
+                AccelStructure $accel = $this->structure("ray.{$model->id}.{$level}", $sizes->bytes);
+                Buffer $scratch = $this->ensureScratch($sizes->buildScratch);
+                if ($open == null) {
+                    $open = $this->device->beginAccel();
+                } else {
+                    AccelEncoder $prev = guard $open;
+                    $prev->barrier();
+                }
+
+                AccelEncoder $enc = guard $open;
+                $enc->build($accel, $this->desc, $scratch);
+                $address = $accel->address();
+                $built = $accel;
+            }
+
+            $cards[] = $card || $this->desc->count() == 0;
+            $leaves = $leaves || $cutOut;
+            $ray->bottoms[] = $built;
+            $this->bottoms[($at->firstBottom + $level) as usize] = bottomRow($address, $at->firstGeometry + $first, $end - $first, cutOut: $cutOut);
+            $level = $level + 1;
+        }
+
+        if ($open != null) {
+            AccelEncoder $enc = guard $open;
+            $enc->endAccel();
+        }
+
+        AccelStructure? $solid = null;
+        $this->bottoms[($at->firstBottom + $levels) as usize] = RayBottomGpu(0, 0, 0, 0);
+        int32 $from = standInLevel($cards);
+        if ($leaves && $from >= 0) {
+            RayStandIn $standIn = $this->standIn($model->id, $at, $runStart[$from as usize], $runStart[($from + 1) as usize], $placed->firstWord, $placed->stride);
+            $standIn->rows[] = $at->firstBottom + $levels;
+            $ray->standIn = $standIn;
+            $solid = $standIn->accel;
+        }
+
+        $ray->bottoms[] = $solid;
+        arenaUpload<RayBottomGpu>($this->bottomBuffer, $this->bottoms, $at->firstBottom, $levels + 1);
+        $model->ray = $ray;
+        visu::profile::end();
+    }
+
+    /**
+     * Take the memory of a stand-in for the stretches from `$first` to `$end` of the level cut last,
+     * and put it in line to be built.
+     */
+    private function standIn(const string& $id, const RayRanges& $at, int32 $first, int32 $end, int32 $firstWord, int32 $stride) : RayStandIn
+    {
+        array<RayStandInParams> $stretches = arr::room<RayStandInParams>(($end - $first) as usize);
+        int32 $triangles = 0;
+        for (int32 $r = $first; $r < $end; $r++) {
+            ArenaTriangles $run = $this->levelRuns[$r as usize];
+            uint32 $what = 0;
+            uint32 $flags = rayGeometryFlags($run->bucket);
+            if ($flags == RAY_GEOMETRY_CUTOUT) {
+                $what = 1;
+            } else if ($flags == RAY_GEOMETRY_NO_SHADOW) {
+                $what = 2;
+            }
+
+            $stretches[] = RayStandInParams(
+                ($at->firstIndex + $run->first) as uint32,
+                $firstWord as uint32,
+                $stride as uint32,
+                $run->triangles as uint32,
+                $run->material,
+                ($triangles * 9) as uint32,
+                $what
+            );
+            $triangles = $triangles + $run->triangles;
+        }
+
+        array<uint32> $order = arr::room<uint32>(($triangles * 3) as usize);
+        for (int32 $i = 0; $i < $triangles * 3; $i++) {
+            $order[] = $i as uint32;
+        }
+
+        Buffer $corners = Buffer($this->device, BufferDesc(BUFFER_RAY_INPUT | BUFFER_STORAGE, ($triangles * 36) as uint64, 'ray.standin'));
+        Buffer $indices = Buffer($this->device, BufferDesc(BUFFER_RAY_INPUT | BUFFER_STORAGE, ($triangles * 12) as uint64, 'ray.standin.order'));
+        arenaUpload<uint32>($indices, $order, 0, $triangles * 3);
+        BlasDesc $desc = BlasDesc();
+        int32 $done = 0;
+        foreach ($stretches as const &$s) {
+            $desc->add(RayTriangles(
+                $vertices: $corners,
+                $vertexCount: ($triangles * 3) as uint32,
+                $indices: $indices,
+                $triangles: $s->triangles,
+                $indexOffset: ($done as uint64) * 12
+            ));
+            $done = $done + ($s->triangles as int32);
+        }
+
+        AccelSizes $sizes = $this->device->accelSizes($desc);
+        RayStandIn $made = RayStandIn($this->structure("ray.{$id}.solid", $sizes->bytes), $desc, $sizes->buildScratch, $corners, $indices, $stretches);
+        $made->row = bottomRow($made->accel->address(), $at->firstGeometry + $first, $end - $first, cutOut: false);
+        $this->ensureScratch($sizes->buildScratch);
+        $this->waiting[] = $made;
+        return $made;
+    }
+
+    /**
+     * Build the stand-ins that are due, and name those whose turn has come in their bottom rows. In a
+     * frame, before its top level, with no encoder open.
+     */
+    internal function buildStandIns(RenderContext $ctx, ModelBank $models) : void
+    {
+        if ($this->waiting->empty()) {
+            return;
+        }
+
+        visu::profile::begin('standins');
+        uint64 $now = $this->device->frameIndex();
+        usize $kept = 0;
+        int32 $built = 0;
+        ComputeEncoder? $open = null;
+        for (usize $i = 0; $i < $this->waiting->count(); $i++) {
+            RayStandIn $s = $this->waiting[$i];
+            if ($s->gone) {
+                continue;
+            }
+
+            if ($s->built != 0 && $now > $s->built + (FRAMES_IN_FLIGHT as uint64)) {
+                $this->name($s);
+                continue;
+            }
+
+            if ($s->built == 0 && $built < STAND_INS_A_FRAME) {
+                if ($open == null) {
+                    $open = $this->beginStandIns($ctx, $models);
+                }
+
+                ComputeEncoder $enc = guard $open;
+                $this->shrink($enc, $s);
+                $built++;
+            }
+
+            $this->waiting[$kept] = $s;
+            $kept++;
+        }
+
+        while ($this->waiting->count() > $kept) {
+            $this->waiting->pop();
+        }
+
+        if ($open != null) {
+            ComputeEncoder $enc = guard $open;
+            $enc->endCompute();
+            $this->raise($now, $built);
+        }
+
+        visu::profile::end();
+    }
+
+    private function name(RayStandIn $s) : void
+    {
+        foreach ($s->rows as $row) {
+            RayBottomGpu $was = $this->bottoms[$row as usize];
+            RayBottomGpu $now = $s->row;
+            // a borrower has geometry rows of its own
+            if ($was->geometries != 0) {
+                $now->firstGeometry = $was->firstGeometry;
+            }
+
+            $this->bottoms[$row as usize] = $now;
+            arenaUpload<RayBottomGpu>($this->bottomBuffer, $this->bottoms, $row, 1);
+        }
+
+        $s->rows->clear();
+        $s->traced = true;
+    }
+
+    private function beginStandIns(RenderContext $ctx, ModelBank $models) : ComputeEncoder
+    {
+        TextureTable $table = $models->textureTable();
+        $table->refresh();
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(rayKernel($this->device, 'ray_standin'));
+        $enc->bindStorage(0, $models->arena->vertices());
+        $enc->bindStorage(1, $this->indexBuffer());
+        $enc->bindStorage(8, $models->materialTable());
+        $enc->bindTextureTable($table);
+        return $enc;
+    }
+
+    private function shrink(ComputeEncoder $enc, RayStandIn $s) : void
+    {
+        Buffer $corners = guard $s->corners;
+        $enc->bindStorage(2, $corners);
+        foreach ($s->stretches as const &$stretch) {
+            $enc->upload($stretch, slot: 0);
+            $enc->dispatch($stretch->triangles);
+        }
+    }
+
+    /**
+     * Build the first `$count` that were not, from the corners just written.
+     */
+    private function raise(uint64 $now, int32 $count) : void
+    {
+        AccelEncoder $enc = $this->device->beginAccel();
+        int32 $left = $count;
+        foreach ($this->waiting as $s) {
+            if ($s->built != 0 || $left == 0) {
+                continue;
+            }
+
+            if ($left < $count) {
+                $enc->barrier();
+            }
+
+            $enc->build($s->accel, $s->desc, $this->ensureScratch($s->scratch));
+            $s->built = $now;
+            $left--;
+        }
+
+        $enc->endAccel();
+        foreach ($this->waiting as $s) {
+            if ($s->built == $now) {
+                $s->drop();
+            }
+        }
+    }
+
+    /**
+     * Give `$model`, which is `$like` with other materials (`ModelBank.finish`), the structures of that one under rows
+     * of its own: `$swaps` says what became of each of its materials, by dense index. No triangle is cut or built
+     * again. One whose cut-outs changed traces another way and is built like any model.
+     */
+    public function borrow(Model $model, MeshArena $arena, Model $like, const map<int32, ArenaSlot>& $swaps) : void
+    {
+        if ($model->ray != null) {
+            return;
+        }
+
+        $this->add($like, $arena);
+        RayModel $origin = guard $like->ray else {
+            return;
+        }
+        const RayRanges& $of = $origin->ranges;
+        bool $same = $origin->origin == null;
+        for (int32 $i = 0; $i < $of->geometries && $same; $i++) {
+            RayGeometryGpu $row = $this->geometries[($of->firstGeometry + $i) as usize];
+            if ($swaps->has($row->material as int32)) {
+                $same = rayGeometryFlags($swaps[$row->material as int32]->bucket) == ($row->flags & (RAY_GEOMETRY_CUTOUT | RAY_GEOMETRY_NO_SHADOW));
+            }
+        }
+
+        if (!$same) {
+            $this->add($model, $arena);
+            return;
+        }
+
+        visu::profile::begin('ray/bank');
+        RayRanges $at = $this->claim(0, $of->geometries, $of->bottoms);
+        for (int32 $i = 0; $i < $of->geometries; $i++) {
+            RayGeometryGpu $row = $this->geometries[($of->firstGeometry + $i) as usize];
+            if ($swaps->has($row->material as int32)) {
+                $row->material = $swaps[$row->material as int32]->material as uint32;
+                MaterialTone $tone = $this->tones->of($row->material);
+                $row->tone = $tone->tone;
+                $row->look = $tone->look;
+            }
+
+            $this->geometries[($at->firstGeometry + $i) as usize] = $row;
+        }
+
+        RayModel $ray = RayModel($at);
+        $ray->origin = $origin;
+        $origin->borrowers = $origin->borrowers + 1;
+        for (int32 $l = 0; $l < $of->bottoms; $l++) {
+            RayBottomGpu $row = $this->bottoms[($of->firstBottom + $l) as usize];
+            $row->firstGeometry = $row->firstGeometry - ($of->firstGeometry as uint32) + ($at->firstGeometry as uint32);
+            $this->bottoms[($at->firstBottom + $l) as usize] = $row;
+            $ray->bottoms[] = $origin->bottoms[$l as usize];
+        }
+
+        RayStandIn? $standIn = $origin->standIn;
+        if ($standIn != null) {
+            RayStandIn $held = guard $standIn;
+            if (!$held->traced) {
+                int32 $last = $at->firstBottom + $of->bottoms - 1;
+                // its place in the borrower's own geometry rows, which name nothing until it is built
+                RayBottomGpu $row = $held->row;
+                $row->lo = 0;
+                $row->hi = 0;
+                $row->firstGeometry = $row->firstGeometry - ($of->firstGeometry as uint32) + ($at->firstGeometry as uint32);
+                $this->bottoms[$last as usize] = $row;
+                $held->rows[] = $last;
+            }
+        }
+
+        $this->upload($at);
+        arenaUpload<RayBottomGpu>($this->bottomBuffer, $this->bottoms, $at->firstBottom, $of->bottoms);
+        $model->ray = $ray;
+        visu::profile::end();
+    }
+
+    /**
+     * Build `$mesh` as one opaque bottom level with a row of its own; nothing when it is built
+     * already. A load step, like a model's levels: outside a displayed frame, never with an
+     * encoder open. `RayTracing.addMesh` calls it for the app.
+     */
+    internal function addMesh(RayMesh $mesh) : void
+    {
+        if ($mesh->built()) {
+            return;
+        }
+
+        $this->noteLate($mesh->name);
+        int32 $triangles = ($mesh->indices->count() / 3) as int32;
+        RayRanges $at = $this->claim($mesh->indices->count() as int32, 1, 1);
+        $this->geometries[$at->firstGeometry as usize] = RayGeometryGpu(0, $at->firstIndex as uint32, 0, 3);
+        $this->upload($at);
+        arenaUpload<uint32>($this->indexBuffer, $mesh->indices, 0, $at->indices, into: $at->firstIndex);
+
+        Buffer $vertices = Buffer($this->device, BUFFER_RAY_INPUT, $mesh->positions);
+        $this->desc->clear();
+        $this->desc->add(RayTriangles(
+            $vertices: $vertices,
+            $vertexCount: ($mesh->positions->count() / 3) as uint32,
+            $indices: arenaHeld($this->indexBuffer),
+            $triangles: $triangles as uint32,
+            $vertexStride: 12,
+            $vertexOffset: 0,
+            $indexOffset: ($at->firstIndex as uint64) * 4,
+            $opaque: true
+        ));
+        AccelSizes $sizes = $this->device->accelSizes($this->desc);
+        AccelStructure $accel = $this->structure("ray.mesh.{$mesh->name}", $sizes->bytes);
+        Buffer $scratch = $this->ensureScratch($sizes->buildScratch);
+        AccelEncoder $enc = $this->device->beginAccel();
+        $enc->build($accel, $this->desc, $scratch);
+        $enc->endAccel();
+        $this->bottoms[$at->firstBottom as usize] = bottomRow($accel->address(), $at->firstGeometry, 1, cutOut: false);
+        arenaUpload<RayBottomGpu>($this->bottomBuffer, $this->bottoms, $at->firstBottom, 1);
+
+        $mesh->bottom = $at->firstBottom;
+        $mesh->handle = $accel->address();
+        $mesh->ranges = $at;
+        $mesh->accel = $accel;
+        $mesh->vertices = $vertices;
+        $this->meshes->push($mesh);
+    }
+
+    /**
+     * Give a mesh's bottom level and rows back; the device frees them once no frame in flight
+     * traces them.
+     */
+    internal function removeMesh(RayMesh $mesh) : void
+    {
+        if (!$mesh->built()) {
+            return;
+        }
+
+        usize $i = 0;
+        while ($i < $this->meshes->count()) {
+            if ($this->meshes[$i]->bottom == $mesh->bottom) {
+                $this->freeMesh($mesh);
+                $this->meshes->remove($i);
+                return;
+            }
+
+            $i = $i + 1;
+        }
+    }
+
+    private function freeMesh(RayMesh $mesh) : void
+    {
+        $this->release($mesh->accel);
+        $this->retire($mesh->ranges);
+        $mesh->accel = null;
+        $mesh->vertices = dropBuffer($mesh->vertices);
+    }
+
+    /**
+     * Give `$model`'s bottom levels and rows back. The device frees the structures once no frame
+     * in flight traces them, and the rows wait as long. What other models borrowed stays until the last of them goes.
+     */
+    public function remove(Model $model) : void
+    {
+        RayModel $ray = guard $model->ray else {
+            return;
+        }
+        $model->ray = null;
+        if ($ray->origin != null) {
+            RayModel $origin = guard $ray->origin;
+            $this->retire($ray->ranges);
+            $origin->borrowers = $origin->borrowers - 1;
+            if ($origin->gone && $origin->borrowers == 0) {
+                $this->free($origin);
+            }
+
+            return;
+        }
+
+        $ray->gone = true;
+        if ($ray->borrowers == 0) {
+            $this->free($ray);
+        }
+    }
+
+    private function free(RayModel $ray) : void
+    {
+        RayStandIn? $standIn = $ray->standIn;
+        if ($standIn != null) {
+            RayStandIn $held = guard $standIn;
+            $held->gone = true;
+            $held->drop();
+        }
+
+        foreach ($ray->bottoms as $bottom) {
+            $this->release($bottom);
+        }
+
+        $this->retire($ray->ranges);
+    }
+
+    /**
+     * Free every structure and buffer, the app's meshes included. The models' `ray` rows must be
+     * dropped first (`ModelBank` does both).
+     */
+    public function destroy() : void
+    {
+        foreach ($this->meshes as $mesh) {
+            $this->freeMesh($mesh);
+        }
+
+        $this->meshes->clear();
+        foreach ($this->waiting as $s) {
+            $s->drop();
+        }
+
+        $this->waiting->clear();
+        $this->geometries->clear();
+        $this->bottoms->clear();
+        $this->indexRanges = ArenaRanges();
+        $this->geometryRanges = ArenaRanges();
+        $this->bottomRanges = ArenaRanges();
+        $this->indexBuffer = dropBuffer($this->indexBuffer);
+        $this->geometryBuffer = dropBuffer($this->geometryBuffer);
+        $this->bottomBuffer = dropBuffer($this->bottomBuffer);
+        $this->scratch = dropBuffer($this->scratch);
+        $this->structureBytes = 0;
+        $this->structures = 0;
+    }
+
+    public const function empty() : bool
+    {
+        return $this->bottomBuffer == null;
+    }
+
+    /**
+     * Bottom levels held and their bytes, for the `ray` verb.
+     */
+    public const function structures() : int32
+    {
+        return $this->structures;
+    }
+
+    public const function bytes() : uint64
+    {
+        uint64 $rows = (($this->indexRanges->top as uint64) * 4)
+            + (($this->geometryRanges->top as uint64) * (mem::size<RayGeometryGpu>() as uint64))
+            + (($this->bottomRanges->top as uint64) * (mem::size<RayBottomGpu>() as uint64));
+        return $this->structureBytes + $rows;
+    }
+
+    /**
+     * The tables a kernel reads a hit back through. Only valid when not `empty`.
+     */
+    public function bottomBuffer() : Buffer
+    {
+        return arenaHeld($this->bottomBuffer);
+    }
+
+    public function geometryBuffer() : Buffer
+    {
+        return arenaHeld($this->geometryBuffer);
+    }
+
+    public function indexBuffer() : Buffer
+    {
+        return arenaHeld($this->indexBuffer);
+    }
+
+    /**
+     * A bottom level built in a displayed frame is a hitch the app can move to load.
+     */
+    private const function noteLate(const string& $name) : void
+    {
+        if ($this->device->inFrame()) {
+            info("ray: '{$name}' built in the displayed frame; adopt it, or switch ray tracing on, at load");
+        }
+    }
+
+    /**
+     * Take the rows of a build with `$indices`, `$geometries` geometry rows and `$bottoms` bottom
+     * rows, once the rows no frame in flight reads are free again. The caller fills them, then
+     * calls `upload`.
+     */
+    private function claim(int32 $indices, int32 $geometries, int32 $bottoms) : RayRanges
+    {
+        uint64 $now = $this->device->frameIndex();
+        $this->indexRanges->reclaim($now);
+        $this->geometryRanges->reclaim($now);
+        $this->bottomRanges->reclaim($now);
+        RayRanges $at = RayRanges(
+            $this->indexRanges->take($indices),
+            $indices,
+            $this->geometryRanges->take($geometries),
+            $geometries,
+            $this->bottomRanges->take($bottoms),
+            $bottoms
+        );
+        arenaFit<RayGeometryGpu>($this->geometries, $this->geometryRanges->top, RayGeometryGpu(0, 0, 0, 0));
+        arenaFit<RayBottomGpu>($this->bottoms, $this->bottomRanges->top, RayBottomGpu(0, 0, 0, 0));
+        return $at;
+    }
+
+    /**
+     * Room on the GPU for `$at`, and its geometry rows. The indices are the caller's to upload: no
+     * copy of them stays here.
+     */
+    private function upload(const RayRanges& $at) : void
+    {
+        $this->sync();
+        arenaUpload<RayGeometryGpu>($this->geometryBuffer, $this->geometries, $at->firstGeometry, $at->geometries);
+    }
+
+    private function retire(const RayRanges& $at) : void
+    {
+        uint64 $frame = $this->device->frameIndex();
+        $this->indexRanges->retire($at->firstIndex, $at->indices, $frame);
+        $this->geometryRanges->retire($at->firstGeometry, $at->geometries, $frame);
+        $this->bottomRanges->retire($at->firstBottom, $at->bottoms, $frame);
+    }
+
+    private function structure(string $label, uint64 $bytes) : AccelStructure
+    {
+        AccelStructure $accel = AccelStructure($this->device, .bottom, $bytes, $label);
+        $this->structureBytes = $this->structureBytes + $bytes;
+        $this->structures = $this->structures + 1;
+        return $accel;
+    }
+
+    private function release(AccelStructure? $accel) : void
+    {
+        AccelStructure $held = guard $accel else {
+            return;
+        }
+        $this->structureBytes = $this->structureBytes - $held->bytes;
+        $this->structures = $this->structures - 1;
+        $held->destroy();
+    }
+
+    private function sync() : void
+    {
+        $this->indexBuffer = arenaCarryBuffer($this->device, $this->indexBuffer, $this->indexRanges, 4, 'ray.indices');
+        $this->geometryBuffer = arenaFitBuffer<RayGeometryGpu>($this->device, $this->geometryBuffer, $this->geometries, $this->geometryRanges, 'ray.geometries');
+        $this->bottomBuffer = arenaFitBuffer<RayBottomGpu>($this->device, $this->bottomBuffer, $this->bottoms, $this->bottomRanges, 'ray.bottoms');
+    }
+
+    private function ensureScratch(uint64 $bytes) : Buffer
+    {
+        Buffer? $have = $this->scratch;
+        if ($have != null) {
+            Buffer $held = guard $have;
+            if ($held->handle->bytes >= $bytes) {
+                return $held;
+            }
+        }
+
+        uint64 $size = $bytes;
+        if ($size < 65536) {
+            $size = 65536;
+        }
+
+        $this->scratch = dropBuffer($this->scratch);
+        Buffer $fresh = Buffer($this->device, BufferDesc(BUFFER_RAY_SCRATCH, $size, 'ray.scratch'));
+        $this->scratch = $fresh;
+        return $fresh;
+    }
+}
+
+/**
+ * The row of a bottom level at `$address` (0 for an empty one).
+ */
+internal function bottomRow(uint64 $address, int32 $firstGeometry, int32 $geometries, cutOut: bool $cutOut) : RayBottomGpu
+{
+    uint32 $leaves = 0;
+    if ($cutOut) {
+        $leaves = RAY_BOTTOM_CUTOUT;
+    }
+
+    return RayBottomGpu(
+        ($address & 0xFFFFFFFF) as uint32,
+        ($address >> 32) as uint32,
+        $firstGeometry as uint32,
+        ($geometries as uint32) | $leaves
+    );
+}
+
+/**
+ * The flags a stretch of `$bucket` gets: an alpha-tested caster is cut-out, a material that casts
+ * no shadow lets shadow rays through (both make the geometry non-opaque).
+ */
+internal function rayGeometryFlags(uint32 $bucket) : uint32
+{
+    if ($bucket == SCENE_BUCKET_ALPHA) {
+        return RAY_GEOMETRY_CUTOUT;
+    }
+
+    if ($bucket == SCENE_BUCKET_NONE) {
+        return RAY_GEOMETRY_NO_SHADOW;
+    }
+
+    return 0;
+}
+
+test a_level_with_leaves_says_so_beside_its_count
+{
+    RayBottomGpu $solid = bottomRow(0x500000007, 12, 3, cutOut: false);
+    assert($solid->lo == 7 && $solid->hi == 5);
+    assert($solid->firstGeometry == 12 && $solid->geometries == 3);
+    RayBottomGpu $tree = bottomRow(0x500000007, 12, 3, cutOut: true);
+    assert(($tree->geometries & RAY_BOTTOM_CUTOUT) != 0);
+    assert(($tree->geometries & ~RAY_BOTTOM_CUTOUT) == 3);
+}

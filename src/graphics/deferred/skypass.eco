@@ -1,12 +1,25 @@
 /**
- * Draws the procedural atmosphere per pixel behind the shaded scene, with its sun disk.
- * Same depth-borrow as `SkyboxPass`: geometry still occludes the sky.
+ * Draws the procedural atmosphere behind the shaded scene. Same depth-borrow as `SkyboxPass`:
+ * geometry still occludes the sky. The atmosphere is read from the sky-view table
+ * (`SkyViewLut`); only the disc, the moon and the stars are evaluated per pixel. The clouds the frame
+ * gathered (`CloudLayer`) go over all of it.
  */
 
 namespace visu::graphics;
 
 internal const float32 SKY_VIEW_SAMPLES = 16.0f;
 internal const float32 SKY_LIGHT_SAMPLES = 8.0f;
+
+/**
+ * Texture binding of the clouds in the `sky` program's variants: the gathered ones for the main
+ * view, the shadow map for the mirror's sheet.
+ */
+internal const uint32 SKY_CLOUD_SLOT = 2;
+
+/**
+ * And of the map the high clouds are read from, in `sky+clouds_veiled`.
+ */
+internal const uint32 SKY_HIGH_CLOUD_SLOT = 3;
 
 public class SkyPass : Pass
 {
@@ -15,13 +28,17 @@ public class SkyPass : Pass
     private HeightFog $fog;
     private DirectionalLight $sun;
     private Moon $moon;
+    private TextureRef $view;
+    private FogLighting $fogLighting;
 
     public constructor(
         DeferredGpu $gpu,
         Sky $sky,
         HeightFog $fog,
         DirectionalLight $sun,
-        Moon $moon
+        Moon $moon,
+        TextureRef $view,
+        FogLighting $fogLighting
     )
     {
         $this->gpu = $gpu;
@@ -29,6 +46,8 @@ public class SkyPass : Pass
         $this->fog = $fog;
         $this->sun = $sun;
         $this->moon = $moon;
+        $this->view = $view;
+        $this->fogLighting = $fogLighting;
     }
 
     public function name() : string
@@ -43,34 +62,36 @@ public class SkyPass : Pass
         // ordering only: the depth is an attachment here, not a sampler
         $io->reads($gbuffer->depth);
         readGodRays($io, $frame);
+        readSkyView($io, $this->view);
+        readClouds($io, $frame);
         $io->writes($light->target);
     }
 
     public function execute(RenderContext $ctx) : status<PipelineError>
     {
-        ShaderProgram $program = guard $this->gpu->shaders->program('sky') else ($e) {
+        TextureRef? $clouds = $ctx->frame->find<CloudData>()?->seen;
+        string $name = 'sky';
+        if ($clouds != null) {
+            $name = 'sky+clouds';
+        }
+
+        bool $veiled = $ctx->frame->find<CloudData>()?->veiled ?? false;
+        if ($veiled) {
+            $name = 'sky+clouds_veiled';
+        }
+
+        ShaderProgram $program = guard $this->gpu->shaders->program($name) else ($e) {
             return .error(.shader($e));
         }
         RenderEncoder $enc = guard beginSkyPass($ctx) else ($e) {
             return .error($e);
         }
-        Device $device = $ctx->device;
-        Mesh $mesh = $ctx->pool->cache<Mesh>('cube', function() : Mesh {
-            return .cube($device);
-        });
-        GpuPass $pass = GpuPass($program, VertexLayout::pos3(), skyRaster());
+        Mesh $mesh = $this->gpu->skyCube;
+        GpuPass $pass = $this->gpu->cubePass($program, skyRaster());
         $pass->bind($enc);
         $this->gpu->camera->bind($enc);
         CameraData $camera = $ctx->frame->get<CameraData>();
-        FogUniforms $fog = fogUniforms(
-            $this->fog,
-            $camera->position,
-            fogSunTint($this->sun, $this->sky),
-            FOG_VIEW_SAMPLES,
-            FOG_LIGHT_SAMPLES,
-            fogMoonTint($this->moon, $this->sky),
-            fogLight($this->moon, $this->sky)
-        );
+        FogUniforms $fog = fogUniforms($this->fog, $camera->position, $this->fogLighting);
         SkyUniforms $sky = skyUniforms(
             $this->sky,
             $camera->position,
@@ -85,8 +106,51 @@ public class SkyPass : Pass
             return .error($e);
         }
         $enc->upload($fog, slot: 3);
+        guard bindSkyView($ctx, $enc, $this->gpu, $this->view) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        if ($clouds != null) {
+            TextureRef $seen = guard $clouds;
+            guard bindPooled($ctx, $enc, SKY_CLOUD_SLOT, $seen, $this->gpu->linear) else ($e) {
+                $enc->endRender();
+                return .error($e);
+            }
+        }
+
+        if ($veiled) {
+            CloudData $data = $ctx->frame->get<CloudData>();
+            $enc->upload($data->high, slot: 0);
+            guard bindPooled($ctx, $enc, SKY_HIGH_CLOUD_SLOT, $data->map, $data->wrap) else ($e) {
+                $enc->endRender();
+                return .error($e);
+            }
+        }
+
         $mesh->draw($enc);
         $enc->endRender();
         return .ok;
     }
+}
+
+/**
+ * Declares the sky-view table as a read when the pass has one.
+ */
+internal function readSkyView(IoSink $io, TextureRef? $view) : void
+{
+    TextureRef $held = guard $view else {
+        return;
+    }
+    $io->reads($held);
+}
+
+/**
+ * Binds the sky-view table at `SKY_VIEW_SLOT` when the pass has one; `skybox` has none.
+ */
+internal function bindSkyView(RenderContext $ctx, RenderEncoder $enc, DeferredGpu $gpu, TextureRef? $view) : status<PipelineError>
+{
+    TextureRef $held = guard $view else {
+        return .ok;
+    }
+    return bindPooled($ctx, $enc, SKY_VIEW_SLOT, $held, $gpu->skyView);
 }

@@ -1,0 +1,111 @@
+/**
+ * A map that streams, from the file to the texture: it opens with its tail, comes whole through the
+ * reader's thread and a copy in a frame, takes the row of its material along, and lets the old one go. Then it
+ * makes room again when nobody asks for it and the budget wants it.
+ */
+
+use visu::asset::{Assets, AssetRef, Blob, DirectoryStore, PackItem, encodeTexture, writeDirectory};
+use visu::graphics::{Device, Material, MaterialGpu, ModelBank, Pipeline, PixelFormat, Pixels, Texture};
+use visu::math::Vec3;
+use visu::stream::TextureStream;
+
+private const int32 STREAM_SIDE = 1024;
+
+private function streamTexel(int32 $x, int32 $y, int32 $c) : uint8
+{
+    if ($c == 0) {
+        return (($x / 4) % 256) as uint8;
+    }
+    if ($c == 1) {
+        return (($y / 4) % 256) as uint8;
+    }
+    if ($c == 2) {
+        return (($x * 7 + $y * 3) % 256) as uint8;
+    }
+    return 255;
+}
+
+private function streamFrames(GpuContext $gpu, ModelBank $bank, int32 $frames) : void
+{
+    TextureStream $stream = guard $bank->stream;
+    for (int32 $i = 0; $i < $frames; $i++) {
+        $gpu->runFrame(function(Pipeline $p) : void {
+            $stream->step($bank);
+        });
+    }
+}
+
+public function checkTextureStream(GpuContext $gpu) : void
+{
+    Device $device = $gpu->device;
+    if (!$device->limits()->bindless) {
+        echo 'gpucheck: no bindless textures here, stream check skipped';
+        return;
+    }
+
+    usize $n = ((STREAM_SIDE * STREAM_SIDE) as usize) * 4;
+    array<uint8> $rgba = arr::room<uint8>($n);
+    for (int32 $y = 0; $y < STREAM_SIDE; $y++) {
+        for (int32 $x = 0; $x < STREAM_SIDE; $x++) {
+            for (int32 $c = 0; $c < 4; $c++) {
+                $rgba[] = streamTexel($x, $y, $c);
+            }
+        }
+    }
+
+    Blob $blob = guard encodeTexture(Pixels(STREAM_SIDE, STREAM_SIDE, $rgba), .rgba8, true) else ($e) {
+        die($e->message());
+    }
+    string $root = '/tmp/visu_stream_check';
+    guard writeDirectory($root, [PackItem('maps/wide', 'texture', $blob)]) else ($e) {
+        die($e->message());
+    }
+    DirectoryStore $store = guard DirectoryStore::open($root) else ($e) {
+        die($e->message());
+    }
+    Assets $assets = Assets($device);
+    guard $assets->mount($store) else ($e) {
+        die($e->message());
+    }
+
+    ModelBank $bank = ModelBank($device, $assets);
+    Material $material = Material(id: 'wide');
+    $material->albedo = $assets->slot('maps/wide');
+    $bank->prepare($material);
+    MaterialGpu $gpuSide = $bank->material(0);
+    TextureStream $stream = guard $bank->stream else {
+        die('no stream on a bindless device');
+    }
+    assert($gpuSide->albedo->desc->width == 128 && $gpuSide->albedo->desc->mips == 8, 'opens with its tail');
+    uint64 $tail = $stream->heldBytes();
+    assert($tail < 100000, 'the tail alone');
+    int32 $slots = $bank->tableTextures();
+
+    $stream->pin(0);
+    for (int32 $i = 0; $i < 200 && $gpuSide->albedo->desc->width != STREAM_SIDE; $i++) {
+        streamFrames($gpu, $bank, 1);
+    }
+    assert($gpuSide->albedo->desc->width == STREAM_SIDE, 'whole once it was asked for');
+    streamFrames($gpu, $bank, 6);
+    assert($stream->underWay() == 0, 'nothing left on the way');
+    assert($stream->heldBytes() == ($blob->bytes->size() as uint64) - 24, 'only the whole one is held');
+    assert($bank->tableTextures() == $slots, 'the old slot went back');
+
+    array<uint8> $back = guard $device->readbackTexture($gpuSide->albedo, 0, 0) else ($e) {
+        die($e->message());
+    }
+    for (usize $i = 0; $i < $n; $i++) {
+        if ($back[$i] != $rgba[$i]) {
+            die("stream: byte {$i} is not the file's");
+        }
+    }
+    array<uint8> $small = guard $device->readbackTexture($gpuSide->albedo, 3, 0) else ($e) {
+        die($e->message());
+    }
+    usize $at = $blob->bytes->size() - $n - $n / 4 - $n / 16 - $n / 64;
+    assert($small[4000] == $blob->bytes->byte($at + 4000), 'a middle level too');
+
+    $device->waitIdle();
+    $bank->destroy();
+    $assets->destroy();
+}

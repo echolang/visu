@@ -1,0 +1,522 @@
+/**
+ * The light that bounces inside buildings: the sun or the moon through an opening and the lamps,
+ * off floors and walls in their own tone. `Enclosures` holds the sky's share, which no hour
+ * changes; this is the other half, solved over the same voxels and probes whenever the key light
+ * has moved, a lamp has changed or a wall has.
+ *
+ * One building at a time, the one the eye is in first, then those in view, a bounded number of probes a
+ * frame, always from the dark, so the same walls under the same lights give the same light. A sun that
+ * moves on meanwhile waits for the next solve, `GLOW_REST` later; an edit starts this one over. The light shown fades to the new one. With nothing
+ * changed it adds no pass.
+ *
+ * What the lamps put on the walls themselves is kept from solve to solve, sweep by sweep, so a sun that
+ * moves on costs no walk to a lamp and finds to the bit what a solve of everything would.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4, conjugate, dot, length};
+
+/**
+ * Sweeps of a solve, one more bounce each, and rays a probe sends in each.
+ */
+private const int32 GLOW_SWEEPS = 4;
+private const int32 GLOW_RAYS = 32;
+
+/**
+ * Probes traced a frame, how many times that for a building with no light yet, and the frames new
+ * light takes to fade in.
+ */
+private const int32 GLOW_BUDGET = 2048;
+private const int32 GLOW_FIRST = 4;
+private const int32 GLOW_FADE = 12;
+
+/**
+ * Lamps that cost a probe as much again as its rays do, in a solve that walks to them.
+ */
+private const int32 GLOW_LAMPS_DEAR = 6;
+
+/**
+ * Words of a probe while it is solved and once shown.
+ */
+private const int32 GLOW_WORK_WORDS = 12;
+private const int32 GLOW_SHOWN_WORDS = 6;
+
+/**
+ * What the key light may do before a building is solved again: turn this far (the cosine), or change by
+ * this share. For the one the eye is in half a degree, for the others in view 2, out of view 4.
+ */
+private const float32[3] GLOW_TURN = [0.99996f, 0.99939f, 0.99756f];
+private const float32[3] GLOW_CHANGE = [0.02f, 0.08f, 0.16f];
+
+/**
+ * Frames a building rests between two solves when only the key light went on a little: at dusk it does so
+ * all the time, and the house one stands in, with its lamps, is the dearest of all.
+ */
+private const int64 GLOW_REST = 90;
+
+/**
+ * `visu/enclosure_direct.glsl`'s uniform (std140).
+ */
+internal struct EnclosureBounceParams
+{
+    public int32[4] $first;
+    public int32[4] $region;
+    public int32[4] $batch;
+    public Vec4 $voxel;
+    public Vec4 $key;
+    public Vec4 $keyLight;
+    public Vec4[48] $lamps;
+
+    public constructor()
+    {
+        $this->voxel = Vec4(ENCLOSURE_VOXEL, ENCLOSURE_VOXEL_HIGH, ENCLOSURE_VOXEL, 0.0f);
+        $this->key = Vec4(0.0f);
+        $this->keyLight = Vec4(0.0f);
+    }
+}
+
+/**
+ * `enclosure_glow.comp`'s uniform (std140).
+ */
+internal struct EnclosureGlowParams
+{
+    public int32[4] $first;
+    public int32[4] $region;
+    public Vec4 $share;
+
+    public constructor()
+    {
+        $this->share = Vec4(0.0f);
+    }
+}
+
+internal class EnclosureGlow
+{
+    private Device $device;
+    private GpuTable<ToneRow> $tones;
+    private array<Buffer> $work;
+
+    /**
+     * The light shown, null before the first solve.
+     */
+    public Buffer? $shown = null;
+
+    /**
+     * The lamps' part of each building's last whole solve, `GLOW_SHOWN_WORDS` a sweep of each probe.
+     */
+    private Buffer? $lamps = null;
+
+    /**
+     * The solve under way takes the lamps' part from there: neither a wall nor a lamp is another one.
+     */
+    private bool $keeps = false;
+
+    /**
+     * The solve under way: whose, of which edit, how far. `turn` is the slot asked first next.
+     */
+    private Enclosure? $job = null;
+    private int64 $edit = 0;
+    private int32 $sweep = 0;
+    private int32 $at = 0;
+    private int32 $faded = 0;
+    private int32 $turn = 0;
+    private int64 $frame = 0;
+    public int32 $traced = 0;
+
+    /**
+     * Scratch for the lights a building stands under now.
+     */
+    private GlowLights $lights;
+
+    public constructor(Device $device)
+    {
+        $this->device = $device;
+        $this->tones = GpuTable<ToneRow>($device, 'enclosure.tones');
+        $this->work = arr::room<Buffer>(2);
+        $this->lights = GlowLights();
+    }
+
+    /**
+     * Choose what to solve this frame, in a frame where the sky's share is not being solved for
+     * the same building. Whether there is anything.
+     */
+    public function plan(const array<Enclosure?>& $slots, const DirectionalLight& $key, LightTable? $table, CameraData? $view = null, int64 $frame = 0) : bool
+    {
+        $this->traced = 0;
+        $this->frame = $frame;
+        if ($this->job != null) {
+            Enclosure $on = guard $this->job;
+            if (!$on->pending() && $on->glow->wanted == $this->edit) {
+                return true;
+            }
+
+            // walls changed under it: whoever is next starts from the dark
+            $on->glow->solved = -1;
+            $this->job = null;
+        }
+
+        for (int32 $rank = 0; $rank < 3; $rank++) {
+            for (int32 $i = 0; $i < ENCLOSURE_SLOTS; $i++) {
+                int32 $slot = ($this->turn + $i) % ENCLOSURE_SLOTS;
+                Enclosure $e = guard $slots[$slot as usize] else {
+                    continue;
+                }
+                if ($e->pending() || $e->lit->count() == 0 || $e->nearness($view) != $rank || !$this->stale($e, $key, $table, $rank)) {
+                    continue;
+                }
+
+                $this->start($e);
+                $this->turn = ($slot + 1) % ENCLOSURE_SLOTS;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether `$e`'s light is being solved or fades in now.
+     */
+    public const function solving(const Enclosure& $e) : bool
+    {
+        return ($this->job?->slot ?? -1) == $e->slot;
+    }
+
+    /**
+     * The building worked on, null for none.
+     */
+    public const function on() : Enclosure?
+    {
+        return $this->job;
+    }
+
+    public function forget(Enclosure $gone) : void
+    {
+        if ($this->job == $gone) {
+            $this->job = null;
+        }
+    }
+
+    /**
+     * One frame of the solve: as many probes as the budget holds, or one step of the fade. `$hurry`: a
+     * building with no light yet takes more of them.
+     */
+    public function step(RenderContext $ctx, Buffer $blocks, Buffer $probes, bool $hurry) : void
+    {
+        Enclosure $e = guard $this->job else {
+            return;
+        }
+        $this->ready();
+        $this->tones->grow($ctx);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $this->tones->scatter($enc, sceneKernel($this->device, $this->device->gpuShaders, 'scene_scatter'));
+        $enc->barrier();
+
+        int32 $budget = GLOW_BUDGET;
+        if (!$this->keeps) {
+            // at dusk every house has its lamps lit anew, two dozen in the largest
+            $budget = $budget * GLOW_LAMPS_DEAR / (GLOW_LAMPS_DEAR + $e->glow->lights->count);
+        }
+
+        if (!$e->glow->lit && $hurry) {
+            $budget = $budget * GLOW_FIRST;
+        }
+
+        int32 $all = $e->lit->count();
+        while ($budget > 0 && $this->sweep < GLOW_SWEEPS) {
+            int32 $n = std::math::min($budget, $all - $this->at);
+            $this->trace($enc, $e, $n, $blocks, $probes);
+            $this->traced = $this->traced + $n;
+            $budget = $budget - $n;
+            $this->at = $this->at + $n;
+            if ($this->at == $all) {
+                $this->at = 0;
+                $this->sweep++;
+            }
+        }
+
+        if ($this->sweep == GLOW_SWEEPS && $budget > 0) {
+            $this->publish($enc, $e);
+        }
+
+        $enc->endCompute();
+    }
+
+    /**
+     * Whether `$e` was solved for other walls or other lights than it has now. Leaves its lights
+     * in the scratch. The lamps are only read again when one changed somewhere.
+     */
+    private function stale(Enclosure $e, const DirectionalLight& $key, LightTable? $table, int32 $rank) : bool
+    {
+        GlowState $was = $e->glow;
+        $turn = conjugate($e->pose->orientation);
+        $this->lights->toward = $turn * ($key->direction * -1.0f);
+        $this->lights->key = $key->color * $key->intensity;
+        bool $stale = $was->solved != $was->wanted || turned($was->lights, $this->lights, $rank);
+        if ($stale && $was->solved == $was->wanted && $this->frame - $was->through < GLOW_REST) {
+            // an hour set by hand does not wait
+            $stale = turned($was->lights, $this->lights, 2);
+        }
+
+        int64 $version = $table?->steady ?? 0;
+        if (!$stale && $version == $was->lamps) {
+            return false;
+        }
+
+        $this->gather($e, $table);
+        $was->lamps = $version;
+        return $stale || !sameLamps($was->lights, $this->lights);
+    }
+
+    /**
+     * The lamps that reach `$e`'s probes, in its own frame: past `GLOW_LAMPS` a stronger one takes
+     * the place of the weakest.
+     */
+    private function gather(Enclosure $e, LightTable? $table) : void
+    {
+        $this->lights->count = 0;
+        LightTable $lamps = guard $table else {
+            return;
+        }
+        visu::profile::begin('enclosure/lamps');
+        $turn = conjugate($e->pose->orientation);
+        $box = $e->reach();
+        $cell = Vec3(ENCLOSURE_VOXEL, ENCLOSURE_VOXEL_HIGH, ENCLOSURE_VOXEL);
+        for (int32 $i = 0; $i < $lamps->rows(); $i++) {
+            $row = $lamps->row($i);
+            if ($row->positionRadius->w <= 0.0f || $row->spot->w > 0.0f) {
+                continue;
+            }
+
+            $at = $turn * (Vec3($row->positionRadius->x, $row->positionRadius->y, $row->positionRadius->z) - $e->pose->position);
+            if (length($box->closest($at) - $at) >= $row->positionRadius->w) {
+                continue;
+            }
+
+            $light = Vec4($row->colorIntensity->x, $row->colorIntensity->y, $row->colorIntensity->z, 0.0f) * $row->colorIntensity->w;
+            int32 $slot = $this->room(strength($light));
+            if ($slot < 0) {
+                continue;
+            }
+
+            $this->lights->lamps[$slot * 2] = Vec4(($at - $e->litCorner) / $cell, $row->positionRadius->w);
+            $this->lights->lamps[$slot * 2 + 1] = $light;
+        }
+
+        visu::profile::end();
+    }
+
+    /**
+     * Where a lamp of `$strength` goes, -1 when every one there is stronger.
+     */
+    private function room(float32 $strength) : int32
+    {
+        if ($this->lights->count < GLOW_LAMPS) {
+            $this->lights->count++;
+            return $this->lights->count - 1;
+        }
+
+        int32 $weakest = -1;
+        float32 $least = $strength;
+        for (int32 $i = 0; $i < GLOW_LAMPS; $i++) {
+            float32 $has = strength($this->lights->lamps[$i * 2 + 1]);
+            if ($has < $least) {
+                $least = $has;
+                $weakest = $i;
+            }
+        }
+
+        return $weakest;
+    }
+
+    private function start(Enclosure $e) : void
+    {
+        $this->job = $e;
+        $this->edit = $e->glow->wanted;
+        $this->sweep = 0;
+        $this->at = 0;
+        $this->faded = 0;
+        $this->keeps = $e->glow->solved == $this->edit && sameLamps($e->glow->lights, $this->lights);
+        $e->glow->solved = $this->edit;
+        $e->glow->lights = $this->lights;
+        foreach ($e->grid->toneDirty as $row) {
+            $this->tones->set($e->slot * TONE_ROWS + $row, $e->grid->toneRow($row));
+        }
+
+        $e->grid->toned();
+    }
+
+    private function trace(ComputeEncoder $enc, Enclosure $e, int32 $n, Buffer $blocks, Buffer $probes) : void
+    {
+        $p = bounceParams($e);
+        $p->region[3] = $this->at;
+        $p->batch[0] = $n;
+        $p->batch[1] = $this->sweep;
+        $p->batch[2] = GLOW_SWEEPS;
+        $p->batch[3] = GLOW_RAYS;
+        if ($this->keeps) {
+            $p->key->w = 1.0f;
+        }
+
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'enclosure_bounce'));
+        $enc->upload($p, slot: 0);
+        $enc->bindStorage(0, $blocks);
+        $enc->bindStorage(1, $this->tones->buffer());
+        $enc->bindStorage(2, $probes);
+        $enc->bindStorage(3, $this->work[(($this->sweep + 1) % 2) as usize]);
+        $enc->bindStorage(4, $this->work[($this->sweep % 2) as usize]);
+        Buffer $lamps = guard $this->lamps;
+        $enc->bindStorage(5, $lamps);
+        $enc->dispatch($n as uint32);
+        $enc->barrier();
+    }
+
+    private function publish(ComputeEncoder $enc, Enclosure $e) : void
+    {
+        GlowState $glow = $e->glow;
+        if (!$e->glowing()) {
+            // whatever the slot or another corner left there is not this building's
+            $this->show($enc, $e, true, -1.0f);
+            $this->faded = GLOW_FADE - 1;
+        }
+
+        $this->show($enc, $e, false, 1.0f / ((GLOW_FADE - $this->faded) as float32));
+        $glow->lit = true;
+        $glow->corner = $e->litCorner;
+        $this->faded++;
+        if ($this->faded >= GLOW_FADE) {
+            $glow->solves++;
+            $glow->through = $this->frame;
+            $this->job = null;
+        }
+    }
+
+    /**
+     * Take `$share` of the solve into the probes shown, below 0 to blank them, all of the volume
+     * when `$whole`.
+     */
+    private function show(ComputeEncoder $enc, Enclosure $e, bool $whole, float32 $share) : void
+    {
+        $p = EnclosureGlowParams();
+        fillRegion($e, $p->first, $p->region);
+        $p->region[3] = $e->lit->count();
+        if ($whole) {
+            $p->first[0] = 0;
+            $p->first[1] = 0;
+            $p->first[2] = 0;
+            $p->region[0] = ENCLOSURE_WIDE / ENCLOSURE_STEP;
+            $p->region[1] = ENCLOSURE_HIGH / ENCLOSURE_STEP;
+            $p->region[2] = ENCLOSURE_WIDE / ENCLOSURE_STEP;
+            $p->region[3] = ENCLOSURE_PROBES;
+        }
+
+        $p->share->x = $share;
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'enclosure_glow'));
+        $enc->upload($p, slot: 0);
+        $enc->bindStorage(0, $this->work[((GLOW_SWEEPS + 1) % 2) as usize]);
+        Buffer $shown = guard $this->shown;
+        $enc->bindStorage(1, $shown);
+        $enc->dispatch($p->region[3] as uint32);
+        $enc->barrier();
+    }
+
+    /**
+     * The buffers, with the first building that is lit: about 50 MB.
+     */
+    private function ready() : void
+    {
+        if ($this->shown != null) {
+            return;
+        }
+
+        $this->tones->reserve(ENCLOSURE_SLOTS * TONE_ROWS);
+        uint64 $words = (ENCLOSURE_PROBES as uint64) * 4;
+        $this->shown = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $words * ((ENCLOSURE_SLOTS * GLOW_SHOWN_WORDS) as uint64), 'enclosure.glow'));
+        $this->lamps = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $words * ((ENCLOSURE_SLOTS * GLOW_SHOWN_WORDS * GLOW_SWEEPS) as uint64), 'enclosure.lamps'));
+        for (int32 $i = 0; $i < 2; $i++) {
+            $this->work[] = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $words * (GLOW_WORK_WORDS as uint64), 'enclosure.bounce'));
+        }
+    }
+
+    public function destroy() : void
+    {
+        $this->job = null;
+        $this->tones->clear();
+        $this->shown?->destroy();
+        $this->shown = null;
+        $this->lamps?->destroy();
+        $this->lamps = null;
+        foreach ($this->work as $buffer) {
+            $buffer->destroy();
+        }
+
+        $this->work->clear();
+    }
+}
+
+/**
+ * The probes `$e` shows and the lights it was solved under last (`visu/enclosure_direct.glsl`).
+ */
+internal function bounceParams(Enclosure $e) : EnclosureBounceParams
+{
+    $p = EnclosureBounceParams();
+    fillRegion($e, $p->first, $p->region);
+    const GlowLights& $l = $e->glow->lights;
+    $p->voxel->w = $l->count as float32;
+    $p->key = Vec4($l->toward, 0.0f);
+    $p->keyLight = Vec4($l->key, 0.0f);
+    $p->lamps = $l->lamps;
+    return $p;
+}
+
+/**
+ * The first three of both lanes and the slot, over the probes `$e` shows.
+ */
+internal function fillRegion(Enclosure $e, int32[4]& $first, int32[4]& $region) : void
+{
+    $r = $e->lit;
+    $first[0] = $r->x;
+    $first[1] = $r->y;
+    $first[2] = $r->z;
+    $first[3] = $e->slot;
+    $region[0] = $r->endX - $r->x;
+    $region[1] = $r->endY - $r->y;
+    $region[2] = $r->endZ - $r->z;
+}
+
+/**
+ * Whether the key light moved or changed enough to see in a building of `Enclosure.nearness` `$rank`.
+ */
+internal function turned(const GlowLights& $was, const GlowLights& $now, int32 $rank = 0) : bool
+{
+    float32 $before = strength(Vec4($was->key, 0.0f));
+    float32 $after = strength(Vec4($now->key, 0.0f));
+    if ($before == 0.0f && $after == 0.0f) {
+        return false;
+    }
+
+    $by = $now->key - $was->key;
+    float32 $most = std::math::max(std::math::abs($by->x), std::math::max(std::math::abs($by->y), std::math::abs($by->z)));
+    return $most > GLOW_CHANGE[$rank] * std::math::max($before, $after) || dot($was->toward, $now->toward) < GLOW_TURN[$rank];
+}
+
+private function sameLamps(const GlowLights& $a, const GlowLights& $b) : bool
+{
+    if ($a->count != $b->count) {
+        return false;
+    }
+
+    for (int32 $i = 0; $i < $a->count * 2; $i++) {
+        if ($a->lamps[$i] != $b->lamps[$i]) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+private function strength(Vec4 $light) : float32
+{
+    return std::math::max($light->x, std::math::max($light->y, $light->z));
+}

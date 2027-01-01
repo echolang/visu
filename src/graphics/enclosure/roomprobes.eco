@@ -1,0 +1,550 @@
+/**
+ * What glossy things inside buildings reflect: a picture of each room, a cubemap in all but its
+ * layout. `RoomPlan` puts an eye into every room; the GPU scene is drawn from there once, a face a
+ * frame, and what it shows is kept as surfaces (colour, normal, distance), not as light. So when
+ * the sun moves on or a lamp changes only the light is worked out again
+ * (gpu/room_light.comp), and an edit of the house draws its rooms anew.
+ *
+ * One picture is one tile of `atlas`, blurred for five roughnesses. Every probe of the building
+ * knows the picture nearest to it (gpu/room_assign.comp), so a pixel never searches. One building
+ * at a time, one step a frame; with nothing changed there is no pass. Characters, cars and what
+ * is being carried are not in a picture. dcapture: `pool:rooms.atlas`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec3, Vec4, clipZeroOne, conjugate, inverse, perspective, radians};
+use visu::geo::Frustum;
+
+/**
+ * Pictures held in all, and the edge of one and of the faces it is drawn from. Match
+ * `visu/room.glsl`.
+ */
+private const int32 ROOM_TILES = 64;
+internal const int32 ROOM_PIXELS = 128;
+private const int32 ROOM_ATLAS_WIDE = 1536;
+private const int32 ROOM_ATLAS_HIGH = 1024;
+private const int32 ROOM_LEVELS = 5;
+
+/**
+ * Halvings of the picture being lit, and the texels of it and all of them.
+ */
+private const int32 ROOM_HALVINGS = 5;
+private const int32 ROOM_LIT_TEXELS = 21840;
+
+/**
+ * Probes named a frame.
+ */
+private const int32 ROOM_NAMES = 8192;
+private const float32 ROOM_FAR = 60.0f;
+
+/**
+ * A picture as a pixel reads it (std430 `RoomRow`).
+ */
+internal struct RoomRow
+{
+    public Vec4 $eye;
+    public Vec4 $lo;
+    public Vec4 $hi;
+}
+
+/**
+ * `room_capture.comp`'s uniform (std140).
+ */
+internal struct RoomCaptureParams
+{
+    public Mat4 $face;
+    public Vec4 $turn;
+    public int32[4] $room;
+
+    public constructor(Mat4 $face, Vec4 $turn, int32 $tile)
+    {
+        $this->face = $face;
+        $this->turn = $turn;
+        $this->room[0] = $tile;
+    }
+}
+
+/**
+ * `room_reduce.comp`'s and `room_blur.comp`'s uniform (std140).
+ */
+internal struct RoomStepParams
+{
+    public int32[4] $step;
+
+    public constructor(int32 $tile, int32 $level)
+    {
+        $this->step[0] = $tile;
+        $this->step[1] = $level;
+    }
+}
+
+/**
+ * `room_assign.comp`'s uniform (std140).
+ */
+internal struct RoomAssignParams
+{
+    public int32[4] $first;
+    public int32[4] $region;
+    public int32[4] $batch;
+    public Vec4[24] $eyes;
+
+    public constructor() {}
+}
+
+public class RoomProbes
+{
+    /**
+     * Reflect the rooms. Off, nothing is drawn or lit for it and the pass is the one without it.
+     */
+    public bool $enabled;
+    private Device $device;
+
+    /**
+     * All of it is made with the first building that is drawn: about 30 MB.
+     */
+    private Buffer? $surfaces = null;
+    private Buffer? $lit = null;
+    private Texture? $atlas = null;
+    private GpuTable<RoomRow> $rows;
+    private array<int32> $free;
+
+    /**
+     * Whose turn it is, and the building being worked on.
+     */
+    private int32 $turn = 0;
+    private Enclosure? $job = null;
+
+    /**
+     * The camera of this frame's face, null when none is drawn.
+     */
+    internal CameraData? $camera = null;
+
+    public constructor(Device $device, bool $enabled)
+    {
+        $this->device = $device;
+        $this->enabled = $enabled;
+        $this->rows = GpuTable<RoomRow>($device, 'rooms.rows');
+        $this->free = arr::room<int32>(ROOM_TILES as usize);
+        for (int32 $i = ROOM_TILES - 1; $i >= 0; $i--) {
+            $this->free[] = $i;
+        }
+    }
+
+    /**
+     * Choose this frame's step, before the GPU scene is culled: a face to draw asks `$scene` for
+     * its view. Whether anything is to be done after the bounced light.
+     */
+    internal function plan(const array<Enclosure?>& $slots, GpuScene $scene, CameraData? $eye = null) : void
+    {
+        $this->camera = null;
+        if (!$this->enabled || !$scene->mainViews) {
+            $this->job = null;
+            return;
+        }
+
+        Enclosure $e = guard $this->next($slots, $eye) else {
+            return;
+        }
+        RoomState $rooms = $e->rooms;
+        if ($rooms->stage == RoomStage::planning) {
+            // pieces still on their way into the scene would be missing from the picture
+            if ($scene->arriving) {
+                return;
+            }
+
+            visu::profile::begin('enclosure/rooms');
+            if ($rooms->plan->step($e->grid)) {
+                $this->settle($rooms);
+            }
+
+            visu::profile::end();
+            return;
+        }
+
+        if ($rooms->stage == RoomStage::drawing) {
+            $view = roomCamera($e, $rooms->spots[$rooms->at as usize], $rooms->step);
+            $this->camera = $view;
+            $scene->look($view->frustum, $view->position);
+        }
+    }
+
+    /**
+     * The building to go on with, or the next one whose walls or light changed: the one the eye is in before
+     * all others, or it waits for the rooms of a whole street.
+     */
+    private function next(const array<Enclosure?>& $slots, CameraData? $view) : Enclosure?
+    {
+        if ($this->job != null) {
+            Enclosure $on = guard $this->job;
+            // an edit meanwhile: its new light first, then from the start
+            if ($on->rooms->stage != RoomStage::idle && !$on->pending() && $on->rooms->drawn == $on->look()) {
+                return $on;
+            }
+
+            $on->rooms->stage = .idle;
+            $this->job = null;
+        }
+
+        for (int32 $i = 0; $i < ENCLOSURE_SLOTS * 2; $i++) {
+            int32 $slot = ($this->turn + $i) % ENCLOSURE_SLOTS;
+            Enclosure $e = guard $slots[$slot as usize] else {
+                continue;
+            }
+            if ($i < ENCLOSURE_SLOTS && $e->nearness($view) > 0) {
+                continue;
+            }
+
+            RoomState $rooms = $e->rooms;
+            if ($e->pending() || $e->lit->count() == 0) {
+                continue;
+            }
+
+            if ($rooms->drawn != $e->look()) {
+                $rooms->drawn = $e->look();
+                $rooms->plan->begin();
+                $rooms->stage = .planning;
+            } else if ($rooms->spots->count() > 0 && $rooms->lit != $e->glow->solves && $e->glowing()) {
+                $this->relight($rooms, $e);
+            } else {
+                continue;
+            }
+
+            $this->turn = ($slot + 1) % ENCLOSURE_SLOTS;
+            $this->job = $e;
+            return $e;
+        }
+
+        return null;
+    }
+
+    /**
+     * The plan stands: a tile for every spot, as far as there are any.
+     */
+    private function settle(RoomState $rooms) : void
+    {
+        $rooms->spots->clear();
+        foreach ($rooms->plan->spots as const &$spot) {
+            $rooms->spots[] = $spot;
+        }
+
+        while ($rooms->tiles->count() > $rooms->spots->count()) {
+            int32 $tile = $rooms->tiles->pop();
+            $this->free[] = $tile;
+        }
+
+        while ($rooms->tiles->count() < $rooms->spots->count() && $this->free->count() > 0) {
+            int32 $tile = $this->free->pop();
+            $rooms->tiles[] = $tile;
+        }
+
+        while ($rooms->spots->count() > $rooms->tiles->count()) {
+            $rooms->spots->pop();
+        }
+
+        $rooms->named = false;
+        $rooms->at = 0;
+        $rooms->step = 0;
+        $rooms->stage = .drawing;
+        if ($rooms->spots->count() == 0) {
+            // every probe has to forget the picture it had
+            $rooms->stage = .naming;
+        }
+    }
+
+    private function relight(RoomState $rooms, Enclosure $e) : void
+    {
+        $rooms->lit = $e->glow->solves;
+        $rooms->at = 0;
+        $rooms->stage = .lighting;
+    }
+
+    /**
+     * Whether a picture is to be lit or the probes named this frame.
+     */
+    internal function working() : bool
+    {
+        Enclosure $e = guard $this->job else {
+            return false;
+        }
+        return $e->rooms->stage == RoomStage::naming || ($e->rooms->stage == RoomStage::lighting && $e->glowing());
+    }
+
+    /**
+     * Take the face that was drawn into `$gbuffer` onto the picture. `$drawn`: the scene was there
+     * to draw; otherwise the same face comes again.
+     */
+    internal function take(RenderContext $ctx, RenderTarget $gbuffer, Sampler $point, bool $drawn) : void
+    {
+        if (!$drawn) {
+            return;
+        }
+
+        Enclosure $e = guard $this->job;
+        CameraData $camera = guard $this->camera;
+        $this->ready();
+        RoomState $rooms = $e->rooms;
+        $turn = conjugate($e->pose->orientation);
+        Buffer $surfaces = guard $this->surfaces;
+        foreach ($gbuffer->colors as $color) {
+            $this->device->transitionTexture($color, .shaderRead);
+        }
+
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'room_capture'));
+        $enc->upload(RoomCaptureParams(
+            $camera->projectionView * $e->pose->local(),
+            Vec4($turn->x, $turn->y, $turn->z, $turn->w),
+            $rooms->tiles[$rooms->at as usize]
+        ), slot: 0);
+        $enc->bindTexture(0, $gbuffer->colors[0], $point);
+        $enc->bindTexture(1, $gbuffer->colors[1], $point);
+        $enc->bindTexture(2, $gbuffer->colors[2], $point);
+        $enc->bindTexture(3, $gbuffer->colors[4], $point);
+        $enc->bindStorage(0, $surfaces);
+        $enc->dispatch(ROOM_PIXELS as uint32, ROOM_PIXELS as uint32);
+        $enc->endCompute();
+
+        $rooms->step++;
+        if ($rooms->step < CUBE_FACES) {
+            return;
+        }
+
+        $rooms->step = 0;
+        $rooms->at++;
+        if ($rooms->at == $rooms->spots->count() as int32) {
+            $this->relight($rooms, $e);
+        }
+    }
+
+    /**
+     * Light one picture, or name a batch of probes.
+     */
+    internal function work(RenderContext $ctx, Buffer $blocks, Buffer $probes, Buffer? $glow) : void
+    {
+        Enclosure $e = guard $this->job;
+        RoomState $rooms = $e->rooms;
+        $this->ready();
+        $this->rows->grow($ctx);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        if ($rooms->stage == RoomStage::naming) {
+            $this->name($enc, $e, $blocks, $probes);
+            $enc->endCompute();
+            return;
+        }
+
+        Buffer $bounced = guard $glow;
+        $spot = $rooms->spots[$rooms->at as usize];
+        int32 $tile = $rooms->tiles[$rooms->at as usize];
+        $this->rows->set($tile, RoomRow(Vec4($spot->eye, 0.0f), Vec4($spot->lo, 0.0f), Vec4($spot->hi, 0.0f)));
+        $this->rows->scatter($enc, sceneKernel($this->device, $this->device->gpuShaders, 'scene_scatter'));
+        $this->light($enc, $e, $spot, $tile, $blocks, $probes, $bounced);
+        $enc->endCompute();
+        $this->blur($ctx, $tile);
+        $rooms->at++;
+        if ($rooms->at < $rooms->spots->count() as int32) {
+            return;
+        }
+
+        $rooms->step = 0;
+        $rooms->stage = .naming;
+        if ($rooms->named) {
+            $rooms->stage = .idle;
+        }
+    }
+
+    private function light(ComputeEncoder $enc, Enclosure $e, const RoomSpot& $spot, int32 $tile, Buffer $blocks, Buffer $probes, Buffer $glow) : void
+    {
+        Buffer $lit = guard $this->lit;
+        Buffer $surfaces = guard $this->surfaces;
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'room_light'));
+        $enc->upload(bounceParams($e), slot: 0);
+        $enc->upload(Vec4(voxelsOf($e, $spot->eye), $tile as float32), slot: 2);
+        $enc->bindStorage(0, $blocks);
+        $enc->bindStorage(1, $probes);
+        $enc->bindStorage(2, $glow);
+        $enc->bindStorage(3, $surfaces);
+        $enc->bindStorage(4, $lit);
+        $enc->dispatch(ROOM_PIXELS as uint32, ROOM_PIXELS as uint32);
+        $enc->barrier();
+
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'room_reduce'));
+        for (int32 $level = 1; $level <= ROOM_HALVINGS; $level++) {
+            $size = (ROOM_PIXELS >> $level) as uint32;
+            $enc->upload(RoomStepParams($tile, $level), slot: 0);
+            $enc->bindStorage(0, $lit);
+            $enc->dispatch($size, $size);
+            $enc->barrier();
+        }
+    }
+
+    /**
+     * The picture's levels into its tile of the atlas, each as wide as its roughness.
+     */
+    private function blur(RenderContext $ctx, int32 $tile) : void
+    {
+        Buffer $lit = guard $this->lit;
+        Texture $atlas = guard $this->atlas;
+        $this->device->transitionTexture($atlas, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'room_blur'));
+        for (int32 $level = 0; $level < ROOM_LEVELS; $level++) {
+            $size = (ROOM_PIXELS >> $level) as uint32;
+            $enc->upload(RoomStepParams($tile, $level), slot: 0);
+            $enc->bindStorage(0, $lit);
+            $enc->bindStorageTexture(0, $atlas);
+            $enc->dispatch($size, $size);
+        }
+
+        $enc->endCompute();
+        $this->device->transitionTexture($atlas, .shaderRead);
+    }
+
+    private function name(ComputeEncoder $enc, Enclosure $e, Buffer $blocks, Buffer $probes) : void
+    {
+        RoomState $rooms = $e->rooms;
+        int32 $all = $e->lit->count();
+        int32 $n = std::math::min(ROOM_NAMES, $all - $rooms->step);
+        $p = RoomAssignParams();
+        fillRegion($e, $p->first, $p->region);
+        $p->region[3] = $rooms->step;
+        $p->batch[0] = $n;
+        $p->batch[1] = $rooms->spots->count() as int32;
+        foreach ($rooms->spots as $i => const &$spot) {
+            $p->eyes[$i as int32] = Vec4(voxelsOf($e, $spot->eye), $rooms->tiles[$i] as float32);
+        }
+
+        $enc->setKernel(sceneKernel($this->device, $this->device->gpuShaders, 'room_assign'));
+        $enc->upload($p, slot: 0);
+        $enc->bindStorage(0, $blocks);
+        $enc->bindStorage(1, $probes);
+        $enc->dispatch($n as uint32);
+        $rooms->step = $rooms->step + $n;
+        if ($rooms->step >= $all) {
+            $rooms->region = $e->lit;
+            $rooms->corner = $e->litCorner;
+            $rooms->named = true;
+            $rooms->stage = .idle;
+        }
+    }
+
+    /**
+     * Whether the pictures of `$e`'s rooms are drawn for the walls and lit by the light it has.
+     */
+    internal const function settled(const Enclosure& $e) : bool
+    {
+        const RoomState& $rooms = $e->rooms;
+        return !$this->enabled || ($rooms->stage == RoomStage::idle && $rooms->drawn == $e->look()
+            && ($rooms->spots->count() == 0 || !$e->glowing() || $rooms->lit == $e->glow->solves));
+    }
+
+    /**
+     * Whether `$e`'s pixels may read its pictures.
+     */
+    internal const function shows(Enclosure $e) : bool
+    {
+        const RoomState& $rooms = $e->rooms;
+        return $this->enabled && $this->atlas != null && $rooms->region->count() > 0 && $rooms->spots->count() > 0
+            && $rooms->corner == $e->litCorner && $rooms->region->same($e->lit);
+    }
+
+    /**
+     * The atlas for a frame's graph, null before the first picture.
+     */
+    internal function import(Pipeline $pipeline) : TextureRef?
+    {
+        Texture $atlas = guard $this->atlas else {
+            return null;
+        }
+        return $pipeline->importTexture('rooms.atlas', $atlas);
+    }
+
+    internal function bind(RenderEncoder $enc, DeferredGpu $gpu, uint32 $slot) : void
+    {
+        if (!$this->rows->ready()) {
+            $enc->bindStorage($slot, $gpu->noLights);
+            return;
+        }
+
+        $enc->bindStorage($slot, $this->rows->buffer());
+    }
+
+    public function forget(Enclosure $gone) : void
+    {
+        foreach ($gone->rooms->tiles as $tile) {
+            $this->free[] = $tile;
+        }
+
+        $gone->rooms->tiles->clear();
+        $gone->rooms->spots->clear();
+        if ($this->job == $gone) {
+            $this->job = null;
+        }
+    }
+
+    public const function stats() : string
+    {
+        string $state = 'off';
+        if ($this->enabled) {
+            $state = 'on';
+        }
+
+        int32 $held = ROOM_TILES - $this->free->count() as int32;
+        int32 $all = ROOM_TILES;
+        return "rooms: {$state}, {$held} of {$all} pictures";
+    }
+
+    private function ready() : void
+    {
+        if ($this->atlas != null) {
+            return;
+        }
+
+        uint64 $texels = (ROOM_TILES * ROOM_PIXELS * ROOM_PIXELS) as uint64;
+        $this->surfaces = Buffer($this->device, BufferDesc(BUFFER_STORAGE, $texels * 16, 'rooms.surfaces'));
+        $this->lit = Buffer($this->device, BufferDesc(BUFFER_STORAGE, (ROOM_LIT_TEXELS * 8) as uint64, 'rooms.lit'));
+        $this->rows->reserve(ROOM_TILES);
+        TextureDesc $desc = TextureDesc($format: .rgba16f, $width: ROOM_ATLAS_WIDE, $height: ROOM_ATLAS_HIGH);
+        $desc->usage = TEXTURE_SAMPLED | TEXTURE_STORAGE | TEXTURE_TRANSFER_SRC;
+        $desc->label = 'rooms.atlas';
+        $this->atlas = Texture($this->device, 'rooms.atlas', $desc);
+    }
+
+    public function destroy() : void
+    {
+        $this->job = null;
+        $this->camera = null;
+        $this->surfaces?->destroy();
+        $this->lit?->destroy();
+        $this->atlas?->destroy();
+        $this->surfaces = null;
+        $this->lit = null;
+        $this->atlas = null;
+        $this->rows->clear();
+    }
+}
+
+/**
+ * `$at`, metres in `$e`'s frame, in voxels from the corner its probes count from.
+ */
+private function voxelsOf(Enclosure $e, Vec3 $at) : Vec3
+{
+    return ($at - $e->litCorner) / Vec3(ENCLOSURE_VOXEL, ENCLOSURE_VOXEL_HIGH, ENCLOSURE_VOXEL);
+}
+
+/**
+ * The view of face `$face` from `$spot`. Its projection mirrors y (`captureProjection`), so it
+ * draws with the mirror's pipelines.
+ */
+private function roomCamera(Enclosure $e, const RoomSpot& $spot, int32 $face) : CameraData
+{
+    Vec3 $eye = $e->pose->position + $e->pose->orientation * $spot->eye;
+    Mat4 $projection = clipZeroOne(perspective(fovY: radians(90.0f), aspect: 1.0f, near: 0.05f, far: ROOM_FAR));
+    $projection->c1->y = -$projection->c1->y;
+    Mat4 $view = captureView($face, $eye);
+    Mat4 $both = $projection * $view;
+    return CameraData(
+        $projection, $view, $both, inverse($projection), inverse($both), Frustum(zeroOne: $both), $eye,
+        0.0f, ROOM_PIXELS, ROOM_PIXELS, 1.0f, 1.0f, Viewport(left: 0.0f, right: 0.0f, bottom: 0.0f, top: 0.0f, 1.0f, 1.0f), false
+    );
+}

@@ -9,7 +9,7 @@
 namespace visu::ecs;
 
 use visu::graphics::RenderContext;
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
+use visu::runtime::{DebugConsole, VerbSet, VerbSource};
 
 public interface System
 {
@@ -39,18 +39,23 @@ public class Systems
     private array<function<void(Entities)>> $begins;
 
     /**
+     * `begin` ran for the update in progress, so `update` does not roll the move log again.
+     */
+    private bool $begun;
+
+    /**
      * Simulation passes run so far. Starts at zero, so the first tick() is pass one and a ticker
      * with offset one runs on it.
      */
     private int64 $passes;
 
-    private array<ConsoleCommandHandler> $handlers;
+    private array<VerbSource> $sources;
+    private VerbSet? $verbs;
     private DebugConsole? $console;
 
     /**
      * Verb names this list added to the console registry, so unregister removes only those.
      */
-    private array<string> $installed;
 
     public constructor()
     {
@@ -58,11 +63,12 @@ public class Systems
         $this->updaters = array<System>();
         $this->renderers = array<System>();
         $this->tickers = array<Ticker>();
+        $this->begun = false;
         $this->begins = array<function<void(Entities)>>();
         $this->passes = 0;
-        $this->handlers = array<ConsoleCommandHandler>();
+        $this->sources = array<VerbSource>();
+        $this->verbs = null;
         $this->console = null;
-        $this->installed = array<string>();
     }
 
     public function bind(System $system) : void
@@ -92,9 +98,9 @@ public class Systems
      * Scene-scoped debug-console verbs. Installed in register(), dropped in unregister().
      * Process-scoped verbs (flag, dump, metrics) register on Host, not here.
      */
-    public function bindConsole(ConsoleCommandHandler $handler) : void
+    public function bindConsole(VerbSource $source) : void
     {
-        $this->handlers[] = $handler;
+        $this->sources[] = $source;
         if ($this->console != null) {
             $this->installConsole();
         }
@@ -127,24 +133,39 @@ public class Systems
         $this->installConsole();
     }
 
+    /**
+     * The end of the list: every system unregisters and is let go. A tick handler holds the system
+     * it belongs to, so a list that kept them would keep the whole world.
+     */
     public function unregister(Entities $entities) : void
     {
         $this->removeConsole();
         foreach ($this->bound as $system) {
             $system->unregister($entities);
         }
+
+        $this->bound->clear();
+        $this->updaters->clear();
+        $this->renderers->clear();
+        $this->tickers->clear();
+        $this->begins->clear();
+        $this->sources->clear();
+        $this->verbs = null;
+        $this->console = null;
     }
 
     /**
-     * Once per update, before its `tick` passes (there may be none). Bind order.
+     * Once per update, before its `tick` passes (there may be none). Bind order. It starts the
+     * update's move log (`Entities.roll`) before any handler runs.
      */
     public function begin(Entities $entities) : void
     {
-        foreach ($this->begins as $begin) {
-            // a foreach binding over closures is untyped in echoc (see COMPILER_BUGS.md), so
-            // the call goes through a typed local, as tick does with its tickers
-            function<void(Entities)> $fn = $begin;
-            $fn($entities);
+        $entities->roll();
+        $this->begun = true;
+        foreach ($this->begins as $each) {
+            // a typed local: echoc leaves a foreach binding over closures untyped (COMPILER_BUGS)
+            function<void(Entities)> $begin = $each;
+            $begin($entities);
         }
     }
 
@@ -183,8 +204,17 @@ public class Systems
         return $this->passes;
     }
 
+    /**
+     * The update phase. A scene that runs no `begin` (no simulation passes) gets it here, so every
+     * update rolls the move log and runs the begin handlers exactly once.
+     */
     public function update(Entities $entities) : void
     {
+        if (!$this->begun) {
+            $this->begin($entities);
+        }
+
+        $this->begun = false;
         foreach ($this->updaters as $system) {
             $system->update($entities);
         }
@@ -203,23 +233,20 @@ public class Systems
             return;
         }
         $this->removeConsole();
-        ConsoleCommandRegistry $registry = $console->registry;
-        foreach ($this->handlers as $handler) {
-            array<string> $added = $handler->registerConsoleCommands($registry);
-            foreach ($added as $name) {
-                $this->installed[] = $name;
-            }
+        VerbSet $verbs = VerbSet($console->verbs);
+        foreach ($this->sources as $source) {
+            $source->declare($verbs);
         }
+        $this->verbs = $verbs;
     }
 
     private function removeConsole() : void
     {
-        DebugConsole $console = guard $this->console else {
-            return;
+        VerbSet? $verbs = $this->verbs;
+        if ($verbs != null) {
+            VerbSet $mine = guard $verbs;
+            $mine->clear();
+            $this->verbs = null;
         }
-        foreach ($this->installed as $name) {
-            $console->registry->remove($name);
-        }
-        $this->installed = array<string>();
     }
 }

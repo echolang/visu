@@ -1,0 +1,115 @@
+#version 450
+
+// visu::graphics::MorphBank, before any cull: the finished vertices of every mesh whose shape weights changed this
+// frame, from its rest, straight into the mesh arena. Nobody downstream knows that they moved.
+// Three jobs of one row each: a vertex with the moves that reach it; a point others hang on; a vertex that hangs on
+// four such points. The points are done before what hangs on them
+layout(local_size_x = 64) in;
+
+const uint MORPH_VERTICES = 0u;
+const uint MORPH_POINTS = 1u;
+const uint MORPH_HUNG = 2u;
+
+layout(std140, set = 0, binding = 0) uniform MorphParams {
+    // x job, y rows, z words of a vertex, w first word of the mesh's part in the arena
+    uvec4 u_job;
+    // words: x rows, y starts, w moves (of a hung part: its ties in x)
+    uvec4 u_set;
+    // x first rest word, y first point
+    uvec4 u_rest;
+};
+
+// for each target of the set how far one share of a move goes and how much one of a turn is, two targets a row; both 0
+// for one that rests
+layout(std140, set = 0, binding = 1) uniform MorphTargets {
+    vec4 u_targets[64];
+};
+
+layout(std430, set = 2, binding = 0) readonly buffer Sets {
+    uint sets[];
+};
+
+layout(std430, set = 2, binding = 1) readonly buffer Rests {
+    float rests[];
+};
+
+layout(std430, set = 2, binding = 2) buffer Points {
+    vec4 points[];
+};
+
+layout(std430, set = 2, binding = 3) buffer Vertices {
+    uint vertices[];
+};
+
+vec3 rest3(uint at)
+{
+    return vec3(rests[at], rests[at + 1u], rests[at + 2u]);
+}
+
+void place3(uint at, vec3 v)
+{
+    vertices[at] = floatBitsToUint(v.x);
+    vertices[at + 1u] = floatBitsToUint(v.y);
+    vertices[at + 2u] = floatBitsToUint(v.z);
+}
+
+// two signed 16 bit numbers, as they are
+vec2 pair(uint word)
+{
+    return vec2(float(int(word << 16u) >> 16), float(int(word) >> 16));
+}
+
+void moved(uint row, out vec3 place, out vec3 normal)
+{
+    place = vec3(0.0);
+    normal = vec3(0.0);
+    uint end = sets[u_set.y + row + 1u];
+    for (uint k = sets[u_set.y + row]; k < end; k++) {
+        uint at = u_set.w + k * 4u;
+        uint target = sets[at];
+        vec4 both = u_targets[target >> 1u];
+        vec2 by = (target & 1u) == 0u ? both.xy : both.zw;
+        if (by.y == 0.0) {
+            continue;
+        }
+        vec2 a = pair(sets[at + 1u]);
+        vec2 b = pair(sets[at + 2u]);
+        vec2 c = pair(sets[at + 3u]);
+        place += vec3(a, b.x) * by.x;
+        normal += vec3(b.y, c) * by.y;
+    }
+}
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= u_job.y) {
+        return;
+    }
+
+    if (u_job.x == MORPH_HUNG) {
+        uint which = sets[u_set.x + i * 2u];
+        uint share = sets[u_set.x + i * 2u + 1u];
+        vec3 off = vec3(0.0);
+        for (uint k = 0u; k < 32u; k += 8u) {
+            off += points[u_rest.y + ((which >> k) & 255u)].xyz * (float((share >> k) & 255u) / 255.0);
+        }
+        place3(u_job.w + i * u_job.z, rest3(u_rest.x + i * 3u) + off);
+        return;
+    }
+
+    vec3 place;
+    vec3 normal;
+    moved(i, place, normal);
+    if (u_job.x == MORPH_POINTS) {
+        points[u_rest.y + i] = vec4(place, 0.0);
+        return;
+    }
+
+    uint rest = u_rest.x + i * 6u;
+    uint at = u_job.w + sets[u_set.x + i] * u_job.z;
+    place3(at, rest3(rest) + place);
+    vec3 n = rest3(rest + 3u) + normal;
+    float len = dot(n, n);
+    place3(at + 5u, len > 0.0000001 ? n / sqrt(len) : n);
+}

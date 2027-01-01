@@ -7,6 +7,9 @@ namespace visu::profile;
 
 use std::io;
 
+/** ns: a scope whose worst frame took this long is written frame by frame, so a hitch can be told from its cause */
+internal const float64 SAMPLED_FROM = 200000.0;
+
 public enum ProfileError
 {
     case io(string $path, string $message);
@@ -29,6 +32,7 @@ public function profileJson(const FrameProfile& $frame, const StatsBook& $stats)
     $root['gpuResolved'] = json::bool($frame->gpuResolved);
     $root['submitNs'] = json::float($frame->submitNs);
     $root['tree'] = childrenJson($frame, $stats, 0);
+    $root['before'] = beforeJson($frame, $stats);
     return $root;
 }
 
@@ -37,7 +41,7 @@ public function writeProfile(const string& $path, const FrameProfile& $frame, co
     json::Value $root = profileJson($frame, $stats);
     string $text = json::pretty($root);
     $text->append("\n");
-    guard io::writefile($path, $text) else ($e) {
+    guard std::fs::writefile($path, $text) else ($e) {
         return .error(.io($path, $e->message()));
     }
     return .ok;
@@ -76,6 +80,14 @@ internal function nodeJson(const FrameProfile& $frame, const StatsBook& $stats, 
         $cpu['max'] = json::float($s->cpu->max());
         $gpu['avg'] = json::float($s->gpu->avg());
         $gpu['max'] = json::float($s->gpu->max());
+
+        if ($s->cpu->max() >= SAMPLED_FROM) {
+            $cpu['samples'] = samplesJson($s->cpu);
+        }
+
+        if ($s->gpu->max() >= SAMPLED_FROM) {
+            $gpu['samples'] = samplesJson($s->gpu);
+        }
     } else {
         $cpu['avg'] = json::float($n->cpuNs);
         $cpu['max'] = json::float($n->cpuNs);
@@ -87,6 +99,57 @@ internal function nodeJson(const FrameProfile& $frame, const StatsBook& $stats, 
     $item['gpu'] = $gpu;
     $item['draws'] = json::int($n->draw->draws as int64);
     $item['triangles'] = json::int($n->draw->triangles);
+    $item['uploadBytes'] = json::int($n->draw->uploadBytes);
     $item['children'] = childrenJson($frame, $stats, $id);
     return $item;
+}
+
+/**
+ * Every frame of a window in whole microseconds, oldest first.
+ */
+internal function samplesJson(const Window& $w) : json::Value
+{
+    json::Value $list = json::arr();
+    usize $n = $w->count();
+    usize $i = 0;
+    while ($i < $n) {
+        $list[] = json::int(($w->samples[($w->next + $i) % $n] / 1000.0) as int64);
+        $i = $i + 1;
+    }
+
+    return $list;
+}
+
+/**
+ * Scopes worth their samples that ran within the window but not in `$frame`.
+ */
+internal function beforeJson(const FrameProfile& $frame, const StatsBook& $stats) : json::Value
+{
+    map<string, bool> $here = map<string, bool>();
+    foreach ($frame->nodes as const &$n) {
+        $here[$n->path] = true;
+    }
+
+    json::Value $list = json::arr();
+    foreach ($stats->all() as const &$s) {
+        if ($here->has($s->path) || ($s->cpu->max() < SAMPLED_FROM && $s->gpu->max() < SAMPLED_FROM)) {
+            continue;
+        }
+
+        json::Value $item = json::object();
+        $item['path'] = json::str($s->path);
+        json::Value $cpu = json::object();
+        $cpu['avg'] = json::float($s->cpu->avg());
+        $cpu['max'] = json::float($s->cpu->max());
+        $cpu['samples'] = samplesJson($s->cpu);
+        json::Value $gpu = json::object();
+        $gpu['avg'] = json::float($s->gpu->avg());
+        $gpu['max'] = json::float($s->gpu->max());
+        $gpu['samples'] = samplesJson($s->gpu);
+        $item['cpu'] = $cpu;
+        $item['gpu'] = $gpu;
+        $list[] = $item;
+    }
+
+    return $list;
 }

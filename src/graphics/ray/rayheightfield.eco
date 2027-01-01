@@ -1,0 +1,342 @@
+/**
+ * A terrain as ray tracing sees it: a heightfield, never triangles in the top level (a 4097 x
+ * 4097 map would be 33M of them). The terrain's own height texture is the exact surface, read
+ * through a slot of the model bank's texture table; above it a max pyramid in one storage buffer
+ * that `visu/ray_height.glsl` marches (`ray_height_hit`). The GPU builds the pyramid from the
+ * texture (`ray_height_max.comp`), the whole of it once and after that only the nodes over a
+ * rect the app reports dirty (`dirty`, after it rewrote those samples), so a sculpt stroke costs
+ * its rect and nothing else.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4};
+
+/**
+ * Pyramid levels at most: a level's nodes a side fit 16 bits, and 2^16 cells is past any map.
+ */
+public const int32 RAY_HEIGHT_LEVELS_MAX = 16;
+
+/**
+ * The terrain a heightfield is made from: its height texture (r32f, sample `(x, z)` at texel
+ * `(x, z)`), its samples a row and a column, how world xz maps onto the texture the way the
+ * terrain draws it (`map`: x, y the size in metres, z, w the offset; uv = (xz - origin.xz +
+ * offset) / size), its translation and its highest sample in world metres.
+ */
+public struct RayHeightDesc
+{
+    public Texture $height;
+    public int32 $samplesX;
+    public int32 $samplesZ;
+    public Vec4 $map;
+    public Vec3 $origin;
+    public float32 $top;
+}
+
+/**
+ * `RayHeight`'s header (std430 `RayHeightHeader` in `visu/ray_height.glsl`, 176 bytes).
+ */
+internal struct RayHeightHeaderGpu
+{
+    public uint32 $samplesX;
+    public uint32 $samplesZ;
+    public uint32 $levels;
+    public uint32 $slot;
+    public Vec4 $map;
+    public Vec4 $origin;
+    public uint32[16] $offsets;
+    public uint32[16] $sizes;
+
+    public constructor()
+    {
+        $this->samplesX = 0;
+        $this->samplesZ = 0;
+        $this->levels = 0;
+        $this->slot = 0;
+        $this->map = Vec4(1.0f);
+        $this->origin = Vec4(0.0f);
+        uint32[16] $offsets;
+        uint32[16] $sizes;
+        int32 $i = 0;
+        while ($i < 16) {
+            $offsets[$i as usize] = 0;
+            $sizes[$i as usize] = 0;
+            $i = $i + 1;
+        }
+
+        $this->offsets = $offsets;
+        $this->sizes = $sizes;
+    }
+}
+
+/**
+ * `ray_height_max.comp`'s uniform (std140): the level and the rect of its nodes.
+ */
+internal struct RayHeightParams
+{
+    public uint32 $level;
+    public uint32 $x;
+    public uint32 $z;
+    public uint32 $pad0 = 0;
+    public uint32 $width;
+    public uint32 $height;
+    public uint32 $pad1 = 0;
+    public uint32 $pad2 = 0;
+}
+
+/**
+ * Bytes before the first node: the header, whose 16-byte members leave the std430 node array
+ * starting right after it.
+ */
+internal const uint64 RAY_HEIGHT_HEADER_BYTES = 176;
+
+/**
+ * A pyramid's levels for a grid of `$samplesX` x `$samplesZ`: each level's nodes a row and a
+ * column, level 0 a node per 2 x 2 cells, up to one node. Pure, for the shape and its test.
+ */
+internal function rayHeightLevels(int32 $samplesX, int32 $samplesZ) : array<int32>
+{
+    array<int32> $out = arr::room<int32>((RAY_HEIGHT_LEVELS_MAX * 2) as usize);
+    int32 $x = (std::math::max($samplesX - 1, 1) + 1) / 2;
+    int32 $z = (std::math::max($samplesZ - 1, 1) + 1) / 2;
+    while (true) {
+        $out[] = $x;
+        $out[] = $z;
+        if ($x == 1 && $z == 1) {
+            break;
+        }
+
+        $x = ($x + 1) / 2;
+        $z = ($z + 1) / 2;
+    }
+
+    return $out;
+}
+
+test ray_height_levels_halve_down_to_one_node
+{
+    array<int32> $l = rayHeightLevels(4097, 4097);
+    // 4096 cells: 2048 nodes, then halving to one, twelve levels
+    assert($l->count() == 24);
+    assert($l[0] == 2048 && $l[1] == 2048);
+    assert($l[2] == 1024);
+    assert($l[22] == 1 && $l[23] == 1);
+    array<int32> $odd = rayHeightLevels(10, 3);
+    // 9 x 2 cells: 5 x 1, 3 x 1, 2 x 1, 1 x 1
+    assert($odd->count() == 8);
+    assert($odd[0] == 5 && $odd[1] == 1);
+    assert($odd[2] == 3 && $odd[6] == 1);
+}
+
+test ray_height_header_is_its_std430_size
+{
+    assert(mem::size<RayHeightHeaderGpu>() as uint64 == RAY_HEIGHT_HEADER_BYTES);
+    assert(mem::size<RayHeightParams>() == 32);
+}
+
+public class RayHeightfield
+{
+    private Device $device;
+    private RayHeightDesc $desc;
+    private array<RayHeightHeaderGpu> $header;
+    private array<int32> $shape;
+    private int32 $levels;
+    private uint64 $nodes;
+    private Buffer $buffer;
+    private TextureTable? $table;
+    private int32 $slot;
+    private bool $headerDirty;
+
+    /**
+     * The samples still to fold into the pyramid (inclusive); `$dirtyX0 > $dirtyX1` when none.
+     */
+    private int32 $dirtyX0;
+    private int32 $dirtyZ0;
+    private int32 $dirtyX1;
+    private int32 $dirtyZ1;
+
+    /**
+     * Size the pyramid for `$desc` and allocate it, every node dirty: the first frame that
+     * traces builds it (a one-off of about a millisecond on a 4097 x 4097 map).
+     */
+    public constructor(Device $device, RayHeightDesc $desc)
+    {
+        assert($desc->samplesX > 1 && $desc->samplesZ > 1, 'ray height: a grid needs two samples a side');
+        $this->device = $device;
+        $this->desc = $desc;
+        $this->shape = rayHeightLevels($desc->samplesX, $desc->samplesZ);
+        $this->levels = ($this->shape->count() / 2) as int32;
+        assert($this->levels <= RAY_HEIGHT_LEVELS_MAX, 'ray height: too many levels');
+        RayHeightHeaderGpu $h = RayHeightHeaderGpu();
+        $h->samplesX = $desc->samplesX as uint32;
+        $h->samplesZ = $desc->samplesZ as uint32;
+        $h->levels = $this->levels as uint32;
+        $h->map = $desc->map;
+        $h->origin = Vec4($desc->origin, $desc->top);
+        uint64 $at = 0;
+        int32 $l = 0;
+        while ($l < $this->levels) {
+            int32 $x = $this->shape[($l * 2) as usize];
+            int32 $z = $this->shape[($l * 2 + 1) as usize];
+            assert($x <= 0xFFFF && $z <= 0xFFFF, 'ray height: a level past 16 bits a side');
+            $h->offsets[$l as usize] = $at as uint32;
+            $h->sizes[$l as usize] = ($x as uint32) | (($z as uint32) << 16);
+            $at = $at + ($x as uint64) * ($z as uint64);
+            $l = $l + 1;
+        }
+
+        $this->nodes = $at;
+        $this->header = arr::room<RayHeightHeaderGpu>(1);
+        $this->header[] = $h;
+        $this->buffer = Buffer($device, BufferDesc(BUFFER_STORAGE, RAY_HEIGHT_HEADER_BYTES + $at * 4, 'ray.height'));
+        $this->table = null;
+        $this->slot = TEXTURE_TABLE_FULL;
+        $this->headerDirty = true;
+        $this->dirtyX0 = 0;
+        $this->dirtyZ0 = 0;
+        $this->dirtyX1 = $desc->samplesX - 1;
+        $this->dirtyZ1 = $desc->samplesZ - 1;
+    }
+
+    /**
+     * Samples `$ix0..$ix1` x `$iz0..$iz1` (inclusive) of the height texture changed; `$top` is
+     * the terrain's highest sample now. The next frame that traces rebuilds the nodes over them.
+     */
+    public function dirty(int32 $ix0, int32 $iz0, int32 $ix1, int32 $iz1, float32 $top) : void
+    {
+        if ($top != $this->desc->top) {
+            $this->desc->top = $top;
+            $this->header[0]->origin = Vec4($this->desc->origin, $top);
+            $this->headerDirty = true;
+        }
+
+        int32 $x0 = std::math::max($ix0, 0);
+        int32 $z0 = std::math::max($iz0, 0);
+        int32 $x1 = std::math::min($ix1, $this->desc->samplesX - 1);
+        int32 $z1 = std::math::min($iz1, $this->desc->samplesZ - 1);
+        if ($x0 > $x1 || $z0 > $z1) {
+            return;
+        }
+
+        if ($this->dirtyX0 > $this->dirtyX1) {
+            $this->dirtyX0 = $x0;
+            $this->dirtyZ0 = $z0;
+            $this->dirtyX1 = $x1;
+            $this->dirtyZ1 = $z1;
+            return;
+        }
+
+        $this->dirtyX0 = std::math::min($this->dirtyX0, $x0);
+        $this->dirtyZ0 = std::math::min($this->dirtyZ0, $z0);
+        $this->dirtyX1 = std::math::max($this->dirtyX1, $x1);
+        $this->dirtyZ1 = std::math::max($this->dirtyZ1, $z1);
+    }
+
+    /**
+     * Before the frame's traces: take a slot in `$table` for the height texture (once), write the
+     * header when it changed, and rebuild the nodes over the dirty samples, level by level in one
+     * compute encoder. Nothing when clean. Not while an encoder is open.
+     */
+    public function update(RenderContext $ctx, TextureTable $table) : void
+    {
+        if ($this->slot == TEXTURE_TABLE_FULL) {
+            int32 $slot = $table->add($this->desc->height);
+            if ($slot == TEXTURE_TABLE_FULL) {
+                return;
+            }
+
+            $this->slot = $slot;
+            $this->table = $table;
+            $this->header[0]->slot = $slot as uint32;
+            $this->headerDirty = true;
+        }
+
+        if ($this->headerDirty) {
+            arenaUpload<RayHeightHeaderGpu>($this->buffer, $this->header, 0, 1);
+            $this->headerDirty = false;
+        }
+
+        if ($this->dirtyX0 > $this->dirtyX1) {
+            return;
+        }
+
+        // level 0 node n covers samples 2n .. 2n + 2: a sample s is in nodes (s - 1) / 2 .. s / 2
+        int32 $x0 = std::math::max($this->dirtyX0 - 1, 0) / 2;
+        int32 $z0 = std::math::max($this->dirtyZ0 - 1, 0) / 2;
+        int32 $x1 = $this->dirtyX1 / 2;
+        int32 $z1 = $this->dirtyZ1 / 2;
+        $this->dirtyX0 = 1;
+        $this->dirtyX1 = 0;
+
+        $table->refresh();
+        ComputeProgram $kernel = rayKernel($this->device, 'ray_height_max');
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel($kernel);
+        $enc->bindStorage(11, $this->buffer);
+        $enc->bindTextureTable($table);
+        int32 $l = 0;
+        while ($l < $this->levels) {
+            int32 $w = $this->shape[($l * 2) as usize];
+            int32 $h = $this->shape[($l * 2 + 1) as usize];
+            $x1 = std::math::min($x1, $w - 1);
+            $z1 = std::math::min($z1, $h - 1);
+            uint32 $rw = ($x1 - $x0 + 1) as uint32;
+            uint32 $rh = ($z1 - $z0 + 1) as uint32;
+            $enc->upload(RayHeightParams(
+                $level: $l as uint32,
+                $x: $x0 as uint32,
+                $z: $z0 as uint32,
+                $width: $rw,
+                $height: $rh
+            ), slot: 0);
+            $enc->dispatch($rw, $rh);
+            $enc->barrier();
+            $x0 = $x0 / 2;
+            $z0 = $z0 / 2;
+            $x1 = $x1 / 2;
+            $z1 = $z1 / 2;
+            $l = $l + 1;
+        }
+
+        $enc->endCompute();
+    }
+
+    /**
+     * The header and the nodes, as `visu/ray_height.glsl` binds them (set 2, binding 11).
+     */
+    public function buffer() : Buffer
+    {
+        return $this->buffer;
+    }
+
+    public const function levels() : int32
+    {
+        return $this->levels;
+    }
+
+    public const function bytes() : uint64
+    {
+        return RAY_HEIGHT_HEADER_BYTES + $this->nodes * 4;
+    }
+
+    /**
+     * Whether the height texture is in a table yet (its first traced frame).
+     */
+    public const function ready() : bool
+    {
+        return $this->slot != TEXTURE_TABLE_FULL;
+    }
+
+    public function destroy() : void
+    {
+        TextureTable? $table = $this->table;
+        if ($table != null && $this->slot != TEXTURE_TABLE_FULL) {
+            TextureTable $held = guard $table;
+            $held->release($this->slot);
+        }
+
+        $this->slot = TEXTURE_TABLE_FULL;
+        $this->table = null;
+        $this->buffer->destroy();
+    }
+}

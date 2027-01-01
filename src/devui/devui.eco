@@ -1,0 +1,367 @@
+/**
+ * The developer's panels over whatever runs: the values of a console verb as switches, sliders,
+ * fields and lists. A `Ui` of its own, on the backbuffer after the instrument HUD, so no dump of
+ * the scene has it and no game theme touches it. Nothing is loaded before the first panel is
+ * pinned, and nothing runs while none is.
+ */
+
+namespace visu::devui;
+
+use visu::app::info;
+use visu::dcapture::ShotNote;
+use visu::graphics::{Device, Pipeline, TargetRef};
+use visu::math::Vec2;
+use visu::os::input::InputHub;
+use visu::runtime::{DebugConsole, KnobKind, KnobValue, TweakPin, Verb};
+use visu::ui::Ui;
+use visu::vg::Color;
+
+internal const string DEVUI_CLAIM = 'visu/dev/tweak';
+internal const float32 TWEAK_WIDTH = 350.0f;
+private const float32 NOTE_WIDTH = 420.0f;
+
+/**
+ * Seconds a line of `say` stays.
+ */
+private const float64 SAY_SECONDS = 2.0;
+
+public class DevUi
+{
+    /**
+     * The comment to a picture, drawn while it is being typed.
+     */
+    public ShotNote? $note;
+    private Device $device;
+    private InputHub $input;
+    private string $fonts;
+    private Ui? $ui;
+    private array<TweakPanel> $panels;
+    private bool $failed;
+    private string $line;
+    private float64 $lineUntil;
+
+    public constructor(Device $device, InputHub $input, string $fonts)
+    {
+        $this->note = null;
+        $this->device = $device;
+        $this->input = $input;
+        $this->fonts = $fonts;
+        $this->ui = null;
+        $this->panels = array<TweakPanel>();
+        $this->failed = false;
+        $this->line = '';
+        $this->lineUntil = 0.0;
+    }
+
+    /**
+     * Show `$text` at the top of the window for a moment.
+     */
+    public function say(const string& $text) : void
+    {
+        $this->line = $text;
+        $this->lineUntil = visu::runtime::seconds() + SAY_SECONDS;
+    }
+
+    /**
+     * The pointer is on a panel: the game's own `Ui` keeps still under it.
+     */
+    public const function hovered() : bool
+    {
+        Ui $ui = guard $this->ui else {
+            return false;
+        }
+        return !$this->panels->empty() && $ui->hovered();
+    }
+
+    /**
+     * Draw what `$console` has pinned onto `$target`, and write what is dragged.
+     */
+    public function attachPass(Pipeline $pipeline, TargetRef $target, DebugConsole $console, float32 $scale) : void
+    {
+        bool $saying = visu::runtime::seconds() < $this->lineUntil;
+        bool $noting = $this->note?->open() ?? false;
+        if (!$saying && !$noting && $console->board->pins->empty() && $this->panels->empty()) {
+            return;
+        }
+
+        Ui $ui = guard $this->ready() else {
+            return;
+        }
+        visu::profile::begin('devui/tweak');
+        $this->sync($console);
+        $ui->beginFrame(Vec2($target->width as float32, $target->height as float32), $target->contentScaleX, $scale);
+        TweakPanel? $closed = null;
+        int32 $i = 0;
+        foreach ($this->panels as $panel) {
+            if ($this->panel($ui, $panel, $i)) {
+                $closed = $panel;
+            }
+
+            $i = $i + 1;
+        }
+        if ($noting) {
+            $this->remark($ui);
+        } else if ($saying) {
+            $ui->beginFloat(Vec2(0.5f, 0.08f), pivot: Vec2(0.5f, 0.0f), id: 'said');
+            $ui->beginCard();
+            $ui->text($this->line);
+            $ui->end();
+            $ui->endFloat();
+        }
+
+        $ui->endFrame();
+        $console->yields = $ui->typing();
+        visu::profile::end();
+        $ui->pass($pipeline, $target);
+        if ($closed != null) {
+            TweakPanel $gone = guard $closed;
+            $console->board->close($gone->verb->name);
+        }
+    }
+
+    private function remark(Ui $ui) : void
+    {
+        ShotNote $note = guard $this->note else {
+            return;
+        }
+        $ui->beginFloat(Vec2(0.5f, 0.08f), pivot: Vec2(0.5f, 0.0f), id: 'remark');
+        $ui->beginCard(NOTE_WIDTH);
+        $ui->label($note->title);
+        $ui->paragraph($note->shown, width: NOTE_WIDTH - 24.0f);
+        $ui->text('Enter saves the comment, Escape leaves it out', size: $ui->theme->smallFontSize, color: $ui->theme->mutedTextColor);
+        $ui->end();
+        $ui->endFloat();
+    }
+
+    public function destroy() : void
+    {
+        Ui? $maybe = $this->ui;
+        if ($maybe != null) {
+            Ui $ui = guard $maybe;
+            $ui->destroy();
+            $this->ui = null;
+        }
+    }
+
+    private function ready() : Ui?
+    {
+        if ($this->ui != null || $this->failed) {
+            return $this->ui;
+        }
+
+        Ui $ui = Ui($this->device, $this->input, claim: DEVUI_CLAIM);
+        guard $ui->load($this->fonts) else ($e) {
+            info("tweak panels: {$e->message()}");
+            $ui->destroy();
+            $this->failed = true;
+            return null;
+        }
+        $ui->theme = devTheme();
+        $ui->tabs = false;
+        $this->ui = $ui;
+        return $ui;
+    }
+
+    /**
+     * Make the panels follow the pins. Allocates only when a pin came, went or changed. A pin
+     * whose verb no scene declares right now waits.
+     */
+    private function sync(DebugConsole $console) : void
+    {
+        bool $same = true;
+        usize $at = 0;
+        foreach ($console->board->pins as $pin) {
+            Verb $verb = guard $console->verbs->find($pin->verb) else {
+                continue;
+            }
+            if ($at >= $this->panels->count() || $this->panels[$at]->pin->verb != $pin->verb || $this->panels[$at]->stale($pin, $verb)) {
+                $same = false;
+                break;
+            }
+
+            $at = $at + 1;
+        }
+
+        if ($same && $at == $this->panels->count()) {
+            return;
+        }
+
+        $this->panels->clear();
+        foreach ($console->board->pins as $pin) {
+            Verb $verb = guard $console->verbs->find($pin->verb) else {
+                continue;
+            }
+            $this->panels[] = TweakPanel($pin, $verb);
+        }
+    }
+
+    /**
+     * True when its close button was pressed.
+     */
+    private function panel(Ui $ui, TweakPanel $panel, int32 $index) : bool
+    {
+        TweakPin $pin = $panel->pin;
+        Vec2 $frame = $ui->extent();
+        Vec2 $at = $pin->at ?? tweakPlace($index, $frame);
+        $ui->beginFloat(Vec2($at->x / $frame->x, $at->y / $frame->y), pivot: Vec2(0.0f), id: $panel->id);
+        $ui->beginCard(TWEAK_WIDTH);
+        bool $close = $this->title($ui, $panel, $at, $frame);
+        if (!$pin->folded) {
+            $ui->beginScroll(std::math::max($frame->y - 160.0f, 120.0f), id: 'values');
+            foreach ($panel->rows as $row) {
+                $this->row($ui, $row);
+            }
+            $ui->endScroll();
+        }
+        $ui->end();
+        $ui->endFloat();
+        return $close;
+    }
+
+    private function title(Ui $ui, TweakPanel $panel, Vec2 $at, Vec2 $frame) : bool
+    {
+        TweakPin $pin = $panel->pin;
+        $ui->beginLine();
+        string $sign = '-';
+        if ($pin->folded) {
+            $sign = '+';
+        }
+
+        if ($ui->button($sign, id: 'fold', style: .compact)) {
+            $pin->folded = !$pin->folded;
+        }
+
+        if ($ui->handle($panel->verb->name, id: 'title')) {
+            Vec2 $grip = $panel->grip ?? $ui->pointer() - $at;
+            $panel->grip = $grip;
+            Vec2 $to = $ui->pointer() - $grip;
+            // the title stays in reach whatever way it is thrown
+            $pin->at = Vec2(
+                std::math::min(std::math::max($to->x, 0.0f), $frame->x - 60.0f),
+                std::math::min(std::math::max($to->y, 0.0f), $frame->y - 30.0f)
+            );
+        } else {
+            $panel->grip = null;
+        }
+
+        if ($ui->button('reset', id: 'reset', style: .compact)) {
+            foreach ($panel->rows as $row) {
+                $row->waiting = null;
+                $row->knob->reset();
+            }
+        }
+
+        bool $close = $ui->button('x', id: 'close', style: .compact);
+        $ui->end();
+        return $close;
+    }
+
+    private function row(Ui $ui, TweakRow $row) : void
+    {
+        string $label = $row->label;
+        KnobValue $value = $row->waiting ?? $row->knob->value();
+        if ($row->knob->changed()) {
+            $label = $row->marked;
+        }
+
+        if ($row->knob->kind == KnobKind::toggle) {
+            bool $on = $value->on();
+            if ($ui->checkbox($label, $on, id: $row->sliders[0])) {
+                $row->knob->set(KnobValue($on));
+            }
+
+            $ui->tooltip($row->knob->help);
+            return;
+        }
+
+        if ($row->knob->kind == KnobKind::choice) {
+            string $word = $value->word;
+            $ui->beginLine();
+            $ui->label($label);
+            $ui->spacer();
+            if ($ui->select('', $row->choices, $word, id: $row->sliders[0])) {
+                $row->knob->set(KnobValue(word: $word));
+            }
+
+            $ui->tooltip($row->knob->help);
+            $ui->end();
+            return;
+        }
+
+        if ($row->knob->size == 1) {
+            $this->part($ui, $row, $label, 0, $value);
+            return;
+        }
+
+        $ui->beginLine();
+        $ui->label($label);
+        if ($row->knob->kind == KnobKind::color) {
+            $ui->spacer();
+            $ui->swatch($row->marked, Color($value->at(0), $value->at(1), $value->at(2), 1.0f), size: 12.0f);
+        }
+        $ui->end();
+        for (int32 $i = 0; $i < $row->knob->size; $i = $i + 1) {
+            $this->part($ui, $row, $row->parts[$i as usize], $i, $value);
+        }
+    }
+
+    /**
+     * One number: a slider over the knob's reach and a field for the exact value, which may lie
+     * past the reach but not past what the knob takes.
+     */
+    private function part(Ui $ui, TweakRow $row, const string& $label, int32 $i, KnobValue $value) : void
+    {
+        float32 $x = $value->at($i);
+        float32 $step = 0.0f;
+        if ($row->knob->kind == KnobKind::whole) {
+            $step = 1.0f;
+        }
+
+        // room for the slider's thumb at its end
+        $ui->beginLine(10.0f);
+        bool $slid = $ui->slider(
+            $label,
+            $x,
+            min: std::math::min($row->knob->span->from, $x),
+            max: std::math::max($row->knob->span->to, $x),
+            step: $step,
+            id: $row->sliders[$i as usize],
+            fill: true,
+            curve: $row->knob->span->curve
+        );
+        $ui->tooltip($row->knob->help);
+        bool $typed = $ui->numberField('', $x, id: $row->fields[$i as usize], decimals: $row->decimals, width: 74.0f);
+        $ui->end();
+        if ($slid || $typed) {
+            float32 $kept = std::math::min(std::math::max($x, $row->knob->floor ?? $x), $row->knob->ceiling ?? $x);
+            KnobValue $next = withPart($value, $i, $kept);
+            if ($row->knob->settles && !$typed) {
+                $row->waiting = $next;
+            } else {
+                $row->knob->set($next);
+            }
+        }
+
+        KnobValue? $waiting = $row->waiting;
+        if ($waiting != null && !$ui->held()) {
+            KnobValue $last = guard $waiting;
+            $row->waiting = null;
+            $row->knob->set($last);
+        }
+    }
+}
+
+/**
+ * Where panel `$index` starts: side by side from the right edge inwards, a step lower for each
+ * full row of them.
+ */
+internal function tweakPlace(int32 $index, Vec2 $frame) : Vec2
+{
+    int32 $columns = std::math::max((($frame->x - 12.0f) / (TWEAK_WIDTH + 12.0f)) as int32, 1);
+    float32 $column = ($index % $columns) as float32;
+    float32 $row = ($index / $columns) as float32;
+    return Vec2(
+        std::math::max($frame->x - (TWEAK_WIDTH + 12.0f) * ($column + 1.0f), 0.0f),
+        48.0f + 36.0f * $row
+    );
+}

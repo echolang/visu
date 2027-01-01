@@ -1,0 +1,59 @@
+#version 450
+
+#pragma visu variant packed PACKED=1
+
+// visu::graphics::GpuScene, the triangle stage of an indexed depth set: one workgroup per draw item
+// (PACKED: per SCENE_TRIANGLE_ITEMS of them, each with its share of the threads; a cull set, which counts
+// its items) writes its meshlet's triangles as indices from the item's first triangle on. An index names the
+// item and a meshlet-local vertex, `(item << 6) | local`, so a depth draw places each vertex of a
+// meshlet once, and only the triangles it has
+layout(local_size_x = 64) in;
+
+#include "visu/scenecull.glsl"
+
+layout(std430, set = 2, binding = 0) readonly buffer Items {
+    uvec4 items[];
+};
+
+layout(std430, set = 2, binding = 1) readonly buffer Meshlets {
+    SceneMeshlet meshlets[];
+};
+
+layout(std430, set = 2, binding = 2) readonly buffer Detail {
+    uint detail[];
+};
+
+layout(std430, set = 2, binding = 3) writeonly buffer Indices {
+    uint indices[];
+};
+
+#ifdef PACKED
+layout(std430, set = 2, binding = 4) readonly buffer Counters {
+    uint counters[];
+};
+#define ITEMS_A_GROUP SCENE_TRIANGLE_ITEMS
+#else
+#define ITEMS_A_GROUP 1u
+#endif
+#define ITEM_THREADS (64u / ITEMS_A_GROUP)
+
+void main()
+{
+    uint i = gl_WorkGroupID.x * ITEMS_A_GROUP + gl_LocalInvocationID.x / ITEM_THREADS;
+#ifdef PACKED
+    if (i >= counters[SCENE_COUNTER_ITEMS]) {
+        return;
+    }
+#endif
+
+    uvec4 item = items[i];
+    uvec4 range = meshlets[item.x].range;
+    uint name = i << 6u;
+    for (uint t = gl_LocalInvocationID.x % ITEM_THREADS; t < range.z && item.w + t < u_caps.w; t += ITEM_THREADS) {
+        uint at = item.w + t;
+        uint tri = detail[range.y + t];
+        indices[at * 3u] = name | (tri & 0xFFu);
+        indices[at * 3u + 1u] = name | ((tri >> 8u) & 0xFFu);
+        indices[at * 3u + 2u] = name | ((tri >> 16u) & 0xFFu);
+    }
+}

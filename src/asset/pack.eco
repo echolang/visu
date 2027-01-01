@@ -1,5 +1,6 @@
 /**
- * One `.vpack` file in memory. Header, then blobs, then the index `indexAt` points at.
+ * One `.vpack` file. Header, then blobs, then the index `indexAt` points at. Only the index is
+ * held in memory, a blob is read from the file when it is asked for.
  */
 
 namespace visu::asset;
@@ -8,28 +9,35 @@ use std::io;
 
 internal const string PACK_MAGIC = 'VPAK';
 internal const uint16 PACK_VERSION = 1;
+internal const uint64 PACK_HEADER = 18;
 
 public class PackStore : Store
 {
     public const string $path;
-    private string $bytes;
     private map<string, CatalogEntry> $index;
     private array<CatalogEntry> $all;
 
-    public constructor(string $path, string $bytes, map<string, CatalogEntry> $index, array<CatalogEntry> $all)
+    public constructor(string $path, map<string, CatalogEntry> $index, array<CatalogEntry> $all)
     {
         $this->path = $path;
-        $this->bytes = $bytes;
         $this->index = $index;
         $this->all = $all;
     }
 
     public static function open(const string& $path) : result<PackStore, AssetError>
     {
-        string $bytes = guard io::readfile($path) else ($e) {
+        std::fs::fileinfo $info = guard std::fs::info($path) else ($e) {
             return .error(.io($path, $e->message()));
         }
-        return parsePack($path, $bytes);
+        uint64 $size = $info->size as uint64;
+        if ($size < PACK_HEADER) {
+            return .error(.corrupt($path, 'truncated'));
+        }
+
+        string $header = guard readRange($path, 0, PACK_HEADER as usize) else ($e) {
+            return .error($e);
+        }
+        return parsePack($path, $header, $size);
     }
 
     public function find(string $id) : CatalogEntry?
@@ -43,13 +51,19 @@ public class PackStore : Store
 
     public function read(const CatalogEntry& $entry) : result<Blob, AssetError>
     {
-        usize $off = $entry->offset as usize;
-        usize $n = $entry->size as usize;
-        if ($off + $n > $this->bytes->size()) {
-            return .error(.corrupt($entry->id, 'blob past end of pack'));
+        string $bytes = guard readRange($entry->path, $entry->offset, $entry->size as usize) else ($e) {
+            return .error($e);
+        }
+        return .ok(Blob($bytes));
+    }
+
+    public function range(const CatalogEntry& $entry, uint64 $from, usize $count) : result<string, AssetError>
+    {
+        if ($from + ($count as uint64) > $entry->size) {
+            return .error(.corrupt($entry->id, 'range past the end of the blob'));
         }
 
-        return .ok(Blob($this->bytes->sub($off, $n)));
+        return readRange($entry->path, $entry->offset + $from, $count);
     }
 
     public function entries() : array<CatalogEntry>
@@ -65,7 +79,7 @@ public function writePack(const string& $path, const array<PackItem>& $items) : 
 {
     string $body = '';
     array<CatalogEntry> $index = array<CatalogEntry>();
-    uint64 $header = 18;
+    uint64 $header = PACK_HEADER;
 
     foreach ($items as $item) {
         uint64 $fileOff = $header + ($body->size() as uint64);
@@ -107,41 +121,47 @@ public function writePack(const string& $path, const array<PackItem>& $items) : 
     putMagic($out, PACK_MAGIC);
     putU16($out, PACK_VERSION);
     putU32($out, $index->count() as uint32);
-    putU64($out, 18 + ($body->size() as uint64));
+    putU64($out, PACK_HEADER + ($body->size() as uint64));
     putMagic($out, $body);
     putMagic($out, $idx);
 
-    guard io::writefile($path, $out) else ($e) {
+    guard std::fs::writefile($path, $out) else ($e) {
         return .error(.io($path, $e->message()));
     }
 
     return .ok;
 }
 
-internal function parsePack(const string& $path, const string& $bytes) : result<PackStore, AssetError>
+/**
+ * The pack at `$path` of `$whole` bytes, from its `$header` and the index behind the blobs.
+ */
+internal function parsePack(const string& $path, const string& $header, uint64 $whole) : result<PackStore, AssetError>
 {
     usize $i = 0;
-    guard getMagic($bytes, $i, PACK_MAGIC, $path) else ($e) {
+    guard getMagic($header, $i, PACK_MAGIC, $path) else ($e) {
         return .error($e);
     }
-    uint16 $ver = guard getU16($bytes, $i, $path) else ($e) {
+    uint16 $ver = guard getU16($header, $i, $path) else ($e) {
         return .error($e);
     }
     if ($ver != PACK_VERSION) {
         return .error(.corrupt($path, 'unsupported version'));
     }
 
-    uint32 $count = guard getU32($bytes, $i, $path) else ($e) {
+    uint32 $count = guard getU32($header, $i, $path) else ($e) {
         return .error($e);
     }
-    uint64 $indexAt = guard getU64($bytes, $i, $path) else ($e) {
+    uint64 $indexAt = guard getU64($header, $i, $path) else ($e) {
         return .error($e);
     }
-    if (($indexAt as usize) > $bytes->size()) {
+    if ($indexAt > $whole) {
         return .error(.corrupt($path, 'index past end'));
     }
 
-    usize $at = $indexAt as usize;
+    string $bytes = guard readRange($path, $indexAt, ($whole - $indexAt) as usize) else ($e) {
+        return .error($e);
+    }
+    usize $at = 0;
     uint32 $n = guard getU32($bytes, $at, $path) else ($e) {
         return .error($e);
     }
@@ -181,5 +201,5 @@ internal function parsePack(const string& $path, const string& $bytes) : result<
         $k = $k + 1;
     }
 
-    return .ok(PackStore($path, $bytes, $map, $all));
+    return .ok(PackStore($path, $map, $all));
 }

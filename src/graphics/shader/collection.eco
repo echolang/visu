@@ -49,6 +49,19 @@ public class ShaderCollection
     }
 
     /**
+     * Take in the programs of a further tree with its manifest. A name another tree has is an error:
+     * variants are found one by one, and a base from here would go with variants from there.
+     */
+    public function mount(const string& $directory) : status<ShaderError>
+    {
+        guard $this->collect($directory, fresh: true) else ($e) {
+            return .error($e);
+        }
+        $this->loader->add($directory);
+        return .ok;
+    }
+
+    /**
      * Directory lookup. One map hit, then hold the class.
      */
     public function shader(string $name) : result<ShaderRef, ShaderError>
@@ -222,7 +235,7 @@ public class ShaderCollection
         return $this->shaders[$name];
     }
 
-    private function collect(string $directory) : status<ShaderError>
+    private function collect(string $directory, fresh: bool $fresh = false) : status<ShaderError>
     {
         string $root = slashDir($directory);
         map<string, array<ShaderFile>> $programs = map<string, array<ShaderFile>>();
@@ -231,6 +244,16 @@ public class ShaderCollection
             return .error($e);
         }
         array<string> $names = $programs->keys();
+        array<string> $bases = $variants->keys();
+        if ($fresh) {
+            foreach ([$names, $bases] as const &$stems) {
+                foreach ($stems as const &$stem) {
+                    if ($this->shaders->has($stem)) {
+                        return .error(.duplicate($stem));
+                    }
+                }
+            }
+        }
 
         foreach ($names as $name) {
             ShaderRef $entry = $this->entry($name);
@@ -241,8 +264,6 @@ public class ShaderCollection
 
             $entry->files = $programs[$name];
         }
-
-        array<string> $bases = $variants->keys();
 
         foreach ($bases as $base) {
             ShaderRef $entry = $this->entry($base);
@@ -271,18 +292,18 @@ public class ShaderCollection
         map<string, map<string, array<ShaderFile>>>& $variants,
     ) : status<ShaderError>
     {
-        io::dir $d = guard io::opendir($dir) else ($e) {
+        std::fs::dir $d = guard std::fs::opendir($dir) else ($e) {
             return .error(.scan($dir, $e->message()));
         }
         array<string> $subs = array<string>();
 
         foreach ($d as $entry) {
             if ($entry->is_directory()) {
-                $subs[] = $entry->path();
+                $subs[] = $entry->path()->string();
                 continue;
             }
 
-            string $rel = relativeShaderPath($entry->path(), $prefix);
+            string $rel = relativeShaderPath($entry->path()->string(), $prefix);
             ShaderStem? $maybe = shaderStem($rel, $ext);
             ShaderStem $stem = guard $maybe else {
                 continue;
@@ -293,7 +314,7 @@ public class ShaderCollection
                 }
 
                 array<ShaderFile> $files = $programs[$stem->name];
-                $files[] = ShaderFile($stem->kind, $entry->path());
+                $files[] = ShaderFile($stem->kind, $entry->path()->string());
                 $programs[$stem->name] = $files;
                 continue;
             }
@@ -309,7 +330,7 @@ public class ShaderCollection
             }
 
             array<ShaderFile> $vfiles = $bucket[$variant];
-            $vfiles[] = ShaderFile($stem->kind, $entry->path());
+            $vfiles[] = ShaderFile($stem->kind, $entry->path()->string());
             $bucket[$variant] = $vfiles;
         }
 

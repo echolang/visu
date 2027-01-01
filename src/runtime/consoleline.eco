@@ -1,0 +1,181 @@
+/**
+ * The line being typed, its caret, and the lines entered before it.
+ */
+
+namespace visu::runtime;
+
+internal const int32 HISTORY_LIMIT = 100;
+
+public class ConsoleLine
+{
+    private string $text;
+    private usize $caret;
+    private array<string> $entered;
+    private int32 $at;
+    private string $draft;
+
+    public constructor()
+    {
+        $this->text = '';
+        $this->caret = 0;
+        $this->entered = array<string>();
+        $this->at = 0;
+        $this->draft = '';
+    }
+
+    public const function text() : string
+    {
+        return $this->text;
+    }
+
+    public const function caret() : usize
+    {
+        return $this->caret;
+    }
+
+    /**
+     * An older line stands there, not one being typed: Up and Down keep walking the history.
+     */
+    public const function recalling() : bool
+    {
+        return $this->at < ($this->entered->count() as int32);
+    }
+
+    public function set(string $text) : void
+    {
+        $this->text = $text;
+        $this->caret = $text->size();
+    }
+
+    public function insert(const string& $piece) : void
+    {
+        $this->text = splice($this->text, $this->caret, 0, $piece);
+        $this->caret = $this->caret + $piece->size();
+        $this->leave();
+    }
+
+    /**
+     * Put `$piece` where the bytes from `$from` to the caret are.
+     */
+    public function replace(usize $from, const string& $piece) : void
+    {
+        $this->text = splice($this->text, $from, $this->caret - $from, $piece);
+        $this->caret = $from + $piece->size();
+        $this->leave();
+    }
+
+    public function left() : void
+    {
+        $this->caret = utf8Prev($this->text, $this->caret);
+    }
+
+    public function right() : void
+    {
+        $this->caret = utf8Next($this->text, $this->caret);
+    }
+
+    public function home() : void
+    {
+        $this->caret = 0;
+    }
+
+    public function end() : void
+    {
+        $this->caret = $this->text->size();
+    }
+
+    public function eraseBack() : void
+    {
+        $this->eraseTo(utf8Prev($this->text, $this->caret));
+    }
+
+    public function eraseWord() : void
+    {
+        $this->eraseTo(wordPrev($this->text, $this->caret));
+    }
+
+    public function eraseToStart() : void
+    {
+        $this->eraseTo(0);
+    }
+
+    public function eraseToEnd() : void
+    {
+        $this->text = $this->text->sub(0, $this->caret);
+        $this->leave();
+    }
+
+    public function eraseNext() : void
+    {
+        usize $next = utf8Next($this->text, $this->caret);
+        $this->text = splice($this->text, $this->caret, $next - $this->caret, '');
+        $this->leave();
+    }
+
+    /**
+     * Keep `$raw` in the history and start an empty line.
+     */
+    public function enter(const string& $raw) : void
+    {
+        usize $n = $this->entered->count();
+        if (!$raw->empty() && ($n == 0 || $this->entered[$n - 1] != $raw)) {
+            $this->entered[] = $raw;
+            if (($this->entered->count() as int32) > HISTORY_LIMIT) {
+                $this->entered->remove(0);
+            }
+        }
+
+        $this->set('');
+        $this->draft = '';
+        $this->at = $this->entered->count() as int32;
+    }
+
+    public function older() : void
+    {
+        int32 $n = $this->entered->count() as int32;
+        if ($n == 0) {
+            return;
+        }
+
+        if ($this->at == $n) {
+            $this->draft = $this->text;
+        }
+
+        if ($this->at > 0) {
+            $this->at = $this->at - 1;
+        }
+
+        $this->set($this->entered[$this->at as usize]);
+    }
+
+    public function newer() : void
+    {
+        int32 $n = $this->entered->count() as int32;
+        if ($this->at >= $n) {
+            return;
+        }
+
+        $this->at = $this->at + 1;
+        if ($this->at >= $n) {
+            $this->set($this->draft);
+            return;
+        }
+
+        $this->set($this->entered[$this->at as usize]);
+    }
+
+    private function eraseTo(usize $to) : void
+    {
+        $this->text = splice($this->text, $to, $this->caret - $to, '');
+        $this->caret = $to;
+        $this->leave();
+    }
+
+    /**
+     * Typing into an older line makes it the line being typed.
+     */
+    private function leave() : void
+    {
+        $this->at = $this->entered->count() as int32;
+    }
+}

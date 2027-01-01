@@ -1,0 +1,175 @@
+/**
+ * How people are lit (`Material.people`): their skin, hair and eyes are shaded once more over the
+ * light pass, each as what it is, and the light in their skin spreads. Costs nothing in a frame
+ * nobody is in view.
+ */
+
+namespace visu::graphics;
+
+use visu::geo::AABB;
+use visu::math::{Vec3, Vec4};
+
+/**
+ * People in view whose place is kept, and the metres left round each for hair and cloth that swing.
+ */
+private const usize PEOPLE_SEEN_MOST = 64;
+private const float32 PEOPLE_ROOM = 0.25f;
+
+/**
+ * Metres, as near as the lens brings them, within which somebody takes a lamp's shadow from its pages
+ * where the rest is traced, and how much farther before they let go.
+ */
+private const float32 PEOPLE_PAGES = 8.0f;
+private const float32 PEOPLE_PAGES_SLACK = 2.0f;
+
+/**
+ * Metres, as the lens brings them, past which a hair's way is shorter than a pixel (`hair_smooth.frag`).
+ */
+private const float32 PEOPLE_SMOOTH = 6.0f;
+
+public class PeopleLight
+{
+    /**
+     * Off leaves them to the light pass, as plain surfaces.
+     */
+    public bool $enabled = true;
+
+    /**
+     * Where lamp shadows are traced (`LampRays`), whoever is near still reads the shadow pages: no ray
+     * meets a person, so nothing else gives a hat's shadow on a face an edge.
+     */
+    public bool $lampPages = true;
+
+    public SkinModel $model = .measured;
+    public SkinView $view = .all;
+
+    /**
+     * How far red, green and blue light spreads under light, medium and dark skin: `d` of Burley's
+     * curve, metres, as fitted to real people (arXiv 2611.14451, figure 14).
+     */
+    public Vec3 $light = Vec3(0.000522f, 0.000427f, 0.000357f);
+    public Vec3 $medium = Vec3(0.000522f, 0.000345f, 0.000259f);
+    public Vec3 $dark = Vec3(0.000408f, 0.000278f, 0.000161f);
+
+    /**
+     * The same for everybody in the old model, the published distances of skin (3.67, 1.37 and
+     * 0.68 mm) over his 3.5.
+     */
+    public Vec3 $spread = Vec3(0.00105f, 0.00039f, 0.00019f);
+
+    /**
+     * Whether hair is drawn together along the way it runs, and how: metres along a hair, pixels of that at
+     * most, pixels across it, and metres a hair may lie behind what it is laid over.
+     */
+    public bool $hairSmooth = true;
+    public Vec4 $hairReach = Vec4(0.0008f, 2.2f, 0.65f, 0.02f);
+
+    /**
+     * The shade hair throws on the skin beside it: metres it reaches, and how dark it is where hair is all round.
+     */
+    public Vec4 $hairShade = Vec4(0.0045f, 1.0f, 0.0f, 0.0f);
+
+    /**
+     * Someone is in view this frame.
+     */
+    private bool $seen = false;
+
+    /**
+     * How near the nearest in view is, metres as the lens brings them, and whether they read pages.
+     */
+    private float32 $nearest = 1000000.0f;
+    private bool $paged = false;
+
+    /**
+     * Where everybody in view stands, the first `PEOPLE_SEEN_MOST` of them.
+     */
+    private array<AABB> $bounds = arr::room<AABB>(PEOPLE_SEEN_MOST);
+
+    public constructor()
+    {
+    }
+
+    internal function begin() : void
+    {
+        $this->seen = false;
+        $this->nearest = 1000000.0f;
+        $this->bounds->clear();
+    }
+
+    /**
+     * A person of `$bounds` is drawn this frame.
+     */
+    internal function show(CameraData $camera, const AABB& $bounds) : void
+    {
+        if ($this->bounds->count() == PEOPLE_SEEN_MOST || !$camera->cullFrustum->contains($bounds)) {
+            return;
+        }
+
+        $this->seen = true;
+        $this->nearest = std::math::min($this->nearest, $camera->lens->seen($bounds));
+        $this->bounds[] = $bounds;
+    }
+
+    /**
+     * Whether the body map `$tile` is of can shade somebody in view.
+     */
+    internal const function within(const PersonTileGpu& $tile) : bool
+    {
+        // so many that some were not kept: no telling
+        if ($this->bounds->count() == PEOPLE_SEEN_MOST) {
+            return true;
+        }
+
+        foreach ($this->bounds as const &$box) {
+            if (personShadowMeets($tile, $box, PEOPLE_ROOM)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The model and the view in one number, as the light pass's people programs take it.
+     */
+    internal const function word() : float32
+    {
+        return $this->model->word() + $this->view->word() * 4.0f;
+    }
+
+    /**
+     * Whether people read the lamps' shadow pages this frame though the rest of it is traced.
+     */
+    internal function takesPages() : bool
+    {
+        float32 $reach = PEOPLE_PAGES;
+        if ($this->paged) {
+            $reach = PEOPLE_PAGES + PEOPLE_PAGES_SLACK;
+        }
+
+        $this->paged = $this->lampPages && $this->active() && $this->nearest < $reach;
+        return $this->paged;
+    }
+
+    /**
+     * Whether somebody stands near enough for their hair to be drawn together, and how. It lets go with
+     * the metres, so nobody sees it end.
+     */
+    internal const function smooths() : bool
+    {
+        return $this->hairSmooth && $this->active() && $this->nearest < PEOPLE_SMOOTH;
+    }
+
+    internal const function smoothing() : Vec4
+    {
+        float32 $near = std::math::clamp((PEOPLE_SMOOTH - $this->nearest) / (PEOPLE_SMOOTH * 0.5f), 0.0f, 1.0f);
+        Vec4 $reach = $this->hairReach;
+        $reach->z = 0.15f + (std::math::max($reach->z, 0.15f) - 0.15f) * $near;
+        return $reach;
+    }
+
+    internal const function active() : bool
+    {
+        return $this->enabled && $this->seen;
+    }
+}

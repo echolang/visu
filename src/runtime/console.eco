@@ -1,9 +1,11 @@
 /**
- * Grave or Ctrl+B toggle command line, Escape to close.
- * Types into a buffer with a caret, dispatches ConsoleCommandSignal on enter.
- * Overlay is VG on the backbuffer (Host.attachPass after the instrument HUD).
- * Toggle steals the input-context mutex so FlyUI cannot trap it.
- * ContextMap then skips action handle so bound keys are not stolen while the line is open (`track` still updates down()).
+ * The debug console: a line to type, a log, and the verbs it can run. Grave or Ctrl+B opens and
+ * closes it, Escape closes it. While something is typed a list of what could come next stands
+ * over the line; Up and Down pick from it, Tab takes one. Ctrl or Command with F filters the log,
+ * with C copies what the last command printed, with V pastes. Shift+Enter pins the typed verb's
+ * values as a tweak panel.
+ * The overlay is VG on the backbuffer (Host.attachPass after the instrument HUD). Opening steals
+ * the input claim so FlyUI cannot trap it, and ContextMap then skips bound keys.
  */
 
 namespace visu::runtime;
@@ -11,76 +13,113 @@ namespace visu::runtime;
 use visu::graphics::{Device, Pipeline, TargetRef};
 use visu::os::input;
 use visu::os::input::{InputHub, KeyPhase};
-use visu::signal::{CharSignal, ConsoleCommandSignal, Dispatcher, Flow, KeySignal};
+use visu::signal::{CharSignal, ConsoleCommandSignal, Dispatcher, Flow, KeySignal, ScrollSignal};
 use visu::vg::{Canvas, VgError, VgRenderer};
 
-internal const HISTORY_LIMIT = 100;
 internal const CONSOLE_CONTEXT = 'visu/dev/console';
 internal const int32 GRAVE_CODEPOINT = 96;
 internal const int32 TILDE_CODEPOINT = 126;
+internal const int32 CONSOLE_PAGE = 8;
 
 public class DebugConsole
 {
-    public ConsoleCommandRegistry $registry;
+    public VerbTable $verbs;
+    public TweakBoard $board;
+    public ConsoleLog $log;
+
+    /**
+     * A tweak panel has a text field in hand: the keys are its, not the console's.
+     */
+    public bool $yields;
+    internal ConsoleLine $input;
+
+    /**
+     * What could come next, best first, and the one picked with the arrows (-1 none).
+     */
+    internal array<Suggestion> $offers;
+    internal int32 $pick;
+    internal string $hint;
+
+    /**
+     * The filter being typed, or null while a command is.
+     */
+    internal string? $finding;
+    private VerbSet $own;
     private Dispatcher $dispatcher;
-    private InputHub $input;
+    private InputHub $hub;
     private bool $enabled;
-    private string $line;
-    private usize $caret;
-    private array<ConsoleLogLine> $log;
-    private array<string> $commands;
-    private int32 $commandIndex;
-    private string $draft;
-    private int32 $logOffset;
-    private array<string> $completions;
-    private int32 $completionAt;
     private int32 $keyId;
+    private int32 $wheelId;
+    private float64 $wheel;
     private int32? $charListener;
     private VgRenderer? $vg;
     private bool $loaded;
     private bool $dead;
 
+    /**
+     * Lines written while `run` dispatches (`capturing`). Errors carry a `! ` prefix so a caller
+     * reading plain text can still tell them apart.
+     */
+    private array<string> $capture;
+    private bool $capturing;
+
     public constructor(Dispatcher $dispatcher, InputHub $input)
     {
-        $this->registry = ConsoleCommandRegistry();
+        $this->verbs = VerbTable();
+        $this->board = TweakBoard();
+        $this->log = ConsoleLog();
+        $this->yields = false;
+        $this->input = ConsoleLine();
+        $this->offers = array<Suggestion>();
+        $this->pick = -1;
+        $this->hint = '';
+        $this->finding = null;
+        $this->own = VerbSet($this->verbs);
         $this->dispatcher = $dispatcher;
-        $this->input = $input;
+        $this->hub = $input;
         $this->enabled = false;
-        $this->line = '';
-        $this->caret = 0;
-        $this->log = array<ConsoleLogLine>();
-        $this->commands = array<string>();
-        $this->commandIndex = 0;
-        $this->draft = '';
-        $this->logOffset = 0;
-        $this->completions = array<string>();
-        $this->completionAt = -1;
+        $this->wheel = 0.0;
         $this->charListener = null;
         $this->vg = null;
         $this->loaded = false;
         $this->dead = false;
+        $this->capture = array<string>();
+        $this->capturing = false;
         $this->keyId = $this->dispatcher->register<KeySignal>(function(const KeySignal& $signal) : Flow {
             return $this->handleKey($signal);
         }, -1000);
+        $this->wheelId = $this->dispatcher->register<ScrollSignal>(function(const ScrollSignal& $signal) : Flow {
+            return $this->handleWheel($signal);
+        }, -1000);
+        $this->declare(ConsoleVerbs($this->verbs, $this->board));
     }
 
     destructor()
     {
         $this->dispatcher->unregister<KeySignal>($this->keyId);
+        $this->dispatcher->unregister<ScrollSignal>($this->wheelId);
         if ($this->charListener != null) {
             int32 $id = guard $this->charListener;
             $this->dispatcher->unregister<CharSignal>($id);
             $this->charListener = null;
         }
 
-        if ($this->input->holds(CONSOLE_CONTEXT)) {
-            guard $this->input->release(CONSOLE_CONTEXT) else {
+        if ($this->hub->holds(CONSOLE_CONTEXT)) {
+            guard $this->hub->release(CONSOLE_CONTEXT) else {
                 $this->destroy();
                 return;
             }
         }
 
         $this->destroy();
+    }
+
+    /**
+     * Verbs that live as long as the process. A scene's go through `Systems.bindConsole`.
+     */
+    public function declare(VerbSource $source) : void
+    {
+        $source->declare($this->own);
     }
 
     public const function enabled() : bool
@@ -90,12 +129,12 @@ public class DebugConsole
 
     public const function line() : string
     {
-        return $this->line;
+        return $this->input->text();
     }
 
     public const function caret() : usize
     {
-        return $this->caret;
+        return $this->input->caret();
     }
 
     /**
@@ -103,18 +142,13 @@ public class DebugConsole
      */
     public function history() : array<string>
     {
-        array<string> $out = array<string>();
-        foreach ($this->log as $row) {
-            $out[] = $row->text;
-        }
-
-        return $out;
+        return $this->log->texts();
     }
 
     public function writeLine(string $text) : void
     {
         ConsoleLogKind $kind = ConsoleLogKind::output;
-        if ($text->starts('usage:') || $text->starts('unknown command:')) {
+        if ($text->starts('usage:')) {
             $kind = ConsoleLogKind::error;
         }
 
@@ -126,10 +160,17 @@ public class DebugConsole
         $this->pushLog($text, ConsoleLogKind::error);
     }
 
+    /**
+     * A quiet line: a heading, a hint.
+     */
+    public function writeNote(string $text) : void
+    {
+        $this->pushLog($text, ConsoleLogKind::note);
+    }
+
     public function clearHistory() : void
     {
         $this->log->clear();
-        $this->logOffset = 0;
     }
 
     /**
@@ -168,15 +209,11 @@ public class DebugConsole
         VgRenderer $vg = guard $this->vg else {
             return;
         }
-        ConsolePaint $paint = ConsolePaint(
-            $this->log->clone(),
-            $this->line,
-            $this->caret,
-            consoleCaretOn(),
-            $this->logOffset
-        );
+        DebugConsole $console = $this;
         $vg->pass($pipeline, $target, function(Canvas $canvas) : void {
-            paintConsole($canvas, $paint);
+            visu::profile::begin('devui/console');
+            paintConsole($canvas, $console, consoleCaretOn());
+            visu::profile::end();
         });
     }
 
@@ -201,147 +238,199 @@ public class DebugConsole
     }
 
     /**
-     * Submit `$raw` as if enter was pressed (tests, and later a typed line).
-     * Empty is a no-op. Dispatches ConsoleCommandSignal first, then routes help / clear / registered names.
+     * Submit `$raw` as if enter was pressed. Empty is a no-op.
      */
     public function submit(string $raw) : void
     {
+        $this->input->enter($raw);
+        $this->dropOffers();
         if ($raw->empty()) {
-            $this->line = '';
-            $this->caret = 0;
             return;
         }
 
-        $this->remember($raw);
+        $this->log->toEnd();
+        $this->execute($raw);
+    }
+
+    /**
+     * Run `$raw` and return the lines the command wrote, in order. It dispatches like `submit`
+     * but leaves the line being typed and the up-arrow history alone, so a remote client never
+     * disturbs a developer at the console. The capture does not read the log, so the history
+     * cap and `clear` never cut it short. The echoed input line is left out. A nested run inside
+     * a verb captures into its own buffer.
+     */
+    public function run(string $raw) : array<string>
+    {
+        array<string> $outer = $this->capture;
+        bool $wasCapturing = $this->capturing;
+        $this->capture = array<string>();
+        $this->capturing = true;
+        if (!$raw->empty()) {
+            $this->execute($raw);
+        }
+
+        array<string> $lines = $this->capture;
+        $this->capture = $outer;
+        $this->capturing = $wasCapturing;
+        return $lines;
+    }
+
+    /**
+     * Type `$text` at the caret. Every full line in it is entered, so what `changed` printed can
+     * be pasted whole; the last piece stays in the line.
+     */
+    public function paste(const string& $text) : void
+    {
+        str::parts $split = str::split($text, "\n");
+        array<string> $lines = $split->owned();
+        for (usize $i = 0; $i < $lines->count(); $i = $i + 1) {
+            string $piece = str::trim($lines[$i]);
+            $this->type($piece);
+            if ($i + 1 < $lines->count()) {
+                $this->submit($this->input->text());
+            }
+        }
+    }
+
+    /**
+     * Echo `$raw` into the log and carry it out.
+     */
+    private function execute(const string& $raw) : void
+    {
         $this->pushLog("> {$raw}", ConsoleLogKind::input);
-        $this->line = '';
-        $this->caret = 0;
-        $this->draft = '';
-        $this->commandIndex = $this->commands->count() as int32;
-        $this->logOffset = 0;
-        $this->dropCompletions();
-        ConsoleCommandSignal $cmd = ConsoleCommandSignal($raw);
-        $this->dispatcher->dispatch($cmd);
-        $this->route($cmd);
+        $this->dispatcher->dispatch(ConsoleCommandSignal($raw));
+        match (parseVerb($raw, $this->verbs)) {
+            VerbCall::nothing => {},
+            VerbCall::wrong($why) => {
+                $this->writeError($why);
+            },
+            VerbCall::show($verb) => {
+                $this->show($verb);
+            },
+            VerbCall::read($verb, $knob) => {
+                $this->printKnob($verb, $knob);
+            },
+            VerbCall::write($verb, $knob, $value) => {
+                $knob->set($value);
+                $this->printKnob($verb, $knob);
+            },
+            VerbCall::run($verb, $action, $args) => {
+                $verb->hold();
+                $action->run($args, $this);
+            },
+        };
+    }
+
+    private function show(Verb $verb) : void
+    {
+        foreach (valueRows($verb) as const &$line) {
+            $this->writeLine($line);
+        }
+
+        $verb->printFacts($this);
+        if ($verb->knobs->empty() && !$verb->hasFacts()) {
+            $this->writeNote("{$verb->name}: {$verb->help}");
+            foreach (helpRows($verb) as const &$line) {
+                $this->writeLine($line);
+            }
+        }
+    }
+
+    private function printKnob(Verb $verb, Knob $knob) : void
+    {
+        string $now = knobText($knob, $knob->value());
+        string $unit = '';
+        if (!$knob->unit->empty()) {
+            $unit = " {$knob->unit}";
+        }
+
+        KnobValue? $was = $knob->was;
+        if ($was != null && $knob->changed()) {
+            KnobValue $first = guard $was;
+            string $before = knobText($knob, $first);
+            $this->writeLine("{$verb->name} {$knob->name} {$now}{$unit}, was {$before}");
+            return;
+        }
+
+        $this->writeLine("{$verb->name} {$knob->name} {$now}{$unit}");
+    }
+
+    internal function handleWheel(const ScrollSignal& $signal) : Flow
+    {
+        if (!$this->enabled || $this->yields) {
+            return .proceed;
+        }
+
+        $this->wheel = $this->wheel + $signal->y * 3.0;
+        int32 $rows = $this->wheel as int32;
+        $this->wheel = $this->wheel - ($rows as float64);
+        $this->log->scroll($rows);
+        return .stop;
     }
 
     internal function handleKey(const KeySignal& $signal) : Flow
     {
-        if ($signal->key == input::Key::graveAccent && $signal->phase == KeyPhase::press) {
+        bool $pressed = $signal->phase == KeyPhase::press;
+        if ($pressed && ($signal->key == input::Key::graveAccent || ($signal->isControl() && $signal->key == input::Key::b))) {
             $this->setEnabled(!$this->enabled);
             return .stop;
         }
 
-        if ($signal->isControl() && $signal->key == input::Key::b && $signal->phase == KeyPhase::press) {
-            $this->setEnabled(!$this->enabled);
-            return .stop;
-        }
-
-        if (!$this->enabled) {
+        if (!$this->enabled || $this->yields) {
             return .proceed;
         }
 
-        if ($signal->phase == KeyPhase::release) {
+        if (!$signal->phase->down()) {
             return .stop;
         }
 
-        if ($signal->key == input::Key::escape && $signal->phase == KeyPhase::press) {
-            $this->setEnabled(false);
+        if ($signal->isControl() || $signal->isSuper()) {
+            $this->handleShortcut($signal);
             return .stop;
         }
 
-        if ($signal->key == input::Key::enter && $signal->phase == KeyPhase::press) {
-            $this->submit($this->line);
+        if ($pressed && $signal->key == input::Key::escape) {
+            $this->back();
             return .stop;
         }
 
-        if ($signal->key == input::Key::tab && $signal->phase->down()) {
-            $this->complete();
+        if ($this->finding != null) {
+            $this->handleFilterKey($signal->key);
             return .stop;
         }
 
-        if ($signal->isControl() && $signal->key == input::Key::w && $signal->phase->down()) {
-            $this->deleteBack(wordPrev($this->line, $this->caret));
+        if ($pressed && $signal->key == input::Key::enter) {
+            $this->enter($signal->isShift());
             return .stop;
         }
 
-        if ($signal->isAlt() && $signal->key == input::Key::backspace && $signal->phase->down()) {
-            $this->deleteBack(wordPrev($this->line, $this->caret));
+        if ($signal->key == input::Key::tab) {
+            $this->take();
             return .stop;
         }
 
-        if ($signal->isControl() && $signal->key == input::Key::u && $signal->phase->down()) {
-            $this->deleteBack(0);
+        if ($signal->key == input::Key::up) {
+            $this->step(-1);
             return .stop;
         }
 
-        if ($signal->isControl() && $signal->key == input::Key::k && $signal->phase->down()) {
-            $this->line = splice($this->line, $this->caret, $this->line->size() - $this->caret, '');
-            $this->dropCompletions();
+        if ($signal->key == input::Key::down) {
+            $this->step(1);
             return .stop;
         }
 
-        if ($signal->key == input::Key::up && $signal->phase->down()) {
-            $this->historyUp();
+        if ($signal->key == input::Key::pageUp) {
+            $this->log->scroll(CONSOLE_PAGE);
             return .stop;
         }
 
-        if ($signal->key == input::Key::down && $signal->phase->down()) {
-            $this->historyDown();
+        if ($signal->key == input::Key::pageDown) {
+            $this->log->scroll(-CONSOLE_PAGE);
             return .stop;
         }
 
-        if ($signal->key == input::Key::left && $signal->phase->down()) {
-            $this->caret = utf8Prev($this->line, $this->caret);
-            $this->dropCompletions();
-            return .stop;
-        }
-
-        if ($signal->key == input::Key::right && $signal->phase->down()) {
-            $this->caret = utf8Next($this->line, $this->caret);
-            $this->dropCompletions();
-            return .stop;
-        }
-
-        if ($signal->key == input::Key::home && $signal->phase->down()) {
-            $this->caret = 0;
-            $this->dropCompletions();
-            return .stop;
-        }
-
-        if ($signal->key == input::Key::end && $signal->phase->down()) {
-            $this->caret = $this->line->size();
-            $this->dropCompletions();
-            return .stop;
-        }
-
-        if ($signal->key == input::Key::backspace && $signal->phase->down()) {
-            $this->deleteBack(utf8Prev($this->line, $this->caret));
-            return .stop;
-        }
-
-        if ($signal->key == input::Key::delete && $signal->phase->down()) {
-            usize $next = utf8Next($this->line, $this->caret);
-            if ($next > $this->caret) {
-                $this->line = splice($this->line, $this->caret, $next - $this->caret, '');
-                $this->dropCompletions();
-            }
-
-            return .stop;
-        }
-
-        if ($signal->key == input::Key::pageUp && $signal->phase->down()) {
-            $this->logOffset = $this->logOffset + 8;
-            return .stop;
-        }
-
-        if ($signal->key == input::Key::pageDown && $signal->phase->down()) {
-            $this->logOffset = $this->logOffset - 8;
-            if ($this->logOffset < 0) {
-                $this->logOffset = 0;
-            }
-
-            return .stop;
+        if ($this->edit($signal->key, $signal->isAlt())) {
+            $this->offer();
         }
 
         return .stop;
@@ -349,7 +438,11 @@ public class DebugConsole
 
     internal function handleChar(const CharSignal& $signal) : Flow
     {
-        if ($signal->codepoint < 32) {
+        if ($this->yields) {
+            return .proceed;
+        }
+
+        if ($signal->codepoint < 32 || $signal->codepoint == 127) {
             return .stop;
         }
 
@@ -357,169 +450,226 @@ public class DebugConsole
             return .stop;
         }
 
-        if ($signal->codepoint == 127) {
-            return .stop;
-        }
-
         string $ch = guard $signal->text() else {
             return .stop;
         }
-        $this->line = splice($this->line, $this->caret, 0, $ch);
-        $this->caret = $this->caret + $ch->size();
-        $this->dropCompletions();
+        $this->type($ch);
         return .stop;
     }
 
-    private function route(const ConsoleCommandSignal& $cmd) : void
+    /**
+     * The caret and erase keys. False for any other key.
+     */
+    private function edit(input::Key $key, bool $word) : bool
     {
-        if ($cmd->parts->empty()) {
-            return;
+        if ($key == input::Key::left) {
+            $this->input->left();
+        } else if ($key == input::Key::right) {
+            $this->input->right();
+        } else if ($key == input::Key::home) {
+            $this->input->home();
+        } else if ($key == input::Key::end) {
+            $this->input->end();
+        } else if ($key == input::Key::delete) {
+            $this->input->eraseNext();
+        } else if ($key == input::Key::backspace && $word) {
+            $this->input->eraseWord();
+        } else if ($key == input::Key::backspace) {
+            $this->input->eraseBack();
+        } else {
+            return false;
         }
 
-        if ($cmd->isAction('help')) {
-            string $focus = '';
-            if ($cmd->parts->count() >= 2) {
-                $focus = $cmd->parts[1];
+        return true;
+    }
+
+    private function handleShortcut(const KeySignal& $signal) : void
+    {
+        if ($signal->key == input::Key::f) {
+            if ($this->finding == null) {
+                $this->finding = '';
+                $this->dropOffers();
             }
 
-            $this->writeHelp($focus);
             return;
         }
 
-        if ($cmd->isAction('clear')) {
-            $this->clearHistory();
-            $this->writeLine('cleared');
+        if ($signal->key == input::Key::c) {
+            string $text = $this->log->lastOutput();
+            $this->hub->setClipboard($text);
+            $this->hint = 'copied what the last command printed';
             return;
         }
 
-        ConsoleCommandHandler $handler = guard $this->registry->find($cmd->parts[0]) else {
-            $this->writeUnknown($cmd->parts[0]);
+        if ($signal->key == input::Key::v) {
+            $this->paste($this->hub->clipboard());
             return;
         }
-        $handler->onConsoleCommand($cmd, $this);
+
+        if ($this->finding != null || !$signal->isControl()) {
+            return;
+        }
+
+        if ($signal->key == input::Key::w) {
+            $this->input->eraseWord();
+            $this->offer();
+        } else if ($signal->key == input::Key::u) {
+            $this->input->eraseToStart();
+            $this->offer();
+        } else if ($signal->key == input::Key::k) {
+            $this->input->eraseToEnd();
+            $this->offer();
+        }
     }
 
-    private function writeHelp(const string& $focus) : void
+    private function handleFilterKey(input::Key $key) : void
     {
-        if ($focus != '') {
-            $this->writeHelpOne($focus);
+        if ($key == input::Key::pageUp || $key == input::Key::up) {
+            $this->log->scroll(CONSOLE_PAGE);
             return;
         }
 
-        $this->writeLine('help - list commands');
-        $this->writeLine('clear - clear the log');
-        array<string> $names = $this->registry->names();
-        foreach ($names as $name) {
-            $this->writeHelpOne($name);
+        if ($key == input::Key::pageDown || $key == input::Key::down) {
+            $this->log->scroll(-CONSOLE_PAGE);
+            return;
+        }
+
+        if ($key == input::Key::backspace) {
+            string $text = $this->finding ?? '';
+            $this->filter($text->sub(0, utf8Prev($text, $text->size())));
         }
     }
 
-    private function writeHelpOne(const string& $name) : void
+    private function filter(string $text) : void
     {
-        if ($name == 'help') {
-            $this->writeLine('help - list commands');
-            return;
-        }
-
-        if ($name == 'clear') {
-            $this->writeLine('clear - clear the log');
-            return;
-        }
-
-        if ($this->registry->find($name) == null) {
-            $this->writeUnknown($name);
-            return;
-        }
-
-        string $usage = $this->registry->usage($name);
-        if ($usage->empty()) {
-            $this->writeLine($name);
-            return;
-        }
-
-        $this->writeLine("{$name} - {$usage}");
+        $this->finding = $text;
+        $this->log->find($text);
     }
 
-    private function writeUnknown(const string& $name) : void
+    /**
+     * Escape: out of the filter, then out of the list, then out of the console.
+     */
+    private function back() : void
     {
-        array<string> $names = $this->verbNames();
-        string $guess = guard guessCommand($name, $names) else {
-            $this->writeError("unknown command: {$name}. type help");
-            return;
-        }
-        $this->writeError("unknown command: {$name}. did you mean {$guess}?");
-    }
-
-    private function verbNames() : array<string>
-    {
-        array<string> $names = array<string>();
-        $names[] = 'help';
-        $names[] = 'clear';
-        array<string> $reg = $this->registry->names();
-        foreach ($reg as $name) {
-            $names[] = $name;
-        }
-
-        return $names;
-    }
-
-    private function complete() : void
-    {
-        if ($this->line->contains(' ')) {
+        if ($this->finding != null) {
+            $this->finding = null;
+            $this->log->find('');
             return;
         }
 
-        if (!$this->completions->empty()) {
-            int32 $n = $this->completions->count() as int32;
-            if ($this->completionAt < 0) {
-                $this->completionAt = 0;
-            } else {
-                $this->completionAt = $this->completionAt + 1;
-                if ($this->completionAt >= $n) {
-                    $this->completionAt = 0;
-                }
+        if (!$this->offers->empty()) {
+            $this->dropOffers();
+            return;
+        }
+
+        $this->setEnabled(false);
+    }
+
+    private function type(const string& $piece) : void
+    {
+        if ($this->finding != null) {
+            string $text = $this->finding ?? '';
+            $text->append($piece);
+            $this->filter($text);
+            return;
+        }
+
+        $this->input->insert($piece);
+        $this->offer();
+    }
+
+    private function enter(bool $pin) : void
+    {
+        if ($pin) {
+            array<ConsoleWord> $words = consoleWords($this->input->text());
+            if (!$words->empty()) {
+                $this->submit("tweak {$words[0]->text}");
             }
 
-            string $pick = $this->completions[$this->completionAt as usize];
-            $this->setLine($pick);
             return;
         }
 
-        string $stem = $this->line;
-        array<string> $matches = array<string>();
-        array<string> $names = $this->verbNames();
-        foreach ($names as $name) {
-            if ($stem->empty() || $name->starts($stem)) {
-                $matches[] = $name;
+        if ($this->pick >= 0) {
+            $this->take();
+            return;
+        }
+
+        $this->submit($this->input->text());
+    }
+
+    /**
+     * Up and Down: through the list while one stands, else through the lines entered before.
+     */
+    private function step(int32 $way) : void
+    {
+        int32 $n = $this->offers->count() as int32;
+        if ($n > 0) {
+            // the list stands over the line with its best at the bottom, so up is the next best
+            $this->pick = $this->pick - $way;
+            if ($this->pick >= $n) {
+                $this->pick = 0;
             }
-        }
 
-        if ($matches->empty()) {
+            if ($this->pick < 0) {
+                $this->pick = $n - 1;
+            }
+
             return;
         }
 
-        if ($matches->count() == 1) {
-            $this->setLine($matches[0]);
-            $this->dropCompletions();
+        if ($way < 0) {
+            $this->input->older();
+        } else {
+            $this->input->newer();
+        }
+
+        $this->dropOffers();
+    }
+
+    /**
+     * Put the picked word, or the best one, into the line.
+     */
+    private function take() : void
+    {
+        if ($this->offers->empty()) {
+            $this->offer();
+        }
+
+        if ($this->offers->empty()) {
             return;
         }
 
-        string $prefix = commonPrefix($matches);
-        if ($prefix->size() > $stem->size()) {
-            $this->setLine($prefix);
+        int32 $i = $this->pick;
+        if ($i < 0) {
+            $i = 0;
         }
 
-        $this->completions = $matches;
-        $this->completionAt = -1;
-        foreach ($matches as $name) {
-            $this->writeLine($name);
-        }
+        Suggestion $taken = $this->offers[$i as usize];
+        $this->input->replace($taken->from, $taken->insert);
+        $this->offer();
+    }
+
+    /**
+     * Work the list out again: the line or its caret changed.
+     */
+    private function offer() : void
+    {
+        $this->pick = -1;
+        $this->offers = suggest($this->input->text(), $this->input->caret(), $this->verbs);
+        $this->hint = signatureAt($this->input->text(), $this->input->caret(), $this->verbs);
+    }
+
+    private function dropOffers() : void
+    {
+        $this->pick = -1;
+        $this->hint = '';
+        $this->offers->clear();
     }
 
     private function setEnabled(bool $on) : void
     {
         if ($on) {
-            $this->input->steal(CONSOLE_CONTEXT);
+            $this->hub->steal(CONSOLE_CONTEXT);
             $this->enabled = true;
             if ($this->charListener != null) {
                 return;
@@ -533,8 +683,8 @@ public class DebugConsole
         }
 
         $this->enabled = false;
-        if ($this->input->holds(CONSOLE_CONTEXT)) {
-            guard $this->input->release(CONSOLE_CONTEXT) else {
+        if ($this->hub->holds(CONSOLE_CONTEXT)) {
+            guard $this->hub->release(CONSOLE_CONTEXT) else {
                 return;
             }
         }
@@ -546,93 +696,18 @@ public class DebugConsole
         $this->charListener = null;
     }
 
-    private function historyUp() : void
-    {
-        int32 $n = $this->commands->count() as int32;
-        if ($n == 0) {
-            return;
-        }
-
-        if ($this->commandIndex == $n) {
-            $this->draft = $this->line;
-        }
-
-        if ($this->commandIndex > 0) {
-            $this->commandIndex = $this->commandIndex - 1;
-        }
-
-        string $older = $this->commands[$this->commandIndex as usize];
-        $this->setLine($older);
-        $this->dropCompletions();
-    }
-
-    private function historyDown() : void
-    {
-        int32 $n = $this->commands->count() as int32;
-        if ($this->commandIndex >= $n) {
-            return;
-        }
-
-        $this->commandIndex = $this->commandIndex + 1;
-        if ($this->commandIndex >= $n) {
-            string $draft = $this->draft;
-            $this->setLine($draft);
-            $this->dropCompletions();
-            return;
-        }
-
-        string $newer = $this->commands[$this->commandIndex as usize];
-        $this->setLine($newer);
-        $this->dropCompletions();
-    }
-
-    private function remember(const string& $raw) : void
-    {
-        if (!$this->commands->empty()) {
-            int32 $last = ($this->commands->count() as int32) - 1;
-            if ($this->commands[$last as usize] == $raw) {
-                return;
-            }
-        }
-
-        $this->commands[] = $raw;
-        if (($this->commands->count() as int32) > (HISTORY_LIMIT as int32)) {
-            $this->commands->remove(0);
-        }
-    }
-
     private function pushLog(const string& $text, ConsoleLogKind $kind) : void
     {
-        ConsoleLogLine $row = ConsoleLogLine($text, $kind);
-        $this->log[] = $row;
-        if (($this->log->count() as int32) > (HISTORY_LIMIT as int32)) {
-            $this->log->remove(0);
-        }
-
-        $this->logOffset = 0;
-    }
-
-    private function setLine(const string& $text) : void
-    {
-        $this->line = $text;
-        $this->caret = $text->size();
-    }
-
-    private function deleteBack(usize $to) : void
-    {
-        if ($to >= $this->caret) {
+        $this->log->push($text, $kind);
+        if (!$this->capturing || $kind == ConsoleLogKind::input) {
             return;
         }
 
-        $this->line = splice($this->line, $to, $this->caret - $to, '');
-        $this->caret = $to;
-        $this->dropCompletions();
-    }
-
-    private function dropCompletions() : void
-    {
-        $this->completions->clear();
-        $this->completionAt = -1;
+        if ($kind == ConsoleLogKind::error) {
+            $this->capture[] = "! {$text}";
+        } else {
+            $this->capture[] = $text;
+        }
     }
 }
 

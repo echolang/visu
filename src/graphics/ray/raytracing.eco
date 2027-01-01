@@ -1,0 +1,539 @@
+/**
+ * The renderer's ray tracing: the switch, the frame's top level (`RayScene`) and its sources.
+ * On, the GPU scene's bank builds a bottom level per model and LOD level and the scene's casters
+ * become every frame's rows, beside whatever the app added: a source (`add`, a grass field), its
+ * own meshes (`addMesh`), the terrain (`heightfield`). Off frees the GPU side of all of it, and no
+ * pass runs; what the app added is kept and comes back when it is switched on. A feature that
+ * traces (ray-traced sun shadows) requests it by its `RayUse`, says how far it looks (`reach`)
+ * and reads `RaySceneData`. Only where the device has ray queries.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4, length};
+
+public class RayTracing
+{
+    private Device $device;
+    private GpuScene $scene;
+    private RayScene $rays;
+    private SceneRays $casters;
+    private bool $live;
+
+    /**
+     * Switched off, its GPU side still there: the frame being built may hold passes that trace.
+     */
+    private bool $ending;
+
+    /**
+     * Held on by a flag (`ray.scene`) or the console whatever a feature requests, and its top
+     * level built in every frame.
+     */
+    private bool $pinned;
+
+    /**
+     * Those that asked for it, a `RayUse` bit each.
+     */
+    private uint32 $uses;
+
+    /**
+     * This frame's light is traced against the leaves' own masks (the reference), not their
+     * stand-ins alone.
+     */
+    internal bool $masks = false;
+
+    /**
+     * The app's meshes; each is built while the bank holds bottom levels.
+     */
+    private array<RayMesh> $meshes;
+    private int32 $nextMesh;
+
+    /**
+     * The terrain the app registered (`heightfield`), kept while ray tracing is off; its pyramid
+     * while on. A frame without one binds `noHeight`, a header with no levels.
+     */
+    private RayHeightDesc? $terrain;
+    private RayHeightfield? $height;
+    private Buffer? $noHeight;
+
+    /**
+     * What the debug view paints, off unless asked for.
+     */
+    public RayDebug $debug;
+
+    /**
+     * Metres round the eye whose casters become rows when no feature sets the reach.
+     */
+    public float32 $range;
+
+    /**
+     * The frame a feature last set the reach in; in another the first to ask starts it afresh, and
+     * without one it is the eye ball of `range`.
+     */
+    private uint64 $reachFrame;
+
+    public constructor(Device $device, GpuScene $scene, pinned: bool $pinned = false)
+    {
+        $this->device = $device;
+        $this->scene = $scene;
+        $this->rays = RayScene($device);
+        $this->casters = SceneRays($scene);
+        $this->rays->add($this->casters);
+        $this->live = false;
+        $this->ending = false;
+        $this->pinned = $pinned;
+        $this->uses = 0;
+        $this->meshes = array<RayMesh>();
+        $this->nextMesh = 1;
+        $this->terrain = null;
+        $this->height = null;
+        $this->noHeight = null;
+        $this->debug = .off;
+        $this->range = 150.0f;
+        $this->reachFrame = 0xFFFFFFFFFFFFFFFF;
+    }
+
+    public const function supported() : bool
+    {
+        return $this->device->limits()->rayQuery;
+    }
+
+    public const function on() : bool
+    {
+        return $this->live && !$this->ending;
+    }
+
+    /**
+     * Whether `$who` traces from now on. On while anybody does or it is pinned.
+     */
+    public function request(RayUse $who, bool $on) : void
+    {
+        uint32 $bit = $who->bit();
+        $this->uses = $this->uses & ~$bit;
+        if ($on) {
+            $this->uses = $this->uses | $bit;
+        }
+
+        $this->enable($this->uses != 0 || $this->pinned);
+    }
+
+    /**
+     * Hold ray tracing on (`ray on`), or let it go: it stays while a feature still traces.
+     */
+    public function pin(bool $on) : void
+    {
+        $this->pinned = $on;
+        $this->enable($this->uses != 0 || $on);
+    }
+
+    /**
+     * On: the bank builds every model's bottom levels (a one-off at this call, or when the scene
+     * is handed its bank) and the scene sizes its rows at the next frame. A device without ray
+     * queries stays off. Off: nothing asks for it any more, and `settle` frees it before the next
+     * frame, as a settings screen applies while a frame is built.
+     */
+    private function enable(bool $on) : void
+    {
+        bool $want = $on && $this->supported();
+        $this->ending = $this->live && !$want;
+        if ($want == $this->live || $this->ending) {
+            return;
+        }
+
+        $this->live = true;
+        $this->scene->wantRays(true);
+        $this->raiseMeshes();
+        $this->ensureNoHeight();
+        $this->raiseHeight();
+    }
+
+    /**
+     * Free what was switched off. Before a frame's first pass is added.
+     */
+    internal function settle() : void
+    {
+        if (!$this->ending) {
+            return;
+        }
+
+        $this->ending = false;
+        $this->live = false;
+        $this->scene->wantRays(false);
+        $this->rays->destroy();
+        $this->casters->destroy();
+        $this->dropHeight();
+    }
+
+    /**
+     * Trace `$terrain` as the heightfield (one at a time; a second replaces the first). Load time:
+     * while ray tracing is on this sizes and allocates the pyramid, which the next traced frame
+     * builds from the height texture.
+     */
+    public function heightfield(RayHeightDesc $terrain) : void
+    {
+        $this->dropHeight();
+        $this->terrain = $terrain;
+        $this->raiseHeight();
+    }
+
+    /**
+     * Stop tracing the terrain and free its pyramid.
+     */
+    public function dropHeightfield() : void
+    {
+        $this->dropHeight();
+        $this->terrain = null;
+    }
+
+    /**
+     * Samples `$ix0..$ix1` x `$iz0..$iz1` of the registered height texture were rewritten, and
+     * `$top` is its highest sample now, in the texture's own metres (the terrain's origin is
+     * added): the pyramid over them is rebuilt before the next trace.
+     */
+    public function heightDirty(int32 $ix0, int32 $iz0, int32 $ix1, int32 $iz1, float32 $top) : void
+    {
+        RayHeightDesc $terrain = guard $this->terrain else {
+            return;
+        }
+        float32 $world = $top + $terrain->origin->y;
+        $terrain->top = $world;
+        $this->terrain = $terrain;
+        RayHeightfield $height = guard $this->height else {
+            return;
+        }
+        $height->dirty($ix0, $iz0, $ix1, $iz1, $world);
+    }
+
+    private function raiseHeight() : void
+    {
+        if (!$this->live || $this->height != null) {
+            return;
+        }
+
+        RayHeightDesc $terrain = guard $this->terrain else {
+            return;
+        }
+        $this->height = RayHeightfield($this->device, $terrain);
+    }
+
+    private function dropHeight() : void
+    {
+        RayHeightfield $height = guard $this->height else {
+            return;
+        }
+        $height->destroy();
+        $this->height = null;
+    }
+
+    /**
+     * The buffer `visu/ray_height.glsl` reads this frame: the terrain's pyramid once its texture
+     * is in the table, else a header with no levels.
+     */
+    public function heightBuffer() : Buffer
+    {
+        RayHeightfield? $height = $this->height;
+        if ($height != null) {
+            RayHeightfield $live = guard $height;
+            if ($live->ready()) {
+                return $live->buffer();
+            }
+        }
+
+        return $this->ensureNoHeight();
+    }
+
+    /**
+     * The header with no levels, made once when ray tracing first goes on.
+     */
+    private function ensureNoHeight() : Buffer
+    {
+        Buffer? $none = $this->noHeight;
+        if ($none != null) {
+            Buffer $held = guard $none;
+            return $held;
+        }
+
+        array<float32> $zeros = arr::room<float32>(64);
+        int32 $i = 0;
+        while ($i < 64) {
+            $zeros[] = 0.0f;
+            $i = $i + 1;
+        }
+
+        Buffer $made = Buffer($this->device, BUFFER_STORAGE, $zeros);
+        $this->noHeight = $made;
+        return $made;
+    }
+
+    /**
+     * Trace what `$source` writes too, while ray tracing is on. The id takes it out (`remove`).
+     */
+    public function add(RaySource $source) : int32
+    {
+        return $this->rays->add($source);
+    }
+
+    public function remove(int32 $id) : void
+    {
+        $this->rays->remove($id);
+    }
+
+    /**
+     * A source's rows changed (`rayRows`): size the scene again before the next build.
+     */
+    public function resize() : void
+    {
+        $this->rays->resize();
+    }
+
+    /**
+     * `$positions` (xyz a vertex) and `$indices` (three a triangle) as one opaque bottom level a
+     * `RaySource` places: a grass clump, a debris shape. A load step. It is built now while ray
+     * tracing is on, otherwise when it is switched on; `RayMesh.bottom` and `handle` are good in
+     * every `writeRays`. `removeMesh` gives it back.
+     */
+    public function addMesh(string $name, array<float32> $positions, array<uint32> $indices) : RayMesh
+    {
+        RayMesh $mesh = RayMesh($this->nextMesh, $name, $positions, $indices);
+        $this->nextMesh = $this->nextMesh + 1;
+        $this->meshes->push($mesh);
+        $this->raiseMeshes();
+        return $mesh;
+    }
+
+    public function removeMesh(RayMesh $mesh) : void
+    {
+        $this->bank()?->removeMesh($mesh);
+        usize $i = 0;
+        while ($i < $this->meshes->count()) {
+            if ($this->meshes[$i]->id == $mesh->id) {
+                $this->meshes->remove($i);
+                return;
+            }
+
+            $i = $i + 1;
+        }
+    }
+
+    /**
+     * Build the app's meshes the bank does not hold: new ones, or all of them for a new bank.
+     */
+    private function raiseMeshes() : void
+    {
+        if (!$this->live) {
+            return;
+        }
+
+        RayBank $bank = guard $this->bank() else {
+            return;
+        }
+        foreach ($this->meshes as $mesh) {
+            $bank->addMesh($mesh);
+        }
+    }
+
+    private const function bank() : RayBank?
+    {
+        ModelBank $models = guard $this->scene->bank else {
+            return null;
+        }
+        return $models->rays;
+    }
+
+    /**
+     * A ball casters must touch this frame to become rows (centre, radius): a feature that traces
+     * asks for it from its eye, its light and its reach before the scene pass runs. Several are
+     * joined into the smallest ball round them.
+     */
+    public function reach(Vec4 $ball) : void
+    {
+        uint64 $frame = $this->device->frameIndex();
+        if ($this->reachFrame == $frame) {
+            $this->rays->reach = ballRound($this->rays->reach, $ball);
+            return;
+        }
+
+        $this->rays->reach = $ball;
+        $this->reachFrame = $frame;
+    }
+
+    /**
+     * The scene pass, and the debug view when asked, for a frame with a camera and a bank that
+     * traces. `$wanted` says a feature traces this frame; without one only a pinned scene or the
+     * debug view pays for the build.
+     */
+    public function addPasses(RenderContext $ctx, wanted: bool $wanted) : void
+    {
+        bool $debugging = $this->debug != RayDebug::off;
+        if (!$this->live || !($wanted || $this->pinned || $debugging)) {
+            return;
+        }
+
+        ModelBank $models = guard $this->scene->bank else {
+            return;
+        }
+        if ($models->rays == null || $ctx->frame->find<CameraData>() == null) {
+            return;
+        }
+
+        $ctx->pipeline->add(RayScenePass($this, $models));
+        if ($this->debug == RayDebug::hits) {
+            $ctx->pipeline->add(RayDebugPass());
+        }
+    }
+
+    /**
+     * The debug view of rays from the surfaces of the G-buffer, when asked for. After the
+     * geometry.
+     */
+    internal function addSurfaceDebug(RenderContext $ctx, Sampler $point) : void
+    {
+        if (!$this->debug->fromSurfaces() || $ctx->frame->find<RaySceneData>() == null) {
+            return;
+        }
+
+        Vec3 $eye = $ctx->frame->get<CameraData>()->position;
+        $this->reach(Vec4($eye, $this->range));
+        $ctx->pipeline->add(RayDiffusePass($point, $this->range, solid: $this->debug == RayDebug::solid));
+    }
+
+    /**
+     * Build this frame's top level (`RayScenePass`).
+     */
+    public function build(RenderContext $ctx, ModelBank $models) : AccelStructure?
+    {
+        RayBank $bank = guard $models->rays else {
+            return null;
+        }
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        if ($this->reachFrame != $this->device->frameIndex()) {
+            $this->rays->reach = Vec4($camera->cullPosition, $this->range);
+        }
+
+        // a bank handed over after the switch gets the app's meshes here
+        $this->raiseMeshes();
+
+        RayHeightfield? $height = $this->height;
+        if ($height != null) {
+            RayHeightfield $live = guard $height;
+            visu::profile::begin('height');
+            $live->update($ctx, $models->textureTable());
+            visu::profile::end();
+        }
+
+        $bank->buildStandIns($ctx, $models);
+        // leaves by their masks where a shadow or a picture asks for them, closed shapes for light
+        uint32 $masked = RayUse::shadows->bit() | RayUse::lamps->bit() | RayUse::reflections->bit();
+        uint32 $solid = RayUse::light->bit() | RayUse::reflections->bit();
+        $this->casters->masked = $this->masks || ($this->uses & $masked) != 0 || $this->pinned || $this->debug != RayDebug::off;
+        $this->casters->solid = ($this->uses & $solid) != 0 || $this->debug == RayDebug::solid;
+        return $this->rays->build($ctx, $bank, $camera->cullPosition);
+    }
+
+    /**
+     * Rows, structures and bytes, and this slot's live and dropped rows (a readback stall), for
+     * the `ray` verb.
+     */
+    public function stats() : string
+    {
+        if (!$this->supported()) {
+            return 'ray: this device has no ray queries';
+        }
+
+        if (!$this->on()) {
+            return 'ray: off';
+        }
+
+        RayScene $rays = $this->rays;
+        int32 $structures = 0;
+        uint64 $bankBytes = 0;
+        RayBank? $built = $this->bank();
+        if ($built != null) {
+            RayBank $b = guard $built;
+            $structures = $b->structures();
+            $bankBytes = $b->bytes();
+        }
+
+        uint32[2] $counts = $rays->counts();
+        uint64 $bankKb = $bankBytes / 1024;
+        uint64 $sceneKb = $rays->bytes() / 1024;
+        string $hw = 'software';
+        if ($this->device->limits()->rayHardware) {
+            $hw = 'hardware';
+        }
+
+        string $ground = 'no heightfield';
+        RayHeightfield? $height = $this->height;
+        if ($height != null) {
+            RayHeightfield $live = guard $height;
+            uint64 $heightKb = $live->bytes() / 1024;
+            $ground = "heightfield {$live->levels()} levels ({$heightKb} KB)";
+        }
+
+        return "ray: on ({$hw}), {$structures} bottom levels ({$bankKb} KB), rows {$counts[0]} of {$rays->capacity()} ({$counts[1]} dropped), top level {$sceneKb} KB, reach {$rays->reach->w} m, {$ground}";
+    }
+
+    public function destroy() : void
+    {
+        // the bank outlives this renderer; the app's meshes in it do not
+        RayBank? $bank = $this->bank();
+        foreach ($this->meshes as $mesh) {
+            $bank?->removeMesh($mesh);
+        }
+
+        $this->meshes->clear();
+        $this->dropHeight();
+        Buffer? $none = $this->noHeight;
+        if ($none != null) {
+            Buffer $held = guard $none;
+            $held->destroy();
+            $this->noHeight = null;
+        }
+
+        $this->rays->destroy();
+        $this->casters->destroy();
+        $this->live = false;
+    }
+}
+
+/**
+ * The smallest ball (centre, radius) that holds both.
+ */
+internal function ballRound(Vec4 $a, Vec4 $b) : Vec4
+{
+    Vec3 $from = Vec3($a->x, $a->y, $a->z);
+    Vec3 $between = Vec3($b->x, $b->y, $b->z) - $from;
+    float32 $apart = length($between);
+    if ($apart + $b->w <= $a->w) {
+        return $a;
+    }
+
+    if ($apart + $a->w <= $b->w) {
+        return $b;
+    }
+
+    float32 $radius = ($apart + $a->w + $b->w) * 0.5f;
+    return Vec4($from + $between * (($radius - $a->w) / $apart), $radius);
+}
+
+test balls_are_joined_by_the_smallest_round_both
+{
+    Vec4 $small = Vec4(1.0f, 0.0f, 0.0f, 2.0f);
+    Vec4 $large = Vec4(0.0f, 0.0f, 0.0f, 10.0f);
+    assert(ballRound($small, $large)->w == 10.0f);
+    assert(ballRound($large, $small)->w == 10.0f);
+
+    Vec4 $far = Vec4(20.0f, 0.0f, 0.0f, 4.0f);
+    Vec4 $both = ballRound($large, $far);
+    assert($both->w == 17.0f);
+    assert($both->x == 7.0f);
+    assert($both->y == 0.0f && $both->z == 0.0f);
+}
+
+test balls_in_one_place_keep_the_larger
+{
+    Vec4 $a = Vec4(3.0f, 4.0f, 5.0f, 1.0f);
+    Vec4 $b = Vec4(3.0f, 4.0f, 5.0f, 6.0f);
+    assert(ballRound($a, $b)->w == 6.0f);
+    assert(ballRound($a, $a)->w == 1.0f);
+}

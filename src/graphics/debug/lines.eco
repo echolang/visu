@@ -33,6 +33,11 @@ public class DebugLines
      * frame's ring, not the frame. `count()` keeps counting so the caller can see it happened.
      */
     public int32 $limit;
+
+    /**
+     * Marks on the ground that go with the lines, for `GroundMarks.show`; `draw` leaves them alone.
+     */
+    public array<GroundMark> $marks;
     private array<DebugLineVertex> $vertices;
     private int32 $requested;
 
@@ -41,12 +46,14 @@ public class DebugLines
         assert($limit > 0, 'debug lines: limit');
         $this->device = $device;
         $this->limit = $limit;
+        $this->marks = array<GroundMark>();
         $this->vertices = array<DebugLineVertex>();
         $this->requested = 0;
     }
 
     public function clear() : void
     {
+        $this->marks->clear();
         $this->vertices->clear();
         $this->requested = 0;
     }
@@ -60,6 +67,27 @@ public class DebugLines
 
         $this->vertices[] = DebugLineVertex($a, $color);
         $this->vertices[] = DebugLineVertex($b, $color);
+    }
+
+    /**
+     * Every segment `$from` holds, after the ones here, under this limit: a cached overlay
+     * replayed into the frame's lines without rebuilding it. O(segments), no allocation once the
+     * storage has grown to the frame's size.
+     */
+    public function append(const DebugLines& $from) : void
+    {
+        $this->requested = $this->requested + $from->requested;
+        int32 $room = $this->limit * 2 - ($this->vertices->count() as int32);
+        int32 $n = $from->vertices->count() as int32;
+        if ($n > $room) {
+            $n = $room;
+        }
+
+        int32 $i = 0;
+        while ($i < $n) {
+            $this->vertices[] = $from->vertices[$i as usize];
+            $i = $i + 1;
+        }
     }
 
     /**
@@ -160,8 +188,7 @@ public class DebugLines
         uint64 $stride = mem::size<DebugLineVertex>() as uint64;
         uint64 $bytes = ($count as uint64) * $stride;
         TransientSlice $slice = $this->device->allocTransient($bytes, 16);
-        ptr<const uint8> $src = ptr<const uint8>(&$this->vertices[0]);
-        mem::copy<uint8>(ptr<uint8>($slice->data:$), ptr<uint8>($src:$), $bytes);
+        $slice->write<DebugLineVertex>(ptr<const DebugLineVertex>(&$this->vertices[0]), $count as usize);
         $enc->setVertexTransient(VERTEX_BINDING, $slice);
         $enc->draw(0, $count, 1);
     }

@@ -1,0 +1,254 @@
+/**
+ * The colour grade: what turns the tone-mapped frame into a look. Up to four lookup tables
+ * (`.cube` files, cooked by `visu::asset::LutCooker`) mixed by weight, over a few plain knobs for
+ * tuning live. It works on display values, after the curve and the gamma, which is where grading
+ * tools make their tables, and before the outline and the UI, which keep their colours.
+ *
+ * Everything here is folded into one table (`GradeTable`), so a pixel costs two fetches however
+ * many looks are mixed. Off or neutral, the frame is the one without a grade.
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::math::{Vec3, Vec4, clamp};
+
+/**
+ * Steps of a table along each colour. A look is laid out as a strip: `GRADE_SIZE` slices of blue
+ * side by side, red along x and green down y. `visu/grade.glsl` spells the numbers too.
+ */
+public const int32 GRADE_SIZE = 32;
+
+/**
+ * Looks one grade can mix.
+ */
+public const int32 GRADE_LOOKS = 4;
+
+/**
+ * One lookup table and its share of the picture.
+ */
+public struct GradeLook
+{
+    /**
+     * A cooked `.cube` (`GRADE_SIZE * GRADE_SIZE` by `GRADE_SIZE` texels), or null for none.
+     * Whoever loaded it owns it and keeps it for as long as it is set here.
+     */
+    public Texture? $table = null;
+    public float32 $weight = 0.0f;
+}
+
+public struct ColorGrade
+{
+    public bool $enabled = false;
+
+    /**
+     * How much of the grade is taken, 0 to 1.
+     */
+    public float32 $strength = 1.0f;
+
+    /**
+     * The looks mixed, an empty one in every slot to start with. What their weights leave open
+     * under 1 stays ungraded; over 1 they are scaled down to it.
+     */
+    public GradeLook[4] $looks;
+
+    /**
+     * Warmer above 0, cooler below, -1 to 1.
+     */
+    public float32 $temperature = 0.0f;
+
+    /**
+     * Towards magenta above 0, towards green below, -1 to 1.
+     */
+    public float32 $tint = 0.0f;
+    public float32 $contrast = 1.0f;
+    public float32 $saturation = 1.0f;
+
+    /**
+     * Colour for what has little of it, -1 to 1: dull greens and a pale sky gain, what is vivid
+     * already stays, and so does skin, nearly.
+     */
+    public float32 $vibrance = 0.0f;
+
+    /**
+     * The usual three wheels: `lift` moves the blacks, `gamma` bends the middle, `gain` scales
+     * the whites.
+     */
+    public Vec3 $lift = Vec3(0.0f);
+    public Vec3 $gamma = Vec3(1.0f);
+    public Vec3 $gain = Vec3(1.0f);
+
+    /**
+     * Colour added to the dark and to the bright end.
+     */
+    public Vec3 $shadows = Vec3(0.0f);
+    public Vec3 $highlights = Vec3(0.0f);
+
+    /**
+     * Darker corners. The one part of a grade that is not in the table, as it knows where a pixel is.
+     */
+    public Vignette $vignette = Vignette();
+
+    public constructor()
+    {
+        GradeLook[4] $looks;
+        for (int32 $i = 0; $i < GRADE_LOOKS; $i++) {
+            $looks[$i] = GradeLook();
+        }
+
+        $this->looks = mv $looks;
+    }
+
+    /**
+     * Puts the knobs back. The switch, the strength and the looks stay.
+     */
+    public function resetKnobs() : void
+    {
+        $fresh = ColorGrade();
+        $fresh->enabled = $this->enabled;
+        $fresh->strength = $this->strength;
+        $fresh->looks = $this->looks;
+        $this = $fresh;
+    }
+}
+
+/**
+ * Mirrors GradeUniforms in resources/shaders/gpu/grade_lut.comp (std140), and the key the table
+ * is refilled by.
+ */
+internal struct GradeUniforms
+{
+    /**
+     * x strength, y contrast, z saturation, w vibrance.
+     */
+    public Vec4 $params;
+
+    /**
+     * Each look's share, 0 for an empty slot.
+     */
+    public Vec4 $weights;
+    public Vec4 $balance;
+    public Vec4 $lift;
+    public Vec4 $gamma;
+    public Vec4 $gain;
+    public Vec4 $shadows;
+    public Vec4 $highlights;
+
+    /**
+     * Whether a table filled from this changes no colour.
+     */
+    public const function neutral() : bool
+    {
+        if ($this->params->x <= 0.0f) {
+            return true;
+        }
+
+        // a look in the mix settles it, which is every frame of a graded game
+        $w = $this->weights;
+        if ($w->x + $w->y + $w->z + $w->w > 0.0f) {
+            return false;
+        }
+
+        $plain = gradeUniforms(ColorGrade());
+        $plain->params->x = $this->params->x;
+        return $this == $plain;
+    }
+}
+
+operator (GradeUniforms $a) == (GradeUniforms $b) : bool
+{
+    return $a->params == $b->params && $a->weights == $b->weights
+        && $a->balance == $b->balance && $a->lift == $b->lift
+        && $a->gamma == $b->gamma && $a->gain == $b->gain
+        && $a->shadows == $b->shadows && $a->highlights == $b->highlights;
+}
+
+/**
+ * `$grade` as the kernel reads it. Weights go in steps of 1/256, less than a display step of any
+ * sane look, so one that follows a slow sun refills the table now and then, not every frame.
+ */
+internal function gradeUniforms(const ColorGrade& $grade) : GradeUniforms
+{
+    float32[4] $share;
+    float32 $sum = 0.0f;
+    for (int32 $i = 0; $i < GRADE_LOOKS; $i++) {
+        $share[$i] = 0.0f;
+        if ($grade->looks[$i]->table != null) {
+            $share[$i] = math::max($grade->looks[$i]->weight, 0.0f);
+        }
+
+        $sum = $sum + $share[$i];
+    }
+
+    float32 $scale = 1.0f / math::max($sum, 1.0f);
+    for (int32 $i = 0; $i < GRADE_LOOKS; $i++) {
+        $share[$i] = (($share[$i] * $scale * 256.0f + 0.5f) as int32) as float32 / 256.0f;
+    }
+
+    // the balance keeps a grey's luminance, so warmer is not brighter
+    Vec3 $warm = Vec3(1.0f + 0.25f * $grade->temperature, 1.0f - 0.1f * $grade->tint, 1.0f - 0.25f * $grade->temperature);
+    $warm = $warm * (1.0f / luminance($warm));
+    GradeUniforms $u;
+    $u->params = Vec4(math::clamp($grade->strength, 0.0f, 1.0f), $grade->contrast, $grade->saturation, $grade->vibrance);
+    $u->weights = Vec4($share[0], $share[1], $share[2], $share[3]);
+    $u->balance = Vec4($warm, 0.0f);
+    $u->lift = Vec4($grade->lift, 0.0f);
+    $u->gamma = Vec4($grade->gamma, 0.0f);
+    $u->gain = Vec4($grade->gain, 0.0f);
+    $u->shadows = Vec4($grade->shadows, 0.0f);
+    $u->highlights = Vec4($grade->highlights, 0.0f);
+    return $u;
+}
+
+/**
+ * What the knobs of `$grade` make of the display colour `$c`, before any look: the CPU mirror of
+ * `grade_knobs` in grade_lut.comp, for tests and for checking a look without a frame.
+ */
+public function gradeKnobs(const ColorGrade& $grade, Vec3 $c) : Vec3
+{
+    $u = gradeUniforms($grade);
+    Vec3 $d = Vec3(
+        gradeChannel($c->x, $u->balance->x, $u->lift->x, $u->gamma->x, $u->gain->x, $u->params->y),
+        gradeChannel($c->y, $u->balance->y, $u->lift->y, $u->gamma->y, $u->gain->y, $u->params->y),
+        gradeChannel($c->z, $u->balance->z, $u->lift->z, $u->gamma->z, $u->gain->z, $u->params->y)
+    );
+    float32 $luma = luminance($d);
+    $d = Vec3($luma) + ($d - Vec3($luma)) * $u->params->z;
+    $d = $d + ($d - Vec3($luma)) * ($u->params->w * vibranceShare($d));
+    float32 $l = math::clamp($luma, 0.0f, 1.0f);
+    $d = $d + Vec3($u->shadows->x, $u->shadows->y, $u->shadows->z) * ((1.0f - $l) * (1.0f - $l));
+    $d = $d + Vec3($u->highlights->x, $u->highlights->y, $u->highlights->z) * ($l * $l);
+    return clamp($d, 0.0f, 1.0f);
+}
+
+/**
+ * How much of the vibrance `$d` takes: less the more colour it has, and little on the oranges between
+ * red and yellow, where skin is.
+ */
+private function vibranceShare(Vec3 $d) : float32
+{
+    float32 $most = math::max($d->x, math::max($d->y, $d->z));
+    float32 $least = math::min($d->x, math::min($d->y, $d->z));
+    float32 $colour = $most - $least;
+    float32 $dull = 1.0f - math::clamp($colour, 0.0f, 1.0f);
+    float32 $skin = 0.0f;
+    if ($colour > 0.0001f && $d->x >= $d->y && $d->y >= $d->z) {
+        float32 $hue = ($d->y - $d->z) / $colour;
+        $skin = math::max(1.0f - math::abs($hue - 0.45f) / 0.35f, 0.0f);
+    }
+    return $dull * $dull * (1.0f - 0.75f * $skin);
+}
+
+/**
+ * Middle grey on the display, which `contrast` turns about.
+ */
+internal const float32 GRADE_PIVOT = 0.45f;
+
+private function gradeChannel(float32 $c, float32 $balance, float32 $lift, float32 $gamma, float32 $gain, float32 $contrast) : float32
+{
+    // balance is a gain on light, so on the encoded value it is that gain encoded
+    float32 $d = $c * math::pow($balance, 1.0f / (DISPLAY_GAMMA as float32));
+    $d = math::max($gain * $d + $lift * (1.0f - $d), 0.0f);
+    $d = math::pow($d, 1.0f / $gamma);
+    return GRADE_PIVOT + ($d - GRADE_PIVOT) * $contrast;
+}

@@ -1,0 +1,367 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// the same against every lamp that reaches the pixel, added up under a still camera
+#pragma visu variant reference LAMP_REFERENCE=1
+
+// visu::graphics::LampRays, the trace: how much of the lamps' light arrives at a pixel. One lamp of
+// those its cluster lists name is picked by what each would give there, and one ray goes to a random
+// point of its ball. The light pass shades every lamp as ever and takes the share of all of it that
+// arrives (Heitz et al. 2018).
+//
+// Lamps that arrived round here in the last two frames are picked first, so few rays go to what
+// stands behind a wall (MegaLights, SIGGRAPH 2025). What was picked too often counts for less, so
+// the mean stays the same. On a surface with a gloss some rays ask for its highlight instead, which
+// comes from another lamp than most of its light.
+//
+// Writes what the ray found (0, or the share it stands for), the width of the penumbra in metres (0
+// when lit), what it says it of (LAMP_BOTH and on, eight apart, plus what a lit ray is worth here;
+// negative where a lamp was switched or moved, 0 where nothing counts), the distance from the eye.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/bindless.glsl"
+#include "visu/material_table.glsl"
+#include "visu/ray.glsl"
+#include "visu/lights.glsl"
+#include "visu/gbuffer_id.glsl"
+#include "visu/noise.glsl"
+#include "visu/screen.glsl"
+#include "visu/constants.glsl"
+#include "visu/functions/brdf.glsl"
+#include "visu/pbr/sphere.glsl"
+#include "visu/lamp_history.glsl"
+
+layout(std140, set = 0, binding = 0) uniform LampTraceParams {
+    mat4 u_view;
+    // xyz the eye, w how far from it a lamp's shadow is gone
+    vec4 u_eye;
+    vec4 u_cluster_head;
+    vec4 u_cluster_z;
+    // xy the image, z frames so far, w frames added up before this one (the reference)
+    vec4 u_size;
+    // x metres a ray starts off its surface, y the same per metre from the eye, z metres before the ball
+    // of the lamp it ends, w how many times its size a lamp is taken for
+    vec4 u_ray;
+    // x 1 when a frame traces every second pixel, the others the next, y 1 when last frame's lamps
+    // may be read, z how many lamps changed
+    vec4 u_rate;
+    mat4 u_prev_projection_view;
+    // where the sets of lamps start in words: x this frame's, y the last one's, z the one before's;
+    // w tiles across
+    uvec4 u_sets;
+};
+
+layout(set = 1, binding = 0) uniform sampler2D gbuffer_position;
+layout(set = 1, binding = 1) uniform sampler2D gbuffer_normal;
+layout(set = 1, binding = 2) uniform sampler2D gbuffer_id;
+layout(set = 1, binding = 3) uniform sampler2D gbuffer_material;
+#ifdef LAMP_REFERENCE
+layout(set = 1, binding = 4) uniform sampler2D u_before;
+#else
+// the lamps that arrived anywhere in each tile, 128 bits a tile and frame
+layout(std430, set = 2, binding = 9) buffer LampSets {
+    uint u_seen[];
+};
+
+// lamps that were switched, moved or dimmed, as they were and as they are; `flicker.y` holds the slot
+// of one that was lit before, or -1
+layout(std430, set = 2, binding = 10) readonly buffer LampsStirred {
+    LightGpu u_stirred[];
+};
+#endif
+
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_raw;
+
+const uint LAMP_MASK = RAY_MASK_OPAQUE | RAY_MASK_CUTOUT;
+
+// how often a lamp nobody saw round here is picked, against one that was seen
+const float LAMP_UNSEEN = 0.2;
+
+// the most one ray may be worth
+const float LAMP_WORTH = 2.0;
+
+// surfaces rougher than this take the share of their light for their highlight too
+const float LAMP_GLOSS = 0.6;
+
+const float LAMP_TILE = 8.0;
+
+struct LampSurface {
+    vec3 at;
+    vec3 n;
+    // toward the eye
+    vec3 v;
+    float roughness;
+    // the share a leaf or a blade takes from its far side
+    float behind;
+    bool glossy;
+    bool metal;
+};
+
+#ifdef LAMP_REFERENCE
+// three words into three random numbers (Jarzynski and Olano, pcg3d)
+vec3 lamp_random(uvec3 v)
+{
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z;
+    v.y += v.z * v.x;
+    v.z += v.x * v.y;
+    return vec3(v >> 8u) / 16777216.0;
+}
+#endif
+
+// three numbers a pixel that differ from its neighbours' as much as they can, and from the pixel's own
+// of the frames before: what they pick is spread evenly over both, which leaves the filter less to do
+vec3 lamp_spread(vec2 p, float frame)
+{
+    vec3 at = vec3(
+        interleaved_gradient_noise(p),
+        interleaved_gradient_noise(p.yx + vec2(17.0, 59.0)),
+        interleaved_gradient_noise(p + vec2(113.0, 41.0))
+    );
+    // the additive sequence of three dimensions (Roberts, R3)
+    return fract(at + fract(frame * vec3(0.8191725, 0.6710436, 0.5497005)));
+}
+
+// any thing in the way of `dir` before `far`, and how far off, or -1
+float lamp_blocked(vec3 from, vec3 dir, float far, float spread)
+{
+    g_raySpread = spread;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, u_rayScene, gl_RayFlagsTerminateOnFirstHitEXT, LAMP_MASK, from, 0.001, dir, far);
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT && ray_candidate_blocks(q)) {
+            rayQueryConfirmIntersectionEXT(q);
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        return rayQueryGetIntersectionTEXT(q, true);
+    }
+    return -1.0;
+}
+
+// what lamp `l` gives surface `s` with nothing between, as bright as it looks and as it burns on the
+// mean, or a flame would stir the filter: x its light, y its highlight. A metal has nothing but the
+// second
+vec2 lamp_gives(LightGpu l, LampSurface s)
+{
+    vec3 to = l.position_radius.xyz - s.at;
+    float dist = length(to);
+    if (dist >= l.position_radius.w) {
+        return vec2(0.0);
+    }
+    vec3 toward = to / max(dist, 1e-4);
+    float c = dot(s.n, toward);
+    float facing = max(c, 0.0) + s.behind * max(-c, 0.0);
+    if (facing <= 0.0) {
+        return vec2(0.0);
+    }
+    float bright = dot(l.color_intensity.rgb, vec3(0.2126, 0.7152, 0.0722)) * l.color_intensity.w;
+    float light = bright * point_atten(dist, l.position_radius.w) * light_cone(l, -toward) * facing;
+    if (!s.glossy) {
+        return vec2(light);
+    }
+    vec3 h = normalize(s.v + pbr_sphere_l(to, s.v, s.n, l.source.x));
+    float gloss = light * distribution_GGX(max(dot(s.n, h), 0.0), s.roughness);
+    return vec2(s.metal ? gloss : light, gloss);
+}
+
+#ifndef LAMP_REFERENCE
+uint lamp_bit(uint slot)
+{
+    return (slot * 2654435761u) >> 25u;
+}
+#endif
+
+// x whether light from a random point of `l` arrives, y the width of the penumbra it lies in
+vec2 lamp_seen(LightGpu l, vec3 at, vec3 n, float eyeDist, vec2 u)
+{
+    // a lamp's shadow fades out toward the shadow distance, as the maps' does (vsm_fade)
+    float limit = u_eye.w;
+    float fade = l.source.y > 0.5 ? clamp((limit - distance(l.position_radius.xyz, u_eye.xyz)) / max(limit * 0.15, 1.0), 0.0, 1.0) : 0.0;
+    if (fade <= 0.0) {
+        return vec2(1.0, 0.0);
+    }
+
+    vec3 toward = l.position_radius.xyz - at;
+    // a leaf lit from behind leaves from the side the light reaches
+    vec3 from = at + (dot(n, toward) < 0.0 ? -n : n) * (u_ray.x + eyeDist * u_ray.y);
+    toward = l.position_radius.xyz - from;
+    float dist = length(toward);
+    vec3 axis = toward / max(dist, 1e-4);
+    float radius = l.source.w * u_ray.w;
+    float r = sqrt(u.x) * radius;
+    float phi = 6.2831853 * u.y;
+    vec3 side = abs(axis.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t = normalize(cross(side, axis));
+    vec3 b = cross(axis, t);
+    vec3 ray = toward + (t * cos(phi) + b * sin(phi)) * r;
+    float far = length(ray);
+    vec3 dir = ray / max(far, 1e-4);
+    // as far as the ball reaches there, or a flame would stand in its own light
+    float reach = far - sqrt(max(radius * radius - r * r, 0.0)) - u_ray.z;
+    float hit = lamp_blocked(from, dir, max(reach, 0.002), radius / max(dist, 0.1));
+    if (hit < 0.0) {
+        return vec2(1.0, 0.0);
+    }
+    // what stands `hit` away spreads the lamp's width over the surface by how much nearer the lamp it is
+    return vec2(1.0 - fade, max(2.0 * radius * hit / max(far - hit, 0.02), 1e-4));
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    float turn = u_size.z;
+    if (u_rate.x > 0.5) {
+        // a checkerboard, so a pixel's own numbers go on every second frame
+        p.x = p.x * 2 + ((p.y + int(u_size.z)) & 1);
+        turn = floor(u_size.z * 0.5);
+    }
+    if (p.x >= int(u_size.x) || p.y >= int(u_size.y)) {
+        return;
+    }
+
+    vec4 position = texelFetch(gbuffer_position, p, 0);
+    if (position.a < 0.5) {
+        imageStore(u_raw, p, vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    float eyeDist = length(position.xyz);
+    LampSurface s;
+    s.at = position.xyz + u_eye.xyz;
+    s.n = texelFetch(gbuffer_normal, p, 0).xyz;
+    s.n = dot(s.n, s.n) > 1e-6 ? normalize(s.n) : vec3(0.0, 1.0, 0.0);
+    s.v = -position.xyz / max(eyeDist, 1e-4);
+    uint id = gbuffer_id_decode(texelFetch(gbuffer_id, p, 0).r);
+    s.behind = max(gbuffer_id_wrap(id), gbuffer_id_thickness(id));
+    // leaves and people keep other things in there, and one share does for them
+    bool solid = id == GBUFFER_ID_OPAQUE || id == GBUFFER_ID_TERRAIN;
+    vec2 material = texelFetch(gbuffer_material, p, 0).rg;
+    s.roughness = max(material.r, 0.05);
+    s.metal = solid && material.g > 0.5;
+    s.glossy = s.metal || (solid && s.roughness < LAMP_GLOSS);
+#ifndef LAMP_REFERENCE
+    // every third ray of a gloss asks for its highlight; the others need not know of it
+    float says = LAMP_BOTH;
+    if (s.glossy && !s.metal) {
+        s.glossy = (((p.x >> 1) + p.y + int(turn)) % 3) == 0;
+        says = s.glossy ? LAMP_GLEAM : LAMP_LIGHT;
+    }
+#endif
+
+    uvec2 range = light_range(-(u_view * vec4(s.at, 1.0)).z, u_cluster_head, u_cluster_z);
+    uint base = light_tile_base(uvec2(p), u_cluster_head);
+    vec2 total = vec2(0.0);
+#ifdef LAMP_REFERENCE
+    vec2 arrived = vec2(0.0);
+#else
+    vec3 u = lamp_spread(vec2(p), turn);
+    uvec4 known = uvec4(~0u);
+    if (u_rate.y > 0.5) {
+        vec4 clip = u_prev_projection_view * vec4(s.at, 1.0);
+        vec2 uv = uv_from_ndc(clip.xy / max(clip.w, 1e-4));
+        if (clip.w > 0.0 && all(greaterThanEqual(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)))) {
+            // a tile beside it as often as it is near, or the tiles would show
+            vec2 q = clamp(uv * u_size.xy + (u.yz - 0.5) * LAMP_TILE, vec2(0.0), u_size.xy - 1.0);
+            uint tile = (uint(q.y / LAMP_TILE) * u_sets.w + uint(q.x / LAMP_TILE)) * 4u;
+            for (uint i = 0u; i < 4u; i++) {
+                known[i] = u_seen[u_sets.y + tile + i] | u_seen[u_sets.z + tile + i];
+            }
+        }
+    }
+    uvec2 chosen = uvec2(0u);
+    vec2 pick = u.xx;
+    vec2 guided = vec2(0.0);
+    // what the chosen lamp's chance was raised by
+    vec2 raised = vec2(1.0);
+#endif
+    if (range.x <= range.y) {
+        for (uint w = range.x >> 5u; w <= (range.y >> 5u); w++) {
+            uint bits = light_word(base, w, range);
+            while (bits != 0u) {
+                uint b = uint(findLSB(bits));
+                bits &= bits - 1u;
+                uint slot = light_slot(w * 32u + b);
+                vec2 weight = lamp_gives(u_lights[slot], s);
+                if (weight.x + weight.y <= 0.0) {
+                    continue;
+                }
+                total += weight;
+#ifdef LAMP_REFERENCE
+                vec2 one = lamp_random(uvec3(p, uint(u_size.z) * 4096u + slot)).xy;
+                arrived += weight * lamp_seen(u_lights[slot], s.at, s.n, eyeDist, one).x;
+#else
+                uint bit = lamp_bit(slot);
+                float raise = (known[bit >> 5u] & (1u << (bit & 31u))) != 0u ? 1.0 : LAMP_UNSEEN;
+                weight *= raise;
+                guided += weight;
+                // keeps each with the chance of its share, on one random number
+                vec2 keep = weight / max(guided, vec2(1e-20));
+                if (pick.x < keep.x) {
+                    pick.x /= keep.x;
+                    chosen.x = slot;
+                    raised.x = raise;
+                } else {
+                    pick.x = (pick.x - keep.x) / max(1.0 - keep.x, 1e-6);
+                }
+                if (s.glossy) {
+                    if (pick.y < keep.y) {
+                        pick.y /= keep.y;
+                        chosen.y = slot;
+                        raised.y = raise;
+                    } else {
+                        pick.y = (pick.y - keep.y) / max(1.0 - keep.y, 1e-6);
+                    }
+                }
+#endif
+            }
+        }
+    }
+
+    // no lamp gives anything here: nothing to filter, and nothing for a neighbour to learn
+    if (total.x <= 0.0) {
+        imageStore(u_raw, p, vec4(1.0, 1.0, 0.0, eyeDist));
+        return;
+    }
+
+#ifdef LAMP_REFERENCE
+    vec2 share = vec2(arrived.x / total.x, total.y > 0.0 ? arrived.y / total.y : arrived.x / total.x);
+    if (u_size.w > 0.5) {
+        share = mix(texelFetch(u_before, p, 0).rg, share, 1.0 / (u_size.w + 1.0));
+    }
+    imageStore(u_raw, p, vec4(share, LAMP_FINAL, eyeDist));
+#else
+    // a highlight that hardly shows beside the light (F0 0.04 against an albedo of a third) is worth no
+    // ray of its own
+    if (says == LAMP_GLEAM && total.y * 0.01 <= total.x * 0.1 * 0.03) {
+        says = LAMP_BOTH;
+    }
+    int which = says == LAMP_GLEAM ? 1 : 0;
+    LightGpu l = u_lights[chosen[which]];
+    vec2 seen = lamp_seen(l, s.at, s.n, eyeDist, u.yz);
+    if (seen.x > 0.0) {
+        uint bit = lamp_bit(chosen[which]);
+        uint tile = (uint(p.y) / uint(LAMP_TILE) * u_sets.w + uint(p.x) / uint(LAMP_TILE)) * 4u;
+        atomicOr(u_seen[u_sets.x + tile + (bit >> 5u)], 1u << (bit & 31u));
+    }
+
+    float worth = guided[which] / total[which];
+    float found = min(seen.x * worth / raised[which], LAMP_WORTH);
+    float stirred = 0.0;
+    for (int i = 0; i < int(u_rate.z); i++) {
+        LightGpu was = u_stirred[i];
+        uint bit = lamp_bit(uint(max(was.flicker.y, 0.0)));
+        // what nobody saw here changes nothing by moving
+        if (was.flicker.y < 0.0 || (known[bit >> 5u] & (1u << (bit & 31u))) != 0u) {
+            stirred += lamp_gives(was, s)[which];
+        }
+    }
+    float code = says + clamp(worth, 0.01, 1.0);
+    imageStore(u_raw, p, vec4(found, seen.y, stirred > 0.1 * total[which] ? -code : code, eyeDist));
+#endif
+}

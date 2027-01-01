@@ -1,0 +1,154 @@
+/**
+ * One triangle in a bottom level, one instance of it lifted a metre in a top level, both built
+ * at load on an acceleration structure encoder; then a kernel traces an 8 x 8 grid of rays along
+ * +z and writes each hit distance into a writable r32f image. The triangle covers the lower
+ * left of the grid, so 43 rays hit it at 2 m (1 m to the plane, 1 m lift) and 21 miss. Skipped
+ * where the device has no ray queries (MoltenVK).
+ */
+
+use visu::graphics::{
+    AccelEncoder, AccelSizes, AccelStructure, BUFFER_RAY_INPUT, BUFFER_RAY_SCRATCH, BlasDesc, Buffer,
+    BufferDesc, CallbackPass, ComputeEncoder, ComputeProgram, Device, Frame, IoSink, Pipeline,
+    PipelineError, RayRowLayout, RayTriangles, RenderContext, ShaderCollection, TEXTURE_SAMPLED, TEXTURE_STORAGE,
+    TEXTURE_TRANSFER_SRC, Texture, TextureDesc, TlasDesc
+};
+
+public function checkRayTrace(GpuContext $gpu) : void
+{
+    Device $device = $gpu->device;
+    if (!$device->limits()->rayQuery) {
+        echo 'ray: skipped, this device has no ray queries';
+        return;
+    }
+
+    ShaderCollection $shaders = ShaderCollection($device, shaderDir());
+    guard $shaders->scan() else ($e) {
+        die($e->message());
+    }
+
+    ComputeProgram $kernel = guard $shaders->compute('ray_check') else ($e) {
+        die($e->message());
+    }
+
+    float32[9] $vertices = [-0.6f, -0.6f, 0.0f, 0.6f, -0.6f, 0.0f, -0.6f, 0.6f, 0.0f];
+    uint32[3] $indices = [0, 1, 2];
+    Buffer $vb = Buffer($device, BUFFER_RAY_INPUT, ptr<const uint8>(&$vertices) as ptr<const uint8>, 36 as uint64);
+    Buffer $ib = Buffer($device, BUFFER_RAY_INPUT, ptr<const uint8>(&$indices) as ptr<const uint8>, 12 as uint64);
+
+    BlasDesc $bottom = BlasDesc();
+    $bottom->add(RayTriangles($vertices: $vb, $vertexCount: 3, $indices: $ib, $triangles: 1));
+    AccelSizes $bottomSizes = $device->accelSizes($bottom);
+    assert($bottomSizes->bytes > 0, 'ray: bottom level size');
+    AccelStructure $blas = AccelStructure($device, .bottom, $bottomSizes->bytes, 'check.blas');
+    assert($blas->address() != 0, 'ray: bottom level address');
+
+    // one native instance row: identity rotation, 1 m along +z, user id 7, every mask bit
+    uint32 $rowBytes = $device->limits()->rayInstanceBytes;
+    uint64[9] $row;
+    int32 $z = 0;
+    while ($z < 9) {
+        $row[$z] = 0;
+        $z++;
+    }
+
+    unsafe {
+        // one row, written as floats, words and quads at the offsets each backend documents
+        $floats = ptr<uint64>(&$row[0]) as ptr<float32>;
+        $words = ptr<uint64>(&$row[0]) as ptr<uint32>;
+        $quads = ptr<uint64>(&$row[0]);
+        if ($device->limits()->rayRowLayout == RayRowLayout::columnMajor) {
+            // Metal: column-major packed 4x3, options, mask, table offset, user id, resource id
+            $floats:$[0] = 1.0f;
+            $floats:$[4] = 1.0f;
+            $floats:$[8] = 1.0f;
+            $floats:$[11] = 1.0f;
+            $words:$[13] = 0xFF;
+            $words:$[15] = 7;
+            $quads:$[8] = $blas->address();
+        } else {
+            // Vulkan: row-major 3x4, custom index 24 | mask 8, table offset 24 | flags 8, address
+            $floats:$[0] = 1.0f;
+            $floats:$[5] = 1.0f;
+            $floats:$[10] = 1.0f;
+            $floats:$[11] = 1.0f;
+            $words:$[12] = (7 as uint32) | ((0xFF as uint32) << 24);
+            $quads:$[7] = $blas->address();
+        }
+    }
+
+    Buffer $instances = Buffer($device, BUFFER_RAY_INPUT, ptr<const uint64>(&$row[0]) as ptr<const uint8>, $rowBytes as uint64);
+    TlasDesc $top = TlasDesc($instances: $instances, $capacity: 1);
+    AccelSizes $topSizes = $device->accelSizes($top);
+    AccelStructure $tlas = AccelStructure($device, .top, $topSizes->bytes, 'check.tlas');
+
+    uint64 $scratchBytes = $bottomSizes->buildScratch;
+    if ($topSizes->buildScratch > $scratchBytes) {
+        $scratchBytes = $topSizes->buildScratch;
+    }
+
+    Buffer $scratch = Buffer($device, BufferDesc(BUFFER_RAY_SCRATCH, $scratchBytes, 'check.scratch'));
+
+    // at load: its own command buffer, submitted and waited by endAccel
+    AccelEncoder $build = $device->beginAccel();
+    $build->build($blas, $bottom, $scratch);
+    $build->barrier();
+    $build->build($tlas, $top, $scratch);
+    $build->endAccel();
+
+    TextureDesc $desc = TextureDesc($format: .r32f, $width: 8, $height: 8);
+    $desc->usage = TEXTURE_SAMPLED | TEXTURE_STORAGE | TEXTURE_TRANSFER_SRC;
+    Texture $hits = Texture($device, 'check.hits', $desc);
+
+    $gpu->runFrame(function(Pipeline $p) : void {
+        $p->add(CallbackPass(
+            'ray-trace',
+            setup: function(Pipeline $pipe, Frame $frame, IoSink $io) : void {
+            },
+            execute: function(RenderContext $ctx) : status<PipelineError> {
+                $ctx->device->transitionTexture($hits, .storage);
+                ComputeEncoder $enc = $ctx->beginCompute();
+                $enc->setKernel($kernel);
+                $enc->bindAccel($tlas);
+                $enc->bindStorageTexture(0, $hits);
+                $enc->dispatch(8, 8);
+                $enc->endCompute();
+                $ctx->device->transitionTexture($hits, .shaderRead);
+                return .ok;
+            }
+        ));
+    });
+
+    array<uint8> $bytes = guard $device->readbackTexture($hits, 0, 0) else ($e) {
+        die($e->message());
+    }
+    assert($bytes->count() == 256, 'ray: 8 x 8 r32f readback');
+    // the readback is 64 floats, handed out as bytes
+    unsafe {
+        $t = ptr<uint8>(&$bytes[0]) as ptr<float32>;
+        int32 $hitCount = 0;
+        int32 $i = 0;
+        while ($i < 64) {
+            float32 $d = $t:$[$i];
+            if ($d >= 0.0f) {
+                assert($d > 1.99f && $d < 2.01f, 'ray: a hit is 2 m away');
+                $hitCount++;
+            }
+
+            $i++;
+        }
+
+        assert($hitCount == 43, 'ray: 43 of 64 rays hit the triangle');
+        // the lower left texel is inside the triangle, the upper right outside
+        assert($t:$[0] > 1.99f, 'ray: lower left hits');
+        assert($t:$[63] < 0.0f, 'ray: upper right misses');
+    }
+
+    $hits->destroy();
+    $scratch->destroy();
+    $tlas->destroy();
+    $blas->destroy();
+    $instances->destroy();
+    $ib->destroy();
+    $vb->destroy();
+    echo 'ray: 43 hits at 2 m';
+}

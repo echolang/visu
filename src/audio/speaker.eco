@@ -1,0 +1,360 @@
+/**
+ * Voices on an `ma::Engine` the app opened, beside its `MusicPlayer` and `Effects`. Lines are put in at a load,
+ * which decodes them whole; saying one afterwards allocates nothing. One is said at a time, what is asked for
+ * meanwhile waits its turn, and music and effects step back for as long as somebody speaks.
+ *
+ * How far a line has come is counted from `update`, never asked of the sound. So without a device a line takes
+ * as long and shows the same words, and a story that waits for it goes on the same.
+ */
+
+namespace visu::audio;
+
+/**
+ * Lines that may wait for their turn. One more is dropped.
+ */
+private const usize SPEAKER_QUEUE = 8;
+
+/**
+ * Seconds of quiet between two lines.
+ */
+private const float32 SPEAKER_BREATH = 0.35f;
+
+/**
+ * What is left of the music and of the effects while somebody speaks, and seconds it takes them to step back.
+ */
+private const float32 DUCK_MUSIC = 0.3f;
+private const float32 DUCK_EFFECTS = 0.5f;
+private const float32 DUCK_SECONDS = 0.35f;
+
+private struct LoadedLine
+{
+    public SpokenLine $line;
+    public ma::Sound? $sound;
+}
+
+public class Speaker
+{
+    private ma::Engine? $engine;
+    private ma::SoundGroup? $group;
+    private MusicPlayer? $music;
+    private Effects? $effects;
+    private array<LoadedLine> $lines = array<LoadedLine>();
+    private map<string, int32> $ids = map<string, int32>();
+    private array<int32> $queue;
+
+    /**
+     * The line being said, -1 for none, and seconds into it. Below 0 it is about to begin.
+     */
+    private int32 $now = -1;
+    private float32 $at = 0.0f;
+    private bool $sounding = false;
+    private bool $held = false;
+    private float32 $loudness = 1.0f;
+
+    /**
+     * How far the rest has stepped back, 0 to 1.
+     */
+    private float32 $duck = 0.0f;
+    private string $nothing = '';
+
+    /**
+     * Without an engine it is only read.
+     */
+    public constructor(ma::Engine? $engine = null, music: MusicPlayer? $music = null, effects: Effects? $effects = null)
+    {
+        $this->engine = $engine;
+        $this->group = groupOf($engine);
+        $this->music = $music;
+        $this->effects = $effects;
+        $this->queue = arr::room<int32>(SPEAKER_QUEUE);
+    }
+
+    /**
+     * Have `$line` ready under `$id`, in place of the one that was. In a load. A recording that is not there is
+     * the failure; the line can be said all the same, and is read.
+     */
+    public function put(const string& $id, const SpokenLine& $line) : status<PlayerError>
+    {
+        LoadedLine $loaded = LoadedLine($line, null);
+        status<PlayerError> $out = .ok;
+        if ($this->engine != null && !$line->file->empty()) {
+            result<ma::Sound, PlayerError> $sound = $this->open($line->file);
+            if ($sound->failed()) {
+                $out = .error($sound->failure());
+            } else {
+                $loaded->sound = $sound->unwrap();
+            }
+        }
+
+        if ($this->ids->has($id)) {
+            int32 $i = $this->ids[$id];
+            if ($this->now == $i) {
+                $this->hush();
+            }
+
+            $this->lines[$i as usize] = $loaded;
+            return $out;
+        }
+
+        $this->ids[$id] = $this->lines->count() as int32;
+        $this->lines[] = $loaded;
+        return $out;
+    }
+
+    /**
+     * The number of line `$id`, what the others ask for. -1 for none.
+     */
+    public const function find(const string& $id) : int32
+    {
+        if (!$this->ids->has($id)) {
+            return -1;
+        }
+
+        return $this->ids[$id];
+    }
+
+    /**
+     * Say it when its turn comes. Nothing when it waits already.
+     */
+    public function say(int32 $line) : void
+    {
+        if ($line < 0 || $line as usize >= $this->lines->count() || $this->saying($line) || $this->queue->count() >= SPEAKER_QUEUE) {
+            return;
+        }
+
+        if ($this->now >= 0) {
+            $this->queue[] = $line;
+            return;
+        }
+
+        $this->begin($line, 0.0f);
+    }
+
+    /**
+     * Whether it is being said or waits for its turn.
+     */
+    public const function saying(int32 $line) : bool
+    {
+        if ($this->now == $line) {
+            return true;
+        }
+
+        foreach ($this->queue as $next) {
+            if ($next == $line) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public const function speaking() : bool
+    {
+        return $this->now >= 0;
+    }
+
+    /**
+     * The number of the line being said, -1 for none.
+     */
+    public const function line() : int32
+    {
+        return $this->now;
+    }
+
+    /**
+     * How far into it, seconds, for a face or a hand that goes with the voice. Below 0 it is about to begin.
+     */
+    public const function second() : float32
+    {
+        return $this->at;
+    }
+
+    /**
+     * Stop, and forget what waits.
+     */
+    public function hush() : void
+    {
+        $this->queue->clear();
+        $this->silence();
+        $this->now = -1;
+    }
+
+    /**
+     * Stand still in the middle of a word while the game does, and go on from there.
+     */
+    public function hold(bool $on) : void
+    {
+        if ($on == $this->held) {
+            return;
+        }
+
+        $this->held = $on;
+        ma::Sound $sound = guard $this->sound() else {
+            return;
+        }
+        if (!$this->sounding) {
+            return;
+        }
+
+        if ($on) {
+            $sound->stop();
+        } else {
+            $sound->start();
+        }
+    }
+
+    /**
+     * `$dt` seconds on. Once an update, held or not.
+     */
+    public function update(float32 $dt) : void
+    {
+        $this->stepBack($dt);
+        if ($this->held || $this->now < 0) {
+            return;
+        }
+
+        $this->at = $this->at + $dt;
+        if ($this->at >= 0.0f && !$this->sounding) {
+            $this->sounding = true;
+            $this->start();
+        }
+
+        if ($this->at < $this->lines[$this->now as usize]->line->seconds) {
+            return;
+        }
+
+        $this->silence();
+        $this->now = -1;
+        if (!$this->queue->empty()) {
+            int32 $next = $this->queue[0];
+            $this->queue->remove(0);
+            $this->begin($next, SPEAKER_BREATH);
+        }
+    }
+
+    /**
+     * The words to show now, empty when nobody speaks.
+     */
+    public const function words() : const string&
+    {
+        if ($this->now < 0) {
+            return $this->nothing;
+        }
+
+        const array<Caption>& $captions = $this->lines[$this->now as usize]->line->captions;
+        usize $i = $captions->count();
+        while ($i > 0) {
+            $i = $i - 1;
+            if ($captions[$i]->at <= $this->at) {
+                return $captions[$i]->text;
+            }
+        }
+
+        return $this->nothing;
+    }
+
+    /**
+     * Who says them.
+     */
+    public const function who() : const string&
+    {
+        if ($this->now < 0) {
+            return $this->nothing;
+        }
+
+        return $this->lines[$this->now as usize]->line->who;
+    }
+
+    /**
+     * 0 to 1, over every voice.
+     */
+    public function setVolume(float32 $volume) : void
+    {
+        $this->loudness = std::math::clamp($volume, 0.0f, 1.0f);
+        $this->group?->setVolume($this->loudness);
+    }
+
+    public const function volume() : float32
+    {
+        return $this->loudness;
+    }
+
+    private function begin(int32 $line, float32 $after) : void
+    {
+        $this->now = $line;
+        $this->at = 0.0f - $after;
+        $this->sounding = false;
+    }
+
+    private const function sound() : ma::Sound?
+    {
+        if ($this->now < 0) {
+            return null;
+        }
+
+        return $this->lines[$this->now as usize]->sound;
+    }
+
+    private function start() : void
+    {
+        ma::Sound $sound = guard $this->sound() else {
+            return;
+        }
+        $sound->seek(seconds: $this->lines[$this->now as usize]->line->from);
+        $sound->start();
+    }
+
+    private function silence() : void
+    {
+        $this->sound()?->stop();
+        $this->sounding = false;
+    }
+
+    private function stepBack(float32 $dt) : void
+    {
+        float32 $to = 0.0f;
+        // a voice that is turned off drowns in nothing
+        if ($this->now >= 0 && !$this->held && $this->loudness > 0.0f) {
+            $to = 1.0f;
+        }
+
+        if ($this->duck == $to) {
+            return;
+        }
+
+        float32 $step = $dt / DUCK_SECONDS;
+        $this->duck = $this->duck + std::math::clamp($to - $this->duck, 0.0f - $step, $step);
+        $this->music?->duck(1.0f - (1.0f - DUCK_MUSIC) * $this->duck);
+        $this->effects?->duck(1.0f - (1.0f - DUCK_EFFECTS) * $this->duck);
+    }
+
+    private function open(const string& $path) : result<ma::Sound, PlayerError>
+    {
+        ma::Engine $engine = guard $this->engine else {
+            return .error(.missingFile($path));
+        }
+        ma::SoundGroup $group = guard $this->group else {
+            return .error(.missingFile($path));
+        }
+        if (!std::fs::exists($path)->or(false)) {
+            return .error(.missingFile($path));
+        }
+
+        ma::SoundOptions $opt = ma::SoundOptions($decode: true, $noSpatialization: true);
+        ma::Sound $sound = guard $engine->sound($path, $opt, group: $group) else ($e) {
+            return .error(.engine($e));
+        }
+        return .ok($sound);
+    }
+}
+
+private function groupOf(ma::Engine? $engine) : ma::SoundGroup?
+{
+    ma::Engine $live = guard $engine else {
+        return null;
+    }
+    ma::SoundGroup $group = guard $live->group() else {
+        return null;
+    }
+    return $group;
+}

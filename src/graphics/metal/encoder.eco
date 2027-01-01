@@ -17,6 +17,11 @@ public class RenderEncoder : RenderEncoderProtocol
     private bool $pipelineSet;
     internal mtl::RenderCommandEncoder $enc;
     internal mtl::PixelFormat $depthFmt;
+
+    /**
+     * These targets' index in the device pipeline cache, resolved once at open.
+     */
+    private int32 $formatSet;
     private Topology $topology;
     private Buffer? $indexBuffer;
     private mtl::Buffer? $indexTransient;
@@ -53,6 +58,7 @@ public class RenderEncoder : RenderEncoderProtocol
         $this->pipelineSet = false;
         $this->enc = $enc;
         $this->depthFmt = $depthFmt;
+        $this->formatSet = $device->psoCache->formatSet($formats, $depthFmt->value());
         $this->topology = .triangles;
         $this->patchControlPoints = 0;
         $this->tessFactorOff = 0;
@@ -114,7 +120,7 @@ public class RenderEncoder : RenderEncoderProtocol
     public function setGpuPass(const GpuPass& $pass) : void
     {
         assert(!$this->ended, 'setGpuPass after endRender');
-        PipelineHandle $pso = metalGetPipeline($this->device, $pass, $this->formats, $this->depthFmt);
+        PipelineHandle $pso = metalGetPipeline($this->device, $pass, $this->formats, $this->depthFmt, $this->formatSet);
         mtl::RenderPipelineState $state = guard $pso->pipeline else {
             die('metal: pipeline handle is empty');
         }
@@ -245,6 +251,19 @@ public class RenderEncoder : RenderEncoderProtocol
         $this->enc->setFragmentBuffer($buf, $offset as uint32, index: $index);
     }
 
+    public function bindStorage(uint32 $slot, transient: TransientSlice $slice) : void
+    {
+        assert(!$this->ended, 'bindStorage after endRender');
+        assert($slot < STORAGE_SLOTS, 'storage slot');
+        assert($slice->frameSlot == $this->device->slot, 'transient from another frame');
+        mtl::Buffer $ring = guard $this->device->slots[$this->device->slot]->ring->buffer else {
+            die('metal: uniform ring is empty');
+        }
+        uint32 $index = METAL_STORAGE_BASE + $slot;
+        $this->enc->setVertexBuffer($ring, $slice->offset as uint32, index: $index);
+        $this->enc->setFragmentBuffer($ring, $slice->offset as uint32, index: $index);
+    }
+
     public function tessellateWith(ComputeProgram $kernel, uint32 $patchCount) : void
     {
         assert(!$this->ended, 'tessellateWith after endRender');
@@ -360,6 +379,70 @@ public class RenderEncoder : RenderEncoderProtocol
             $buf,
             $off,
             $n
+        );
+    }
+
+    public function drawIndirect(Buffer $arguments, uint64 $offset = 0) : void
+    {
+        assert(!$this->ended, 'drawIndirect after endRender');
+        assert($this->pipelineSet, 'drawIndirect before setGpuPass');
+        assert($this->topology != Topology::patches, 'drawIndirect: patches are not supported');
+        mtl::Buffer $args = guard $arguments->handle->buffer else {
+            die('metal: indirect buffer handle is empty');
+        }
+        $this->flushBindings();
+        $this->device->draws->drawIndirect($this->topology, $indexed: false);
+        $this->enc->drawPrimitives(mtlTopology($this->topology), indirect: $args, $offset);
+    }
+
+    public function bindTextureTable(TextureTable $table) : void
+    {
+        assert(!$this->ended, 'bindTextureTable after endRender');
+        $table->refresh();
+        MetalTextureTable $t = guard $table->handle->table else {
+            die('metal: texture table handle is empty');
+        }
+        $this->enc->setVertexBuffer($t->buffer, 0, index: METAL_TEXTURE_TABLE_SLOT);
+        $this->enc->setFragmentBuffer($t->buffer, 0, index: METAL_TEXTURE_TABLE_SLOT);
+        $this->enc->useResources($t->resident, .read, .vertexAndFragment);
+    }
+
+    public function bindAccel(AccelStructure $accel) : void
+    {
+        assert(!$this->ended, 'bindAccel after endRender');
+        assert($accel->kind == AccelKind::top, 'bindAccel takes a top level');
+        $this->enc->setFragmentAccelerationStructure(mtlAccel($accel), index: METAL_RAY_SLOT);
+    }
+
+    public function drawIndexedIndirect(Buffer $arguments, uint64 $offset = 0) : void
+    {
+        assert(!$this->ended, 'drawIndexedIndirect after endRender');
+        assert($this->pipelineSet, 'drawIndexedIndirect before setGpuPass');
+        assert($this->topology != Topology::patches, 'drawIndexedIndirect: patches are not supported');
+        mtl::Buffer $args = guard $arguments->handle->buffer else {
+            die('metal: indirect buffer handle is empty');
+        }
+        mtl::Buffer? $chosen = $this->indexTransient;
+
+        if ($chosen == null) {
+            Buffer $idx = guard $this->indexBuffer else {
+                die('drawIndexedIndirect without setIndexBuffer');
+            }
+            $chosen = $idx->handle->buffer;
+        }
+
+        mtl::Buffer $indices = guard $chosen else {
+            die('metal: index buffer handle is empty');
+        }
+        $this->flushBindings();
+        $this->device->draws->drawIndirect($this->topology, $indexed: true);
+        $this->enc->drawIndexedPrimitives(
+            mtlTopology($this->topology),
+            mtlIndexType($this->indexType),
+            $indices,
+            $this->indexOffset,
+            indirect: $args,
+            $offset
         );
     }
 

@@ -16,25 +16,34 @@ use std::io;
 use std::time;
 use visu::asset::{
     Assembly, AssetError, Assets, AudioClip, Blob, DirectoryStore, KIND_ASSEMBLY, KIND_BYTES,
-    KIND_MODEL, KIND_SOUND, KIND_TEXTURE, KIND_VMAT, PackStore, Vmat, decodeAssembly, decodeBytes,
-    decodeGpuTexture, decodeSound, decodeVmat
+    KIND_MODEL, KIND_SOUND, KIND_TEXTURE, KIND_VFX, KIND_VMAT, PackStore, Vfx, Vmat, decodeAssembly, decodeBytes,
+    decodeGpuTexture, decodeSound, decodeVfx, decodeVmat
 };
 use visu::graphics::{
-    BackbufferData, CameraOverrideData, ClearPass, ClearPassOptions, RenderContext, Device, DeviceError,
+    BackbufferData, CameraData, CameraOverrideData, ClearPass, ClearPassOptions, RenderContext, Device, DeviceError,
     Frame, FrameStatus, FullscreenTextureRenderer, Model, Pipeline, PipelineError, decodeModel,
     Pool, RenderTarget, SceneTargetData, ShaderCollection, TargetRef, Texture,
     TextureOptions, TextureRef
 };
-use visu::console::{DCaptureConsole, FlagConsole, GpuConsole, OverlayConsole, ProfileConsole};
-use visu::dcapture::{DCapture, DumpQueue};
+use visu::console::{DCaptureConsole, FlagConsole, GpuConsole, OverlayConsole, ProfileConsole, ShotConsole};
+use visu::dcapture::{DCapture, DumpQueue, Shots, StepRunner};
+#[if: os != windows && os != ios && !VISU_RELEASE]
+use visu::debugserver::{DebugContext, DebugServer};
+#[end]
 use visu::instrument::{DrawSource, Instruments, Overlay, ResourceSource, Sample};
 use visu::math::Vec2;
 use visu::os::{Window, WindowHints};
 use visu::os::input::{ContextMap, InputHub};
-use visu::runtime::{DebugConsole, EventLoop};
+use visu::devui::DevUi;
+use visu::runtime::{DebugConsole, EventLoop, changedLines};
 use visu::scene::Director;
 use visu::signal::Dispatcher;
-use visu::ui::Ui;
+use visu::ui::{UI_FONT, Ui};
+
+/**
+ * Milliseconds a resting run sleeps before it looks for a request again.
+ */
+private const int64 HOST_REST_SLICE = 20;
 
 public class Host
 {
@@ -52,6 +61,18 @@ public class Host
     public Instruments $instruments;
     public Ui? $ui;
     public DebugConsole? $console;
+    private DevUi? $devUi;
+
+    /**
+     * Panels round the picture (`lay`), null in every app that has none.
+     */
+    private DeskView? $desk = null;
+
+    /**
+     * `--flag devui.scene=true`: draw console and panels into the scene, headless too, so a dump
+     * has them. Only for looking at them.
+     */
+    private bool $devUiInScene;
     public int32 $frameIndex;
 
     /**
@@ -60,10 +81,56 @@ public class Host
     public int32 $tickIndex;
     public HostError $fail;
     public DumpQueue $dumps;
+
+    /**
+     * Pictures taken by hand, into the folder of `--flag shots=<context>`.
+     */
+    public Shots $shots;
+
+    private array<HostExtension> $extensions;
+
+    /**
+     * Applies dcapture steps, scripted or live: the one camera pin and click feed of the process.
+     */
+    public StepRunner $steps;
     public float32 $uiScale;
+
+    /**
+     * The share of the window's width and height a scene is shaded at, 0.25 to 1. The deferred renderer
+     * brings it back to the window's size; the UI always draws at that.
+     */
+    public float32 $renderScale = 1.0f;
+
+    /**
+     * Frames a second at most, 0 for no limit. A headless run knows none: it goes flat out while a script
+     * or a debug client wants frames, and rests in between (`IdlePace`).
+     */
+    public int32 $frameCap = 0;
+    private IdlePace $idle = IdlePace();
+    private std::time::instant $paced = std::time::instant::now();
     private DCapture? $script;
+    #[if: os != windows && os != ios && !VISU_RELEASE]
+    private DebugServer? $debugServer;
+    #[end]
     private FullscreenTextureRenderer $blit;
     private Overlay? $overlay;
+
+    /**
+     * The frame blackboard and the two graphs, kept across frames: each frame clears and
+     * refills them, so building the graph allocates nothing once its passes have been seen.
+     * Cleared again after present, so nothing the frame published outlives it.
+     */
+    private Frame $frame;
+    private Pipeline $scenePipe;
+    private Pipeline? $presentPipe;
+    private HostPassData? $hostPass;
+    private SceneTargetData? $sceneTargetData;
+
+    /**
+     * The display last applied (`display`), valid once `displayed` is set.
+     */
+    private Display $shown;
+    private bool $displayed;
 
     public constructor(HostConfig $config, Services $services)
     {
@@ -74,10 +141,17 @@ public class Host
             $dcapture->configure($config);
         }
 
+        applyDebugServerFlags($config);
         $services->once(function(Services $s) : DumpQueue {
             return DumpQueue('var/dcapture');
         });
         $this->dumps = $services->get<DumpQueue>();
+        $this->steps = StepRunner();
+        $this->shots = Shots(shotsRoot($services));
+        $this->extensions = array<HostExtension>();
+        #[if: os != windows && os != ios && !VISU_RELEASE]
+        $this->debugServer = null;
+        #[end]
         $this->tickIndex = 0;
         $this->config = $config;
         $this->uiScale = $config->uiScale;
@@ -90,6 +164,13 @@ public class Host
             hostHints($config)
         );
         $this->pool = Pool($this->device);
+        $this->frame = Frame();
+        $this->scenePipe = Pipeline($this->pool, $this->frame);
+        $this->presentPipe = null;
+        $this->hostPass = null;
+        $this->sceneTargetData = null;
+        $this->shown = Display();
+        $this->displayed = false;
         $this->dispatcher = Dispatcher();
         $this->input = InputHub($this->window, $this->dispatcher);
         $this->inputContext = ContextMap($this->dispatcher, $this->input);
@@ -107,6 +188,8 @@ public class Host
         $this->blit = FullscreenTextureRenderer();
         $this->overlay = null;
         $this->console = null;
+        $this->devUi = null;
+        $this->devUiInScene = false;
     }
 
     public function initialize() : status<HostError>
@@ -127,6 +210,8 @@ public class Host
         $this->bootOverlay();
         $this->bootUi();
         $this->bootConsole();
+        $this->bootShots();
+        $this->bootDebugServer();
         if ($this->config->deferAssets) {
             if ($this->fail->failed()) {
                 return .error($this->fail);
@@ -157,6 +242,7 @@ public class Host
         $this->events->tick();
         $this->tickIndex = $this->tickIndex + 1;
         $this->advanceDCapture();
+        $this->steps->hand($this->input, $this->window);
     }
 
     public const function overlayEnabled() : bool
@@ -166,6 +252,32 @@ public class Host
         }
 
         return $overlay->enabled;
+    }
+
+    /**
+     * Apply `$d`: vsync, then (with a window to change) the window mode and size. The same
+     * display as the last one does nothing. Headless runs take only the vsync.
+     */
+    public function display(const Display& $d) : void
+    {
+        if ($this->displayed && $this->shown->same($d)) {
+            return;
+        }
+
+        $this->window->setVsync($d->vsync);
+        #[if: os != ios]
+        if (!$this->config->headless) {
+            if ($d->fullscreen) {
+                $this->window->setFullscreen($d->width, $d->height, $d->refresh);
+            } else {
+                Vec2 $pos = $this->window->position();
+                $this->window->setWindowed($d->width, $d->height, $pos->x as int32, $pos->y as int32);
+            }
+        }
+        #[end]
+
+        $this->shown = $d;
+        $this->displayed = true;
     }
 
     public function setOverlayEnabled(bool $on) : void
@@ -214,10 +326,67 @@ public class Host
             return;
         }
 
-        function<void()> $after = guard $afterPresent else {
+        function<void()>? $then = $afterPresent;
+        if ($then != null) {
+            function<void()> $after = guard $then;
+            $after();
+        }
+
+        $this->pace();
+    }
+
+    /**
+     * Sleep out what is left of the frame under `frameCap`.
+     */
+    private function pace() : void
+    {
+        if ($this->frameCap > 0 && !$this->config->headless) {
+            float64 $left = 1000.0 / $this->frameCap as float64 - (std::time::instant::now() - $this->paced)->as_nanos() as float64 / 1000000.0;
+            if ($left >= 1.0) {
+                std::thread::sleep($left as int64);
+            }
+        }
+
+        $this->rest();
+        $this->paced = std::time::instant::now();
+    }
+
+    /**
+     * Sleep out the frame of a headless run that waits for a debug client, in slices, so a request is
+     * answered at once. Any other run never rests here.
+     */
+    private function rest() : void
+    {
+        #[if: os != windows && os != ios && !VISU_RELEASE]
+        if (!$this->config->headless || $this->config->maxFrames != null) {
             return;
         }
-        $after();
+        DebugServer $server = guard $this->debugServer else {
+            return;
+        }
+
+        bool $busy = $server->pending() || $server->parked() || $this->steps->playing() || ($this->script?->busy() ?? false);
+        int64 $budget = $this->idle->budget($busy);
+        int64 $slept = 0;
+        while ($slept < $budget && !$server->pending()) {
+            std::thread::sleep(HOST_REST_SLICE);
+            $slept = $slept + HOST_REST_SLICE;
+        }
+        #[end]
+    }
+
+    /**
+     * Give the window to `$desk`, which leaves the scene a part of it.
+     */
+    public function lay(Desk $desk) : status<HostError>
+    {
+        Paths $paths = $this->services->get<Paths>();
+        DeskView $view = guard DeskView::load($desk, $this->device, $this->input, visu::ui::resolveFontDir($paths->fontDir(with: UI_FONT))) else ($e) {
+            return .error(.ui($e));
+        }
+        $this->desk?->destroy();
+        $this->desk = $view;
+        return .ok;
     }
 
     /**
@@ -239,7 +408,7 @@ public class Host
     }
 
     /**
-     * Record and present one frame. Locals (pipeline, frame, texture refs) drop before
+     * Record and present one frame. The passes and the blackboard's facts are dropped before
      * the caller runs afterPresent, so a scene switch can destroy GPU objects.
      */
     private function buildAndPresent(
@@ -250,20 +419,79 @@ public class Host
     {
         profiler()->bindFrame($this->device->frameIndex(), $this->frameIndex);
         visu::profile::begin('build');
-        Frame $frame = Frame();
-        Pipeline $scenePipe = Pipeline($this->pool, $frame);
+        Frame $frame = $this->frame;
+        Pipeline $scenePipe = $this->scenePipe;
+        $frame->clear();
+        $scenePipe->reset();
         RenderContext $ctx = RenderContext($this->device, $scenePipe, $frame, $this->pool, $compensation);
         TargetRef $sceneTarget = $this->sceneTarget($scenePipe);
         $sceneTarget->depthStencil = $this->config->sceneDepth;
         TextureRef $color = $scenePipe->createColor($sceneTarget, $this->config->colorName, TextureOptions());
-        $frame->set(HostPassData($sceneTarget, $color));
-        $frame->set(SceneTargetData($sceneTarget));
+        $this->publishSceneTarget($frame, $sceneTarget, $color);
         $this->publishCameraOverride($frame);
         $scenePipe->add(ClearPass($sceneTarget, ClearPassOptions(color: $this->config->clearColor)));
         $scene($ctx, $sceneTarget);
         $this->addUi($scenePipe, $sceneTarget, $ui);
+        if ($this->devUiInScene) {
+            $this->addDevUi($scenePipe, $sceneTarget);
+        }
         visu::profile::end();
-        return $this->finishFrame($scenePipe, $frame, $color, $compensation);
+        bool $presented = $this->finishFrame($scenePipe, $frame, $color, $compensation);
+        $frame->clear();
+        $scenePipe->release();
+        Pipeline? $present = $this->presentPipe;
+        if ($present != null) {
+            Pipeline $held = guard $present;
+            $held->release();
+        }
+
+        return $presented;
+    }
+
+    /**
+     * The scene target facts. Their refs are the pipeline's cached ones, so the facts are built
+     * once and republished.
+     */
+    private function publishSceneTarget(Frame $frame, TargetRef $target, TextureRef $color) : void
+    {
+        HostPassData $pass = guard $this->hostPass else {
+            HostPassData $fresh = HostPassData($target, $color);
+            $this->hostPass = $fresh;
+            $frame->set($fresh);
+            $this->publishSceneTargetData($frame, $target);
+            return;
+        }
+        $pass->renderTarget = $target;
+        $pass->outputTexture = $color;
+        $frame->set($pass);
+        $this->publishSceneTargetData($frame, $target);
+    }
+
+    private function publishSceneTargetData(Frame $frame, TargetRef $target) : void
+    {
+        SceneTargetData $data = guard $this->sceneTargetData else {
+            SceneTargetData $fresh = SceneTargetData($target);
+            $fresh->scale = $this->renderScale;
+            $this->sceneTargetData = $fresh;
+            $frame->set($fresh);
+            return;
+        }
+        $data->scale = $this->renderScale;
+        $frame->set($data);
+    }
+
+    /**
+     * The present graph for this frame, ending on `$window`.
+     */
+    private function presentPipeline(RenderTarget $window) : Pipeline
+    {
+        Pipeline $held = guard $this->presentPipe else {
+            Pipeline $fresh = Pipeline($this->pool, $this->frame, $window);
+            $this->presentPipe = $fresh;
+            return $fresh;
+        }
+        $held->reset($window);
+        return $held;
     }
 
     public const function shouldStop() : bool
@@ -284,7 +512,24 @@ public class Host
 
     public function destroy() : void
     {
+        #[if: os != windows && os != ios && !VISU_RELEASE]
+        // every request in flight answers 503 before anything it could touch goes away
+        DebugServer? $maybeServer = $this->debugServer;
+        if ($maybeServer != null) {
+            DebugServer $server = guard $maybeServer;
+            $server->stop();
+            $this->debugServer = null;
+        }
+        #[end]
+
+        // the physics scheduler's idle workers are threads inside this code: stop them before it unloads
+        bt::shutdown();
+
         $this->device->waitIdle();
+        foreach ($this->extensions as &$extension) {
+            $extension->close();
+        }
+
         // frames still waiting for GPU spans complete without them so a dcapture profile step is never lost
         Profiler $prof = profiler();
         $prof->mergeGpu();
@@ -314,6 +559,15 @@ public class Host
             $this->overlay = null;
         }
 
+        $this->desk?->destroy();
+        $this->desk = null;
+        DevUi? $maybePanels = $this->devUi;
+        if ($maybePanels != null) {
+            DevUi $panels = guard $maybePanels;
+            $panels->destroy();
+            $this->devUi = null;
+        }
+
         DebugConsole? $maybeConsole = $this->console;
 
         if ($maybeConsole != null) {
@@ -329,6 +583,10 @@ public class Host
         $this->device->releaseRetired();
         $this->window->destroy();
         $this->device->shutdown();
+        // last, so it stands at the end of the terminal
+        foreach ($this->shots->report() as const &$line) {
+            info($line);
+        }
     }
 
     private function sceneTarget(Pipeline $pipeline) : TargetRef
@@ -340,8 +598,15 @@ public class Host
 
         int32 $w = $this->window->framebufferWidth();
         int32 $h = $this->window->framebufferHeight();
-        TargetRef $ref = $pipeline->createTarget($this->config->targetName, $w, $h);
         float32 $s = $this->device->contentsScale() as float32;
+        if ($this->desk != null) {
+            DeskView $desk = guard $this->desk;
+            Vec2 $part = $desk->pixels($w, $h, $s);
+            $w = $part->x as int32;
+            $h = $part->y as int32;
+        }
+
+        TargetRef $ref = $pipeline->createTarget($this->config->targetName, $w, $h);
         $ref->contentScaleX = $s;
         $ref->contentScaleY = $s;
         return $ref;
@@ -357,6 +622,7 @@ public class Host
         }
         float32 $dpi = $scene->contentScaleX;
         visu::profile::begin('ui');
+        $ui->block($this->desk != null || ($this->devUi?->hovered() ?? false) || ($this->shots->note?->open() ?? false));
         $ui->beginFrame(
             Vec2($scene->width as float32, $scene->height as float32),
             $dpi,
@@ -366,6 +632,31 @@ public class Host
         $ui->endFrame();
         visu::profile::end();
         $ui->pass($pipeline, $scene);
+    }
+
+    /**
+     * The tweak panels, and the console over them.
+     */
+    private function addDevUi(Pipeline $pipeline, TargetRef $target) : void
+    {
+        DebugConsole $console = guard $this->console else {
+            return;
+        }
+        DevUi? $panels = $this->devUi;
+        if ($panels != null) {
+            DevUi $devUi = guard $panels;
+            $devUi->attachPass($pipeline, $target, $console, $this->uiScale);
+        }
+
+        $console->attachPass($pipeline, $target);
+    }
+
+    /**
+     * Let `$extension` in on every frame from now on, in the order they were added. Before the first one.
+     */
+    public function extend(HostExtension $extension) : void
+    {
+        $this->extensions[] = $extension;
     }
 
     private function finishFrame(
@@ -384,30 +675,46 @@ public class Host
             $this->instruments->noteRender((time::instant::now() - $t0)->as_nanos() as float64);
             return $this->finishPresent($frame, $exec, false);
         }
+        foreach ($this->extensions as &$extension) {
+            $extension->afterScene($color, $this->pool);
+        }
 
         RenderTarget $windowRt = $this->window->renderTarget();
-        Pipeline $presentPipe = Pipeline($this->pool, $frame, $windowRt);
+        Pipeline $presentPipe = $this->presentPipeline($windowRt);
         BackbufferData $back = $frame->get<BackbufferData>();
         Texture $sceneColor = guard $this->pool->getTexture($color) else ($e) {
             $this->instruments->noteRender((time::instant::now() - $t0)->as_nanos() as float64);
             return $this->finishPresent($frame, .error(.pool($e)), false);
         }
-        TextureRef $src = $presentPipe->importTexture($color->name, $sceneColor);
+        TextureRef $src = $color;
+        if ($this->desk != null) {
+            DeskView $desk = guard $this->desk;
+            $desk->ui->block(($this->devUi?->hovered() ?? false) || ($this->shots->note?->open() ?? false));
+            $src = $desk->compose($presentPipe, $this->blit, $sceneColor, $back->target);
+        } else {
+            $src = $presentPipe->importTexture($color->name, $sceneColor);
+        }
+
         $presentPipe->add(ClearPass($back->target, ClearPassOptions()));
         $this->blit->pass($presentPipe, $back->target, $src);
-        Sample $sample = $this->instruments->sample();
         Overlay? $maybeOverlay = $this->overlay;
 
         if ($maybeOverlay != null) {
             Overlay $overlay = guard $maybeOverlay;
-            $overlay->pass($presentPipe, $back->target, $sample);
+            if ($overlay->enabled) {
+                // the collapsed HUD reads the loop line only; the tab mail is built for the panel
+                Sample $sample = $this->instruments->sample(tabs: $overlay->expanded);
+                $overlay->pass($presentPipe, $back->target, $sample);
+            } else {
+                $this->instruments->skip();
+                $overlay->idle();
+            }
+        } else {
+            $this->instruments->skip();
         }
 
-        DebugConsole? $maybeConsole = $this->console;
-
-        if ($maybeConsole != null) {
-            DebugConsole $console = guard $maybeConsole;
-            $console->attachPass($presentPipe, $back->target);
+        if (!$this->devUiInScene) {
+            $this->addDevUi($presentPipe, $back->target);
         }
 
         visu::profile::begin('present');
@@ -428,6 +735,10 @@ public class Host
 
         bool $presented = $this->present();
         visu::profile::end();
+        foreach ($this->extensions as &$extension) {
+            $extension->settle();
+        }
+
         $this->publishProfiles();
         guard $exec else ($e) {
             if (!$this->fail->failed()) {
@@ -445,6 +756,14 @@ public class Host
         $this->inputContext->endFrame();
         $this->frameIndex = $this->frameIndex + 1;
         $this->dumps->afterPresent($frame, $this->pool, $this->window, $this->frameIndex - 1, $this->tickIndex);
+        $this->shots->afterPresent($frame, $this->pool);
+        #[if: os != windows && os != ios && !VISU_RELEASE]
+        DebugServer? $maybeServer = $this->debugServer;
+        if ($maybeServer != null) {
+            DebugServer $server = guard $maybeServer;
+            $server->afterPresent($frame, $this->pool, $this->window, $this->frameIndex - 1, $this->tickIndex);
+        }
+        #[end]
         return true;
     }
 
@@ -461,25 +780,79 @@ public class Host
             FrameProfile $f = guard $done;
             $this->instruments->noteProfile($f, $prof->stats);
             $this->dumps->noteProfile($f, $prof->stats);
+            #[if: os != windows && os != ios && !VISU_RELEASE]
+            DebugServer? $maybeServer = $this->debugServer;
+            if ($maybeServer != null) {
+                DebugServer $server = guard $maybeServer;
+                $server->noteProfile($f, $prof->stats);
+            }
+            #[end]
             $done = $prof->complete();
         }
     }
 
+    /**
+     * Fire the script's due steps, answer the live debug requests, then feed a pending click.
+     */
     private function advanceDCapture() : void
     {
-        DCapture $dcapture = guard $this->script else {
+        $this->steps->at($this->frameIndex, $this->tickIndex);
+        DCapture? $maybeScript = $this->script;
+        if ($maybeScript != null) {
+            DCapture $dcapture = guard $maybeScript;
+            $dcapture->advance($this->frameIndex, $this->tickIndex, $this->console, $this->steps);
+        }
+
+        $this->drainDebugServer();
+        $this->steps->feed($this->input, $this->window);
+    }
+
+    private function drainDebugServer() : void
+    {
+        #[if: os != windows && os != ios && !VISU_RELEASE]
+        DebugServer $server = guard $this->debugServer else {
             return;
         }
-        $dcapture->advance($this->frameIndex, $this->tickIndex, $this->console);
-        $dcapture->feed($this->input, $this->window);
+        if ($server->parked()) {
+            $server->expire();
+        }
+
+        if (!$server->pending()) {
+            return;
+        }
+
+        visu::profile::begin('debugserver');
+        DebugContext $ctx = DebugContext($this->console, $this->steps, $this->frameIndex, $this->tickIndex);
+        $ctx->width = $this->window->framebufferWidth();
+        $ctx->height = $this->window->framebufferHeight();
+        $ctx->windowWidth = $this->config->width;
+        $ctx->windowHeight = $this->config->height;
+        $ctx->scripted = $this->script != null;
+        $server->drain($ctx);
+        visu::profile::end();
+        #[end]
+    }
+
+    private function bootDebugServer() : void
+    {
+        #[if: os != windows && os != ios && !VISU_RELEASE]
+        if ($this->config->debugPort <= 0) {
+            return;
+        }
+
+        DebugServer $server = DebugServer($this->config->debugHost, $this->config->debugPort, $this->dumps);
+        guard $server->start() else ($e) {
+            info($e->message());
+            return;
+        }
+        $this->debugServer = $server;
+        $this->idle->fps = flags()->int('headless.idlefps', IDLE_FPS as int64) as int32;
+        #[end]
     }
 
     private function publishCameraOverride(Frame $frame) : void
     {
-        DCapture $dcapture = guard $this->script else {
-            return;
-        }
-        CameraOverrideData $override = guard $dcapture->cameraOverride() else {
+        CameraOverrideData $override = guard $this->steps->cameraOverride() else {
             return;
         }
         $frame->set($override);
@@ -515,12 +888,19 @@ public class Host
 
         Ui $ui = Ui($this->device, $this->input);
         Paths $paths = $this->services->get<Paths>();
-        string $dir = visu::ui::resolveFontDir($paths->resourcesFont);
+        string $dir = visu::ui::resolveFontDir($paths->fontDir(with: UI_FONT));
         guard $ui->load($dir) else ($e) {
             $ui->destroy();
             $this->fail = .ui($e);
             return;
         }
+        if (!$this->config->displayFont->empty()) {
+            status<visu::ui::UiError> $font = $ui->loadDisplay($paths->font($this->config->displayFont));
+            if ($font->failed()) {
+                info("ui: no display font: {$font->failure()}");
+            }
+        }
+
         $this->ui = $ui;
     }
 
@@ -547,41 +927,81 @@ public class Host
         }
 
         DebugConsole $console = DebugConsole($this->dispatcher, $this->input);
-        if (!$this->config->headless) {
+        $this->devUiInScene = flags()->bool('devui.scene', false);
+        if (!$this->config->headless || $this->devUiInScene) {
             loadConsoleOverlay($console, $this->device);
+            Paths $paths = $this->services->get<Paths>();
+            $this->devUi = DevUi($this->device, $this->input, visu::ui::resolveFontDir($paths->fontDir(with: UI_FONT)));
         }
 
-        FlagConsole $flagVerbs = FlagConsole();
-        $flagVerbs->registerConsoleCommands($console->registry);
-        GpuConsole $gpuVerbs = GpuConsole($this->device, $this->pool);
-        $gpuVerbs->registerConsoleCommands($console->registry);
-        DCaptureConsole $verbs = DCaptureConsole($this->dumps, $this->script);
-        $verbs->registerConsoleCommands($console->registry);
-        ProfileConsole $profileVerbs = ProfileConsole(profiler(), $this->dumps);
-        $profileVerbs->registerConsoleCommands($console->registry);
+        $console->declare(FlagConsole());
+        $console->declare(GpuConsole($this->device, $this->pool));
+        $console->declare(DCaptureConsole($this->dumps, $this->script));
+        $console->declare(ProfileConsole(profiler(), $this->dumps));
         Overlay? $maybeOverlay = $this->overlay;
         if ($maybeOverlay != null) {
             Overlay $hud = guard $maybeOverlay;
-            OverlayConsole $metrics = OverlayConsole($hud);
-            $metrics->registerConsoleCommands($console->registry);
+            $console->declare(OverlayConsole($hud));
         }
 
         $this->console = $console;
     }
 
+    private function bootShots() : void
+    {
+        $this->shots->open(flags()->str('shots', ''));
+        $this->shots->listen($this->dispatcher);
+        Ui? $ui = $this->ui;
+        DebugConsole? $console = $this->console;
+        $this->shots->typing = function() : bool {
+            return ($ui?->typing() ?? false) || ($console?->yields ?? false);
+        };
+        DevUi? $panels = $this->devUi;
+        $this->shots->said = function(string $text) : void {
+            $panels?->say($text);
+        };
+        if ($panels != null) {
+            DevUi $shown = guard $panels;
+            $this->shots->askRemarks($this->input, $this->dispatcher);
+            $shown->note = $this->shots->note;
+        }
+
+        if ($console != null) {
+            DebugConsole $c = guard $console;
+            $c->declare(ShotConsole($this->shots));
+        }
+
+        $this->shots->witness('host', function(CameraData? $seen) : json::Value {
+            return shotSettings($console);
+        });
+    }
+
     public function scanShaders() : status<HostError>
     {
         string $dir = $this->shaders->loader->directory;
-        bool $here = guard io::exists($dir) else ($e) {
+        bool $here = guard std::fs::exists($dir) else ($e) {
             return .error(.shader(.scan($dir, $e->message())));
         }
 
-        if (!$here) {
-            return .ok;
+        if ($here) {
+            guard $this->shaders->scan() else ($e) {
+                return .error(.shader($e));
+            }
         }
 
-        guard $this->shaders->scan() else ($e) {
-            return .error(.shader($e));
+        Paths $paths = guard $this->services->find<Paths>() else {
+            return .ok;
+        }
+        // the app's own tree is the collection's
+        for (usize $i = 0; $i + 1 < $paths->mounts->count(); $i++) {
+            string $tree = $paths->mounts[$i]->shader;
+            if (!onDisk($tree)) {
+                continue;
+            }
+
+            guard $this->shaders->mount($tree) else ($e) {
+                return .error(.shader($e));
+            }
         }
 
         return .ok;
@@ -601,6 +1021,9 @@ public class Host
         $this->assets->register(KIND_VMAT, function(Assets $a, Blob $b) : result<Vmat, AssetError> {
             return decodeVmat($a, $b);
         });
+        $this->assets->register(KIND_VFX, function(Assets $a, Blob $b) : result<Vfx, AssetError> {
+            return decodeVfx($a, $b);
+        });
         $this->assets->register(KIND_ASSEMBLY, function(Assets $a, Blob $b) : result<Assembly, AssetError> {
             return decodeAssembly($a, $b);
         });
@@ -612,25 +1035,32 @@ public class Host
             return .ok;
         }
 
-        guard $this->mountPackDir($p->resourcesPack) else ($e) {
-            return .error($e);
+        // the uppermost layer first, and in a layer what was cooked last before a pack from some time ago
+        for (usize $i = $p->mounts->count(); $i > 0; $i--) {
+            Mount $mount = $p->mounts[$i - 1];
+            $this->assets->cover($mount->name, $mount->covers);
+            guard $this->mountCookedDir($mount) else ($e) {
+                return .error($e);
+            }
+            guard $this->mountPackDir($mount) else ($e) {
+                return .error($e);
+            }
         }
-        guard $this->mountCookedDir($p->cache) else ($e) {
-            return .error($e);
-        }
+
         return .ok;
     }
 
-    private function mountPackDir(const string& $dir) : status<HostError>
+    private function mountPackDir(const Mount& $mount) : status<HostError>
     {
-        bool $here = guard io::exists($dir) else ($e) {
+        string $dir = $mount->pack;
+        bool $here = guard std::fs::exists($dir) else ($e) {
             return .error(.asset(.io($dir, $e->message())));
         }
         if (!$here) {
             return .ok;
         }
 
-        io::dir $d = guard io::opendir($dir) else ($e) {
+        std::fs::dir $d = guard std::fs::opendir($dir) else ($e) {
             return .error(.asset(.io($dir, $e->message())));
         }
 
@@ -643,10 +1073,10 @@ public class Host
                 continue;
             }
 
-            PackStore $pack = guard PackStore::open($entry->path()) else ($e) {
+            PackStore $pack = guard PackStore::open($entry->path()->string()) else ($e) {
                 return .error(.asset($e));
             }
-            guard $this->assets->mount($pack) else ($e) {
+            guard $this->assets->mount($pack, layer: $mount->name) else ($e) {
                 return .error(.asset($e));
             }
         }
@@ -654,12 +1084,12 @@ public class Host
         return .ok;
     }
 
-    private function mountCookedDir(const string& $cache) : status<HostError>
+    private function mountCookedDir(const Mount& $mount) : status<HostError>
     {
-        string $ds = env::DS;
-        string $dir = "{$cache}{$ds}asset";
+        string $ds = std::fs::DS;
+        string $dir = $mount->cooked;
         string $cat = "{$dir}{$ds}catalog.vcat";
-        bool $here = guard io::exists($cat) else ($e) {
+        bool $here = guard std::fs::exists($cat) else ($e) {
             return .error(.asset(.io($cat, $e->message())));
         }
         if (!$here) {
@@ -669,11 +1099,34 @@ public class Host
         DirectoryStore $store = guard DirectoryStore::open($dir) else ($e) {
             return .error(.asset($e));
         }
-        guard $this->assets->mount($store) else ($e) {
+        guard $this->assets->mount($store, layer: $mount->name) else ($e) {
             return .error(.asset($e));
         }
         return .ok;
     }
+}
+
+/**
+ * `--flag debug.port=<port>` and `debug.host` onto the config (`debug.http` and `debug.http.host`
+ * still work, from before the server spoke tcp). A port turns the console on, since most of what
+ * a debug client does is a console line.
+ */
+internal function applyDebugServerFlags(HostConfig $config) : void
+{
+    #[if: os != windows && os != ios && !VISU_RELEASE]
+    Flags $bag = flags();
+    int64 $legacy = $bag->int('debug.http', $config->debugPort as int64);
+    int64 $port = $bag->int('debug.port', $legacy);
+    if ($port > 0 && $port < 65536) {
+        $config->debugPort = $port as int32;
+    }
+
+    string $host = $bag->str('debug.http.host', $config->debugHost);
+    $config->debugHost = $bag->str('debug.host', $host);
+    if ($config->debugPort > 0) {
+        $config->debugConsole = true;
+    }
+    #[end]
 }
 
 internal function loadConsoleOverlay(DebugConsole $console, Device $device) : void
@@ -701,10 +1154,43 @@ internal function hostHints(HostConfig $config) : WindowHints
     return $hints;
 }
 
+/**
+ * What this run was told: its flags, and the values changed on the console as lines that set them.
+ */
+private function shotSettings(DebugConsole? $console) : json::Value
+{
+    json::Value $given = json::object();
+    foreach (flags()->names() as const &$name) {
+        FlagValue $value = guard flags()->get($name) else {
+            continue;
+        }
+        $given[$name] = json::str($value->label());
+    }
+
+    json::Value $out = json::object();
+    $out['flags'] = $given;
+    if ($console != null) {
+        DebugConsole $c = guard $console;
+        $out['changed'] = json::Value::from(changedLines($c->verbs));
+    }
+
+    return $out;
+}
+
+internal function shotsRoot(Services $services) : string
+{
+    $ds = std::fs::DS;
+    Paths $paths = guard $services->find<Paths>() else {
+        return "var{$ds}shots";
+    }
+    return "{$paths->root}{$ds}var{$ds}shots";
+}
+
 internal function hostShaderDir(Services $services) : string
 {
     Paths $paths = guard $services->find<Paths>() else {
-        return env::cwd();
+        std::fs::path $cwd = guard env::cwd();
+        return $cwd->string();
     }
     return $paths->resourcesShader;
 }

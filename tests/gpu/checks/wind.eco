@@ -1,0 +1,180 @@
+/**
+ * The wind on the GPU: a post that sways leans from its foot as far as `Wind.leanAt` says and its
+ * shadow leans with it; one that does not sway, or any with the wind off, stands straight.
+ */
+
+use visu::asset::{Assets, CookedModel};
+use visu::components::StaticModel;
+use visu::ecs::{Entities, Entity};
+use visu::geo::{AABB, Pose, Transform};
+use visu::graphics::{
+    Camera, CameraData, DeferredRenderer, DirectionalLight, Material, Model, ModelBank, Pipeline, Projection,
+    RenderContext, ShadowQuality, TargetRef, Wind, buildModel
+};
+use visu::math::{Quat, Vec2, Vec3, radians};
+use visu::system::ModelSystem;
+
+/**
+ * Frames until what stands there and its shadow have settled.
+ */
+internal const int32 WIND_FRAMES = 4;
+
+internal class WindStage
+{
+    public GpuContext $gpu;
+    public Entities $world;
+    public Assets $assets;
+    public DeferredRenderer $renderer;
+    public ModelBank $bank;
+    public ModelSystem $models;
+    public Camera $camera;
+    public array<uint8> $pixels;
+
+    public constructor(GpuContext $gpu)
+    {
+        $this->gpu = $gpu;
+        $this->world = Entities();
+        $this->assets = Assets($gpu->device);
+        $this->renderer = DeferredRenderer($gpu->device);
+        $this->bank = ModelBank($gpu->device, $this->assets);
+        $this->camera = Camera(Projection::perspective);
+        $this->pixels = array<uint8>();
+        guard $this->renderer->load() else ($e) {
+            die($e->message());
+        }
+        // from over the eye's shoulder, so the post's shadow lies straight behind it
+        $this->renderer->sun = DirectionalLight(Vec3(0.0f, -1.0f, -1.0f), Vec3(1.0f), 3.0f);
+        $this->renderer->renderSkybox = false;
+        $this->renderer->shadows = ShadowQuality::medium();
+        $this->renderer->wind->heading = 0.0f;
+        $this->models = ModelSystem($this->bank, $this->renderer, AABB(Vec3(-60.0f), Vec3(60.0f)));
+        $this->renderer->attach($this->models);
+        $post = AABB(Vec3(-0.12f, 0.0f, -0.12f), Vec3(0.12f, 2.0f, 0.12f));
+        $this->stock('reed', $post, Vec3(0.8f, 0.0f, 0.0f), 0.2f);
+        $this->stock('post', $post, Vec3(0.8f, 0.0f, 0.0f), 0.0f);
+        $this->stock('floor', AABB(Vec3(-20.0f, -0.2f, -20.0f), Vec3(20.0f, 0.0f, 20.0f)), Vec3(0.0f, 0.8f, 0.0f), 0.0f);
+        $this->models->register($this->world);
+    }
+
+    private function stock(string $id, const AABB& $box, Vec3 $color, float32 $sway) : void
+    {
+        CookedModel $shape = boxModel('all', $box->min, $box->max);
+        $shape->sway = $sway;
+        Model $model = buildModel($this->assets, $id, $shape);
+        Material $m = Material(id: $id);
+        $m->diffuseColor = $color;
+        $model->materials[0] = $m;
+        $this->bank->adopt($model);
+    }
+
+    public function stand(string $id) : Entity
+    {
+        Entity $e = $this->world->create();
+        $this->world->attach($e, Transform());
+        $this->world->attach($e, StaticModel($id));
+        return $e;
+    }
+
+    /**
+     * Look from `$eye`, `$down` degrees under level, and keep the picture.
+     */
+    public function look(Vec3 $eye, float32 $down) : CameraData
+    {
+        $pose = Pose($eye, Quat(angleAxis: radians(-$down), Vec3(1.0f, 0.0f, 0.0f)), Vec3(1.0f));
+        for (int32 $i = 0; $i < WIND_FRAMES; $i++) {
+            drawWind($this, $pose);
+            $this->world->roll();
+        }
+        $this->pixels = $this->gpu->readOffscreen('wind');
+        return $this->camera->data($pose, 64, 64, 1.0f, 1.0f, 0.0f);
+    }
+
+    /**
+     * The middle column of what is `$shadow` (dark floor) or post (red) on row `$y`, which counts from the
+     * bottom as the readback does; -1 without any.
+     */
+    public const function middle(int32 $y, bool $shadow) : float32
+    {
+        float32 $sum = 0.0f;
+        float32 $all = 0.0f;
+        int32 $lit = 0;
+        for (int32 $x = 0; $x < 64; $x++) {
+            $lit = std::math::max($lit, $this->pixels[(($y * 64 + $x) * 4 + 1) as usize] as int32);
+        }
+        for (int32 $x = 0; $x < 64; $x++) {
+            int32 $r = $this->pixels[(($y * 64 + $x) * 4) as usize] as int32;
+            int32 $g = $this->pixels[(($y * 64 + $x) * 4 + 1) as usize] as int32;
+            bool $hit = $r > $g + 30;
+            if ($shadow) {
+                $hit = $g < $lit * 2 / 3;
+            }
+            if ($hit) {
+                $sum = $sum + ($x as float32) + 0.5f;
+                $all = $all + 1.0f;
+            }
+        }
+        if ($all == 0.0f) {
+            return -1.0f;
+        }
+        return $sum / $all;
+    }
+}
+
+private function drawWind(WindStage $stage, Pose $eye) : void
+{
+    $stage->gpu->runFrame(function(Pipeline $p, RenderContext $ctx) : void {
+        TargetRef $out = offscreen64($p, 'wind');
+        $ctx->frame->set($stage->camera->data($eye, 64, 64, 1.0f, 1.0f, 0.0f));
+        $stage->renderer->render($ctx, $out);
+    });
+}
+
+/**
+ * Whether what stands at `$at` shows within a pixel and a half of where it should.
+ */
+private function windMeets(WindStage $stage, const CameraData& $view, Vec3 $at, bool $shadow, string $what) : void
+{
+    Vec3 $want = guard $view->project($at);
+    float32 $x = $want->x * 64.0f;
+    float32 $got = $stage->middle(63 - (($want->y * 64.0f) as int32), $shadow);
+    echo "wind: {$what} at {$got:.1f}, wanted {$x:.1f}";
+    assert(std::math::abs($got - $x) < 1.5f, 'it stands where the wind puts it');
+}
+
+public function checkWind(GpuContext $gpu) : void
+{
+    WindStage $stage = WindStage($gpu);
+    Wind $wind = $stage->renderer->wind;
+    $stage->stand('floor');
+    Entity $reed = $stage->stand('reed');
+    Vec3 $front = Vec3(0.0f, 1.0f, 4.0f);
+
+    $wind->strength = 4.0f;
+    CameraData $view = $stage->look($front, 0.0f);
+    Vec2 $lean = $wind->leanAt(Vec3(0.0f), 0.2f, 2.0f);
+    assert($lean->x > 0.2f, 'a full wind leans it a good way');
+    windMeets($stage, $view, Vec3($lean->x * 1.7f, 1.7f, $lean->y * 1.7f), false, 'the top');
+    windMeets($stage, $view, Vec3($lean->x * 0.2f, 0.2f, $lean->y * 0.2f), false, 'the foot');
+
+    // from high up behind, the shadow of what stands 1.6 m over the floor lies 1.6 m behind it
+    $view = $stage->look(Vec3(0.0f, 6.0f, 0.0f), 80.0f);
+    $lean = $wind->leanAt(Vec3(0.0f), 0.2f, 2.0f);
+    windMeets($stage, $view, Vec3($lean->x * 1.6f, 0.0f, $lean->y * 1.6f - 1.6f), true, 'the shadow');
+
+    $wind->enabled = false;
+    $view = $stage->look($front, 0.0f);
+    windMeets($stage, $view, Vec3(0.0f, 1.7f, 0.0f), false, 'the top without wind');
+    array<uint8> $calm = $stage->pixels;
+    $stage->world->destroy($reed);
+    $wind->enabled = true;
+    $stage->stand('post');
+    $stage->look($front, 0.0f);
+    int32 $off = 0;
+    foreach ($calm as $i => $v) {
+        if ($v != $stage->pixels[$i]) {
+            $off++;
+        }
+    }
+    assert($off == 0, 'a post that does not sway in the wind is the still one');
+    $stage->bank->destroy();
+}

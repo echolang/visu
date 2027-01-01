@@ -3,7 +3,7 @@
  */
 
 use visu::graphics::{
-    DirectionalLight, IblBlend, Moon, Sky, SkyUniforms, fogLight, keyLight, moonKeyed, nightAmbient, probeCamera, skyUniforms
+    DirectionalLight, IblBlend, Moon, Sky, SkyUniforms, keyLight, keySettled, moonKeyed, nightAmbient, probeCamera, skyUniforms
 };
 use visu::math::{Mat4, Vec3, Vec4, normalize};
 
@@ -28,7 +28,7 @@ test sky_same_atmosphere_ignores_direction
 
 test sky_uniforms_pack
 {
-    assert(mem::size<SkyUniforms>() == 144, 'std140 size');
+    assert(mem::size<SkyUniforms>() == 160, 'std140 size');
     Sky $sky = Sky();
     $sky->direction = Vec3(0.0f, -2.0f, 0.0f);
     $sky->sunIntensity = 4.0f;
@@ -42,6 +42,29 @@ test sky_uniforms_pack
     assert($bake->origin->w == 0.0f, 'disk off');
     assert($bake->moon->w == 0.0f, 'no moon in the bake');
     assert($bake->moonColor->w == 0.0f, 'no moon disc in the bake');
+}
+
+test sky_ozone_takes_the_green
+{
+    Sky $sky = Sky();
+    SkyUniforms $u = skyUniforms($sky, Vec3(0.0f, 300.0f, 0.0f), false, 16.0f, 8.0f);
+    assert($u->ozone->y > $u->ozone->x && $u->ozone->y > $u->ozone->z, 'ozone takes the green');
+    $sky->ozoneScale = 0.0f;
+    SkyUniforms $none = skyUniforms($sky, Vec3(0.0f, 300.0f, 0.0f), false, 16.0f, 8.0f);
+    assert($none->ozone->y == 0.0f, 'no ozone');
+    Sky $fresh = Sky();
+    assert(!$fresh->sameAtmosphere($sky), 'another ozone rebakes the probes');
+}
+
+test sky_ozone_pinks_the_low_sun
+{
+    Sky $sky = Sky();
+    $sky->direction = Vec3(0.0f, -0.03f, -1.0f);
+    DirectionalLight $now = $sky->sunLight(300.0f);
+    $sky->ozoneScale = 0.0f;
+    DirectionalLight $bare = $sky->sunLight(300.0f);
+    // the sun's colour is normalised to its brightest channel, red, so green is what moves
+    assert($now->color->y < $bare->color->y, 'less green through the ozone');
 }
 
 test sky_uniforms_pack_moon
@@ -111,11 +134,8 @@ test disabled_moon_leaves_night_alone
     Moon $moon = Moon();
     Vec4 $ambient = nightAmbient($moon, $sky);
     assert($ambient->x == 0.0f && $ambient->y == 0.0f && $ambient->z == 0.0f, 'no night ambient');
-    Vec3 $fog = fogLight($moon, $sky);
-    assert($fog->x == 1.0f && $fog->y == 1.0f && $fog->z == 1.0f, 'fog colour untouched');
     $moon->enabled = true;
     assert(nightAmbient($moon, $sky)->z > 0.0f, 'starlight once enabled');
-    assert(fogLight($moon, $sky)->x < 0.1f, 'night fog dims once enabled');
 }
 
 test sun_light_reddens_low
@@ -164,4 +184,37 @@ test probe_camera_faces
     $up = probeCamera(2, $eye, 256, 0.5f, 1000.0f);
     Vec4 $above = $up->view * Vec4(10.0f, 21.0f, 30.0f, 1.0f);
     assert($above->z < 0.0f, 'face 2 looks up');
+}
+
+test the_sun_fades_out_instead_of_going_off
+{
+    Sky $sky = Sky();
+    float32 $before = -1.0f;
+    float32 $most = 0.0f;
+    float32 $whole = 0.0f;
+    for (int32 $i = 0; $i <= 400; $i++) {
+        // from 5.7 degrees over the horizon to as much under it
+        float32 $up = 0.1f - ($i as float32) * 0.0005f;
+        $sky->direction = normalize(Vec3(-1.0f, -$up, 0.0f));
+        float32 $now = $sky->sunLight(450.0f)->intensity;
+        if ($before >= 0.0f) {
+            $most = std::math::max($most, std::math::abs($now - $before));
+        } else {
+            $whole = $now;
+        }
+
+        $before = $now;
+    }
+
+    assert($before == 0.0f, 'dark in the end');
+    assert($most < $whole * 0.05f, 'no step is seen');
+}
+
+test the_moon_takes_its_cloud_shadows_slowly
+{
+    Moon $moon = Moon();
+    $moon->light = DirectionalLight(Vec3(0.0f, -1.0f, 0.0f), Vec3(1.0f), 0.3f);
+    assert(keySettled(DirectionalLight(Vec3(0.0f, -1.0f, 0.0f), Vec3(1.0f), 5.0f), $moon) == 1.0f, 'the sun has its own at once');
+    assert(keySettled(DirectionalLight(normalize(Vec3(1.0f, 0.011f, 0.0f)), Vec3(1.0f), 0.0f), $moon) == 0.0f, 'none as it takes over');
+    assert(keySettled(DirectionalLight(Vec3(0.0f, 1.0f, 0.0f), Vec3(1.0f), 0.0f), $moon) == 1.0f, 'all of them at night');
 }

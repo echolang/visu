@@ -1,0 +1,259 @@
+/**
+ * The console's one grammar: `verb`, `verb value-name [value]`, `verb action [arguments]`. Pure:
+ * it reads declarations and current values and changes nothing.
+ */
+
+namespace visu::runtime;
+
+use visu::math::Vec4;
+
+public function parseVerb(const string& $line, VerbTable $table) : VerbCall
+{
+    array<ConsoleWord> $words = consoleWords($line);
+    if ($words->empty()) {
+        return .nothing;
+    }
+
+    string $name = $words[0]->text;
+    Verb $verb = guard $table->find($name) else {
+        return .wrong(unknownVerb($words, $table));
+    }
+    if ($words->count() == 1) {
+        VerbAction? $bare = $verb->named('');
+        if ($bare != null) {
+            VerbAction $action = guard $bare;
+            if ($action->free() || $verb->knobs->empty()) {
+                return parseArgs($verb, $action, $words, 1);
+            }
+        }
+
+        return .show($verb);
+    }
+
+    // the longest name wins: `parallax fade` before `parallax`
+    if ($words->count() > 2) {
+        string $two = "{$words[1]->text} {$words[2]->text}";
+        if ($verb->member($two) != null) {
+            return parseMember($verb, $two, $words, 3);
+        }
+    }
+
+    if ($verb->member($words[1]->text) != null && !$words[1]->text->empty()) {
+        return parseMember($verb, $words[1]->text, $words, 2);
+    }
+
+    Knob? $first = $verb->leader();
+    if ($first != null) {
+        Knob $leader = guard $first;
+        if (leads($leader, $words[1]->text)) {
+            return parseValue($verb, $leader, $words, 1);
+        }
+    }
+
+    VerbAction? $bare = $verb->named('');
+    if ($bare != null) {
+        VerbAction $action = guard $bare;
+        if (!$action->args->empty()) {
+            return parseArgs($verb, $action, $words, 1);
+        }
+    }
+
+    return .wrong(unknownMember($verb, $words, $table));
+}
+
+/**
+ * Could `$word` be a value of the knob that needs no name?
+ */
+internal function leads(const Knob& $knob, const string& $word) : bool
+{
+    if ($knob->kind == KnobKind::toggle) {
+        return $word == 'on' || $word == 'off' || $word == 'toggle';
+    }
+
+    if ($knob->kind == KnobKind::choice) {
+        return holds($knob->words, $word);
+    }
+
+    return str::float($word) != null;
+}
+
+internal function holds(const array<string>& $words, const string& $word) : bool
+{
+    foreach ($words as const &$each) {
+        if ($each == $word) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+private function parseMember(Verb $verb, const string& $name, const array<ConsoleWord>& $words, usize $at) : VerbCall
+{
+    Knob? $found = $verb->knob($name);
+    if ($found != null) {
+        Knob $knob = guard $found;
+        if ($at >= $words->count()) {
+            return .read($verb, $knob);
+        }
+
+        return parseValue($verb, $knob, $words, $at);
+    }
+
+    VerbAction $action = guard $verb->named($name);
+    return parseArgs($verb, $action, $words, $at);
+}
+
+private function parseValue(Verb $verb, Knob $knob, const array<ConsoleWord>& $words, usize $at) : VerbCall
+{
+    string $where = "{$verb->name} {$knob->name}";
+    usize $given = $words->count() - $at;
+    usize $wanted = $knob->size as usize;
+    if ($given > $wanted) {
+        string $extra = $words[$at + $wanted]->text;
+        return .wrong("{$where}: '{$extra}' is one word too many");
+    }
+
+    string $word = $words[$at]->text;
+    if ($knob->kind == KnobKind::toggle) {
+        if ($word == 'toggle') {
+            return .write($verb, $knob, KnobValue(!$knob->value()->on()));
+        }
+
+        if ($word != 'on' && $word != 'off') {
+            return .wrong("{$where}: '{$word}' is not on, off or toggle");
+        }
+
+        return .write($verb, $knob, KnobValue($word == 'on'));
+    }
+
+    if ($knob->kind == KnobKind::choice) {
+        if (!holds($knob->words, $word)) {
+            string $range = $knob->range();
+            return .wrong("{$where}: '{$word}' is not one of {$range}");
+        }
+
+        return .write($verb, $knob, KnobValue(word: $word));
+    }
+
+    if ($given < $wanted) {
+        return .wrong("{$where}: wants {$wanted} numbers, got {$given}");
+    }
+
+    Vec4 $all = Vec4(0.0f);
+    for (usize $i = 0; $i < $wanted; $i = $i + 1) {
+        string $raw = $words[$at + $i]->text;
+        float64 $x = guard finite($raw) else {
+            string $range = $knob->range();
+            return .wrong("{$where}: '{$raw}' is not a number ({$range})");
+        }
+        if ($knob->kind == KnobKind::whole && std::math::round($x) != $x) {
+            return .wrong("{$where}: '{$raw}' is not a whole number");
+        }
+
+        string? $out = outside($x as float32, $knob->floor, $knob->ceiling);
+        if ($out != null) {
+            string $why = guard $out;
+            return .wrong("{$where}: {$why}");
+        }
+
+        if ($i == 0) {
+            $all->x = $x as float32;
+        } else if ($i == 1) {
+            $all->y = $x as float32;
+        } else if ($i == 2) {
+            $all->z = $x as float32;
+        } else {
+            $all->w = $x as float32;
+        }
+    }
+
+    return .write($verb, $knob, KnobValue($all));
+}
+
+private function parseArgs(Verb $verb, VerbAction $action, const array<ConsoleWord>& $words, usize $from) : VerbCall
+{
+    string $where = $verb->name;
+    if (!$action->name->empty()) {
+        $where = "{$verb->name} {$action->name}";
+    }
+
+    array<string> $given = array<string>();
+    for (usize $i = $from; $i < $words->count(); $i++) {
+        $given[] = $words[$i]->text;
+    }
+
+    string $line = actionLine($verb, $action);
+    Args $args = guard readArgs($action->args, $given) else ($fault) {
+        return match ($fault) {
+            ArgFault::wrong($why) => VerbCall::wrong("{$where}: {$why}"),
+            ArgFault::extra($word) => VerbCall::wrong("{$where}: '{$word}' is one word too many"),
+            ArgFault::missing($name) => VerbCall::wrong("{$where}: {$name} is missing ({$line})"),
+        };
+    }
+    return .run($verb, $action, $args);
+}
+
+/**
+ * How `$action` is typed, for whoever left something out.
+ */
+private function actionLine(const Verb& $verb, const VerbAction& $action) : string
+{
+    string $signature = $action->signature();
+    if ($signature->empty()) {
+        return $verb->name;
+    }
+
+    return "{$verb->name} {$signature}";
+}
+
+private function unknownVerb(const array<ConsoleWord>& $words, VerbTable $table) : string
+{
+    string $name = $words[0]->text;
+    string? $moved = movedLine($words, $table);
+    if ($moved != null) {
+        string $now = guard $moved;
+        return "{$name} is now {$now}";
+    }
+
+    string $guess = guard guessCommand($name, $table->names()) else {
+        return "unknown command: {$name}. type help";
+    }
+    return "unknown command: {$name}. did you mean {$guess}?";
+}
+
+private function unknownMember(const Verb& $verb, const array<ConsoleWord>& $words, VerbTable $table) : string
+{
+    string $word = $words[1]->text;
+    string? $moved = movedLine($words, $table);
+    if ($moved != null) {
+        string $now = guard $moved;
+        return "{$verb->name} {$word} is now {$now}";
+    }
+
+    array<string> $members = $verb->members();
+    string? $close = guessCommand($word, $members);
+    if ($close != null) {
+        string $guess = guard $close;
+        return "{$verb->name}: no '{$word}'. did you mean {$guess}?";
+    }
+
+    if ($members->empty()) {
+        return "{$verb->name}: takes nothing, '{$word}' is one word too many";
+    }
+
+    string $all = str::join($members, ', ');
+    return "{$verb->name}: no '{$word}'. it has {$all}";
+}
+
+private function movedLine(const array<ConsoleWord>& $words, VerbTable $table) : string?
+{
+    if ($words->count() > 1) {
+        string? $two = $table->movedTo("{$words[0]->text} {$words[1]->text}");
+        if ($two != null) {
+            return $two;
+        }
+    }
+
+    return $table->movedTo($words[0]->text);
+}

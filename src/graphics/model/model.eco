@@ -1,5 +1,6 @@
 /**
- * A decoded model: one GPU mesh (shared vertices + indices), its LOD table, and one `Material` per
+ * A decoded model: its arena form for the GPU-driven views, the classic GPU mesh (shared vertices
+ * and indices) the CPU views draw, its LOD table, and one `Material` per
  * slot resolved from a cooked `.vmat` whose catalog id is the slot string. `Assets.load<Model>`
  * builds it through `decodeModel`.
  * The `ModelBank` owns every live model and is the only thing that destroys one; the destructor
@@ -9,24 +10,32 @@
 namespace visu::graphics;
 
 use json;
-use visu::asset::{AssetError, Assets, Blob, CookedModel, ModelLodDesc, Skeleton, Vmat, decodeCookedModel};
+use visu::animation::Skeleton;
+use visu::asset::{AssetError, Assets, Blob, CookedModel, ModelLodDesc, Vmat, decodeCookedModel};
 use visu::geo::AABB;
+use visu::math::{Vec3, Vec4};
 
 public class Model
 {
     public const string $id;
-    public Mesh $mesh;
-    public const AABB $bounds;
 
     /**
-     * Multiplies the measured distance before the LOD table is read. From the sheet.
+     * The classic vertex and index buffers the CPU main views register; null once the bank
+     * dropped them because every main view draws from the GPU scene (`ModelBank.dropClassicMeshes`).
      */
-    public const float32 $lodBias;
+    public Mesh? $mesh;
+    public const AABB $bounds;
 
     /**
      * Instances further away than this are skipped. 0 means never.
      */
     public const float32 $cullDistance;
+
+    /**
+     * How far its top leans in a full gust, as a share of its height (`Wind`). From the sheet; 0
+     * stands rigid.
+     */
+    public const float32 $sway;
     public array<ModelLodDesc> $lods;
     public array<string> $slots;
 
@@ -40,7 +49,62 @@ public class Model
      * joints and weights and draw through the skinned programs.
      */
     public const Skeleton? $skeleton;
+
+    /**
+     * What each joint moves, in the rest pose (`skinReach`); empty for a rigid model.
+     */
+    internal const array<AABB> $reach;
+
+    /**
+     * The arena form GPU-driven views pull from, between `buildModel` and the bank's arena
+     * upload; null once the `ModelBank` has moved it into its `MeshArena`.
+     */
+    public ModelForm? $form;
+
+    /**
+     * Where the bank's `MeshArena` holds this model's meshlets, once it was uploaded.
+     */
+    public ArenaModel? $arena;
+
+    /**
+     * The weights it changes its shape by, for an adopted skin that has some (`MorphBank.begin`).
+     */
+    public MorphMesh? $morph = null;
+
+    /**
+     * Where the model's ray tracing bottom levels sit in the bank's `RayBank`, one per LOD level;
+     * null while ray tracing is off.
+     */
+    public RayModel? $ray;
+
+    /**
+     * Its mean colour, linear, over the area of its opaque slots: what it tints the light that
+     * bounces off it with. The bank sets it.
+     */
+    public Vec3 $tone = Vec3(0.5f);
+
+    /**
+     * Locks its nearest level grows hairs in, in place of the cards that level leaves out.
+     */
+    public array<StrandSet> $strandSets = array<StrandSet>();
+
+    /**
+     * The area of each slot, square metres at the coarsest LOD.
+     */
+    internal array<float32> $cover;
+
+    /**
+     * The uv units a metre of each slot at each level (`formDensities`), and the row they begin at in
+     * the bank's `ModelUses`.
+     */
+    internal array<float32> $densities = array<float32>();
+    internal int32 $firstUse = 0;
     private bool $dead;
+
+    /**
+     * The mesh is another model's: a finished model lets go of it and never destroys it.
+     */
+    private bool $borrowed = false;
 
     public constructor(string $id, Mesh $mesh, CookedModel $cooked, array<Material> $materials)
     {
@@ -48,12 +112,73 @@ public class Model
         $this->id = $id;
         $this->mesh = $mesh;
         $this->bounds = $cooked->bounds;
-        $this->lodBias = $cooked->lodBias;
         $this->cullDistance = $cooked->cullDistance;
+        $this->sway = $cooked->sway;
         $this->lods = $cooked->lods;
         $this->slots = $cooked->slots;
         $this->materials = $materials;
         $this->skeleton = $cooked->skeleton;
+        $this->reach = skinReach($cooked);
+        $this->form = null;
+        $this->arena = null;
+        $this->ray = null;
+        $this->cover = array<float32>();
+        $this->dead = false;
+    }
+
+    /**
+     * `$base` under `$id` with other materials, over the same mesh. The bank's `finish`.
+     */
+    public constructor(refinish: Model $base, string $id, array<Material> $materials)
+    {
+        assert($materials->count() == $base->slots->count(), 'model: one material per slot');
+        $this->id = $id;
+        $this->mesh = $base->mesh;
+        $this->bounds = $base->bounds;
+        $this->cullDistance = $base->cullDistance;
+        $this->sway = $base->sway;
+        $this->lods = $base->lods;
+        $this->slots = $base->slots;
+        $this->materials = $materials;
+        $this->skeleton = $base->skeleton;
+        $this->reach = $base->reach;
+        $this->form = null;
+        $this->arena = null;
+        $this->ray = null;
+        $this->cover = $base->cover;
+        $this->dead = false;
+        $this->borrowed = true;
+    }
+
+    /**
+     * A skin an app built (`buildSkin`): `$form` holds its vertices, `$mesh` everything else.
+     */
+    public constructor(skin: ModelForm $form, string $id, SkinMesh $mesh, array<AABB> $reach)
+    {
+        $this->id = $id;
+        $this->mesh = null;
+        $this->reach = $reach;
+        $box = AABB(Vec3(1000000000.0f), Vec3(-1000000000.0f));
+        foreach ($this->reach as const &$part) {
+            if ($part->min->x <= $part->max->x) {
+                $box->extend($part);
+            }
+        }
+        $this->bounds = $box;
+        $this->cullDistance = 0.0f;
+        $this->sway = 0.0f;
+        $this->lods = $mesh->lods;
+        $this->slots = array<string>();
+        foreach ($mesh->materials as $material) {
+            $this->slots[] = $material->id;
+        }
+        $this->materials = $mesh->materials;
+        $this->skeleton = $mesh->skeleton;
+        $this->form = $form;
+        $this->strandSets = $mesh->strandSets;
+        $this->arena = null;
+        $this->ray = null;
+        $this->cover = array<float32>();
         $this->dead = false;
     }
 
@@ -68,13 +193,36 @@ public class Model
             return;
         }
 
-        $this->mesh->destroy();
+        $this->dropMesh();
         $this->dead = true;
+    }
+
+    /**
+     * Free the classic mesh; the arena form stays.
+     */
+    public function dropMesh() : void
+    {
+        Mesh $held = guard $this->mesh else {
+            return;
+        }
+        if (!$this->borrowed) {
+            $held->destroy();
+        }
+
+        $this->mesh = null;
     }
 
     public const function lodCount() : int32
     {
         return $this->lods->count() as int32;
+    }
+
+    /**
+     * The box of the skin `$palette` poses, in part space.
+     */
+    public const function posed(const array<Vec4>& $palette) : AABB
+    {
+        return posedBounds($this->reach, $palette, $this->bounds);
     }
 
     public const function skinned() : bool
@@ -107,7 +255,23 @@ public function buildModel(Assets $assets, const string& $id, CookedModel $cooke
     Mesh $mesh = Mesh($assets->device, bytes: $cooked->vertices, stride: $cooked->vertexBytes());
     $mesh->index(bytes: $cooked->indices, $cooked->indexType);
     array<Material> $materials = modelMaterials($assets, $id, $cooked->slots);
-    return Model($id, $mesh, $cooked, $materials);
+    Model $model = Model($id, $mesh, $cooked, $materials);
+    $form = modelForm($cooked);
+    array<bool> $leaf = arr::room<bool>($materials->count());
+    bool $any = false;
+    foreach ($materials as $material) {
+        // an impostor's square is not where its leaves are
+        bool $leaves = $material->leaf && $material->impostor == 0;
+        $leaf[] = $leaves;
+        $any = $any || $leaves;
+    }
+    if ($any) {
+        visu::profile::begin('model/leafdepth');
+        leafDepth($form, $leaf);
+        visu::profile::end();
+    }
+    $model->form = $form;
+    return $model;
 }
 
 /**

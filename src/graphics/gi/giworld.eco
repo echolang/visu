@@ -1,0 +1,123 @@
+/**
+ * What a kernel that traces light reads beside the ray scene: the key light, the sky, the ground's
+ * colours, the clouds' shadow and the lamps by place. `visu/gi_world.glsl` is the other side.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+/**
+ * `GiFrame` in `visu/gi_world.glsl` (std140).
+ */
+internal struct GiFrame
+{
+    public Vec4 $eye = Vec4(0.0f);
+    public Vec4 $key = Vec4(0.0f);
+    public Vec4 $keyLight = Vec4(0.0f);
+    public Vec4 $night = Vec4(0.0f);
+    public Vec4 $sky = Vec4(0.0f);
+    public Vec4 $ground = Vec4(0.0f);
+    public Vec4 $cloudPlace = Vec4(0.0f);
+    public Vec4 $cloudLight = Vec4(0.0f);
+    public Vec4 $grid = Vec4(0.0f);
+    public Vec4 $gridSize = Vec4(0.0f);
+    public Vec4 $noise = Vec4(0.0f);
+    public Vec4[6] $cascades;
+
+    public constructor()
+    {
+    }
+}
+
+/**
+ * This frame's, set by `TracedLight` in a frame that traces light.
+ */
+internal class GiWorldData
+{
+    public GiFrame $frame;
+    public LightGrid $grid;
+    public LightTable? $lamps;
+    public ProbeCascades $probes;
+    private DeferredGpu $gpu;
+    private IblData $sky;
+    private Texture $ground;
+    private TextureRef? $clouds;
+    private Sampler $cloudWrap;
+
+    public constructor(DeferredGpu $gpu, IblData $sky, Texture $ground, CloudData? $clouds, LightGrid $grid, LightTable? $lamps, ProbeCascades $probes)
+    {
+        $this->gpu = $gpu;
+        $this->frame = GiFrame();
+        $this->sky = $sky;
+        $this->ground = $ground;
+        $this->grid = $grid;
+        $this->lamps = $lamps;
+        $this->probes = $probes;
+        $this->clouds = $clouds?->shadow;
+        $this->cloudWrap = $clouds?->wrap ?? $gpu->linear;
+    }
+
+    public const function reads(IoSink $io) : void
+    {
+        $io->reads($this->sky->prefilter);
+        $io->reads($this->sky->prefilterB);
+        if ($this->clouds != null) {
+            TextureRef $shadow = guard $this->clouds;
+            $io->reads($shadow);
+        }
+    }
+
+    /**
+     * Bind it into `$enc` at uniform 1, storage 0 and 1 and textures 11 to 14, the ray scene with it
+     * and the probes, where there are any, at storage 9 and textures 9 and 10.
+     */
+    public function bind(RenderContext $ctx, ComputeEncoder $enc) : status<PipelineError>
+    {
+        $ctx->frame->get<RaySceneData>()->bind($enc);
+        // filled in now: the grid may have been moved after setup
+        $this->frame->grid = $this->grid->place();
+        $this->frame->gridSize = $this->grid->size();
+        for (int32 $c = 0; $c < PROBE_CASCADES; $c++) {
+            $this->frame->cascades[$c] = $this->probes->box($c);
+        }
+
+        $enc->upload($this->frame, slot: 1);
+        if ($this->probes->ready()) {
+            $enc->bindStorage(9, $this->probes->rowBuffer());
+            $enc->bindTexture(9, $this->probes->lightSheet(), $this->gpu->linear);
+            $enc->bindTexture(10, $this->probes->depthSheet(), $this->gpu->linear);
+        }
+
+        Buffer $lights = $this->gpu->noLights;
+        if ($this->lamps != null) {
+            LightTable $table = guard $this->lamps;
+            if ($table->ready()) {
+                $lights = $table->buffer();
+            }
+        }
+
+        $enc->bindStorage(0, $lights);
+        $enc->bindStorage(1, $this->grid->ensureCells());
+        try computePooled($ctx, $enc, 11, $this->sky->prefilter, $this->gpu->cube);
+        try computePooled($ctx, $enc, 12, $this->sky->prefilterB, $this->gpu->cube);
+        $enc->bindTexture(13, $this->ground, $this->gpu->linear);
+        TextureRef $shadow = guard $this->clouds else {
+            $enc->bindTexture(14, $this->gpu->white, $this->gpu->linear);
+            return .ok;
+        }
+        return computePooled($ctx, $enc, 14, $shadow, $this->cloudWrap);
+    }
+}
+
+/**
+ * `bindPooled` for a kernel.
+ */
+internal function computePooled(RenderContext $ctx, ComputeEncoder $enc, uint32 $slot, TextureRef $ref, Sampler $sampler) : status<PipelineError>
+{
+    Texture $texture = guard $ctx->pool->getTexture($ref) else ($e) {
+        return .error(.pool($e));
+    }
+    $enc->bindTexture($slot, $texture, $sampler);
+    return .ok;
+}

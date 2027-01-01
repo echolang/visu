@@ -1,0 +1,85 @@
+/**
+ * Assemblies of other assets' models: what `use`, a `.vmod` on its own, `loose` and `surfaces` cook to.
+ */
+
+use json;
+use visu::asset::{Assembly, AssetError, Assets, KIND_MODEL, Kitchen, PackItem, decodeAssembly, encodeAssembly, parseAssembly};
+use visu::components::{AssemblyInstance, StaticModel, spawnAssembly};
+use visu::ecs::{Entities, Entity};
+use visu::geo::Transform;
+use visu::graphics::Device;
+use visu::math::{Vec3, equal};
+
+/**
+ * A tree with the glTF fixture as `props/crate_01`, and `$text` as `sets/table/table.vmod`.
+ */
+internal function cookSet(string $tag, const string& $text) : result<array<PackItem>, AssetError>
+{
+    string $src = cookTmp("src-{$tag}");
+    cookMkdir($src);
+    foreach (['props', 'props/crate_01', 'sets', 'sets/table'] as const &$dir) {
+        cookMkdir("{$src}/{$dir}");
+    }
+
+    gltfWriteFixture("{$src}/props/crate_01");
+    guard std::fs::writefile("{$src}/sets/table/table.vmod", $text);
+    string $out = cookTmp("out-{$tag}");
+    cookMkdir($out);
+    return Kitchen::defaults()->cook($src, $out);
+}
+
+test a_vmod_on_its_own_is_an_assembly_of_others
+{
+    array<PackItem> $items = guard cookSet('lone', '{"parts":{"box":{"use":"props/crate_01/crate"}},"nodes":[{"name":"a","part":"box","loose":true},{"name":"b","part":"box","parent":"a","position":[0,1,0]}],"surfaces":[{"name":"top","at":[0,2,0],"half":[0.5,0.25],"room":0.4}]}');
+    int32 $models = 0;
+    foreach ($items as const &$item) {
+        if ($item->kind == KIND_MODEL) {
+            $models++;
+        }
+    }
+
+    assert($models == 2, 'the crate and the pot, once each');
+    PackItem $set = guard cookFind($items, 'sets/table');
+    Assets $assets = Assets(Device());
+    Assembly $doc = guard decodeAssembly($assets, $set->blob);
+    assert(($doc->findPart('box')?->model ?? '') == 'props/crate_01/crate', 'the part draws the other asset');
+    assert($doc->nodes[0]->loose && !$doc->nodes[1]->loose, 'loose is said by node');
+    $top = guard $doc->surface('top');
+    assert(equal($top->halfX, 0.5f) && equal($top->halfZ, 0.25f) && equal($top->room, 0.4f), 'its surface');
+
+    Entities $world = Entities();
+    Entity $root = spawnAssembly($world, $doc, Transform());
+    Entity $a = guard $world->get<AssemblyInstance>($root)->node('a');
+    Entity $b = guard $world->get<AssemblyInstance>($root)->node('b');
+    assert($world->get<StaticModel>($a)->model == 'props/crate_01/crate', 'it is drawn');
+    assert($world->get<Transform>($b)->parent == $a, 'and carries what is under it');
+}
+
+test a_model_nobody_cooks_is_refused
+{
+    array<PackItem> $items = guard cookSet('gone', '{"parts":{"box":{"use":"props/crate_01/gone"}},"nodes":[{"name":"a","part":"box"}]}') else ($e) {
+        assert($e->message()->contains('props/crate_01/gone'), 'the error names it');
+        return;
+    }
+    die("cooked {$items->count()} items");
+}
+
+test a_part_without_a_mesh_or_a_model_is_refused
+{
+    array<PackItem> $items = guard cookSet('bare', '{"parts":{"box":{}},"nodes":[{"name":"a","part":"box"}]}') else ($e) {
+        assert($e->message()->contains('box'), 'the error names it');
+        return;
+    }
+    die("cooked {$items->count()} items");
+}
+
+test where_an_assembly_was_grown_from_survives_the_file
+{
+    json::Value $root = guard json::parse('{"parts":{"box":{"use":"a/b"}},"nodes":[{"name":"a","part":"box"}],"origin":{"recipe":"larder","seed":123456789,"dials":{"fill":"0.7","stock":"pantry"}}}');
+    Assembly $first = guard parseAssembly('x', $root, '');
+    json::Value $again = guard json::parse(encodeAssembly($first)->bytes);
+    Assembly $doc = guard parseAssembly('x', $again, '');
+    $origin = guard $doc->origin;
+    assert($origin->recipe == 'larder' && $origin->seed == 123456789, 'recipe and seed');
+    assert($origin->dials['fill'] == '0.7' && $origin->dials['stock'] == 'pantry', 'and its dials');
+}

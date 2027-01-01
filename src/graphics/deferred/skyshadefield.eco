@@ -1,0 +1,123 @@
+/**
+ * The square land a `SkyShade` is worked out on, seen from above.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4};
+
+public class SkyShadeField
+{
+    public const int32 $size;
+
+    /**
+     * Metres from one texel to the next.
+     */
+    public const float32 $cell;
+    private Vec3 $corner;
+
+    /**
+     * The share of the sky still seen, and the feet and tops of what hides it, summed by how much it
+     * hides.
+     */
+    private array<float32> $open;
+    private array<float32> $weight;
+    private array<float32> $foot;
+    private array<float32> $top;
+
+    /**
+     * `$size` texels of `$cell` metres a side from the low corner `$corner`, whose y all heights
+     * count from: a height near the land's own keeps its precision in half floats.
+     */
+    public constructor(int32 $size, float32 $cell, Vec3 $corner)
+    {
+        $this->size = $size;
+        $this->cell = $cell;
+        $this->corner = $corner;
+        usize $count = ($size as usize) * ($size as usize);
+        array<float32> $open = arr::room<float32>($count);
+        array<float32> $weight = arr::room<float32>($count);
+        array<float32> $foot = arr::room<float32>($count);
+        array<float32> $top = arr::room<float32>($count);
+        for (usize $i = 0; $i < $count; $i++) {
+            $open[] = 1.0f;
+            $weight[] = 0.0f;
+            $foot[] = 0.0f;
+            $top[] = 0.0f;
+        }
+
+        $this->open = $open;
+        $this->weight = $weight;
+        $this->foot = $foot;
+        $this->top = $top;
+    }
+
+    /**
+     * A round body `$radius` metres wide and `$tall` high that stands on `$at`, hiding `$dense` (0 to
+     * 1) of the sky behind it. Reaches three radii out.
+     */
+    public function add(Vec3 $at, float32 $radius, float32 $tall, float32 $dense) : void
+    {
+        if ($radius <= 0.0f || $tall <= 0.0f) {
+            return;
+        }
+
+        float32 $u = ($at->x - $this->corner->x) / $this->cell - 0.5f;
+        float32 $v = ($at->z - $this->corner->z) / $this->cell - 0.5f;
+        float32 $reach = $radius * 3.0f / $this->cell + 0.5f;
+        int32 $x0 = std::math::max(std::math::ceil($u - $reach) as int32, 0);
+        int32 $x1 = std::math::min(std::math::floor($u + $reach) as int32, $this->size - 1);
+        int32 $z0 = std::math::max(std::math::ceil($v - $reach) as int32, 0);
+        int32 $z1 = std::math::min(std::math::floor($v + $reach) as int32, $this->size - 1);
+        float32 $face = $radius * $radius;
+        // the disc of the body seen from its foot, at the middle of its height
+        float32 $lift = $tall * $tall * 0.36f;
+        float32 $texel = $this->cell * $this->cell;
+        for (int32 $z = $z0; $z <= $z1; $z++) {
+            for (int32 $x = $x0; $x <= $x1; $x++) {
+                float32 $dx = ($x as float32 - $u);
+                float32 $dz = ($z as float32 - $v);
+                float32 $far = ($dx * $dx + $dz * $dz) * $texel;
+                float32 $hides = $dense * $face / ($face + $far + $lift);
+                // fade to nothing at the reach instead of ending in a step
+                $hides = $hides * std::math::max(1.0f - $far / ($face * 9.0f), 0.0f);
+                if ($hides <= 0.0f) {
+                    continue;
+                }
+
+                usize $i = ($z * $this->size + $x) as usize;
+                $this->open[$i] = $this->open[$i] * (1.0f - $hides);
+                $this->weight[$i] = $this->weight[$i] + $hides;
+                $this->foot[$i] = $this->foot[$i] + ($at->y - $this->corner->y) * $hides;
+                $this->top[$i] = $this->top[$i] + ($at->y + $tall - $this->corner->y) * $hides;
+            }
+        }
+    }
+
+    /**
+     * The share of the sky seen from the foot of what stands at a texel.
+     */
+    public const function seen(int32 $x, int32 $z) : float32
+    {
+        return $this->open[$z * $this->size + $x];
+    }
+
+    internal const function pixels() : HdrPixels
+    {
+        array<float32> $rgba = arr::room<float32>($this->open->count() * 4);
+        for (usize $i = 0; $i < $this->open->count(); $i++) {
+            float32 $w = std::math::max($this->weight[$i], 0.0001f);
+            $rgba[] = $this->open[$i];
+            $rgba[] = $this->foot[$i] / $w;
+            $rgba[] = $this->top[$i] / $w;
+            $rgba[] = 1.0f;
+        }
+
+        return HdrPixels($this->size, $this->size, $rgba);
+    }
+
+    internal const function frame() : Vec4
+    {
+        return Vec4($this->corner->x, $this->corner->z, 1.0f / ($this->cell * $this->size as float32), $this->corner->y);
+    }
+}

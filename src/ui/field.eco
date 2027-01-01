@@ -1,25 +1,42 @@
 /**
- * Labeled text and number fields. Focus lives on Ui; printable ASCII plus backspace.
+ * Labeled text and number fields with a caret. Focus lives on Ui; printable ASCII.
  */
 
 namespace visu::ui;
 
-use visu::math::Vec2;
+use visu::math::{Vec2, Vec4};
 use visu::os::input::Key;
 use visu::vg::Color;
 
-internal function uiTextField(Ui $ui, const string& $label, string& $value, const string& $id) : bool
+internal function uiTextField(
+    Ui $ui,
+    const string& $label,
+    string& $value,
+    const string& $id,
+    const string& $placeholder
+) : bool
 {
     uint64 $wid = focusField($ui, $id, $label);
     bool $focused = $ui->focusId == $wid;
     bool $changed = false;
+    Slot $slot = $ui->slots[$wid];
+    FieldPersist $fp = fieldData($slot);
 
     if ($focused) {
-        $changed = applyFieldChars($ui, $value);
+        if (!$fp->armed) {
+            $fp->armed = true;
+            $fp->caret = $value->size();
+        }
+
+        $changed = applyFieldChars($ui, $value, $fp->caret);
         $ui->consume();
+    } else {
+        $fp->armed = false;
     }
 
-    pushFieldNode($ui, $wid, $label, $value, $focused);
+    setField($slot, $fp);
+    $ui->slots[$wid] = $slot;
+    pushFieldNode($ui, $wid, $label, $value, $focused, $placeholder: $placeholder, $caret: $fp->caret);
     return $changed;
 }
 
@@ -28,7 +45,8 @@ internal function uiNumberField(
     const string& $label,
     float32& $value,
     const string& $id,
-    int32 $decimals = 2
+    int32 $decimals = 2,
+    float32 $width = 0.0f
 ) : bool
 {
     uint64 $wid = focusField($ui, $id, $label);
@@ -42,16 +60,17 @@ internal function uiNumberField(
         if (!$fp->armed) {
             $fp->edit = "{$value}";
             $fp->armed = true;
+            $fp->caret = $fp->edit->size();
         }
 
-        applyFieldChars($ui, $fp->edit);
+        applyFieldChars($ui, $fp->edit, $fp->caret);
         $ui->consume();
     } else if ($fp->armed) {
         float64 $n = guard str::float($fp->edit) else {
             $fp->armed = false;
             setField($slot, $fp);
             $ui->slots[$wid] = $slot;
-            pushFieldNode($ui, $wid, $label, $fp->edit, false);
+            pushFieldNode($ui, $wid, $label, $fp->edit, false, $width: $width);
             return false;
         }
         $value = $n as float32;
@@ -62,14 +81,14 @@ internal function uiNumberField(
     setField($slot, $fp);
     $ui->slots[$wid] = $slot;
     if ($fp->armed) {
-        pushFieldNode($ui, $wid, $label, $fp->edit, $focused);
+        pushFieldNode($ui, $wid, $label, $fp->edit, $focused, $caret: $fp->caret, $width: $width);
         return $changed;
     }
 
     // idle: the value formats into the frame arena, no string per frame
     usize $from = $ui->arena->size();
     appendFixed($ui->arena, $value, $decimals);
-    pushFieldNode($ui, $wid, $label, '', $focused, $arena: true, $from: $from, $to: $ui->arena->size());
+    pushFieldNode($ui, $wid, $label, '', $focused, $arena: true, $from: $from, $to: $ui->arena->size(), $width: $width);
     return $changed;
 }
 
@@ -88,20 +107,54 @@ internal function focusField(Ui $ui, const string& $id, const string& $label) : 
     return $wid;
 }
 
-internal function applyFieldChars(Ui $ui, string& $value) : bool
+/**
+ * Type, delete and move at `$caret`, a byte index. Fields hold ASCII, so a byte is a letter.
+ */
+internal function applyFieldChars(Ui $ui, string& $value, usize& $caret) : bool
 {
     bool $changed = false;
+
+    // the caller may have changed the text since
+    if ($caret > $value->size()) {
+        $caret = $value->size();
+    }
+
     foreach ($ui->io->chars as $cp) {
         int32 $code = $cp;
         if ($code >= 32 && $code < 127) {
-            $value->push($code as uint8);
+            string $letter = '';
+            $letter->push($code as uint8);
+            $value = visu::runtime::splice($value, $caret, 0, $letter);
+            $caret = $caret + 1;
             $changed = true;
         }
     }
 
-    if ($ui->pressedKey(Key::backspace) && $value->size() > 0) {
-        $value = $value->sub(0, $value->size() - 1);
+    if ($ui->pressedKey(Key::backspace) && $caret > 0) {
+        $caret = $caret - 1;
+        $value = visu::runtime::splice($value, $caret, 1, '');
         $changed = true;
+    }
+
+    if ($ui->pressedKey(Key::delete) && $caret < $value->size()) {
+        $value = visu::runtime::splice($value, $caret, 1, '');
+        $changed = true;
+    }
+
+    if ($ui->pressedKey(Key::left) && $caret > 0) {
+        $caret = $caret - 1;
+    }
+
+    if ($ui->pressedKey(Key::right) && $caret < $value->size()) {
+        $caret = $caret + 1;
+    }
+
+    if ($ui->pressedKey(Key::home)) {
+        $caret = 0;
+    }
+
+    if ($ui->pressedKey(Key::end)) {
+        $caret = $value->size();
     }
 
     if ($ui->pressedKey(Key::enter) || $ui->pressedKey(Key::escape)) {
@@ -119,11 +172,14 @@ internal function pushFieldNode(
     bool $focused,
     bool $arena = false,
     usize $from = 0,
-    usize $to = 0
+    usize $to = 0,
+    string $placeholder = '',
+    usize $caret = 0,
+    float32 $width = 0.0f
 ) : void
 {
     int32 $p = $ui->fields->count() as int32;
-    $ui->fields[] = FieldRun($label, $text, $focused, $arena, $from, $to);
+    $ui->fields[] = FieldRun($label, $text, $focused, $arena, $from, $to, $placeholder, $caret);
     Node $n = Node();
     $n->kind = .field;
     $n->payload = $p;
@@ -136,6 +192,11 @@ internal function pushFieldNode(
 
     $n->measured = Vec2($st->width, $h);
     $n->h = .fill;
+    if ($width > 0.0f) {
+        $n->measured = Vec2($width, $h);
+        $n->h = .fit;
+    }
+
     $ui->push($n);
 }
 
@@ -176,7 +237,7 @@ internal function emitFieldText(Ui $ui, const Node& $n) : visu::graphics::Textur
         $labelH = $ui->theme->labelHeight;
     }
 
-    Vec2 $pos = Vec2($n->pos->x + $st->pad, $n->pos->y + $labelH + 6.0f);
+    Vec2 $pos = Vec2($n->pos->x + $st->pad, $n->pos->y + $labelH + ($st->height - 16.0f) * 0.5f);
     Vec4 $clip = clipBox(
         Vec2($n->pos->x + $st->pad, $n->pos->y + $labelH),
         Vec2($n->size->x - $st->pad * 2.0f, $st->height)
@@ -189,27 +250,32 @@ internal function emitFieldText(Ui $ui, const Node& $n) : visu::graphics::Textur
     }
 
     float32 $size = $ui->theme->fontSize;
+
+    if ($run->text->empty() && !$run->placeholder->empty()) {
+        paintText($ui, $pos, $run->placeholder, $size, $ui->theme->mutedTextColor, false, false, $clip, false);
+    }
+
     visu::graphics::Texture? $tex = paintText($ui, $pos, $run->text, $size, $st->text, false, false, $clip, false);
 
     if (!$run->focused) {
         return $tex;
     }
 
-    // the caret paints at the measured end of the text, so focus builds no string per frame
-    Vec2 $caret = Vec2($pos->x + $ui->measureText($run->text, $size, false)->x, $pos->y);
-    return paintText($ui, $caret, '|', $size, $st->text, false, false, $clip, false);
+    // the caret stands at a measured width, so focus builds no string per frame
+    float32 $before = $ui->measureTextRange($run->text, 0, std::math::min($run->caret, $run->text->size()), $size, false)->x;
+    return paintText($ui, Vec2($pos->x + $before - 1.0f, $pos->y), '|', $size, $st->text, false, false, $clip, false);
 }
 
 internal function advanceFocus(Ui $ui) : void
 {
     if ($ui->focusId != (0 as uint64) && $ui->io->leftPressed) {
         Slot $s = $ui->slots[$ui->focusId];
-        if (!contains($s->pos, $s->size, $ui->io->pointer)) {
+        if (!over($s, $ui->io->pointer)) {
             $ui->focusId = 0 as uint64;
         }
     }
 
-    if (!$ui->pressedKey(Key::tab) || $ui->focusables->count() == 0) {
+    if (!$ui->tabs || !$ui->pressedKey(Key::tab) || $ui->focusables->count() == 0) {
         return;
     }
 

@@ -1,0 +1,46 @@
+#version 450
+
+// visu::graphics::LightCache, the start of a frame: cells nobody met for a while are given up, a part
+// of the table at a time, and the head is set for this frame's rays
+layout(local_size_x = 64) in;
+
+layout(std140, set = 0, binding = 0) uniform SweepParams {
+    // x this frame's tag, y the first cell, z how many
+    uvec4 u_sweep;
+};
+
+#define GI_CACHE_LIGHT
+#include "visu/gi_cache.glsl"
+
+layout(std430, set = 2, binding = 2) buffer Words {
+    uint words[];
+};
+
+// frames after which a cell nobody met is given up. Below 1024 less a round of the sweep, past
+// which a tag would come round again
+#define GIVEN_UP 128u
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i == 0u) {
+        uint met = words[GI_HEAD_MET];
+        words[GI_HEAD_TURN] = (met + GI_LIT_AIM - 1u) / GI_LIT_AIM;
+        words[GI_HEAD_MET] = 0u;
+        words[GI_HEAD_LIST] = 0u;
+    }
+    if (i >= u_sweep.z) {
+        return;
+    }
+
+    uint c = (u_sweep.y + i) & (GI_CELLS_KEPT - 1u);
+    if (words[GI_KEYS + c] == 0u) {
+        return;
+    }
+    uint age = ((words[GI_WHO + c] >> GI_RAY_BITS) - u_sweep.x) & 1023u;
+    if (age > GIVEN_UP) {
+        words[GI_KEYS + c] = 0u;
+        words[GI_WHO + c] = 0xFFFFFFFFu;
+        gi_cell_light[c] = vec4(0.0);
+    }
+}

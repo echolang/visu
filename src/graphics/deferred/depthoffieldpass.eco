@@ -1,0 +1,97 @@
+/**
+ * Blurs the lit frame by depth (dof.frag), before the tone map so lights stay bright in the blur.
+ * dcapture: `pool:dof.attachment.color_output`.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+internal struct DepthOfFieldUniforms
+{
+    public Vec4 $lens;
+
+    public constructor(Vec4 $lens)
+    {
+        $this->lens = $lens;
+    }
+}
+
+internal class DepthOfFieldPass : Pass
+{
+    private DeferredGpu $gpu;
+    private const DepthOfField $lens;
+    private TextureRef $source;
+    private TargetRef $target;
+    private bool $fill;
+
+    /**
+     * Lines `$source` is high: the disks are in its pixels.
+     */
+    private int32 $full;
+
+    /**
+     * `$target` holds the blurred frame when it has run. With `$fill` it only spreads each point over
+     * the room the neighbours of a wide disk leave (`DepthOfField.fill`), for the pass after it.
+     */
+    public constructor(DeferredGpu $gpu, const DepthOfField& $lens, TextureRef $source, TargetRef $target, full: int32 $full, fill: bool $fill = false)
+    {
+        $this->gpu = $gpu;
+        $this->lens = $lens;
+        $this->source = $source;
+        $this->target = $target;
+        $this->fill = $fill;
+        $this->full = $full;
+    }
+
+    public function name() : string
+    {
+        if ($this->fill) {
+            return 'deferred.dof.fill';
+        }
+
+        return 'deferred.dof';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        $io->reads($this->source);
+        $io->reads($frame->get<GBufferData>()->position);
+        $io->writes($this->target);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        ShaderProgram $program = guard $this->gpu->shaders->program('dof') else ($e) {
+            return .error(.shader($e));
+        }
+        RenderEncoder $enc = guard $ctx->beginRender($this->target, overwrite: true) else ($e) {
+            return .error($e);
+        }
+        $this->gpu->quadPass($program, Raster::none())->bind($enc);
+        $this->gpu->camera->bind($enc);
+        float32 $wide = $this->lens->radius($this->full);
+        float32 $strength = $this->lens->strength;
+        if ($this->fill) {
+            // the same disks, ended at the gap
+            float32 $gap = $this->lens->fill($this->full);
+            $strength = $strength * $wide / $gap;
+            $wide = $gap;
+        }
+
+        $enc->upload(DepthOfFieldUniforms(Vec4($this->lens->focus, $strength, $wide, $this->lens->margin)), slot: 0);
+        guard $this->bindInputs($ctx, $enc) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+
+    private function bindInputs(RenderContext $ctx, RenderEncoder $enc) : status<PipelineError>
+    {
+        try bindPooled($ctx, $enc, 0, $this->source, $this->gpu->linear);
+        return bindPooled($ctx, $enc, 1, $ctx->frame->get<GBufferData>()->position, $this->gpu->point);
+    }
+}

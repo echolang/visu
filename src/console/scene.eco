@@ -1,0 +1,74 @@
+/**
+ * `gpuscene`: what the GPU scene holds and what its last culls kept. Rows by where they are
+ * candidates (chunk or active set) and how many resolve between two poses, the chunk grid's
+ * occupancy, the arena and table sizes, and per view set the chunk pairs, pairs, items and triangles
+ * each stage kept against its cap, with what it dropped. The counters are read back with the device
+ * idle: a debug stall, never the play path.
+ */
+
+namespace visu::console;
+
+use visu::graphics::{GpuScene, ModelBank, SceneChunks};
+use visu::runtime::{DebugConsole, Span, Verb, VerbSet, VerbSource};
+
+public class SceneConsole : VerbSource
+{
+    private GpuScene $scene;
+    private ModelBank $bank;
+
+    public constructor(GpuScene $scene, ModelBank $bank)
+    {
+        $this->scene = $scene;
+        $this->bank = $bank;
+    }
+
+    public function declare(VerbSet $set) : void
+    {
+        GpuScene $s = $this->scene;
+        ModelBank $bank = $this->bank;
+        Verb $v = $set->verb('gpuscene', 'What the GPU scene holds and keeps, stalls a frame', .render);
+        $v->toggle('chunks', 'Box the occupied chunks', () => $s->showChunks, function(bool $x) : void {
+            $s->showChunks = $x;
+        });
+        $v->toggle('meshlets', 'Tint every meshlet the camera draws', () => $s->showMeshlets, function(bool $x) : void {
+            $s->showMeshlets = $x;
+        });
+        $v->toggle('fades', 'Colour what is changing its level', () => $s->showFades, function(bool $x) : void {
+            $s->showFades = $x;
+        });
+        $v->toggle('occlusion', 'Leave out what stands behind walls', () => $s->occlusion->enabled, function(bool $x) : void {
+            $s->occlusion->enabled = $x;
+        });
+        $v->toggle('receivers', 'With that, leave out casters that shade nothing in view', () => $s->receivers->enabled, function(bool $x) : void {
+            $s->receivers->enabled = $x;
+        });
+        $v->number('lodfade', 'A level takes this long to change', Span(0.0f, 2.0f), () => $s->lodFade, function(float32 $x) : void {
+            $s->lodFade = $x;
+        })->atLeast(0.0f)->atMost(10.0f)->in('s');
+        $v->number('still', 'A caster that moves less waits to redraw lamp shadows', Span(0.0f, 1.0f, curve: 2.0f), () => $s->still, function(float32 $x) : void {
+            $s->still = $x;
+        })->atLeast(0.0f)->atMost(1.0f)->in('m');
+        $v->facts(function(DebugConsole $c) : void {
+            SceneChunks $chunks = $s->chunks;
+            int32 $rows = $s->rowCount();
+            int32 $active = $s->activeCount();
+            int32 $moving = $s->moverCount();
+            $c->writeLine("scene: {$rows} rows, {$active} active, {$moving} moving, {$s->transitions} transitions");
+            int32 $occupied = $chunks->occupiedCount();
+            int32 $largest = $chunks->largest();
+            $c->writeLine("scene: chunks {$chunks->cols}x{$chunks->rows} of {$chunks->metres} m, {$occupied} occupied, largest {$largest}, {$chunks->relocations} relocations");
+            int64 $arena = $bank->arena->bytes() / 1024;
+            int32 $meshlets = $bank->arena->meshletCount();
+            int32 $classes = $bank->classCount();
+            int32 $textures = $bank->tableTextures();
+            int64 $lists = $chunks->bytes() / 1024;
+            $c->writeLine("scene: arena {$arena} KB, {$meshlets} meshlets, {$classes} classes, {$textures} table textures, lists {$lists} KB");
+            $c->writeLine($s->stats($s->main));
+            $c->writeLine($s->stats($s->cascades));
+            $c->writeLine($s->stats($s->pages));
+            if ($s->occlusion->enabled) {
+                $c->writeLine($s->occluders->stats());
+            }
+        });
+    }
+}

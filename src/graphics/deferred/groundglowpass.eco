@@ -1,0 +1,82 @@
+/**
+ * Adds `GroundGlow` to the G-buffer's emissive, after the occlusion and the clouds' shade are known
+ * and before the light pass. Added only while an app showed a ground and the switch is on.
+ */
+
+namespace visu::graphics;
+
+use visu::math::Vec4;
+
+public class GroundGlowPass : Pass
+{
+    private DeferredGpu $gpu;
+    private GroundGlow $glow;
+    private const DirectionalLight $key;
+    private Vec4 $reach;
+
+    public constructor(DeferredGpu $gpu, GroundGlow $glow, const DirectionalLight& $key, Vec4 $reach)
+    {
+        $this->gpu = $gpu;
+        $this->glow = $glow;
+        $this->key = $key;
+        $this->reach = $reach;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.groundglow';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->normal);
+        $io->reads($gbuffer->albedo);
+        $io->reads($gbuffer->material);
+        $io->reads($gbuffer->id);
+        readSsao($io, $frame);
+        $io->writes($gbuffer->emissive);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        Texture $map = guard $this->glow->texture() else {
+            return .ok;
+        }
+        ShaderProgram $program = guard $this->gpu->shaders->program('groundglow') else ($e) {
+            return .error(.shader($e));
+        }
+        Texture $emissive = guard $ctx->pool->getTexture($gbuffer->emissive) else ($e) {
+            return .error(.pool($e));
+        }
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->colors[] = ColorTarget($emissive);
+        RenderEncoder $enc = $ctx->device->beginRender($desc);
+        Raster $raster = Raster::none();
+        $raster->blend = .additive;
+        $this->gpu->quadPass($program, $raster)->bind($enc);
+        $this->gpu->camera->bind($enc);
+        $enc->upload($this->glow->uniforms($this->key, $ctx->frame->find<EnclosureData>() != null, $this->reach), slot: 0);
+        $enc->bindTexture(4, $map, $this->gpu->linear);
+        guard $this->bindInputs($ctx, $enc, $gbuffer) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+
+    private function bindInputs(RenderContext $ctx, RenderEncoder $enc, GBufferData $gbuffer) : status<PipelineError>
+    {
+        Sampler $point = $this->gpu->point;
+        try bindPooled($ctx, $enc, 0, $gbuffer->position, $point);
+        try bindPooled($ctx, $enc, 1, $gbuffer->normal, $point);
+        try bindPooled($ctx, $enc, 2, $gbuffer->albedo, $point);
+        try bindPooled($ctx, $enc, 3, $gbuffer->material, $point);
+        try bindPooled($ctx, $enc, 5, $gbuffer->id, $point);
+        return bindSsaoOrWhite($ctx, $enc, $this->gpu, $point);
+    }
+}

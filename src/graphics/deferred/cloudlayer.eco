@@ -1,0 +1,401 @@
+/**
+ * What the clouds keep between frames: the volumes and the map they are cut from, filled once by the
+ * GPU, a little every frame; the shadow of one tile, drawn again only when the light has turned or a knob moved; and the
+ * history the march is gathered in. The renderer calls `begin` once the G-buffer is there and
+ * `march` ahead of the sky. dcapture: `pool:clouds.map`, `pool:clouds.shadow`, `pool:clouds.history`,
+ * `pool:clouds.attachment.color_now`.
+ */
+
+namespace visu::graphics;
+
+use std::math;
+use visu::math::{Vec2, Vec3, Vec4, mix};
+
+/**
+ * Sides and slices of the volumes, texels of the map from above. The slices mirror
+ * CLOUD_SHAPE_SLICES / CLOUD_DETAIL_SLICES in clouds.glsl.
+ */
+internal const int32 CLOUD_SHAPE_SIZE = 128;
+internal const int32 CLOUD_SHAPE_SLICES = 64;
+internal const int32 CLOUD_DETAIL_SIZE = 64;
+internal const int32 CLOUD_DETAIL_SLICES = 32;
+internal const int32 CLOUD_MAP_SIZE = 512;
+
+/**
+ * Levels of a volume; the coarsest the march asks for is the last. A draw fills eight slices of one.
+ */
+internal const int32 CLOUD_MIPS = 4;
+internal const int32 CLOUD_SLICES_A_DRAW = 8;
+
+/**
+ * Draws that fill the volumes, how many of them a frame makes, and the frames it takes with the map
+ * from above last. The clouds and their shadow come in after that.
+ */
+internal const int32 CLOUD_TABLE_DRAWS = CLOUD_MIPS * (CLOUD_SHAPE_SLICES + CLOUD_DETAIL_SLICES) / CLOUD_SLICES_A_DRAW;
+internal const int32 CLOUD_DRAWS_A_FRAME = 2;
+internal const int32 CLOUD_TABLE_FRAMES = CLOUD_TABLE_DRAWS / CLOUD_DRAWS_A_FRAME + 1;
+
+/**
+ * One draw of the filling: which volume, level and first slice.
+ */
+internal struct CloudTableDraw
+{
+    public bool $detail = false;
+    public int32 $mip = 0;
+    public int32 $first = 0;
+}
+
+internal function cloudTableDraw(int32 $draw) : CloudTableDraw
+{
+    int32 $shape = CLOUD_SHAPE_SLICES / CLOUD_SLICES_A_DRAW;
+    int32 $level = $shape + CLOUD_DETAIL_SLICES / CLOUD_SLICES_A_DRAW;
+    int32 $at = $draw % $level;
+    CloudTableDraw $out = CloudTableDraw();
+    $out->mip = $draw / $level;
+    $out->detail = $at >= $shape;
+    if ($out->detail) {
+        $at = $at - $shape;
+    }
+
+    $out->first = $at * CLOUD_SLICES_A_DRAW;
+    return $out;
+}
+
+/**
+ * Share of a newly marched texel over what stood there. Each comes round every fourth frame, so a
+ * changed sky settles in about half a second.
+ */
+internal const float32 CLOUD_FRESH = 0.14f;
+
+/**
+ * The frame's clouds, for every pass that sees them or stands in their shadow.
+ */
+internal class CloudData
+{
+    public const TextureRef $map;
+    public const TextureRef $shadow;
+    public const Sampler $wrap;
+    public const CloudShadeUniforms $shade;
+
+    /**
+     * The gathered clouds the sky draws; null until `CloudLayer.march` added them.
+     */
+    public TextureRef? $seen = null;
+    public CloudSheetUniforms $sheet = CloudSheetUniforms();
+
+    /**
+     * The clouds far over them, and whether the sky is drawn with a veil: under those, or closed.
+     */
+    public HighCloudUniforms $high = HighCloudUniforms();
+    public bool $veiled = false;
+
+    public constructor(TextureRef $map, TextureRef $shadow, Sampler $wrap, CloudShadeUniforms $shade)
+    {
+        $this->map = $map;
+        $this->shadow = $shadow;
+        $this->wrap = $wrap;
+        $this->shade = $shade;
+    }
+}
+
+internal class CloudLayer
+{
+    private Device $device;
+    private DeferredGpu $gpu;
+    private Sampler $wrap;
+    private CloudTables? $tables = null;
+    private TemporalHistory? $history = null;
+
+    /**
+     * What the shadow map was drawn for.
+     */
+    private bool $drawn = false;
+    private Clouds $drawnFor = Clouds();
+    private Vec2 $drawnSlope = Vec2(0.0f, 0.0f);
+
+    /**
+     * Seconds at the last marched frame, and where its eye saw the clouds from.
+     */
+    private float64 $marchedAt = 0.0;
+    private Vec3 $eyeBefore = Vec3(0.0f, 0.0f, 0.0f);
+    private Vec2 $drift = Vec2(0.0f, 0.0f);
+    private CloudTablesPass? $tablesPass = null;
+    private CloudShadowPass $shadowPass;
+    private CloudShadePass $shadePass;
+    private CloudPass $marchPass;
+    private CloudResolvePass $resolvePass;
+
+    public constructor(Device $device, DeferredGpu $gpu)
+    {
+        $this->device = $device;
+        $this->gpu = $gpu;
+        $this->wrap = $device->createSampler(SamplerDesc(
+            $min: .linearMipmapLinear,
+            $mag: .linear,
+            $wrapS: .repeat,
+            $wrapT: .repeat
+        ));
+        $this->shadowPass = CloudShadowPass($gpu, $this->wrap);
+        $this->shadePass = CloudShadePass($gpu);
+        $this->marchPass = CloudPass($gpu, $this->wrap);
+        $this->resolvePass = CloudResolvePass($gpu);
+    }
+
+    /**
+     * The clouds' shadow for this frame: publishes `CloudData` and adds the passes that fill the
+     * tables (its first frames, which show no clouds yet), draw the shadow map (when it is stale) and lay it on the G-buffer. `$key` is
+     * the light that owns the shadows, `$share` how much of its clouds' shadow is taken.
+     */
+    public function begin(RenderContext $ctx, const Clouds& $clouds, const DirectionalLight& $key, share: float32 $share = 1.0f) : void
+    {
+        if (!$clouds->enabled) {
+            $this->drop();
+            return;
+        }
+
+        CloudTables $tables = $this->ensureTables();
+        Pipeline $pipeline = $ctx->pipeline;
+        if ($tables->frames < CLOUD_TABLE_FRAMES) {
+            CloudTablesPass $filling = guard $this->tablesPass;
+            $filling->prepare($tables->frames);
+            $pipeline->add($filling);
+            $tables->frames = $tables->frames + 1;
+            $this->drawn = false;
+            return;
+        }
+
+        $this->drift = cloudDrift($clouds, visu::runtime::seconds());
+        Vec2 $slope = cloudSlope($key->direction);
+        TextureRef $shadow = $pipeline->importTexture('clouds.shadow', $tables->shadow);
+        CloudShadeUniforms $shade = cloudShade($clouds, $key->direction, $this->drift);
+        $shade->light->z = $shade->light->z * $share;
+        if ($key->intensity <= 0.0f) {
+            $shade->light->z = 0.0f;
+        }
+
+        // the shadow's pass and the march both read the map, and a graph takes a name once
+        TextureRef $map = $pipeline->importTexture('clouds.map', $tables->map);
+        $ctx->frame->set(CloudData($map, $shadow, $this->wrap, $shade));
+        if ($this->stale($clouds, $slope)) {
+            $this->drawn = true;
+            $this->drawnFor = $clouds;
+            $this->drawnSlope = $slope;
+            CloudUniforms $uniforms = cloudDensityUniforms($clouds, Vec2(0.0f, 0.0f));
+            $uniforms->drift = Vec4($slope->x, $slope->y, 0.0f, 0.0f);
+            $this->shadowPass->prepare($tables, $shadow, $uniforms);
+            $pipeline->add($this->shadowPass);
+        }
+
+        if ($shade->light->z > 0.0f) {
+            $pipeline->add($this->shadePass);
+        }
+    }
+
+    /**
+     * The march and its gathering, for a frame that draws the sky. After `begin`, before the pass
+     * that draws the sky. `$open` is the sky's light on top of them, `$veil` what they leave below.
+     */
+    public function march(
+        RenderContext $ctx,
+        const Clouds& $clouds,
+        const Sky& $sky,
+        const Moon& $moon,
+        const HeightFog& $fog,
+        const FogLighting& $fogLit,
+        TextureRef $aerial,
+        const SkyVeil& $veil,
+        Vec3 $open
+    ) : void
+    {
+        CloudData $data = guard $ctx->frame->find<CloudData>() else {
+            return;
+        }
+        CloudTables $tables = guard $this->tables;
+        CameraData $camera = $ctx->frame->get<CameraData>();
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        GodRaySize $size = godRaySize($gbuffer->target->width, $gbuffer->target->height, $clouds->resolution);
+        TemporalHistory $history = $this->ensureHistory($size);
+        float64 $now = visu::runtime::seconds();
+        float32 $since = ($now - $this->marchedAt) as float32;
+        Vec3 $eye = cloudEye($clouds, $camera->position);
+        DirectionalLight $light = cloudLight($clouds, $sky, $moon);
+
+        CloudUniforms $u = cloudDensityUniforms($clouds, $this->drift);
+        $u->wind->z = cloudWrap(0.7f, $clouds->scale, $now);
+        $u->previous = $history->prevProjectionView;
+        $u->toLight = Vec4(-$light->direction, 0.75f);
+        $u->light = Vec4($light->color * $light->intensity, $clouds->brightness);
+        $u->above = Vec4($open * (1.25f * $clouds->ambient), SKY_PLANET_RADIUS);
+        Vec3 $below = $fogLit->ambient * 0.62f;
+        if ($veil->active()) {
+            $below = mix($below, $veil->deck, $veil->closed);
+        }
+
+        $u->below = Vec4($below * $clouds->ambient, $clouds->distance);
+        float32 $kept = 0.0f;
+        // a stalled or restarted clock would drag the old picture a long way
+        if ($history->kept($camera) && $since >= 0.0f && $since < 0.5f) {
+            $kept = 1.0f;
+        }
+
+        $u->eye = Vec4($eye, godRayJitter($history->frame));
+        $u->eyeBefore = Vec4($this->eyeBefore, $kept);
+        $u->cameraBefore = Vec4($history->prevEye, 0.0f);
+        $u->drift = Vec4($clouds->wind->x * $since, $clouds->wind->y * $since, CLOUD_FRESH, 0.0f);
+        int32 $wide = ($size->width + 1) / 2;
+        int32 $high = ($size->height + 1) / 2;
+        $u->size = Vec4($size->width as float32, $size->height as float32, $wide as float32, $high as float32);
+        Vec2 $marched = cloudMarched($history->frame);
+        $u->march = Vec4(
+            math::max(math::min($clouds->steps, CLOUD_MAX_STEPS), 1) as float32,
+            math::max(math::min($clouds->lightSteps, CLOUD_MAX_LIGHT_STEPS), 1) as float32,
+            $marched->x,
+            $marched->y
+        );
+        $history->advance($camera);
+        $this->marchedAt = $now;
+        $this->eyeBefore = $eye;
+
+        Pipeline $pipeline = $ctx->pipeline;
+        TextureRef $written = $pipeline->importTexture('clouds.history', $history->written());
+        TextureRef $before = $pipeline->importTexture('clouds.previous', $history->read());
+        $this->marchPass->prepare($tables, $u, fogUniforms($fog, $camera->position, $fogLit), $aerial, $wide, $high);
+        $pipeline->add($this->marchPass);
+        $this->resolvePass->prepare($u, $this->marchPass->now, $written, $before);
+        $pipeline->add($this->resolvePass);
+        $data->seen = $written;
+        $data->high = highClouds($clouds, $sky, $moon, $open, $camera->position, $now);
+        $data->veiled = $veil->active() || $clouds->high > 0.0f;
+
+        CloudSheetUniforms $sheet = CloudSheetUniforms();
+        $sheet->place = $data->shade->place;
+        Vec3 $above = Vec3($u->above->x, $u->above->y, $u->above->z);
+        // what the march sends back from a cloud's side and from its underside, on the whole
+        Vec3 $lit = $light->color * ($light->intensity * $clouds->brightness);
+        $sheet->bright = Vec4($above + $lit * 0.10f, $clouds->distance);
+        $sheet->dark = Vec4($above * 0.7f + $lit * 0.045f, $clouds->thickness);
+        if ($veil->active()) {
+            Vec3 $deck = $veil->deck * $clouds->ambient;
+            $sheet->bright = Vec4(mix(Vec3($sheet->bright->x, $sheet->bright->y, $sheet->bright->z), $deck * 1.15f, $veil->closed), $clouds->distance);
+            $sheet->dark = Vec4(mix(Vec3($sheet->dark->x, $sheet->dark->y, $sheet->dark->z), $deck * 0.9f, $veil->closed), $clouds->thickness);
+        }
+
+        $data->sheet = $sheet;
+    }
+
+    /**
+     * A frame that shades nothing: the history stops following the view.
+     */
+    public function idle() : void
+    {
+        $this->history?->forget();
+    }
+
+    /**
+     * Whether last frame gathered clouds. For the console and tests.
+     */
+    public const function live() : bool
+    {
+        TemporalHistory $held = guard $this->history else {
+            return false;
+        }
+        return $held->filled;
+    }
+
+    public function destroy() : void
+    {
+        $this->drop();
+    }
+
+    private const function stale(const Clouds& $clouds, Vec2 $slope) : bool
+    {
+        if (!$this->drawn || !$clouds->sameLayer($this->drawnFor)) {
+            return true;
+        }
+
+        float32 $x = ($slope->x - $this->drawnSlope->x) * $clouds->thickness;
+        float32 $z = ($slope->y - $this->drawnSlope->y) * $clouds->thickness;
+        return $x * $x + $z * $z > CLOUD_LEAN_STEP * CLOUD_LEAN_STEP;
+    }
+
+    private function ensureTables() : CloudTables
+    {
+        CloudTables $have = guard $this->tables else {
+            CloudTables $fresh = CloudTables($this->device);
+            $this->tables = $fresh;
+            $this->tablesPass = CloudTablesPass($this->gpu, $fresh);
+            return $fresh;
+        }
+        return $have;
+    }
+
+    private function ensureHistory(GodRaySize $size) : TemporalHistory
+    {
+        TemporalHistory $have = guard $this->history else {
+            TemporalHistory $fresh = TemporalHistory($this->device, 'deferred.clouds', TEXTURE_RENDER_TARGET, $size->width, $size->height);
+            $this->history = $fresh;
+            return $fresh;
+        }
+        $have->fit($size->width, $size->height);
+        return $have;
+    }
+
+    private function drop() : void
+    {
+        $this->history?->destroy();
+        $this->history = null;
+        $this->tables?->destroy();
+        $this->tables = null;
+        $this->tablesPass = null;
+        $this->drawn = false;
+    }
+}
+
+/**
+ * The textures the density is read from, and the shadow of one tile.
+ */
+internal class CloudTables
+{
+    public Texture $shape;
+    public Texture $detail;
+    public Texture $map;
+    public Texture $shadow;
+
+    /**
+     * Frames of the filling already added, of `CLOUD_TABLE_FRAMES`.
+     */
+    public int32 $frames = 0;
+
+    public constructor(Device $device)
+    {
+        $this->shape = cloudTexture($device, 'clouds.shape', CLOUD_SHAPE_SIZE, .rgba8, CLOUD_SHAPE_SLICES);
+        $this->detail = cloudTexture($device, 'clouds.detail', CLOUD_DETAIL_SIZE, .rgba8, CLOUD_DETAIL_SLICES);
+        $this->map = cloudTexture($device, 'clouds.map', CLOUD_MAP_SIZE, .rgba8, 1);
+        $this->shadow = cloudTexture($device, 'clouds.shadow', CLOUD_SHADOW_SIZE, .rgba8, 1);
+    }
+
+    public function destroy() : void
+    {
+        $this->shape->destroy();
+        $this->detail->destroy();
+        $this->map->destroy();
+        $this->shadow->destroy();
+    }
+}
+
+/**
+ * A square table: a volume of `$slices` with mips, or a plain picture when there is one.
+ */
+internal function cloudTexture(Device $device, string $name, int32 $size, PixelFormat $format, int32 $slices) : Texture
+{
+    TextureDesc $desc = TextureDesc($format: $format, $width: $size, $height: $size);
+    if ($slices > 1) {
+        $desc->kind = .array2D;
+        $desc->arrayLength = $slices;
+        $desc->mips = CLOUD_MIPS;
+    }
+
+    $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET | TEXTURE_TRANSFER_SRC | TEXTURE_TRANSFER_DST;
+    $desc->label = $name;
+    return Texture($device, $name, $desc);
+}

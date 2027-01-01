@@ -1,0 +1,127 @@
+#version 450
+
+// visu::graphics::SceneDemand: how sharp the maps of every material have to be. Walks a slice of the
+// instance rows a frame (all of them after a jump). A row in view asks for what its nearest point shows
+// from the eye; any other, and every one from where the eye will be in a moment, asks for the same as what
+// is needed soon. Nothing hides behind a wall here: what is far asks for little by itself.
+//
+// What is asked for is pixels a unit of uv covers, as log2 in fixed point, the highest one wins
+layout(local_size_x = 64) in;
+
+#include "visu/scene.glsl"
+
+layout(std140, set = 0, binding = 0) uniform DemandParams {
+    // xyz a place to look from, w the pixels a metre covers a metre before it (0: not there). The eye, where it
+    // will be, and where somebody said it will be
+    vec4 u_eye;
+    vec4 u_ahead;
+    vec4 u_look;
+    // the eye's view
+    vec4 u_planes[6];
+    // x the frame's lod bias, y the most pixels a view has, z an eye's w through a usual lens (0: metres
+    // count as they are) and w what each counts besides (visu::graphics::LensView)
+    vec4 u_scale;
+    // x first row, y rows, z materials there is room for
+    uvec4 u_range;
+};
+
+// a model's slot at one level: x the material, y its uv units a metre of the model (float bits, 0 for
+// what is not there or shows one spot of its maps)
+layout(std430, set = 2, binding = 0) readonly buffer Uses {
+    uvec2 uses[];
+};
+
+// four words a material: wanted in view, wanted soon, the pixels in view and the pixels soon, in 256ths
+layout(std430, set = 2, binding = 1) buffer Demands {
+    uint demands[];
+};
+
+layout(std430, set = 2, binding = 2) readonly buffer Instances {
+    SceneInstance instances[];
+};
+
+layout(std430, set = 2, binding = 3) readonly buffer Poses {
+    ScenePose poses[];
+};
+
+layout(std430, set = 2, binding = 4) readonly buffer Models {
+    SceneModel models[];
+};
+
+#define DEMAND_NEAREST 0.3
+#define DEMAND_OFFSET 8.0
+#define DEMAND_STEPS 1024.0
+
+// `slot` 0 in view, 1 soon
+void demand_ask(SceneModel m, vec3 lo, vec3 hi, float rowScale, float worldScale, vec4 eye, uint slot)
+{
+    float dist = max(scene_box_distance(eye.xyz, lo, hi), DEMAND_NEAREST);
+    float near = 1.0;
+    if (u_scale.z > 0.0) {
+        near = u_scale.z / eye.w;
+        near = (near > 0.999 ? 1.0 : near) * u_scale.w;
+    }
+    if (m.bias.y > 0.0 && dist * near > m.bias.y) {
+        return;
+    }
+
+    uint level = scene_lod_pick(m, dist * near, rowScale, u_scale.x);
+    uint slots = uint(m.bias.w);
+    uint first = uint(m.bias.z) + level * slots;
+    float metre = eye.w / dist;
+    float wide = length(hi - lo) * metre;
+    uint pixels = uint(clamp(wide * wide * 0.5, 0.0, u_scale.y) / 256.0) + 1u;
+    for (uint s = 0u; s < slots; s++) {
+        uvec2 use = uses[first + s];
+        float density = uintBitsToFloat(use.y);
+        if (density <= 0.0 || use.x >= u_range.z) {
+            continue;
+        }
+
+        float want = log2(metre * worldScale / density) + DEMAND_OFFSET;
+        uint code = uint(clamp(want, 0.0, 31.0) * DEMAND_STEPS) + 1u;
+        atomicMax(demands[use.x * 4u + slot], code);
+        atomicAdd(demands[use.x * 4u + 2u + slot], pixels);
+    }
+}
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= u_range.y) {
+        return;
+    }
+
+    SceneInstance row = instances[u_range.x + i];
+    if ((row.meta.y & (SCENE_INSTANCE_LIVE | SCENE_INSTANCE_MAIN)) != (SCENE_INSTANCE_LIVE | SCENE_INSTANCE_MAIN)) {
+        return;
+    }
+
+    SceneModel m = models[row.meta.x];
+    if (m.head.x == 0u || m.bias.w <= 0.0) {
+        return;
+    }
+
+    ScenePose p = poses[row.meta.z];
+    float worldScale = sqrt(max(
+        dot(vec3(p.r0.x, p.r1.x, p.r2.x), vec3(p.r0.x, p.r1.x, p.r2.x)),
+        max(
+            dot(vec3(p.r0.y, p.r1.y, p.r2.y), vec3(p.r0.y, p.r1.y, p.r2.y)),
+            dot(vec3(p.r0.z, p.r1.z, p.r2.z), vec3(p.r0.z, p.r1.z, p.r2.z))
+        )
+    ));
+    vec3 lo = row.lo.xyz;
+    vec3 hi = row.hi.xyz;
+    bool seen = true;
+    for (int k = 0; k < 6; k++) {
+        seen = seen && scene_box_front(u_planes[k], lo, hi);
+    }
+
+    demand_ask(m, lo, hi, row.lo.w, worldScale, u_eye, seen ? 0u : 1u);
+    if (u_ahead.w > 0.0) {
+        demand_ask(m, lo, hi, row.lo.w, worldScale, u_ahead, 1u);
+    }
+    if (u_look.w > 0.0) {
+        demand_ask(m, lo, hi, row.lo.w, worldScale, u_look, 1u);
+    }
+}

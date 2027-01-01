@@ -1,0 +1,120 @@
+#version 450
+
+// visu::graphics::RoomProbes: a room's picture under the light of now. Each surface gives back its
+// albedo times the sun or the moon and the lamps on it and the light that bounces in front of it.
+// rgb is that; a is the share of the sky that comes from there, 1 where the sky itself shows, so
+// the hour's sky never lights a picture again: the light pass scales whatever sky there is.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, set = 2, binding = 0) readonly buffer EnclosureBlocks {
+    uint u_blocks[];
+};
+
+layout(std430, set = 2, binding = 1) readonly buffer EnclosureShown {
+    uvec4 u_shown[];
+};
+
+layout(std430, set = 2, binding = 2) readonly buffer EnclosureGlow {
+    uint u_glow[];
+};
+
+layout(std430, set = 2, binding = 3) readonly buffer RoomSurfaces {
+    uvec4 surfaces[];
+};
+
+// the lit picture and its halvings behind it
+layout(std430, set = 2, binding = 4) writeonly buffer RoomLit {
+    uvec2 lit[];
+};
+
+layout(std140, set = 0, binding = 2) uniform RoomParams {
+    // xyz the eye in voxels, w the picture
+    vec4 u_eye;
+};
+
+uint enclosure_word(uint i)
+{
+    return u_blocks[i];
+}
+
+#include "visu/constants.glsl"
+#include "visu/enclosure.glsl"
+#include "visu/enclosure_glow.glsl"
+#include "visu/enclosure_direct.glsl"
+#include "visu/room.glsl"
+
+vec3 glow_toward(uint probe, vec3 d)
+{
+    uint word = probe * ENCLOSURE_FACES;
+    vec3 w = d * d;
+    return glow_unpack(u_glow[word + (d.x > 0.0 ? 0u : 3u)]) * w.x
+        + glow_unpack(u_glow[word + (d.y > 0.0 ? 1u : 4u)]) * w.y
+        + glow_unpack(u_glow[word + (d.z > 0.0 ? 2u : 5u)]) * w.z;
+}
+
+float share_toward(uvec4 probe, vec3 d)
+{
+    vec2 x = unpackHalf2x16(probe.x);
+    vec2 y = unpackHalf2x16(probe.y);
+    vec2 z = unpackHalf2x16(probe.z);
+    return dot(d * d, vec3(d.x > 0.0 ? x.x : x.y, d.y > 0.0 ? y.x : y.y, d.z > 0.0 ? z.x : z.y));
+}
+
+// the bounced light and the share of the sky on a face toward n at q, from the probes that see it
+vec4 around(vec3 q, vec3 n)
+{
+    uint slot = uint(u_first.w);
+    vec3 g = q / float(ENCLOSURE_STEP) - 0.5;
+    ivec3 base = ivec3(floor(g));
+    vec3 f = g - vec3(base);
+    ivec3 end = u_first.xyz + u_region.xyz;
+    if (any(lessThan(base + 1, u_first.xyz)) || any(greaterThanEqual(base, end))) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    for (int i = 0; i < 8; i++) {
+        ivec3 o = ivec3(i & 1, (i >> 1) & 1, i >> 2);
+        ivec3 p = base + o;
+        if (any(lessThan(p, u_first.xyz)) || any(greaterThanEqual(p, end))) {
+            continue;
+        }
+        uint at = enclosure_probe(p, slot);
+        uvec4 probe = u_shown[at];
+        if ((probe.w & ENCLOSURE_VALID) == 0u || !enclosure_clear(q, enclosure_probe_at(p), slot)) {
+            continue;
+        }
+        vec3 t = mix(1.0 - f, f, vec3(o));
+        float w = t.x * t.y * t.z + 1e-4;
+        sum += w * vec4(glow_toward(at, n), share_toward(probe, n));
+        total += w;
+    }
+    return total > 0.0 ? sum / total : vec4(0.0);
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int texel = p.y * ROOM_SIZE + p.x;
+    uvec4 s = surfaces[int(u_eye.w) * ROOM_SIZE * ROOM_SIZE + texel];
+    float dist = uintBitsToFloat(s.z);
+    if (dist <= 0.0) {
+        lit[texel] = uvec2(0u, packHalf2x16(vec2(0.0, 1.0)));
+        return;
+    }
+    vec3 albedo = unpackUnorm4x8(s.x).rgb;
+    albedo *= albedo;
+    vec3 n = room_dir(unpackUnorm2x16(s.y));
+    vec3 d = room_dir((vec2(p) + 0.5) / float(ROOM_SIZE));
+    // off the surface, out of the voxels it stands in
+    vec3 q = u_eye.xyz + d * dist / u_voxel.xyz + n * 1.1;
+    for (int i = 0; i < 3 && enclosure_solid(ivec3(floor(q)), uint(u_first.w)); i++) {
+        q += n;
+    }
+    vec4 near = around(q, n);
+    vec3 light = albedo * (direct(q, n, ivec3(floor(q))) + near.rgb) + glow_unpack(s.w);
+    float sky = dot(albedo, vec3(0.2126, 0.7152, 0.0722)) * near.a;
+    // one flame must not speckle every blur it is drawn into
+    light *= min(1.0, 64.0 / max(max(light.r, max(light.g, light.b)), 1e-4));
+    lit[texel] = uvec2(packHalf2x16(light.rg), packHalf2x16(vec2(light.b, sky)));
+}

@@ -1,13 +1,15 @@
 /**
- * Deferred PBR: fill a packed GBuffer, shade it once, blit the result.
- * Not an ECS system; the app owns one and calls `render` with the geometry it wants in the buffer, so the same renderer serves an ECS scene and a hand-rolled one.
+ * Deferred PBR: fill a packed GBuffer, shade it once into linear HDR, tone-map the result.
+ * Not an ECS system; the app owns one, attaches what draws the scene once (`attach`, a
+ * `SceneDrawer` each) and calls `render` every frame (`visu::system::RendererSystem` does it for
+ * an ECS scene), so the same renderer serves an ECS scene and a hand-rolled one.
  *
  * Programs come from the module bake (`tools/shaders.php --bake`), so nothing has to ship shader files.
  */
 
 namespace visu::graphics;
 
-use visu::math::{Vec3, Vec4};
+use visu::math::{Vec3, Vec4, normalize};
 
 public class DeferredRenderer
 {
@@ -27,16 +29,58 @@ public class DeferredRenderer
     public Sky $sky;
 
     /**
-     * Exponential height fog applied to lit pixels and the sky, not to the probe bake. Sun-only
-     * frames with `renderSkybox = false` leave the cleared background unfogged.
+     * Exponential height fog applied to lit pixels and the sky, not to the probe bake: a medium
+     * lit by the sun, the moon and the sky. Sun-only frames with `renderSkybox = false` leave the
+     * cleared background unfogged.
      */
     public HeightFog $fog;
+
+    /**
+     * The atmosphere between the eye and every lit pixel, read from the aerial table. On by
+     * default; it needs nothing but the sky.
+     */
+    public AerialPerspective $aerial;
 
     /**
      * Light shafts from the key light through the height fog. Off by default. Runs only with
      * shadows on, fog on and a key light up; any other frame adds no pass and drops the history.
      */
     public GodRays $godRays;
+
+    /**
+     * Clouds over the procedural sky and their shadow on the land. Off by default; they need a probe
+     * environment and `renderSkybox`, the sky they are drawn on.
+     */
+    public Clouds $clouds;
+
+    /**
+     * The display end of the frame: the local operator, the curve and the white balance. The
+     * default is ACES with nothing local; `curve = .neutral` is the frame visu drew before. The
+     * curve and the local operator start from the `RendererSettings` it was built with.
+     */
+    public ToneMap $toneMap;
+
+    /**
+     * The glow round bright things. Off by default.
+     */
+    public Bloom $bloom;
+
+    /**
+     * The look laid over the tone-mapped frame: lookup tables and knobs. Off until an app sets it.
+     */
+    public ColorGrade $grade;
+
+    /**
+     * The camera exposure. Off by default (0 EV); auto meters the ground illuminance and adapts.
+     * `auto` starts from the `RendererSettings` it was built with.
+     */
+    public Exposure $exposure;
+
+    /**
+     * How the frame is anti-aliased: FXAA or SMAA after the tone map, TAA before it. Off by
+     * default, which adds nothing. Starts from the `RendererSettings` it was built with.
+     */
+    public AntiAliasing $antiAliasing;
 
     /**
      * Which two probe states light the scene and how far towards the second. Apps that drive a
@@ -67,47 +111,303 @@ public class DeferredRenderer
     public ShadowQuality? $shadows;
 
     /**
+     * The cascade layout `applyQuality` switches shadows on with, copied (its splits and
+     * reach); the quality's resolution, distance and stabilisation are laid over the copy.
+     */
+    public ShadowQuality $shadowLayout;
+
+    /**
      * `.scene` runs light + skybox. Any other case skips shading and blits that buffer.
      */
     public DeferredView $view;
 
     /**
      * One GBuffer encoder per filler instead of one for all, so each system gets its own GPU
-     * time. A profiling aid (`--flag gbuffer.split=true`); the merged pass is the fast one.
+     * time. A profiling aid (`RendererSettings.splitGeometry`); the merged pass is the fast one.
      */
     public bool $splitGeometry;
+
+    /**
+     * What `scene.minpixels` said before any quality was applied, negative until then.
+     */
+    private float32 $flaggedPixels = -1.0f;
+
+    /**
+     * What the GPU-driven depth views draw: model LOD tables, placed statics and this frame's
+     * movers, filled by `ModelSystem`. The shadow cascades draw its models from it.
+     */
+    public GpuScene $scene;
+
+    /**
+     * Ray tracing over the GPU scene: off until a feature or a flag switches it on, where the
+     * device has ray queries.
+     */
+    public RayTracing $rays;
+
+    /**
+     * Light that bounces, traced (`light.gi`, `gi`).
+     */
+    public TracedLight $tracedLight;
+
+    /**
+     * The key light's ray-traced shadow over the cascades (`RenderQuality.rayShadows`).
+     */
+    public RayShadows $rayShadows;
+
+    /**
+     * The lamps' ray-traced shadows over the shadow atlas.
+     */
+    public LampRays $lampRays;
+
+    /**
+     * Fine shadow maps of the people near the eye.
+     */
+    public PersonShadows $personShadows;
+
+    /**
+     * The share of the ambient light that reaches the inside of buildings.
+     */
+    public Enclosures $enclosures;
+
+    /**
+     * The sky hidden by what stands on the land; nothing until an app gives it one.
+     */
+    public SkyShade $skyShade;
+
+    /**
+     * The key light the ground throws back up; nothing until an app shows its ground.
+     */
+    public GroundGlow $groundGlow;
+
+    /**
+     * Small shadows of the key light near the eye, looked for on the screen.
+     */
+    public ContactShadows $contact;
+
+    /**
+     * How far off a level of detail may look. The `CameraSystem` that publishes this renderer's view takes it
+     * (`CameraSystem.levels`).
+     */
+    public LevelRule $levels;
+    private KeyLightData $keyData;
+
+    /**
+     * Depth in the textures of what is near, for every material that has it.
+     */
+    public Parallax $parallax;
+
+    /**
+     * What lies on floors and walls; nothing until a `DecalSystem` fills it.
+     */
+    public DecalTable $decals;
+    private DecalPass? $decalPass = null;
+
+    /**
+     * The key light and the lamps through the leaves of crowns.
+     */
+    public LeafLight $leaves;
+
+    /**
+     * What the lens has in focus. Off by default.
+     */
+    public DepthOfField $lens;
+
+    /**
+     * How long the shutter is open. Off by default; needs TAA, whose motion it follows.
+     */
+    public MotionBlur $motionBlur;
+
+    /**
+     * How skin, hair and eyes are lit.
+     */
+    public PeopleLight $people;
+
+    /**
+     * What the grass, the trees and the leaves of the scene move in. Calm until an app sets it.
+     */
+    public Wind $wind;
+
+    /**
+     * What stands over every spot round the eye, drawn in frames a `RenderFeature` asks for it.
+     */
+    public ShelterMap $shelter;
+
+    /**
+     * Fires, smoke, dust, sprays: nothing until a `ParticleSystem` or a `burst` fills it.
+     */
+    public ParticleField $particles;
+
+    /**
+     * Brushes and gizmos an editor lays over the ground; none until it shows some.
+     */
+    public GroundMarks $groundMarks;
+
+    /**
+     * What glossy surfaces inside them reflect of the frame.
+     */
+    public ScreenReflections $screenReflections;
+
+    /**
+     * Traced where the screen does not show what they need.
+     */
+    public ReflectionRays $reflectionRays;
+
+    /**
+     * How glass over the lit scene is shaded.
+     */
+    public Glazing $glazing;
+
+    /**
+     * Occlusion dims direct light as well as ambient (`RendererSettings.occludeDirect`).
+     */
+    public bool $occludeDirect = false;
+
+    /**
+     * How the ambient occlusion is found (`RendererSettings.ssaoMethod`).
+     */
+    public SsaoMethod $ssaoMethod = .horizon;
+
     public Device $device;
     private DeferredGpu? $gpu;
     private Environment? $environment;
-    private Texture? $shadowMap;
-    private GodRayHistory? $godRayHistory;
-    private array<ShadowCaster> $casters;
+
+    /**
+     * The air (sky-view and aerial tables, the fog's dome), built at `load`; the end of the
+     * frame (god rays, exposure, the tone map and the look); the key light's cascades.
+     */
+    private Atmosphere? $atmosphere;
+    private CloudLayer? $cloudLayer = null;
+
+    /**
+     * What the clouds leave of this frame's light, and the sky's light cubes under them, made when
+     * the sky first closes.
+     */
+    private SkyVeil $veil = SkyVeil();
+    private VeiledSky $veiled;
+    private PostChain $post;
+
+    /**
+     * The anti-aliasing stages of the frame, built at `load`.
+     */
+    private AntiAliasStage? $aa;
+
+    /**
+     * The pipelines of what first runs in mid-play are built (`warmPipelines`).
+     */
+    private bool $warmed = false;
+
+    /**
+     * What drawers blend over the lit scene, built at `load` and refilled every frame.
+     */
+    private TransparentPass? $transparent;
+    public SunShadows $sunShadows;
     private GeometryFillers $geometry;
+
+    /**
+     * What draws the scene, in attach order, and each one's view interfaces, recast once at
+     * attach (null where it does not implement one).
+     */
+    private array<SceneDrawer> $drawers;
+    private array<GeometryFiller?> $fillers;
+    private array<ShadowCaster?> $casters;
+    private array<ReflectionCaster?> $reflectors;
+    private array<OutlineCaster?> $outliners;
+    private array<TransparentCaster?> $blenders;
+    private SceneViews $views;
+
+    /**
+     * What works on the picture between the passes, in attach order, and where each of them draws, recast once at attach.
+     */
+    private array<RenderFeature> $features;
+    private array<SurfaceFeature?> $surfacers;
+    private array<PictureFeature?> $painters;
+    private FeatureFrame? $at = null;
     private OutlineData $outline;
     private OutlineStyle[4] $outlineStyles;
 
-    public constructor(Device $device)
+    public constructor(Device $device, RendererSettings $settings = RendererSettings())
     {
         $this->sun = DirectionalLight();
         $this->moon = Moon();
         $this->sky = Sky();
         $this->fog = HeightFog();
+        $this->aerial = AerialPerspective();
         $this->godRays = GodRays();
+        $this->clouds = Clouds();
+        $this->clouds->enabled = $settings->clouds;
+        $this->bloom = Bloom();
+        $this->grade = ColorGrade();
+        $this->grade->enabled = $settings->grade;
+        $this->toneMap = ToneMap();
+        $this->toneMap->local = $settings->toneLocal;
+        $this->toneMap->curve = $settings->toneCurve;
+        $this->bloom->enabled = $settings->bloom;
+        $this->exposure = Exposure();
+        $this->exposure->auto = $settings->exposureAuto;
+        $this->antiAliasing = AntiAliasing();
+        $this->antiAliasing->method = $settings->antiAliasing;
         $this->iblBlend = IblBlend();
         $this->background = Vec4(0.05f, 0.05f, 0.06f, 1.0f);
         $this->renderSkybox = true;
         $this->ssao = SsaoQuality::ultra();
         $this->ibl = IblQuality();
         $this->shadows = null;
+        $this->shadowLayout = ShadowQuality::medium();
         $this->view = .scene;
         $this->device = $device;
         $this->gpu = null;
         $this->environment = null;
-        $this->shadowMap = null;
-        $this->godRayHistory = null;
-        $this->casters = arr::room<ShadowCaster>(4);
+        $this->atmosphere = null;
+        $this->post = PostChain($device, $this->background);
+        $this->veiled = VeiledSky($device);
+        $this->shelter = ShelterMap($device);
+        $this->aa = null;
+        $this->transparent = null;
+        $this->sunShadows = SunShadows($device, $settings->smoothShadows, $settings->restingShadows);
         $this->geometry = GeometryFillers();
-        $this->splitGeometry = visu::app::flags()->bool('gbuffer.split', false);
+        $this->drawers = arr::room<SceneDrawer>(8);
+        $this->fillers = arr::room<GeometryFiller?>(8);
+        $this->casters = arr::room<ShadowCaster?>(8);
+        $this->reflectors = arr::room<ReflectionCaster?>(8);
+        $this->outliners = arr::room<OutlineCaster?>(8);
+        $this->blenders = arr::room<TransparentCaster?>(8);
+        $this->features = arr::room<RenderFeature>(4);
+        $this->surfacers = arr::room<SurfaceFeature?>(4);
+        $this->painters = arr::room<PictureFeature?>(4);
+        $this->views = SceneViews();
+        $this->splitGeometry = $settings->splitGeometry;
+        $this->scene = GpuScene($device, $settings->scene);
+        $this->rays = RayTracing($device, $this->scene, pinned: $settings->rayScene);
+        if ($settings->rayDebug) {
+            $this->rays->debug = .hits;
+        }
+        $this->personShadows = PersonShadows($device);
+        $this->rayShadows = RayShadows($device, $this->rays, pinned: $settings->rayShadows);
+        $this->rays->request(.shadows, $this->rayShadows->enabled);
+        $this->lampRays = LampRays($device, $this->rays, pinned: $settings->lampRays);
+        $this->tracedLight = TracedLight($device, $this->rays, pinned: $settings->tracedLight);
+        $this->enclosures = Enclosures($device, $settings->enclosures, $settings->bounce, rooms: $settings->roomReflections);
+        $this->screenReflections = ScreenReflections($device, $settings->screenReflections);
+        $this->reflectionRays = ReflectionRays($device, $this->rays, pinned: $settings->reflectionRays);
+        $this->skyShade = SkyShade($device);
+        $this->groundGlow = GroundGlow($device, $settings->groundGlow);
+        $this->contact = ContactShadows($settings->contactShadows);
+        $this->levels = LevelRule();
+        $this->keyData = KeyLightData();
+        $this->parallax = Parallax();
+        $this->parallax->enabled = $settings->parallax;
+        $this->decals = DecalTable($device, $settings->decals);
+        $this->leaves = LeafLight($settings->leaves);
+        $this->people = PeopleLight();
+        $this->lens = DepthOfField();
+        $this->motionBlur = MotionBlur();
+        $this->wind = Wind($settings->wind);
+        $this->particles = ParticleField($device, $this->wind);
+        $this->scene->wind = $this->wind;
+        $this->groundMarks = GroundMarks();
+        $this->glazing = Glazing();
+        $this->occludeDirect = $settings->occludeDirect;
+        $this->ssaoMethod = $settings->ssaoMethod;
         $this->outline = OutlineData();
         OutlineStyle[4] $styles;
         int32 $i = 0;
@@ -120,12 +420,134 @@ public class DeferredRenderer
     }
 
     /**
+     * Take `$settings` as they stand now: the curve, the local operator, auto exposure, the
+     * geometry split and the GPU scene's cull. A console or a settings screen calls this; the
+     * look fields stay the app's to write directly.
+     */
+    public function apply(const RendererSettings& $settings) : void
+    {
+        $this->toneMap->local = $settings->toneLocal;
+        $this->toneMap->curve = $settings->toneCurve;
+        $this->bloom->enabled = $settings->bloom;
+        $this->clouds->enabled = $settings->clouds;
+        $this->grade->enabled = $settings->grade;
+        $this->enclosures->rooms->enabled = $settings->roomReflections;
+        $this->screenReflections->enabled = $settings->screenReflections;
+        $this->exposure->auto = $settings->exposureAuto;
+        $this->antiAliasing->method = $settings->antiAliasing;
+        $this->splitGeometry = $settings->splitGeometry;
+        $this->scene->configure($settings->scene);
+    }
+
+    /**
+     * Apply what a settings screen chose. Ambient occlusion and the cascades are left alone when
+     * they did not change, so their targets are not rebuilt; the god rays take only their switch
+     * and tier, and the tone map and exposure only their switches.
+     */
+    public function applyQuality(const RenderQuality& $q) : void
+    {
+        $this->applySsao($q);
+        $this->rayShadows->apply($q);
+        $this->tracedLight->choose($q->tracedLight);
+        $this->lampRays->choose($q->lampRays);
+        $this->reflectionRays->choose($q->reflectionRays);
+        $this->shadows = appliedCascades($q, $this->rayShadows->enabled, $this->shadowLayout, $this->shadows);
+        GodRays $rays = $this->godRays;
+        $rays->enabled = $q->godRays;
+        $rays->scale = $q->godRayScale;
+        $rays->steps = $q->godRaySteps;
+        $this->godRays = $rays;
+        $this->clouds->enabled = $q->clouds;
+        $this->clouds->resolution = $q->cloudResolution;
+        $this->clouds->steps = $q->cloudSteps;
+        $this->clouds->lightSteps = $q->cloudLightSteps;
+        $this->particles->detail = $q->particleDetail;
+        Exposure $exposure = $this->exposure;
+        $exposure->auto = $q->toneMapping;
+        $this->exposure = $exposure;
+        ToneMap $map = $this->toneMap;
+        $map->local = $q->toneMapping;
+        $this->toneMap = $map;
+        $this->bloom->enabled = $q->bloom;
+        $this->contact->enabled = $q->contactShadows;
+        $this->parallax->enabled = $q->parallax;
+        $this->parallax->reach = $q->parallaxReach;
+        $this->grade->enabled = $q->colorGrading;
+        $this->enclosures->rooms->enabled = $q->roomReflections;
+        $this->screenReflections->enabled = $q->screenReflections;
+        if ($this->flaggedPixels < 0.0f) {
+            $this->flaggedPixels = $this->scene->minPixels;
+        }
+
+        $this->scene->minPixels = std::math::max($this->flaggedPixels, $q->minPixels);
+        $this->levels->choose($q->levelError, $q->levelCoarsest);
+        AntiAliasing $aa = $this->antiAliasing;
+        $aa->method = $q->antiAliasing;
+        $aa->quality = $q->antiAliasingQuality;
+        $this->antiAliasing = $aa;
+    }
+
+    private function applySsao(const RenderQuality& $q) : void
+    {
+        if (!$q->ssao) {
+            $this->ssao = null;
+            return;
+        }
+
+        SsaoQuality $now = $this->ssao ?? SsaoQuality::ultra();
+        if ($this->ssao != null
+            && $now->level == $q->ssaoLevel
+            && $now->radius == $q->ssaoRadius
+            && $now->strength == $q->ssaoStrength
+        ) {
+            return;
+        }
+
+        $now->apply($q->ssaoLevel);
+        $now->radius = $q->ssaoRadius;
+        $now->strength = $q->ssaoStrength;
+        $this->ssao = $now;
+    }
+
+    /**
      * How highlight slot `$slot` glows. Casters tag instances with a slot; see `OutlineCaster`.
      */
     public function outlineStyle(int32 $slot, OutlineStyle $style) : void
     {
         assert($slot >= 0 && $slot < OUTLINE_STYLES, 'outline style slot out of range');
         $this->outlineStyles[$slot] = $style;
+    }
+
+    /**
+     * Draw `$drawer` in every scene frame from now on, after the drawers attached before it. Its
+     * view interfaces are looked up here, once.
+     */
+    public function attach(SceneDrawer $drawer) : void
+    {
+        $this->drawers->push($drawer);
+        GeometryFiller? $filler = $drawer as GeometryFiller?;
+        ShadowCaster? $caster = $drawer as ShadowCaster?;
+        ReflectionCaster? $reflector = $drawer as ReflectionCaster?;
+        OutlineCaster? $outliner = $drawer as OutlineCaster?;
+        $this->fillers->push($filler);
+        $this->casters->push($caster);
+        $this->reflectors->push($reflector);
+        $this->outliners->push($outliner);
+        TransparentCaster? $blender = $drawer as TransparentCaster?;
+        $this->blenders->push($blender);
+    }
+
+    /**
+     * Ask `$feature` in every scene frame from now on, after those attached before it. Before the first frame, or its
+     * programs are built in the middle of one.
+     */
+    public function attach(RenderFeature $feature) : void
+    {
+        $this->features->push($feature);
+        SurfaceFeature? $surfacer = $feature as SurfaceFeature?;
+        PictureFeature? $painter = $feature as PictureFeature?;
+        $this->surfacers->push($surfacer);
+        $this->painters->push($painter);
     }
 
     /**
@@ -137,6 +559,11 @@ public class DeferredRenderer
             return .error($e);
         }
         $this->gpu = $gpu;
+        $this->atmosphere = Atmosphere($this->device, $gpu);
+        $this->cloudLayer = CloudLayer($this->device, $gpu);
+        $this->aa = AntiAliasStage($gpu);
+        $this->transparent = TransparentPass($gpu, $this->enclosures);
+        $this->wind->load($this->device);
         return .ok;
     }
 
@@ -220,21 +647,25 @@ public class DeferredRenderer
     }
 
     /**
-     * Adds the deferred passes for this frame. `$fill` runs after GBuffer allocation (and after
-     * `ShadowMapData` is on the frame when shadows are on) so geometry systems can submit
-     * independently to the GBuffer and to the shadow mailbox.
+     * Adds the deferred passes for this frame into `$output`. The attached drawers prepare after
+     * the G-buffer is allocated and the views it can have this frame (the cascades, the mirror,
+     * the outline) are published, then draw through the views they answered for.
      */
-    public function render(
-        RenderContext $ctx,
-        TargetRef $output,
-        function<void(RenderContext, GBufferData)> $fill
-    ) : void
+    public function render(RenderContext $ctx, TargetRef $output) : void
     {
         assert($this->gpu != null, 'DeferredRenderer.render before load');
         DeferredGpu $gpu = guard $this->gpu;
+        $this->rays->settle();
+        if (!$this->warmed && $this->view->isScene()) {
+            $this->warmed = true;
+            guard warmPipelines($ctx, $gpu, $this->features) else ($e) {
+                die($e->message());
+            }
+        }
+
         Environment? $env = $this->environment;
         Environment $held = guard $env else {
-            $this->addScene($ctx, $output, $fill, $gpu, null);
+            $this->addScene($ctx, $output, $gpu, null);
             return;
         }
         $held->releaseEquirect();
@@ -244,161 +675,575 @@ public class DeferredRenderer
             $held->blend = $this->iblBlend;
         }
 
-        $this->addScene($ctx, $output, $fill, $gpu, $held);
+        $this->addScene($ctx, $output, $gpu, $held);
     }
 
     private function addScene(
         RenderContext $ctx,
         TargetRef $output,
-        function<void(RenderContext, GBufferData)> $fill,
         DeferredGpu $gpu,
         Environment? $env
     ) : void
     {
         Pipeline $pipeline = $ctx->pipeline;
-        $pipeline->add(GBufferPass($gpu->camera, $output->width, $output->height));
+        bool $scene = $this->view->isScene();
+        // before the G-buffer pass, so every upload of the camera this frame carries the jitter
+        AntiAliasStage $aa = guard $this->aa;
+        float32 $scale = $ctx->frame->find<SceneTargetData>()?->scale ?? 1.0f;
+        int32 $wide = renderPixels($output->width, $scale);
+        int32 $high = renderPixels($output->height, $scale);
+        $aa->begin($ctx, $this->antiAliasing, $output, $wide, $high, $scene);
+        $pipeline->add(GBufferPass($gpu->camera, $wide, $high, velocity: $aa->temporal));
         GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
-
-        DeferredView $view = $this->view;
-        if ($view->isScene()) {
-            ShadowQuality? $shadows = $this->shadows;
-            // with neither sun nor moon up the cascades would shade nothing: skip all five
-            DirectionalLight $key = keyLight($this->sun, $this->moon);
-            if ($shadows != null && $key->intensity > 0.0f && $ctx->frame->find<CameraData>() != null) {
-                ShadowQuality $quality = guard $shadows;
-                $pipeline->add(ShadowMapPass(
-                    $this->ensureShadowMap($quality),
-                    $key,
-                    $quality,
-                    $this->casters
-                ));
+        $gbuffer->depthRead = $aa->temporal;
+        $this->coverSky($ctx, $env);
+        CameraData? $eye = $ctx->frame->find<CameraData>();
+        if ($eye != null) {
+            CameraData $view = guard $eye;
+            if ($scene) {
+                $this->beginFeatures($ctx, $gpu, $view, $gbuffer);
+                $this->particles->add($ctx, $view);
             }
+        }
 
-            PointLightFrame? $points = $ctx->frame->find<PointLightFrame>();
-            if ($points != null) {
-                PointLightFrame $packed = guard $points;
-                Texture? $map = $packed->shadowMap;
-                if ($packed->pack->shadows > 0 && $map != null) {
-                    Texture $held = guard $map;
-                    $pipeline->add(PointShadowPass($held));
+        DirectionalLight $sun = veiled($this->sun, $this->veil);
+        Moon $moon = $this->moon;
+        $moon->light = veiled($moon->light, $this->veil);
+        DirectionalLight $key = keyLight($sun, $moon);
+        // with neither sun nor moon up the cascades and the traced shadow would shade nothing
+        bool $keyed = $scene && $this->shadows != null && $key->intensity > 0.0f && $ctx->frame->find<CameraData>() != null;
+        $this->keyData->toward = $key->direction * -1.0f;
+        $this->keyData->up = $keyed;
+        $ctx->frame->set($this->keyData);
+        $ctx->frame->set($this->parallax);
+        if ($scene) {
+            $this->addOcclusion($ctx, $gpu);
+            // a room that is due is one more view of the cull
+            $this->enclosures->look($this->scene);
+            $this->seekShelter($ctx);
+            $this->addDepthViews($ctx, $key, $keyed, $env);
+            $this->outline->reset();
+            $ctx->frame->set($this->outline);
+            WaterFrame? $water = $ctx->frame->find<WaterFrame>();
+            if ($water != null) {
+                WaterFrame $held = guard $water;
+                if ($held->active && $held->mirror) {
+                    $pipeline->add(MirrorGBufferPass($held));
                 }
             }
         }
 
-        if ($view->isScene()) {
-            $this->outline->reset();
-            $ctx->frame->set($this->outline);
+        $this->prepareDrawers($ctx, $gbuffer, $scene);
+        $this->scene->people->clear();
+        if ($keyed) {
+            $this->personShadows->lay($this->scene, $key->direction, $this->people, ground: $this->rayShadows->enabled);
         }
 
-        WaterFrame? $water = $ctx->frame->find<WaterFrame>();
-        if ($water != null && $view->isScene()) {
-            WaterFrame $held = guard $water;
-            if ($held->active && $held->mirror) {
-                $pipeline->add(MirrorGBufferPass($held));
+        // the drawers have laid their ground under it by now
+        if ($scene && $this->shelter->due) {
+            $pipeline->add(ShelterPass($gpu, $this->scene, $this->shelter));
+        }
+
+        // drawn before the geometry: the cull that found their triangles ran already
+        if ($this->scene->people->count() > 0) {
+            $pipeline->add(PersonShadowPass($this->scene, $this->personShadows));
+        }
+
+        $pipeline->add(GeometryPass($gbuffer, $this->geometry, $gpu->camera, $this->splitGeometry));
+        if ($this->decals->active() && $this->scene->bank != null) {
+            $this->addDecals($pipeline, $gpu);
+        }
+
+        if ($scene && $eye != null) {
+            FeatureFrame $at = guard $this->at;
+            foreach ($this->surfacers as $surfacer) {
+                $surfacer?->surfaces($at);
             }
         }
 
-        $this->geometry->reset();
-        $ctx->frame->set($this->geometry);
-        $fill($ctx, $gbuffer);
-        $pipeline->add(GeometryPass($gbuffer, $this->geometry, $gpu->camera, $this->splitGeometry));
+        if ($scene && $this->enclosures->rooms->camera != null) {
+            $pipeline->add(RoomCapturePass($gpu, $this->scene, $this->enclosures->rooms));
+        }
+
+        bool $lamps = $scene && $this->lampRays->add($ctx, $gpu, $env);
+        // clustered point lights shadow through the atlas: requests read this frame's G-buffer
+        LightClusterData? $clusters = $ctx->frame->find<LightClusterData>();
+        if ($scene && $clusters != null) {
+            LightClusterData $lit = guard $clusters;
+            bool $everywhere = !$lamps || ($this->at?->pages ?? false) || $this->particles->lit || waterSeen($ctx->frame);
+            bool $faces = $lamps && $this->people->takesPages();
+            $lit->atlas->wanted = $everywhere || $faces;
+            $lit->atlas->people = $faces;
+            $lit->atlas->only = $faces && !$everywhere;
+            $pipeline->add(VsmPass($this->scene, $gbuffer));
+            $pipeline->add(VsmRasterPass($this->scene, $gbuffer, $gpu));
+        }
+
+        // the key light's traced shadow: after the G-buffer and the ray scene, before the light
+        if ($keyed && $this->rayShadows->enabled) {
+            $this->rayShadows->add($ctx, $gpu, $this->personShadows, $key, moonKeyed($sun, $moon));
+        } else {
+            $this->rayShadows->idle();
+        }
+
+        $this->rays->addSurfaceDebug($ctx, $gpu->point);
 
         // only a frame with something highlighted pays for the mask and the composite
-        bool $outlining = $view->isScene() && $this->outline->active();
+        bool $outlining = $scene && $this->outline->active();
         if ($outlining) {
             $pipeline->add(OutlineMaskPass($gpu, $this->outline));
         }
 
-        bool $runSsao = $this->ssao != null && ($view->isScene() || $view->needsSsao());
-
-        if ($runSsao) {
+        if ($this->ssao != null && ($scene || $this->view->needsSsao())) {
             SsaoQuality $quality = guard $this->ssao;
-            $pipeline->add(SsaoPass($gpu, $quality));
-            $pipeline->add(SsaoBlurPass($gpu));
-            $pipeline->add(SsaoBlurVerticalPass($gpu));
+            $pipeline->add(SsaoPass($gpu, $quality, $this->ssaoMethod));
+            $pipeline->add(SsaoBlurPass($gpu, $this->ssaoMethod));
+            $pipeline->add(SsaoBlurVerticalPass($gpu, $this->ssaoMethod));
+        }
+
+        if ($scene && $this->skyShade->active()) {
+            $pipeline->add(SkyShadePass($gpu, $this->skyShade, $this->tracedLight->reach()));
+        }
+
+        bool $reflects = false;
+        // after the occlusion, which it hands on with the enclosures' light beside it
+        if ($scene) {
+            $this->enclosures->light($key, $ctx->frame->find<LightClusterData>()?->table, $ctx->frame->find<CameraData>());
+            $this->enclosures->solve($pipeline);
+            $this->screenReflections->begin($aa->width, $aa->height);
+            $reflects = $this->reflectionRays->ready($this->tracedLight);
+            $this->enclosures->shade($pipeline, $gpu, $ctx->frame->get<CameraData>(), metered: $this->exposure->auto && $this->exposure->room > 0.0f, $this->screenReflections, temporal: $aa->temporal, reach: $this->tracedLight->reach(), later: $reflects);
         }
 
         if ($env != null) {
             Environment $environment = guard $env;
             $pipeline->add(EnvironmentPass($gpu, $environment));
-            $pipeline->add(IblPass($gpu, $environment));
+            $pipeline->add(IblPass($gpu, $environment, $this->veiledSky($gpu, $environment)));
         }
 
-        if ($view->isScene()) {
-            $this->addGodRays($ctx, $gpu);
-        }
-
-        if ($view->isScene()) {
-            LightPass $lighting = LightPass($gpu, $env, $this->sun, $this->sky, $this->moon, $this->fog, $this->background);
-            $pipeline->add($lighting);
-
-            if ($this->renderSkybox && $env != null) {
-                Environment $environment = guard $env;
-                if ($environment->isProbe()) {
-                    $pipeline->add(SkyPass($gpu, $this->sky, $this->fog, $this->sun, $this->moon));
-                } else {
-                    $pipeline->add(SkyboxPass($gpu, $this->sky, $this->fog, $this->sun, $this->moon));
-                }
-            }
-
-            LightPassData $light = $ctx->frame->get<LightPassData>();
-            TextureRef $present = $light->output;
-            WaterFrame? $waterNow = $ctx->frame->find<WaterFrame>();
-            if ($waterNow != null) {
-                WaterFrame $held = guard $waterNow;
-                if ($held->active) {
-                    if ($held->mirror) {
-                        $pipeline->add(MirrorLightPass($lighting, $held, Vec4(0.0f, 0.0f, 0.0f, 0.0f)));
-                        if ($this->renderSkybox && $env != null) {
-                            Environment $environment = guard $env;
-                            // a probe marches the analytic sky; an HDRI samples its cube
-                            $pipeline->add(MirrorSkyPass(
-                                $gpu,
-                                $held,
-                                $this->sky,
-                                $this->fog,
-                                $this->sun,
-                                $this->moon,
-                                $environment->isProbe()
-                            ));
-                        }
-                    }
-
-                    $pipeline->add(WaterPass($gpu, $held, $lighting));
-                    if ($held->presented != null) {
-                        TextureRef $shown = guard $held->presented;
-                        $present = $shown;
-                    }
-                }
-            }
-
-            $gpu->blit->pass($pipeline, $output, $present);
-            if ($outlining) {
-                $pipeline->add(OutlinePass($gpu, $output, $this->outlineStyles, $this->outline->bounds));
-            }
-
+        if (!$scene) {
+            // a debug view runs no shaft pass, so the history stops following the scene
+            $this->post->idleGodRays();
+            $this->cloudLayer?->idle();
+            $pipeline->add(DeferredViewPass($gpu, $output, $this->view->params()));
             return;
         }
 
-        // a debug view runs no shaft pass, so the history stops following the scene
-        $this->idleGodRays();
-        $pipeline->add(DeferredViewPass($gpu, $output, $view->params()));
+        if ($this->renderSkybox && ($env?->isProbe() ?? false)) {
+            CloudLayer $clouds = guard $this->cloudLayer;
+            $clouds->begin($ctx, $this->clouds, $key, share: keySettled($sun, $moon));
+        }
+
+        // after the sky's maps, whose light a ray that meets nothing brings, and the clouds' shadow
+        if ($this->tracedLight->live || $this->tracedLight->feeds) {
+            $this->tracedLight->add($ctx, $gpu, $key, $moon, $this->sky, $this->groundGlow);
+        }
+
+        if ($reflects) {
+            // what they find takes the place of the screen's own, before the rooms' shade reads it
+            $this->reflectionRays->add($ctx, $gpu, $this->enclosures, $this->screenReflections, lamps: lampsLit($sun));
+            $this->enclosures->shadePass($pipeline, $gpu);
+            TransparentPass $glass = guard $this->transparent;
+            $this->reflectionRays->addGlass($ctx, $gpu, $glass, $this->screenReflections, lamps: lampsLit($sun));
+        } else {
+            $this->reflectionRays->idle();
+        }
+
+        // the clouds' shade is known by now, and nothing has read the emissive yet
+        if ($key->intensity > 0.0f && $this->groundGlow->active()) {
+            $pipeline->add(GroundGlowPass($gpu, $this->groundGlow, $key, $this->tracedLight->reach()));
+        }
+
+        // after the clouds: it takes its share of the light they leave
+        if ($keyed && $this->contact->active()) {
+            $pipeline->add(ContactShadowPass($gpu, $this->contact, $key));
+        }
+
+        $this->post->addGodRays($ctx, $gpu, $this->godRays, $this->fog, $sun, $moon);
+        $this->addLighting($ctx, $gpu, $env, $output, $sun, $moon);
+        if ($this->groundMarks->active()) {
+            $pipeline->add(GroundMarksPass($gpu, $this->groundMarks, $output));
+        }
+
+        if ($outlining) {
+            $pipeline->add(OutlinePass($gpu, $output, $this->outlineStyles, $this->outline->bounds));
+        }
     }
 
     /**
-     * The common fill: cull/sort the assembler and draw it into the GBuffer with the instanced
-     * geometry program, as one filler of this frame's geometry pass.
+     * Find out how far the clouds close the sky of this frame. Only the procedural sky has any.
      */
-    public function draw<P>(
+    private function coverSky(RenderContext $ctx, Environment? $env) : void
+    {
+        $this->veil = SkyVeil();
+        CameraData $camera = guard $ctx->frame->find<CameraData>() else {
+            return;
+        }
+        Atmosphere $air = guard $this->atmosphere;
+        Clouds $clouds = Clouds();
+        if ($this->renderSkybox && ($env?->isProbe() ?? false)) {
+            $clouds = $this->clouds;
+        }
+
+        $this->veil = $air->cover($clouds, $this->sun, $this->moon, $this->sky, $camera->position);
+    }
+
+    /**
+     * What stands in for the sky's light cubes this frame: null under an open sky.
+     */
+    private function veiledSky(DeferredGpu $gpu, Environment $env) : VeiledSkyPass?
+    {
+        if (!$this->veil->active()) {
+            return null;
+        }
+
+        $this->veiled->ensure($env->ibl);
+        return VeiledSkyPass($gpu, $this->veiled, $env, $this->veil->uniforms());
+    }
+
+    private function addDecals(Pipeline $pipeline, DeferredGpu $gpu) : void
+    {
+        if ($this->decalPass == null) {
+            ModelBank $bank = guard $this->scene->bank;
+            $this->decalPass = DecalPass($gpu, $this->decals, $bank);
+        }
+
+        DecalPass $pass = guard $this->decalPass;
+        $pipeline->add($pass);
+    }
+
+    /**
+     * Every drawer prepares for this frame's views and joins the ones it answered for, in
+     * attach order.
+     */
+    private function prepareDrawers(RenderContext $ctx, GBufferData $gbuffer, bool $scene) : void
+    {
+        $this->geometry->reset();
+        $this->people->begin();
+        $this->personShadows->begin();
+        SceneViews $views = $this->views;
+        $views->gbuffer = $gbuffer;
+        $views->shadows = $ctx->frame->find<ShadowMapData>();
+        $views->mirror = null;
+        $views->outline = $scene;
+        $views->motion = $gbuffer->velocity != null;
+        $views->shelter = null;
+        if ($scene && $this->shelter->due) {
+            $views->shelter = $this->shelter;
+        }
+
+        TransparentPass $transparent = guard $this->transparent;
+        $transparent->reset($this->glazing);
+        WaterFrame? $water = $ctx->frame->find<WaterFrame>();
+        if ($scene && $water != null) {
+            WaterFrame $held = guard $water;
+            if ($held->active && $held->mirror) {
+                $views->mirror = $held;
+            }
+        }
+
+        usize $n = $this->drawers->count();
+        usize $i = 0;
+        while ($i < $n) {
+            int32 $wants = $this->drawers[$i]->prepare($ctx, $views);
+            $this->join($i, $wants, $views);
+            $i = $i + 1;
+        }
+
+        $gbuffer->transparent = !$transparent->empty();
+        $this->reflectionRays->look($transparent);
+    }
+
+    private function join(usize $i, int32 $wants, SceneViews $views) : void
+    {
+        if (($wants & SCENE_VIEW_GBUFFER) != 0) {
+            GeometryFiller? $filler = $this->fillers[$i];
+            if ($filler != null) {
+                GeometryFiller $f = guard $filler;
+                $this->geometry->add($f);
+            }
+        }
+
+        if (($wants & SCENE_VIEW_CASCADES) != 0) {
+            ShadowCaster? $caster = $this->casters[$i];
+            ShadowMapData? $shadows = $views->shadows;
+            if ($caster != null && $shadows != null) {
+                ShadowCaster $c = guard $caster;
+                ShadowMapData $data = guard $shadows;
+                $data->add($c);
+            }
+        }
+
+        if (($wants & SCENE_VIEW_MIRROR) != 0) {
+            ReflectionCaster? $reflector = $this->reflectors[$i];
+            WaterFrame? $mirror = $views->mirror;
+            if ($reflector != null && $mirror != null) {
+                ReflectionCaster $r = guard $reflector;
+                WaterFrame $water = guard $mirror;
+                $water->casters[] = $r;
+            }
+        }
+
+        if (($wants & SCENE_VIEW_OUTLINE) != 0 && $views->outline) {
+            OutlineCaster? $outliner = $this->outliners[$i];
+            if ($outliner != null) {
+                OutlineCaster $o = guard $outliner;
+                $this->outline->add($o, $o->outlineBounds());
+            }
+        }
+
+        if (($wants & SCENE_VIEW_TRANSPARENT) != 0) {
+            TransparentCaster? $blender = $this->blenders[$i];
+            if ($blender != null) {
+                TransparentCaster $b = guard $blender;
+                TransparentPass $transparent = guard $this->transparent;
+                $transparent->join($b);
+                $transparent->behind = $transparent->behind || ($wants & SCENE_VIEW_BEHIND) != 0;
+            }
+        }
+    }
+
+    /**
+     * What stands behind walls, found out before anything is culled.
+     */
+    private function addOcclusion(RenderContext $ctx, DeferredGpu $gpu) : void
+    {
+        WaterFrame? $water = $ctx->frame->find<WaterFrame>();
+        if ($water != null) {
+            WaterFrame $held = guard $water;
+            $held->occlusion = $this->scene->occlusion;
+        }
+
+        CameraData $camera = guard $ctx->frame->find<CameraData>() else {
+            return;
+        }
+        if ($this->scene->active() && $this->scene->hides($camera)) {
+            $ctx->pipeline->add(OcclusionPass($this->scene, $camera, $water, $gpu));
+        }
+    }
+
+    /**
+     * The GPU scene's cull, when it has views to cull for, the top level when something traces
+     * this frame, and the cascades of the key light `$key`, which the cull reads and which run
+     * first. `$keyed` says the frame has a key light and shadows for it.
+     */
+    private function addDepthViews(RenderContext $ctx, const DirectionalLight& $key, bool $keyed, Environment? $env) : void
+    {
+        bool $reflects = $this->reflectionRays->wants($env, $this->enclosures);
+        if ($this->scene->active()) {
+            if ($keyed || $this->scene->mainViews || $this->shelter->due) {
+                $ctx->pipeline->add(SceneCullPass($this->scene));
+            }
+
+            // after the cull's scatter and resolve and before anything traces
+            $this->rays->addPasses($ctx, wanted: $reflects || ($keyed && $this->rayShadows->enabled) || $this->tracedLight->wants($env) || $this->lampRays->wants($env, $ctx->frame->find<LightClusterData>()));
+        }
+
+        $this->tracedLight->begin($ctx->frame, $env, feed: $reflects, holds: $this->reflectionRays->enabled);
+
+        if ($keyed) {
+            ShadowQuality $quality = guard $this->shadows;
+            float32 $crown = 0.0f;
+            if ($this->leaves->active()) {
+                $crown = $this->leaves->crown;
+            }
+
+            $this->sunShadows->add($ctx->pipeline, $key, $quality, $crown, $this->scene);
+        }
+    }
+
+    /**
+     * The light pass, the sky behind it, the water and its mirror, then the tone map into
+     * `$output`.
+     */
+    private function addLighting(RenderContext $ctx, DeferredGpu $gpu, Environment? $env, TargetRef $output, const DirectionalLight& $sun, const Moon& $moon) : void
+    {
+        Pipeline $pipeline = $ctx->pipeline;
+        Atmosphere $air = guard $this->atmosphere;
+        Vec4 $clear = $this->post->clear($this->toneMap, $this->background);
+        Vec3 $eye = $ctx->frame->get<CameraData>()->position;
+        FogLighting $fogLit = $air->lighting($sun, $moon, $this->sky, $this->aerial, $eye);
+        // before the light pass, so its read orders the refill ahead of every pass that fogs
+        TextureRef $aerial = $air->aerial($pipeline, $this->sky, $moon, $eye, $fogLit->aerialScale > 0.0f);
+        LightPass $lighting = LightPass($gpu, $env, $sun, $this->sky, $moon, $this->fog, $clear, $fogLit, $aerial);
+        $lighting->occludeDirect = $this->occludeDirect;
+        $lighting->leafThrough = $this->leaves->through();
+        $lighting->leafCrown = $this->leaves->crown;
+        $lighting->skin = $this->people->word();
+        $lighting->occludeSpecular = $this->ssao != null && $this->ssaoMethod == SsaoMethod::horizon;
+        $pipeline->add($lighting);
+        if ($this->people->active() && lightingOf($env) == Lighting::ibl) {
+            if ($ctx->frame->find<ShadowMapData>() != null) {
+                $pipeline->add(PeopleShadowPass($gpu, $this->personShadows, keyLight($sun, $moon)->direction));
+            }
+
+            $pipeline->add(PeoplePass($lighting));
+            $pipeline->add(PeopleScatterPass($gpu, $this->people));
+        }
+
+        if ($this->renderSkybox && $env != null) {
+            Environment $environment = guard $env;
+            if ($environment->isProbe()) {
+                TextureRef $table = $air->mainSkyView($pipeline, $this->sky, $moon, $eye);
+                CloudLayer $clouds = guard $this->cloudLayer;
+                $clouds->march($ctx, $this->clouds, $this->sky, $this->moon, $this->fog, $fogLit, $aerial, $this->veil, $air->open);
+                $pipeline->add(SkyPass($gpu, $this->sky, $this->fog, $sun, $moon, $table, $fogLit));
+            } else {
+                $pipeline->add(SkyboxPass($gpu, $this->sky, $this->fog, $sun, $moon, $fogLit));
+            }
+        }
+
+        TransparentPass $transparent = guard $this->transparent;
+        if (!$transparent->empty()) {
+            if ($transparent->behind) {
+                $pipeline->add(BehindGlassPass($gpu));
+            }
+
+            $transparent->lighting = $lighting;
+            $pipeline->add($transparent);
+        }
+
+        TextureRef $present = $ctx->frame->get<LightPassData>()->output;
+        WaterFrame? $waterNow = $ctx->frame->find<WaterFrame>();
+        if ($waterNow != null) {
+            WaterFrame $held = guard $waterNow;
+            if ($held->active) {
+                $held->hazed = $this->veil->active();
+                if ($held->mirror) {
+                    $this->addMirror($ctx, $gpu, $env, $held, $lighting, $fogLit, $sun, $moon);
+                }
+
+                $pipeline->add(WaterPass($gpu, $held, $lighting));
+                if ($held->presented != null) {
+                    TextureRef $shown = guard $held->presented;
+                    $present = $shown;
+                }
+            }
+        }
+
+        if ($this->people->smooths()) {
+            TargetRef $lit = $ctx->frame->get<LightPassData>()->target;
+            $present = addHairSmooth($pipeline, $gpu, $present, $this->people->smoothing(), $this->people->hairShade, $lit->width, $lit->height);
+        }
+
+        AntiAliasStage $aa = guard $this->aa;
+        $present = $aa->resolve($ctx, $this->antiAliasing, $present);
+        // before the lens: a reflection is not out of focus because the camera is
+        $this->screenReflections->keep($pipeline, $gpu, $present, $ctx->frame->get<CameraData>(), $aa->width, $aa->height, seen: ($this->enclosures->seen && $this->enclosures->glows) || $this->reflectionRays->keeps());
+        if ($this->particles->seen) {
+            $present = $this->particles->draw($pipeline, $gpu, $present, $fogLit, $aa->width, $aa->height);
+        }
+
+        if (!$this->painters->empty()) {
+            $present = $this->paintFeatures($present, $fogLit, $aa->width, $aa->height);
+        }
+
+        if ($this->motionBlur->open() && $aa->temporal) {
+            $present = addMotionBlur($pipeline, $gpu, $this->motionBlur, $present, $aa->width, $aa->height);
+        }
+
+        if ($this->lens->enabled) {
+            $present = addLens($pipeline, $gpu, $this->lens, $present, $aa->width, $aa->height);
+        }
+
+        TargetRef $resolved = $aa->target($ctx, $this->antiAliasing, $output);
+        $this->post->addToneMap($ctx, $gpu, $this->tracedLight->toned($this->toneMap), $this->tracedLight->exposed($this->exposure), $this->reflectionRays->glowing($this->bloom), $this->grade, $sun, $moon, $this->sky, $resolved, $present, $this->enclosures);
+        $aa->finish($ctx, $this->antiAliasing, $output);
+    }
+
+    /**
+     * Have every feature say what it wants of this frame.
+     */
+    private function beginFeatures(RenderContext $ctx, DeferredGpu $gpu, CameraData $camera, GBufferData $gbuffer) : void
+    {
+        if ($this->at == null) {
+            $this->at = FeatureFrame($ctx, $gpu, $camera, $gbuffer, $this->shelter);
+        }
+
+        FeatureFrame $at = guard $this->at;
+        $at->renew($ctx, $camera, $gbuffer);
+        foreach ($this->features as $feature) {
+            $feature->begin($at);
+        }
+
+        $this->sky->flash = $at->flash;
+    }
+
+    private function paintFeatures(TextureRef $present, const FogLighting& $light, int32 $width, int32 $height) : TextureRef
+    {
+        FeatureFrame $at = guard $this->at;
+        $at->light = $light;
+        $at->width = $width;
+        $at->height = $height;
+        TextureRef $shown = $present;
+        foreach ($this->painters as $painter) {
+            PictureFeature $paints = guard $painter else {
+                continue;
+            }
+            $shown = $paints->picture($at, $shown);
+        }
+
+        return $shown;
+    }
+
+    /**
+     * Lay out the map of what stands over the land, in a frame somebody asked it.
+     */
+    private function seekShelter(RenderContext $ctx) : void
+    {
+        $this->scene->sheltered = null;
+        CameraData $camera = guard $ctx->frame->find<CameraData>() else {
+            return;
+        }
+        if (!$this->shelter->look($camera->position)) {
+            return;
+        }
+
+        $this->scene->sheltered = $this->shelter->frustum;
+        $ctx->frame->set(ShelterData($ctx->pipeline->importTexture('shelter.map', $this->shelter->texture())));
+    }
+
+    /**
+     * The water mirror's light pass and its sky: a probe reads the mirror's sky-view table, an
+     * HDRI samples its cube.
+     */
+    private function addMirror(
         RenderContext $ctx,
-        GBufferData $gbuffer,
-        DrawCallAssembler<P> $dca,
-        const VertexLayout& $layout
+        DeferredGpu $gpu,
+        Environment? $env,
+        WaterFrame $water,
+        LightPass $lighting,
+        FogLighting $fogLit,
+        const DirectionalLight& $sun,
+        const Moon& $moon
     ) : void
     {
-        assert($this->gpu != null, 'DeferredRenderer.draw before load');
-        GeometryFillers $fillers = $ctx->frame->get<GeometryFillers>();
-        $fillers->add(AssemblerFiller<P>($dca, $this->geometryPass($layout)));
+        Pipeline $pipeline = $ctx->pipeline;
+        $pipeline->add(MirrorLightPass($lighting, $water, Vec4(0.0f, 0.0f, 0.0f, 0.0f)));
+        Environment $environment = guard $env else {
+            return;
+        }
+        if (!$this->renderSkybox) {
+            return;
+        }
+
+        TextureRef? $mirrorTable = null;
+        if ($environment->isProbe()) {
+            Atmosphere $air = guard $this->atmosphere;
+            $mirrorTable = $air->mirrorSkyView($pipeline, $this->sky, $moon, $water->camera->position);
+        }
+
+        $pipeline->add(MirrorSkyPass(
+            $gpu,
+            $water,
+            $this->sky,
+            $this->fog,
+            $sun,
+            $moon,
+            $environment->isProbe(),
+            $fogLit,
+            $mirrorTable
+        ));
     }
 
     /**
@@ -430,64 +1275,11 @@ public class DeferredRenderer
     }
 
     /**
-     * The shaft march and resolve, when this frame can have shafts. A frame that cannot keeps
-     * the textures (the sun comes back) but not their content; switching off frees them.
+     * Whether last frame ran auto exposure with a usable history. For the console and tests.
      */
-    private function addGodRays(RenderContext $ctx, DeferredGpu $gpu) : void
+    public const function exposureLive() : bool
     {
-        if (!$this->godRays->enabled) {
-            $this->dropGodRays();
-            return;
-        }
-
-        DirectionalLight $key = keyLight($this->sun, $this->moon);
-        float32 $strength = 0.0f;
-        if ($key->intensity > 0.0f) {
-            $strength = godRayStrength($this->godRays, $key->direction);
-        }
-
-        // a high sun, no key light, no fog or no cascades: nothing to draw, nothing to pay
-        if ($strength <= 0.0f || !$this->fog->enabled || $ctx->frame->find<ShadowMapData>() == null) {
-            $this->idleGodRays();
-            return;
-        }
-
-        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
-        GodRaySize $size = godRaySize($gbuffer->target->width, $gbuffer->target->height, $this->godRays->scale);
-        GodRayHistory $history = $this->ensureGodRays($size);
-        $ctx->pipeline->add(GodRayPass($gpu, $history, $this->godRays, $this->fog, $this->sun, $this->moon, $strength));
-        $ctx->pipeline->add(GodRayResolvePass($gpu));
-    }
-
-    /**
-     * A frame without the shaft passes: keep the textures, forget their content.
-     */
-    private function idleGodRays() : void
-    {
-        GodRayHistory $held = guard $this->godRayHistory else {
-            return;
-        }
-        $held->filled = false;
-    }
-
-    private function ensureGodRays(GodRaySize $size) : GodRayHistory
-    {
-        GodRayHistory $have = guard $this->godRayHistory else {
-            GodRayHistory $fresh = GodRayHistory($this->device, $size);
-            $this->godRayHistory = $fresh;
-            return $fresh;
-        }
-        $have->fit($size);
-        return $have;
-    }
-
-    private function dropGodRays() : void
-    {
-        GodRayHistory $held = guard $this->godRayHistory else {
-            return;
-        }
-        $held->destroy();
-        $this->godRayHistory = null;
+        return $this->post->exposureLive();
     }
 
     /**
@@ -495,30 +1287,15 @@ public class DeferredRenderer
      */
     public const function godRaysLive() : bool
     {
-        GodRayHistory $held = guard $this->godRayHistory else {
-            return false;
-        }
-        return $held->filled;
+        return $this->post->godRaysLive();
     }
 
-    private function ensureShadowMap(ShadowQuality $quality) : Texture
+    /**
+     * Whether last frame gathered clouds. For the console and tests.
+     */
+    public const function cloudsLive() : bool
     {
-        Texture $have = guard $this->shadowMap else {
-            Texture $fresh = makeShadowMap($this->device, $quality);
-            $this->shadowMap = $fresh;
-            return $fresh;
-        }
-        if ($have->desc->width == $quality->resolution
-            && $have->desc->height == $quality->resolution
-            && $have->desc->arrayLength == SHADOW_CASCADES) {
-            return $have;
-        }
-
-        // the device buries the old map until no frame in flight samples it
-        $have->destroy();
-        Texture $resized = makeShadowMap($this->device, $quality);
-        $this->shadowMap = $resized;
-        return $resized;
+        return $this->cloudLayer?->live() ?? false;
     }
 
     private function dropEnvironment() : void
@@ -532,26 +1309,79 @@ public class DeferredRenderer
 
     public function destroy() : void
     {
+        $this->skyShade->clear();
+        $this->groundGlow->clear();
+        $this->rayShadows->destroy();
+        $this->lampRays->destroy();
+        $this->personShadows->destroy();
+        $this->enclosures->destroy();
+        $this->screenReflections->destroy();
+        $this->reflectionRays->destroy();
+        $this->tracedLight->destroy();
+        $this->tracedLight->land->clear();
+        $this->rays->destroy();
+        $this->scene->destroy();
+        $this->wind->destroy();
         $this->dropEnvironment();
-        $this->shadowMap = dropTexture($this->shadowMap);
-        $this->dropGodRays();
+        $this->sunShadows->destroy();
+        $this->post->destroy();
+        $this->aa?->destroy();
+        $this->aa = null;
+        $this->transparent = null;
+        $this->veiled->destroy();
+        $this->shelter->destroy();
+        foreach ($this->features as $feature) {
+            $feature->destroy();
+        }
+
+        $this->particles->destroy();
+        $this->cloudLayer?->destroy();
+        $this->cloudLayer = null;
+        Atmosphere? $air = $this->atmosphere;
+        if ($air != null) {
+            Atmosphere $held = guard $air;
+            $held->destroy();
+            $this->atmosphere = null;
+        }
+        $this->letGo();
         DeferredGpu $gpu = guard $this->gpu else {
             return;
         }
         $gpu->destroy();
         $this->gpu = null;
     }
+
+    /**
+     * A drawer holds the renderer it fills, so whatever still names one would keep the whole
+     * world: the lists, the features, the fillers that joined the last frame and the views it was drawn for.
+     */
+    private function letGo() : void
+    {
+        $this->drawers->clear();
+        $this->fillers->clear();
+        $this->casters->clear();
+        $this->reflectors->clear();
+        $this->outliners->clear();
+        $this->blenders->clear();
+        $this->features->clear();
+        $this->surfacers->clear();
+        $this->painters->clear();
+        $this->at = null;
+        $this->geometry->reset();
+        $this->views = SceneViews();
+    }
 }
 
-internal function makeShadowMap(Device $device, ShadowQuality $quality) : Texture
+/**
+ * Whether water is drawn in this frame.
+ */
+private function waterSeen(Frame $frame) : bool
 {
-    TextureDesc $desc = TextureDesc(
-        $format: .depth32f,
-        $width: $quality->resolution,
-        $height: $quality->resolution
-    );
-    $desc->kind = .array2D;
-    $desc->arrayLength = SHADOW_CASCADES;
-    $desc->usage = TEXTURE_SAMPLED | TEXTURE_RENDER_TARGET;
-    return Texture($device, 'deferred.shadow', $desc);
+    WaterFrame? $water = $frame->find<WaterFrame>();
+    if ($water == null) {
+        return false;
+    }
+
+    WaterFrame $held = guard $water;
+    return $held->active;
 }

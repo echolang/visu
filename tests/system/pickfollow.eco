@@ -1,0 +1,70 @@
+/**
+ * A pickable with a box in its entity's frame: its world box and its place in the index follow the
+ * entity and whatever carries it, without the owner writing either.
+ */
+
+use visu::components::{AssemblyInstance, Pickable, changedAssembly, despawnAssembly, mount};
+use visu::ecs::{Entities, Entity};
+use visu::geo::{AABB, Ray, Transform};
+use visu::math::Vec3;
+use visu::system::PickSystem;
+
+internal function pickDown(Entities $world, PickSystem $picks, float32 $x) : Entity
+{
+    Ray $ray = Ray(Vec3($x, 10.0f, 0.0f), Vec3(0.0f, -1.0f, 0.0f));
+    visu::system::PickHit $hit = guard $picks->ray($world, $ray, 100.0f, 0xFFFFFFFF) else {
+        return Entity::none();
+    }
+    return $hit->entity;
+}
+
+test a_local_pick_box_follows_what_carries_it
+{
+    Entities $world = Entities();
+    Entity $root = $world->create();
+    Transform $at = Transform();
+    $at->position = Vec3(5.0f, 0.0f, 0.0f);
+    $world->attach($root, $at);
+    $world->attach($root, AssemblyInstance('cabinet'));
+    Entity $door = $world->create();
+    $world->attach($door, Transform());
+    $world->attach($door, Pickable(local: AABB(Vec3(-0.5f), Vec3(0.5f))));
+    guard mount($world, $root, $door, 'door');
+
+    PickSystem $picks = PickSystem();
+    $picks->register($world);
+    assert(pickDown($world, $picks, 5.0f) == $door, 'attached before the index: placed by the sweep');
+
+    $world->get<Transform>($root)->position = Vec3(-5.0f, 0.0f, 0.0f);
+    changedAssembly($world, $root);
+    assert(pickDown($world, $picks, -5.0f) == $door, 'went along');
+    assert(pickDown($world, $picks, 5.0f) == Entity::none(), 'nothing where it was');
+
+    // attached with the index already there
+    Entity $late = $world->create();
+    Transform $far = Transform();
+    $far->position = Vec3(20.0f, 0.0f, 0.0f);
+    $world->attach($late, $far);
+    $world->attach($late, Pickable(local: AABB(Vec3(-0.5f), Vec3(0.5f))));
+    assert(pickDown($world, $picks, 20.0f) == $late, 'placed on attach');
+
+    despawnAssembly($world, $root);
+    assert(pickDown($world, $picks, -5.0f) == Entity::none(), 'no stale pick');
+    assert($picks->count() == 1, 'only the late one is left');
+}
+
+test the_first_overlap_minds_heights_and_layers
+{
+    Entities $world = Entities();
+    PickSystem $picks = PickSystem();
+    $picks->register($world);
+    Entity $chest = $world->create();
+    $world->attach($chest, Pickable(AABB(Vec3(0.0f), Vec3(1.0f)), 1));
+    AABB $beside = AABB(Vec3(0.5f), Vec3(2.0f));
+    AABB $over = AABB(Vec3(0.0f, 3.0f, 0.0f), Vec3(1.0f, 4.0f, 1.0f));
+    Entity $met = guard $picks->first($world, $beside, 1);
+    assert($met == $chest);
+    assert($picks->first($world, $over, 1) == null, 'a storey up');
+    assert($picks->first($world, $beside, 2) == null, 'another layer');
+    assert($picks->first($world, $beside, 1, 1) == null, 'a layer left out');
+}

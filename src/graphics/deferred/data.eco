@@ -5,12 +5,13 @@
 
 namespace visu::graphics;
 
+use visu::geo::AABB;
 use visu::math::Vec4;
 
 /**
  * Kind stored in the GBuffer id attachment. Not a .vmat hash: eight bits of
  * shading class so SSAO and the light pass can branch without another flag.
- * Ids 6-15 are reserved; 16-255 are free for a game.
+ * Ids 10-15 are reserved; 16-255 are free for a game.
  */
 public enum GBufferId
 {
@@ -20,6 +21,10 @@ public enum GBufferId
     case grass;
     case foliage;
     case unlit;
+    case skin;
+    case hair;
+    case eye;
+    case cloth;
 
     /**
      * Value written as code / 255 into the r8 attachment.
@@ -33,6 +38,10 @@ public enum GBufferId
             GBufferId::grass => 3,
             GBufferId::foliage => 4,
             GBufferId::unlit => 5,
+            GBufferId::skin => 6,
+            GBufferId::hair => 7,
+            GBufferId::eye => 8,
+            GBufferId::cloth => 9,
         };
     }
 }
@@ -51,6 +60,24 @@ public class GBufferData
     public const TextureRef $emissive;
     public const TextureRef $id;
     public const TextureRef $depth;
+
+    /**
+     * A pass after the lit scene reads `depth` this frame (TAA), so every pass that attaches it
+     * stores it instead of discarding it.
+     */
+    public bool $depthRead = false;
+
+    /**
+     * Something blends over the lit scene this frame (`TransparentPass`), so the sky before it
+     * stores `depth`.
+     */
+    public bool $transparent = false;
+
+    /**
+     * Object motion in last frame's uv (rg16f, colour attachment 6), while TAA runs; null
+     * otherwise.
+     */
+    public TextureRef? $velocity = null;
 
     public constructor(
         TargetRef $target,
@@ -112,19 +139,48 @@ public class ShadowMapData
 {
     public const TextureRef $map;
     public const ShadowCascade[5] $cascades;
+
+    /**
+     * What is drawn this frame, one slot a cascade. Mostly `cascades`; where one that is read as it
+     * is gets renewed aside, a piece of its next map stands in its slot. Casters draw these.
+     */
+    public const ShadowCascade[5] $draws;
+
+    /**
+     * Boxes whose ground or casters changed, for the maps that keep what rests (`ground`).
+     */
+    private array<AABB> $changes;
     public const bool $debug;
+
+    /**
+     * The lookups weight their taps for a smooth edge (`SunShadows.smooth`).
+     */
+    public const bool $smooth;
+
+    /**
+     * Metres toward the light a leaf looks its shadow up, past the end of its cascade's slice.
+     */
+    public const float32 $crown;
     public array<ShadowCaster> $casters;
 
     public constructor(
         TextureRef $map,
         ShadowCascade[5] $cascades,
+        ShadowCascade[5] $draws,
+        array<AABB> $changes,
         bool $debug,
+        bool $smooth,
+        float32 $crown,
         array<ShadowCaster> $casters
     )
     {
         $this->map = $map;
         $this->cascades = $cascades;
+        $this->draws = $draws;
+        $this->changes = $changes;
         $this->debug = $debug;
+        $this->smooth = $smooth;
+        $this->crown = $crown;
         $this->casters = $casters;
     }
 
@@ -134,6 +190,14 @@ public class ShadowMapData
     public function add(ShadowCaster $caster) : void
     {
         $this->casters[] = $caster;
+    }
+
+    /**
+     * A caster that is no model changed inside `$box`, such as sculpted ground. Models report by themselves.
+     */
+    public function changed(const AABB& $box) : void
+    {
+        foldBox($this->changes, $box, SCENE_CHANGED_MAX);
     }
 }
 

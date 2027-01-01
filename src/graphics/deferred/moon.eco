@@ -14,8 +14,6 @@ internal const float32 MOON_SKY_AMBIENT = 0.35f;
 // complete (about -8 degrees); sky.glsl's SKY_DUSK_START / SKY_DUSK_END mirror these
 internal const float32 MOON_DUSK_START = 0.035f;
 internal const float32 MOON_DUSK_END = -0.14f;
-// night fog radiance against the night ambient
-internal const float32 MOON_FOG_LIFT = 1.5f;
 
 /**
  * Moon parameters. The app writes `direction` and `illumination` from its calendar every
@@ -116,6 +114,42 @@ public function moonKeyed(const DirectionalLight& $sun, const Moon& $moon) : boo
 }
 
 /**
+ * How far the key light has settled in, 0 to 1. The moon shone past the clouds while the sun had the
+ * shadows, so theirs under it come in as the sun sinks (`KEY_SETTLED`), not in the frame it takes over.
+ */
+public function keySettled(const DirectionalLight& $sun, const Moon& $moon) : float32
+{
+    if (!moonKeyed($sun, $moon)) {
+        return 1.0f;
+    }
+
+    float32 $x = std::math::clamp((normalize($sun->direction)->y - KEY_SETTLES) / (KEY_SETTLED - KEY_SETTLES), 0.0f, 1.0f);
+    return $x * $x * (3.0f - 2.0f * $x);
+}
+
+/**
+ * Sine of the sun's depth under the horizon where the moon's cloud shadows start to come in, and where
+ * they are whole: 0.7 and 6 degrees.
+ */
+internal const float32 KEY_SETTLES = 0.012f;
+internal const float32 KEY_SETTLED = 0.105f;
+
+/**
+ * The height of the sun's travel direction past which lamps burn: about 2.6 degrees above the
+ * horizon, at dusk and at dawn.
+ */
+public const float32 LAMPS_SUN_Y = -0.045f;
+
+/**
+ * Whether lamps burn under `$sun`: the one rule for `DuskLight`s and glowing windows
+ * (`Material.duskEmission`).
+ */
+public function lampsLit(const DirectionalLight& $sun) : bool
+{
+    return $sun->direction->y > LAMPS_SUN_Y;
+}
+
+/**
  * How dark the sky is, 0 in daylight and 1 once the sun is well down: a smooth step over the
  * sun's elevation from `MOON_DUSK_START` to `MOON_DUSK_END`, the same band the stars come out
  * in (`SKY_DUSK_START` / `SKY_DUSK_END` in sky.glsl). Fades the night ambient and the night fog through twilight, so the daytime
@@ -140,55 +174,21 @@ public function nightFactor(const Sky& $sky) : float32
 /**
  * Hemisphere ambient under the night sky, rgb from above and ground bounce share in w.
  * The moonlit sky plus the starlight floor, faded out as the sun comes up. Zero while the
- * moon is disabled.
+ * moon is disabled. A flash of lightning lights the land the same way, at any hour.
  */
 public function nightAmbient(const Moon& $moon, const Sky& $sky) : Vec4
 {
+    Vec3 $flash = $sky->flash;
     // a scene without a moon keeps the probes' night as it was
     if (!$moon->enabled) {
-        return Vec4(0.0f);
+        if ($flash->x <= 0.0f) {
+            return Vec4(0.0f);
+        }
+
+        return Vec4($flash, 0.35f);
     }
 
     float32 $night = nightFactor($sky);
-    Vec3 $up = ($moon->light->color * ($moon->light->intensity * MOON_SKY_AMBIENT) + $moon->starlight) * $night;
+    Vec3 $up = ($moon->light->color * ($moon->light->intensity * MOON_SKY_AMBIENT) + $moon->starlight) * $night + $flash;
     return Vec4($up->x, $up->y, $up->z, 0.35f);
-}
-
-/**
- * Scale for a constant fog colour: one in daylight, the night hemisphere ambient once the sun
- * is gone, so night fog is moonlit haze rather than a white wall. Nothing changes by day,
- * nor while the moon is disabled.
- */
-public function fogLight(const Moon& $moon, const Sky& $sky) : Vec3
-{
-    if (!$moon->enabled) {
-        return Vec3(1.0f, 1.0f, 1.0f);
-    }
-
-    float32 $night = nightFactor($sky);
-    Vec3 $ambient = $moon->light->color * ($moon->light->intensity * MOON_SKY_AMBIENT) + $moon->starlight;
-    // the haze at night reads a little brighter than the ground it hangs over
-    Vec3 $dark = $ambient * MOON_FOG_LIFT;
-    return Vec3(1.0f, 1.0f, 1.0f) * (1.0f - $night) + $dark * $night;
-}
-
-/**
- * Moon colour scaled for the fog glow, the `fogSunTint` rule: zero below the horizon.
- */
-public function fogMoonTint(const Moon& $moon, const Sky& $sky) : Vec3
-{
-    float32 $denom = $sky->sunIntensity;
-
-    if ($denom < 0.001f) {
-        $denom = 0.001f;
-    }
-
-    // the moon glow reads against a dark sky, so it is lifted against the sun's scale
-    float32 $scale = 4.0f * $moon->light->intensity / $denom;
-
-    if ($scale > 1.0f) {
-        $scale = 1.0f;
-    }
-
-    return $moon->light->color * $scale;
 }

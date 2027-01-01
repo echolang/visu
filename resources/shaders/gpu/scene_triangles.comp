@@ -1,0 +1,129 @@
+#version 450
+
+// visu::graphics::GpuScene, the triangle stage of a G-buffer set: one workgroup per SCENE_TRIANGLE_ITEMS draw
+// items, each with its share of the threads, writes a meshlet's triangles as indices from the item's first triangle on. An index names the
+// item and a meshlet-local vertex, `(item << 6) | local`, so the indexed draw shades each vertex
+// of a meshlet once. The first of an item's threads also writes the item's draw record, everything the vertex
+// program needs besides the vertex (SceneDrawItem), so a vertex reads one record instead of the
+// meshlet and the instance. With the meshlet debug view on, the record's tint is a colour hashed
+// from the meshlet id instead of the instance's, so the shading shows every meshlet's cut
+layout(local_size_x = 64) in;
+
+#include "visu/scenecull.glsl"
+#include "visu/scene_lod.glsl"
+#include "visu/scene_wind.glsl"
+
+// metres the leaves of a tree flutter in a full gust at strength 1, and the metres from the eye over
+// which that fades out, before the levels without cards take over
+#define SCENE_FLUTTER 0.035
+#define SCENE_FLUTTER_FROM 25.0
+#define SCENE_FLUTTER_TO 45.0
+
+layout(std430, set = 2, binding = 0) readonly buffer Items {
+    uvec4 items[];
+};
+
+layout(std430, set = 2, binding = 1) readonly buffer Meshlets {
+    SceneMeshlet meshlets[];
+};
+
+layout(std430, set = 2, binding = 2) readonly buffer Detail {
+    uint detail[];
+};
+
+layout(std430, set = 2, binding = 3) writeonly buffer Indices {
+    uint indices[];
+};
+
+layout(std430, set = 2, binding = 4) readonly buffer Instances {
+    SceneInstance instances[];
+};
+
+layout(std430, set = 2, binding = 5) writeonly buffer DrawItems {
+    SceneDrawItem drawItems[];
+};
+
+layout(std430, set = 2, binding = 6) readonly buffer Poses {
+    ScenePose poses[];
+};
+
+layout(std430, set = 2, binding = 7) readonly buffer Counters {
+    uint counters[];
+};
+
+// threads an item has, and how far apart the triangles are one of them writes
+#define SCENE_ITEM_THREADS (64u / SCENE_TRIANGLE_ITEMS)
+
+// SceneDrawItem.wind of a rigid row: nothing is looked up for one that neither sways nor has leaves
+uvec4 item_wind(SceneInstance inst, bool leaf)
+{
+    float dist = scene_box_distance(u_eye.xyz, inst.lo.xyz, inst.hi.xyz);
+    float sway = scene_sway_at(inst.meta.y, dist);
+    float flutter = leaf ? u_wind.z * SCENE_FLUTTER * (1.0 - smoothstep(SCENE_FLUTTER_FROM, SCENE_FLUTTER_TO, scene_seen_distance(inst.lo.xyz, inst.hi.xyz))) : 0.0;
+    if (sway <= 0.0 && flutter <= 0.0) {
+        return uvec4(0u);
+    }
+
+    ScenePose pose = poses[inst.meta.z];
+    vec2 root = vec2(pose.r0.w, pose.r2.w);
+    float gust = wind_gust(root);
+    float swings = scene_swings(inst.meta.y);
+    vec2 now = wind_lean(root, sway, swings, gust, u_wind_before.z);
+    vec2 before = wind_lean(root, sway, swings, wind_gust_before(root), u_wind_before.w);
+    flutter *= 0.3 + 0.7 * gust;
+    return uvec4(packHalf2x16(now), packHalf2x16(before), packHalf2x16(vec2(flutter, u_wind.w)), floatBitsToUint(u_wind_before.z));
+}
+
+// a bright, saturated colour for `id`, as two half pairs (the tint the albedo is multiplied by;
+// scaled past 1 so a dark texture still reads)
+uvec2 debug_tint(uint id)
+{
+    uint h = id * 2654435761u;
+    h ^= h >> 15u;
+    h *= 2246822519u;
+    h ^= h >> 13u;
+    float hue = float(h & 0xFFFFu) / 65535.0;
+    vec3 c = clamp(abs(fract(hue + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    c = mix(vec3(1.0), c, 0.85) * 3.0;
+    return uvec2(packHalf2x16(c.rg), packHalf2x16(vec2(c.b, 0.0)));
+}
+
+void main()
+{
+    uint i = gl_WorkGroupID.x * SCENE_TRIANGLE_ITEMS + gl_LocalInvocationID.x / SCENE_ITEM_THREADS;
+    uint lane = gl_LocalInvocationID.x % SCENE_ITEM_THREADS;
+    if (i >= counters[SCENE_COUNTER_ITEMS]) {
+        return;
+    }
+
+    uvec4 item = items[i];
+    SceneMeshlet m = meshlets[item.x];
+    if (lane == 0u) {
+        SceneInstance inst = instances[item.y];
+        SceneDrawItem d;
+        // a skin's palette rows, this frame's here and last frame's in extra.w; a rigid row's
+        // surface frame takes both words
+        bool skinned = (inst.meta.y & SCENE_INSTANCE_SKINNED) != 0u;
+        uint fade = item.z >> SCENE_FADE_VIEW_SHIFT;
+        d.head = uvec4(m.range.x, inst.meta.z, m.material.y | (fade << SCENE_FADE_MATERIAL_SHIFT), skinned ? floatBitsToUint(inst.hi.w) : inst.extra.w);
+        d.extra = uvec4(inst.extra.x, inst.extra.y, inst.meta.y, inst.extra.z);
+        d.wind = skinned ? uvec4(0u) : item_wind(inst, (m.range.w & SCENE_MESHLET_LEAF) != 0u);
+        if (u_debug.x == SCENE_DEBUG_MESHLETS) {
+            d.extra.xy = debug_tint(item.x);
+        } else if (u_debug.x == SCENE_DEBUG_FADES && fade != 0u) {
+            bool fresh = (fade & SCENE_FADE_NEW) != 0u;
+            d.extra.x = packHalf2x16(fresh ? vec2(0.1, 4.0) : vec2(4.0, 0.1));
+            d.extra.y = packHalf2x16(vec2(0.1, 0.0));
+        }
+        drawItems[i] = d;
+    }
+
+    uint name = i << 6u;
+    for (uint t = lane; t < m.range.z && item.w + t < u_caps.w; t += SCENE_ITEM_THREADS) {
+        uint at = item.w + t;
+        uint tri = detail[m.range.y + t];
+        indices[at * 3u] = name | (tri & 0xFFu);
+        indices[at * 3u + 1u] = name | ((tri >> 8u) & 0xFFu);
+        indices[at * 3u + 2u] = name | ((tri >> 16u) & 0xFFu);
+    }
+}

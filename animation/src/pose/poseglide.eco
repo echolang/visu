@@ -1,0 +1,171 @@
+/**
+ * Carries a pose over a change of clip without a jump: the new clip plays alone from the first
+ * frame, and what the body was seen in differs from it by a turn a joint, which dies away like a
+ * damped spring that keeps the speed it had. Changing again half way starts from what is seen, so
+ * nothing ever snaps. Every array is sized once.
+ */
+
+namespace visu::animation;
+
+use visu::math::{Quat, Vec3, conjugate, length};
+
+/**
+ * How stiff the spring is: at the end of the glide half a percent of the way is left.
+ */
+private const float32 GLIDE_STIFF = 7.5f;
+
+/**
+ * The most a joint may be turning, radians a second, and moving, metres a second, as a glide starts.
+ */
+private const float32 GLIDE_SPIN = 10.0f;
+private const float32 GLIDE_SPEED = 2.0f;
+
+/**
+ * Seconds after which what was seen last is too old to go on from.
+ */
+private const float32 GLIDE_STALE = 0.25f;
+
+public class PoseGlide
+{
+    /**
+     * The `AnimationPlayer.cuts` this pose has seen; -1 before the first frame.
+     */
+    public int32 $cut = -1;
+
+    /**
+     * The last two poses seen, one behind the other, `slot` the newer.
+     */
+    private array<Quat> $turn;
+    private array<Vec3> $at;
+    private int32 $slot = 0;
+    private int32 $seen = 0;
+    private int32 $joints;
+
+    /**
+     * How far each joint was from the new clip when the glide began, and how fast that changed.
+     */
+    private array<Vec3> $turnOff;
+    private array<Vec3> $turnGo;
+    private array<Vec3> $atOff;
+    private array<Vec3> $atGo;
+    private float32 $age = 0.0f;
+    private float32 $length = 0.0f;
+
+    public constructor(int32 $joints)
+    {
+        usize $n = $joints as usize;
+        $this->joints = $joints;
+        $this->turn = arr::room<Quat>($n * 2);
+        $this->at = arr::room<Vec3>($n * 2);
+        $this->turnOff = arr::room<Vec3>($n);
+        $this->turnGo = arr::room<Vec3>($n);
+        $this->atOff = arr::room<Vec3>($n);
+        $this->atGo = arr::room<Vec3>($n);
+        for (int32 $j = 0; $j < $joints; $j++) {
+            $this->turn[] = Quat();
+            $this->turn[] = Quat();
+            $this->at[] = Vec3(0.0f);
+            $this->at[] = Vec3(0.0f);
+            $this->turnOff[] = Vec3(0.0f);
+            $this->turnGo[] = Vec3(0.0f);
+            $this->atOff[] = Vec3(0.0f);
+            $this->atGo[] = Vec3(0.0f);
+        }
+    }
+
+    public const function live() : bool
+    {
+        return $this->length > 0.0f;
+    }
+
+    /**
+     * Whether the body was seen `$span` seconds ago, so there is something to go on from.
+     */
+    public const function ready(float32 $span) : bool
+    {
+        return $this->seen >= 2 && $span > 0.0f && $span < GLIDE_STALE;
+    }
+
+    public function stop() : void
+    {
+        $this->length = 0.0f;
+    }
+
+    /**
+     * The new clip two frames ago, against the older of the poses seen.
+     */
+    public function before(const array<Vec3>& $at, const array<Quat>& $turn) : void
+    {
+        int32 $from = (1 - $this->slot) * $this->joints;
+        for (int32 $j = 0; $j < $this->joints; $j++) {
+            usize $k = $j as usize;
+            usize $o = ($from + $j) as usize;
+            $this->turnGo[$k] = spin($this->turn[$o] * conjugate($turn[$k]));
+            $this->atGo[$k] = $this->at[$o] - $at[$k];
+        }
+    }
+
+    /**
+     * The new clip one frame ago, against the pose seen last: the glide goes from there.
+     */
+    public function start(const array<Vec3>& $at, const array<Quat>& $turn, float32 $span, float32 $seconds) : void
+    {
+        int32 $from = $this->slot * $this->joints;
+        for (int32 $j = 0; $j < $this->joints; $j++) {
+            usize $k = $j as usize;
+            usize $o = ($from + $j) as usize;
+            Vec3 $off = spin($this->turn[$o] * conjugate($turn[$k]));
+            Vec3 $far = $this->at[$o] - $at[$k];
+            $this->turnGo[$k] = capped(($off - $this->turnGo[$k]) * (1.0f / $span), GLIDE_SPIN);
+            $this->atGo[$k] = capped(($far - $this->atGo[$k]) * (1.0f / $span), GLIDE_SPEED);
+            $this->turnOff[$k] = $off;
+            $this->atOff[$k] = $far;
+        }
+
+        $this->age = 0.0f;
+        $this->length = $seconds;
+    }
+
+    /**
+     * Lay what is left of the glide over the new clip, `$span` seconds on, and remember the pose.
+     */
+    public function lay(array<Vec3>& $at, array<Quat>& $turn, float32 $span) : void
+    {
+        if ($this->length > 0.0f) {
+            $this->age = $this->age + $span;
+            if ($this->age >= $this->length) {
+                $this->length = 0.0f;
+            }
+        }
+
+        if ($this->length > 0.0f) {
+            float32 $w = GLIDE_STIFF / $this->length;
+            float32 $left = std::math::exp(-$w * $this->age);
+            float32 $still = (1.0f + $w * $this->age) * $left;
+            float32 $going = $this->age * $left;
+            for (int32 $j = 0; $j < $this->joints; $j++) {
+                usize $k = $j as usize;
+                $turn[$k] = spun($this->turnOff[$k] * $still + $this->turnGo[$k] * $going) * $turn[$k];
+                $at[$k] = $at[$k] + $this->atOff[$k] * $still + $this->atGo[$k] * $going;
+            }
+        }
+
+        $this->slot = 1 - $this->slot;
+        int32 $to = $this->slot * $this->joints;
+        for (int32 $j = 0; $j < $this->joints; $j++) {
+            $this->turn[($to + $j) as usize] = $turn[$j as usize];
+            $this->at[($to + $j) as usize] = $at[$j as usize];
+        }
+        $this->seen = std::math::min($this->seen + 1, 2);
+    }
+}
+
+private function capped(Vec3 $v, float32 $most) : Vec3
+{
+    float32 $l = length($v);
+    if ($l <= $most) {
+        return $v;
+    }
+
+    return $v * ($most / $l);
+}

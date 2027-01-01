@@ -1,0 +1,37 @@
+#version 450
+
+// visu::graphics::MotionBlurPass, third step: the longest smear that can reach into each tile, its own or a
+// neighbour's. A tile is at least half a smear wide, so none comes from farther. One at a corner only counts
+// when it runs along that diagonal (Guertin, McGuire, Nowrouzezahrai 2014).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "visu/motion_params.glsl"
+
+layout(set = 1, binding = 0) uniform sampler2D u_longest;
+layout(set = 2, binding = 16, rgba16f) uniform writeonly image2D u_reaching;
+
+void main()
+{
+    ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 tiles = ivec2(u_tiles.xy);
+    if (any(greaterThanEqual(tile, tiles))) {
+        return;
+    }
+    vec2 most = vec2(0.0);
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            ivec2 at = tile + ivec2(x, y);
+            if (any(lessThan(at, ivec2(0))) || any(greaterThanEqual(at, tiles))) {
+                continue;
+            }
+            vec2 v = texelFetch(u_longest, at, 0).xy;
+            if (x * y != 0 && v.x * v.y * float(x * y) <= 0.0) {
+                continue;
+            }
+            if (dot(v, v) > dot(most, most)) {
+                most = v;
+            }
+        }
+    }
+    imageStore(u_reaching, tile, vec4(most, 0.0, 0.0));
+}

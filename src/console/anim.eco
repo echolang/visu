@@ -1,88 +1,14 @@
 /**
- * Console grammar and handler for `AnimationPlayer`. The system samples; this type owns the
- * `anim` verb.
+ * `anim`: the first `AnimationPlayer` there is.
  */
 
 namespace visu::console;
 
-use visu::asset::Clip;
-use visu::components::AnimationPlayer;
+use visu::animation::{AnimationPlayer, Clip};
 use visu::ecs::{Entities, Entity};
-use visu::runtime::{ConsoleCommandHandler, ConsoleCommandRegistry, DebugConsole};
-use visu::signal::ConsoleCommandSignal;
+use visu::runtime::{Arg, Args, DebugConsole, Verb, VerbSet, VerbSource};
 
-internal enum AnimConsoleAction
-{
-    case status;
-    case usage;
-    case play;
-    case playNamed(string $name);
-    case pause;
-    case stop;
-    case reverse;
-    case seek(float32 $seconds);
-    case speed(float32 $speed);
-}
-
-internal function parseAnimConsole(const ConsoleCommandSignal& $cmd) : AnimConsoleAction
-{
-    if (!$cmd->isAction('anim')) {
-        return .usage;
-    }
-
-    if ($cmd->parts->count() == 1) {
-        return .status;
-    }
-
-    string $arg = $cmd->parts[1];
-    if ($arg == 'play') {
-        if ($cmd->parts->count() >= 3) {
-            return .playNamed($cmd->parts[2]);
-        }
-
-        return .play;
-    }
-
-    if ($arg == 'pause') {
-        return .pause;
-    }
-
-    if ($arg == 'stop') {
-        return .stop;
-    }
-
-    if ($arg == 'reverse') {
-        return .reverse;
-    }
-
-    if ($arg == 'seek') {
-        if ($cmd->parts->count() < 3) {
-            return .usage;
-        }
-
-        float64? $parsed = str::float($cmd->parts[2]);
-        float64 $seconds = guard $parsed else {
-            return .usage;
-        }
-        return .seek($seconds as float32);
-    }
-
-    if ($arg == 'speed') {
-        if ($cmd->parts->count() < 3) {
-            return .usage;
-        }
-
-        float64? $parsed = str::float($cmd->parts[2]);
-        float64 $speed = guard $parsed else {
-            return .usage;
-        }
-        return .speed($speed as float32);
-    }
-
-    return .usage;
-}
-
-public class AnimConsole : ConsoleCommandHandler
+public class AnimConsole : VerbSource
 {
     private Entities $world;
 
@@ -91,66 +17,87 @@ public class AnimConsole : ConsoleCommandHandler
         $this->world = $world;
     }
 
-    public function registerConsoleCommands(ConsoleCommandRegistry $registry) : array<string>
+    public function declare(VerbSet $set) : void
     {
-        $registry->add('anim', $this, 'play [clip]|pause|stop|seek <s>|speed <n>|reverse');
-        array<string> $names = array<string>();
-        $names[] = 'anim';
-        return $names;
-    }
+        Entities $w = $this->world;
+        Verb $v = $set->verb('anim', 'The first animation there is', .world);
+        $v->action('play', 'Go on, or start a clip', [Arg::live('clip', function() : array<string> {
+            array<string> $out = array<string>();
+            Entity $e = guard firstPlayerId($w) else {
+                return $out;
+            }
+            foreach ($w->get<AnimationPlayer>($e)->clips->all as $clip) {
+                $out[] = $clip->name;
+            }
 
-    public function onConsoleCommand(const ConsoleCommandSignal& $cmd, DebugConsole $console) : void
-    {
-        AnimConsoleAction $action = parseAnimConsole($cmd);
-        bool $usage = match ($action) {
-            AnimConsoleAction::usage => true,
-            else => false,
-        };
-        if ($usage) {
-            $console->writeLine('usage: anim [play [clip]|pause|stop|seek <s>|speed <n>|reverse]');
-            return;
-        }
+            return $out;
+        })->maybe()], function(Args $a, DebugConsole $c) : void {
+            Entity $e = guard firstPlayerId($w) else {
+                $c->writeError('anim: no player');
+                return;
+            }
+            AnimationPlayer& $player = $w->get<AnimationPlayer>($e);
+            if ($a->has('clip')) {
+                playNamedClip($player, $c, $a->text('clip'));
+                return;
+            }
 
-        Entity $e = guard firstPlayerId($this->world) else {
-            $console->writeLine('anim: no player');
-            return;
-        }
-        AnimationPlayer& $player = $this->world->get<AnimationPlayer>($e);
-        match ($action) {
-            AnimConsoleAction::status => {
-                printAnim($console, $player);
-            },
-            AnimConsoleAction::usage => {
-                $console->writeLine('usage: anim [play [clip]|pause|stop|seek <s>|speed <n>|reverse]');
-            },
-            AnimConsoleAction::play => {
-                $player->play();
-                $console->writeLine('anim: play');
-            },
-            AnimConsoleAction::playNamed($name) => {
-                playNamedClip($player, $console, $name);
-            },
-            AnimConsoleAction::pause => {
-                $player->pause();
-                $console->writeLine('anim: pause');
-            },
-            AnimConsoleAction::stop => {
-                $player->stop();
-                $console->writeLine('anim: stop');
-            },
-            AnimConsoleAction::reverse => {
-                $player->reverse();
-                $console->writeLine("anim: speed {$player->speed}");
-            },
-            AnimConsoleAction::seek($seconds) => {
-                $player->seek($seconds);
-                $console->writeLine("anim: {$player->time:.2f}s");
-            },
-            AnimConsoleAction::speed($speed) => {
-                $player->speed = $speed;
-                $console->writeLine("anim: speed {$player->speed}");
-            },
-        };
+            $player->play();
+            printAnim($c, $player);
+        });
+        $v->action('pause', 'Hold it', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            Entity $e = guard firstPlayerId($w) else {
+                $c->writeError('anim: no player');
+                return;
+            }
+            AnimationPlayer& $player = $w->get<AnimationPlayer>($e);
+            $player->pause();
+            printAnim($c, $player);
+        });
+        $v->action('stop', 'Back to the start', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            Entity $e = guard firstPlayerId($w) else {
+                $c->writeError('anim: no player');
+                return;
+            }
+            AnimationPlayer& $player = $w->get<AnimationPlayer>($e);
+            $player->stop();
+            printAnim($c, $player);
+        });
+        $v->action('reverse', 'The other way', array<Arg>(), function(Args $a, DebugConsole $c) : void {
+            Entity $e = guard firstPlayerId($w) else {
+                $c->writeError('anim: no player');
+                return;
+            }
+            AnimationPlayer& $player = $w->get<AnimationPlayer>($e);
+            $player->reverse();
+            printAnim($c, $player);
+        });
+        $v->action('seek', 'Jump to a time', [Arg::number('seconds')], function(Args $a, DebugConsole $c) : void {
+            Entity $e = guard firstPlayerId($w) else {
+                $c->writeError('anim: no player');
+                return;
+            }
+            AnimationPlayer& $player = $w->get<AnimationPlayer>($e);
+            $player->seek($a->number('seconds'));
+            printAnim($c, $player);
+        });
+        $v->action('speed', '1 as made, negative backwards', [Arg::number('times')], function(Args $a, DebugConsole $c) : void {
+            Entity $e = guard firstPlayerId($w) else {
+                $c->writeError('anim: no player');
+                return;
+            }
+            AnimationPlayer& $player = $w->get<AnimationPlayer>($e);
+            $player->speed = $a->number('times');
+            printAnim($c, $player);
+        });
+        $v->facts(function(DebugConsole $c) : void {
+            Entity $e = guard firstPlayerId($w) else {
+                $c->writeLine('anim: no player');
+                return;
+            }
+            AnimationPlayer& $player = $w->get<AnimationPlayer>($e);
+            printAnim($c, $player);
+        });
     }
 }
 
@@ -158,11 +105,11 @@ internal function playNamedClip(AnimationPlayer& $player, DebugConsole $console,
 {
     $player->play($name);
     Clip $clip = guard $player->clip() else {
-        $console->writeLine("anim: no clip '{$name}'");
+        $console->writeError("anim: no clip '{$name}'");
         return;
     }
     if (!$clip->name->equals($name)) {
-        $console->writeLine("anim: no clip '{$name}'");
+        $console->writeError("anim: no clip '{$name}'");
         return;
     }
 

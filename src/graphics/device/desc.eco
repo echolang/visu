@@ -7,17 +7,43 @@ namespace visu::graphics;
 use visu::math::Vec4;
 
 
-public enum BufferUsage
-{
-    case vertex;
-    case index;
-    case uniform;
-    case storage;
-}
+public const uint32 BUFFER_VERTEX = 1;
+public const uint32 BUFFER_INDEX = 2;
+public const uint32 BUFFER_UNIFORM = 4;
+public const uint32 BUFFER_STORAGE = 8;
 
+/**
+ * Draw or dispatch arguments the GPU writes (`drawIndirect`, `dispatchIndirect`). Combine with
+ * `BUFFER_STORAGE` so the kernel that fills it can bind it.
+ */
+public const uint32 BUFFER_INDIRECT = 16;
+
+/**
+ * CPU-readable: the GPU copies into it (`Device.copyBuffer`) and the CPU reads it with
+ * `Device.readMapped` once the frame that wrote it has retired, with no stall. Also the other way:
+ * the CPU writes through `Device.mapped` and the GPU copies out of it (`copyBufferToTexture`).
+ */
+public const uint32 BUFFER_READBACK = 32;
+
+/**
+ * Read by an acceleration structure build: the vertices and indices of a bottom level, or the
+ * instance rows of a top level. Combine with `BUFFER_STORAGE` when a kernel writes it. Vulkan
+ * gives it a device address; only where `DeviceLimits.rayQuery` holds.
+ */
+public const uint32 BUFFER_RAY_INPUT = 64;
+
+/**
+ * Scratch memory of an acceleration structure build or refit.
+ */
+public const uint32 BUFFER_RAY_SCRATCH = 128;
+
+/**
+ * A GPU buffer: `usage` is a set of `BUFFER_*` bits, every role it is bound in. A storage
+ * buffer a kernel fills and a draw then reads as vertices is `BUFFER_STORAGE | BUFFER_VERTEX`.
+ */
 public struct BufferDesc
 {
-    public BufferUsage $usage;
+    public uint32 $usage;
     public uint64 $bytes;
     public string $label = '';
 }
@@ -26,6 +52,12 @@ public const uint32 TEXTURE_SAMPLED = 1;
 public const uint32 TEXTURE_RENDER_TARGET = 2;
 public const uint32 TEXTURE_TRANSFER_SRC = 4;
 public const uint32 TEXTURE_TRANSFER_DST = 8;
+
+/**
+ * Written by a kernel through `ComputeEncoder.bindStorageTexture` (GLSL `image2D`, Metal
+ * `access::write`). The texture sits in `ResourceState::storage` while a kernel writes it.
+ */
+public const uint32 TEXTURE_STORAGE = 16;
 
 /**
  * What the texture is shaped like.
@@ -256,6 +288,36 @@ public struct TargetFormats
         $this->samples = .one;
     }
 
+    /**
+     * Whether a pipeline built for `$other` fits these targets: the same facts `fingerprint`
+     * spells, compared without building a string.
+     */
+    public const function same(const TargetFormats& $other) : bool
+    {
+        if ($this->colorCount != $other->colorCount || $this->hasDepth != $other->hasDepth) {
+            return false;
+        }
+
+        if ($this->samples != $other->samples) {
+            return false;
+        }
+
+        if ($this->hasDepth && $this->depth != $other->depth) {
+            return false;
+        }
+
+        uint32 $i = 0;
+        while ($i < $this->colorCount) {
+            if ($this->colors[$i] != $other->colors[$i]) {
+                return false;
+            }
+
+            $i = $i + 1;
+        }
+
+        return true;
+    }
+
     public const function fingerprint() : string
     {
         string $out = "{$this->colorCount}|";
@@ -288,6 +350,8 @@ public struct DeviceOptions
 public struct DeviceLimits
 {
     public uint64 $uniformAlign = 256;
+    // offset alignment of a storage binding, and so of a transient bound with `bindStorage`
+    public uint64 $storageAlign = 256;
     public uint64 $maxUniformRange = 65536;
     public bool $vertexTextures = false;
     public int32 $maxTessellationFactor = 0;
@@ -296,6 +360,22 @@ public struct DeviceLimits
     public bool $layeredMipgen = true;
     // highest anisotropy level an anisotropic sampler may use; 1 when the device has none
     public int32 $maxAnisotropy = 1;
+    // a TextureTable binds: Metal 3 argument buffers, or Vulkan 1.2 descriptor indexing
+    public bool $bindless = false;
+    // acceleration structures build and kernels trace them (Metal ray tracing, Vulkan ray query)
+    public bool $rayQuery = false;
+    // fragment shaders may trace too, not only kernels
+    public bool $rayQueryInRender = false;
+    // the GPU has ray tracing hardware; false where queries run in software (Apple GPUs before M3)
+    public bool $rayHardware = false;
+    // one native top-level instance row: its bytes and how `visu/ray_rows.glsl` packs it
+    public uint32 $rayInstanceBytes = 64;
+    public RayRowLayout $rayRowLayout = .rowMajor;
+    // a top-level build reads how many rows are live from the GPU; without it every reserved row
+    // is built and the ones past the count have to be masked out
+    public bool $rayIndirectCount = false;
+    // offset alignment of a build's scratch
+    public uint64 $rayScratchAlign = 256;
 }
 
 public enum AdapterKind
@@ -432,6 +512,8 @@ internal function pixelCode(PixelFormat $format) : int32
         PixelFormat::bc7Srgb => 12,
         PixelFormat::astc4x4 => 13,
         PixelFormat::astc4x4Srgb => 14,
+        PixelFormat::bc4 => 15,
+        PixelFormat::bc5 => 16,
     };
 }
 

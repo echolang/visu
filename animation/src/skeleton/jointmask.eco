@@ -1,0 +1,92 @@
+/**
+ * How much of a layer each joint takes: an arm alone, everything from the chest up and less of it in the
+ * lower back. It names joints and knows no skeleton, so one mask serves every body.
+ */
+
+namespace visu::animation;
+
+/**
+ * One joint and all that hangs on it.
+ */
+private struct MaskRow
+{
+    public string $joint;
+    public float32 $weight;
+}
+
+/**
+ * The mask on one tree, a weight a joint.
+ */
+private class MaskFit
+{
+    public const int32 $tree;
+    public const array<float32> $weights;
+
+    internal constructor(int32 $tree, array<float32> $weights)
+    {
+        $this->tree = $tree;
+        $this->weights = $weights;
+    }
+}
+
+public class JointMask
+{
+    private array<MaskRow> $rows;
+    private array<MaskFit> $fits;
+
+    /**
+     * Nothing yet: `set` says what takes part.
+     */
+    public constructor()
+    {
+        $this->rows = array<MaskRow>();
+        $this->fits = array<MaskFit>();
+    }
+
+    /**
+     * `$joint` and all that hangs on it, whole.
+     */
+    public constructor(from: string $joint)
+    {
+        $this->rows = [MaskRow($joint, 1.0f)];
+        $this->fits = array<MaskFit>();
+    }
+
+    /**
+     * `$joint` and all that hangs on it take `$weight`, 0 to 1. Goes over what was set before, so a chest
+     * at 1 and then an arm at 0 leaves that arm out.
+     */
+    public function set(string $joint, float32 $weight) : void
+    {
+        $this->rows[] = MaskRow($joint, std::math::clamp($weight, 0.0f, 1.0f));
+        $this->fits->clear();
+    }
+
+    /**
+     * A weight for each joint of `$tree`. Worked out when a tree is seen for the first time, kept after.
+     */
+    public function on(const JointTree& $tree) : const array<float32>&
+    {
+        for (usize $i = 0; $i < $this->fits->count(); $i++) {
+            if ($this->fits[$i]->tree == $tree->id) {
+                return $this->fits[$i]->weights;
+            }
+        }
+
+        array<float32> $weights = arr::room<float32>($tree->count() as usize);
+        for (int32 $j = 0; $j < $tree->count(); $j++) {
+            $weights[] = 0.0f;
+        }
+        foreach ($this->rows as const &$row) {
+            int32 $top = $tree->find($row->joint);
+            if ($top < 0) {
+                continue;
+            }
+            for (int32 $j = $top; $j < $tree->ends[$top as usize]; $j++) {
+                $weights[$j as usize] = $row->weight;
+            }
+        }
+        $this->fits[] = MaskFit($tree->id, $weights);
+        return $this->fits[$this->fits->count() - 1]->weights;
+    }
+}

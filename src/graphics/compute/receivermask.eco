@@ -1,0 +1,200 @@
+/**
+ * Where the camera looks a shadow up in the sun's first cascades, as the light sees it. Behind the
+ * walls of a room nothing is looked up, so what casts there need not be drawn. `Occlusion` knows how
+ * far each part of the picture reaches; the air from the eye to there, as fog is lit anywhere in it,
+ * is laid into a small picture from the light, and a caster whose shadow meets none of it is left out
+ * (`visu/receivers.glsl`). Only the cascades drawn every frame have one: the others stand for frames
+ * whose view this one does not know. Where the picture shows water that mirrors, the ray goes on as the
+ * water turns it, for the mirror's picture is lit by the same cascades.
+ *
+ * Papers: Bittner et al., "Shadow Caster Culling for Efficient Shadow Mapping", I3D 2011; Haar and
+ * Aaltonen, "GPU-Driven Rendering Pipelines", SIGGRAPH 2015.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Mat4, Vec3, Vec4};
+
+/**
+ * As `visu/receivers.glsl` and `visu/receiver_mark.glsl` have them.
+ */
+internal const int32 RECEIVER_CASCADES = SHADOW_KEPT_FROM;
+internal const int32 RECEIVER_SIDE = 64;
+internal const int32 RECEIVER_SLICES = 4;
+
+/**
+ * Texels of the cascade and metres a lookup may stand off its point: the filter, the step off the
+ * surface, and room for both.
+ */
+internal const float32 RECEIVER_TEXELS = 6.0f;
+internal const float32 RECEIVER_METRES = 0.1f;
+
+/**
+ * The share of the picture a texel of the mirror's smaller one and its filter reach.
+ */
+internal const float32 RECEIVER_MIRROR_TEXELS = 0.005f;
+
+/**
+ * `ReceiverMarkParams`.
+ */
+internal struct ReceiverMarkParams
+{
+    public Mat4[2] $light;
+    public Mat4 $inverseView = Mat4();
+    public Vec4 $eye = Vec4(0.0f, 0.0f, 0.0f, 0.0f);
+    public Vec4[2] $slice;
+    public Vec4 $depth = Vec4(0.0f, 0.0f, 0.0f, 0.0f);
+    public int32 $width = 0;
+    public int32 $height = 0;
+    public int32 $mirrors = 0;
+    public int32 $pad = 0;
+    public Vec4 $plane = Vec4(0.0f);
+    public Vec4 $low = Vec4(0.0f);
+    public Vec4 $high = Vec4(0.0f);
+
+    public constructor() {}
+}
+
+/**
+ * `ReceiverParams` of whoever asks it, uniform slot 2.
+ */
+internal struct ReceiverParams
+{
+    public Mat4[2] $light;
+
+    public constructor() {}
+}
+
+public class ReceiverMask
+{
+    /**
+     * Whether the first cascades leave out what shades nothing in view (`--flag scene.receivers`).
+     */
+    public bool $enabled;
+    private Device $device;
+    private Buffer? $cells = null;
+    private Texture? $picture = null;
+    private Sampler? $sampler = null;
+    private ReceiverParams $params;
+    private uint64 $frame = 0;
+    private bool $made = false;
+
+    public constructor(Device $device, bool $enabled)
+    {
+        $this->device = $device;
+        $this->enabled = $enabled;
+        $this->params = ReceiverParams();
+    }
+
+    /**
+     * Whether this frame made one.
+     */
+    public const function ready() : bool
+    {
+        return $this->made && $this->frame == $this->device->frameIndex();
+    }
+
+    /**
+     * Make it for `$shadows` from the coarse tiles `$tail` of the pyramid of `$size`; `$water`
+     * is what mirrors, if anything does. Outside any encoder.
+     */
+    internal function make(
+        RenderContext $ctx,
+        const CameraData& $camera,
+        const ShadowMapData& $shadows,
+        const OcclusionLevelParams& $size,
+        Buffer $tail,
+        WaterDraw? $water
+    ) : void
+    {
+        $this->ensure();
+        Buffer $cells = guard $this->cells;
+        Texture $picture = guard $this->picture;
+        CameraUniforms $eye = $camera->uniforms();
+        float32 $a = $eye->projection->c2->z;
+        float32 $b = $eye->projection->c3->z;
+        ReceiverMarkParams $p = ReceiverMarkParams();
+        $p->inverseView = $eye->inverseProjectionView;
+        $p->eye = Vec4($camera->position, $b / (1.0f + $a));
+        $p->depth = Vec4($a, $b, 0.0f, 0.0f);
+        $p->width = $size->width;
+        $p->height = $size->height;
+        int32 $views = 1;
+        if ($water != null) {
+            WaterDraw $mirror = guard $water;
+            Vec3 $pad = Vec3(0.0f, OCCLUSION_WATER_PAD, 0.0f);
+            $p->mirrors = 1;
+            $p->plane = Vec4($mirror->plane->normal, $mirror->plane->distance);
+            $p->low = Vec4($mirror->bounds->min - $pad, 1.0f);
+            $p->high = Vec4($mirror->bounds->max + $pad, 1.0f);
+            $p->depth->z = $mirror->uniforms->flow->z + RECEIVER_MIRROR_TEXELS;
+            $views = 2;
+        }
+
+        for (int32 $c = 0; $c < RECEIVER_CASCADES; $c++) {
+            ShadowCascade $cascade = $shadows->cascades[$c];
+            float32 $texel = cascadeTexel($cascade, $shadows->map->width as float32);
+            $p->light[$c] = $cascade->lightSpace;
+            $p->slice[$c] = Vec4(
+                std::math::max(-$cascade->nearViewZ - $shadows->crown, 0.0f),
+                -$cascade->splitViewZ + $shadows->crown,
+                $texel * RECEIVER_TEXELS + RECEIVER_METRES,
+                0.0f
+            );
+            $this->params->light[$c] = $cascade->lightSpace;
+        }
+
+        GpuShaders $shaders = $this->device->gpuShaders;
+        int32 $last = OCCLUSION_GROUP_LEVELS - 1;
+        int32 $tiles = occlusionLevelSize($size->width, $last) * occlusionLevelSize($size->height, $last);
+        $this->device->fillBuffer($cells, 0 as uint64, (RECEIVER_CASCADES * RECEIVER_SIDE * RECEIVER_SIDE * 4) as uint64, 0 as uint32);
+        $this->device->transitionTexture($picture, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(sceneKernel($this->device, $shaders, 'receiver_mark'));
+        $enc->upload($p, slot: 0);
+        $enc->bindStorage(0, $cells);
+        $enc->bindStorage(1, $tail);
+        $enc->dispatch(($tiles * RECEIVER_CASCADES * RECEIVER_SLICES * $views) as uint32);
+        $enc->barrier();
+        $enc->setKernel(sceneKernel($this->device, $shaders, 'receiver_levels'));
+        $enc->upload($p, slot: 0);
+        $enc->bindStorage(0, $cells);
+        $enc->bindStorageTexture(0, $picture);
+        $enc->dispatch((RECEIVER_CASCADES * 64) as uint32);
+        $enc->endCompute();
+        $this->device->transitionTexture($picture, .shaderRead);
+        $this->frame = $this->device->frameIndex();
+        $this->made = true;
+    }
+
+    /**
+     * Bind it for a kernel that includes `visu/receivers.glsl`.
+     */
+    internal const function bind(ComputeEncoder $enc) : void
+    {
+        Texture $picture = guard $this->picture;
+        Sampler $texels = guard $this->sampler;
+        $enc->upload($this->params, slot: 2);
+        $enc->bindTexture(7, $picture, $texels);
+    }
+
+    public function destroy() : void
+    {
+        $this->cells = dropBuffer($this->cells);
+        $this->picture = dropTexture($this->picture);
+        $this->made = false;
+    }
+
+    private function ensure() : void
+    {
+        if ($this->cells != null) {
+            return;
+        }
+
+        $this->cells = Buffer($this->device, BufferDesc(BUFFER_STORAGE, (RECEIVER_CASCADES * RECEIVER_SIDE * RECEIVER_SIDE * 4) as uint64, 'scene.receivers.cells'));
+        TextureDesc $desc = TextureDesc($format: .r32f, $width: RECEIVER_SIDE + RECEIVER_SIDE / 2, $height: RECEIVER_CASCADES * RECEIVER_SIDE);
+        $desc->usage = TEXTURE_SAMPLED | TEXTURE_STORAGE;
+        $this->picture = Texture($this->device, 'scene.receivers', $desc);
+        $this->sampler = $this->device->createSampler(SamplerDesc($min: .nearest, $mag: .nearest));
+    }
+}

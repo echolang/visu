@@ -1,0 +1,62 @@
+/**
+ * The JSON the debug server answers with.
+ */
+
+namespace visu::debugserver;
+
+use visu::app::FlagValue;
+
+/**
+ * One reply frame: `{"id", "ok", "result"}` on success, `{"id", "ok", "error", "message"}`
+ * otherwise, where `error` is the `DebugFault` name and `message` the reason in words. The result
+ * is spliced in as the executor wrote it, not parsed again.
+ */
+internal function replyJson(int64 $id, const DebugReply& $reply) : string
+{
+    DebugFault $fault = guard $reply->fault else {
+        string $out = '{"id":';
+        $out->append("{$id}");
+        $out->append(',"ok":true,"result":');
+        $out->append($reply->body);
+        $out->append('}');
+        return $out;
+    }
+
+    json::Value $o = json::object();
+    $o['id'] = json::int($id);
+    $o['ok'] = json::bool(false);
+    $o['error'] = json::str($fault->word());
+    $o['message'] = json::str($reply->message);
+    return json::dump($o);
+}
+
+/**
+ * The answer to the handshake.
+ */
+internal function helloJson() : string
+{
+    json::Value $o = json::object();
+    $o['ok'] = json::bool(true);
+    $o['protocol'] = json::int(DEBUG_PROTOCOL as int64);
+    return json::dump($o);
+}
+
+internal function stringsJson(const array<string>& $items) : json::Value
+{
+    json::Value $list = json::arr();
+    foreach ($items as $item) {
+        $list[] = $item;
+    }
+
+    return $list;
+}
+
+internal function flagJson(FlagValue $value) : json::Value
+{
+    return match ($value) {
+        FlagValue::boolean($v) => json::bool($v),
+        FlagValue::integer($n) => json::int($n),
+        FlagValue::floating($n) => json::float($n),
+        FlagValue::text($s) => json::str($s),
+    };
+}

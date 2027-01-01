@@ -1,0 +1,288 @@
+/**
+ * What `ModelSystem` keeps per model, per model entity and per frame: the handle slots, the
+ * records, the skin and dynamic draw entries, the movers' shadow bookkeeping, the highlights and
+ * the previews, and the budgets that size them.
+ */
+
+namespace visu::system;
+
+use visu::ecs::Entity;
+use visu::geo::AABB;
+use visu::graphics::Model;
+use visu::math::{Mat4, Vec3, Vec4};
+
+/**
+ * One model's assembler handles, lod-major: level `l` is `$handles[$lodStart[l] .. $lodStart[l + 1])`.
+ */
+internal class ModelHandles
+{
+    public Model $model;
+    public array<visu::graphics::MeshHandle> $handles;
+    public array<int32> $lodStart;
+
+    /**
+     * Some material of the model casts a shadow; false keeps its GPU scene rows out of every
+     * shadow view.
+     */
+    public bool $anyCast;
+
+    /**
+     * It has skin, hair or eyes, which `PeoplePass` lights.
+     */
+    public bool $person;
+
+    /**
+     * Placed statics, dynamics and skins drawing this model. `evict` waits for zero.
+     */
+    public int32 $users;
+
+    /**
+     * Evicted: the handles went back to the mesh table and the slot waits for reuse.
+     */
+    public bool $dead;
+
+    public constructor(Model $model)
+    {
+        $this->model = $model;
+        $this->handles = array<visu::graphics::MeshHandle>();
+        $this->lodStart = array<int32>();
+        $this->anyCast = false;
+        $this->person = false;
+        $this->users = 0;
+        $this->dead = false;
+    }
+}
+
+/**
+ * Evictions `drainEvictions` may hold at once before the queue grows.
+ */
+internal const int32 MODEL_EVICT_RESERVE = 64;
+
+/**
+ * One skin this frame: where it stands and where its joints start in the frame palette.
+ * `fill` writes these; the GBuffer pass and every cascade read the same list.
+ */
+internal struct SkinDraw
+{
+    public Entity $entity;
+    public int32 $handles;
+    public Mat4 $world;
+    public AABB $bounds;
+    public Vec4 $tint;
+    public float32 $lodBias;
+    public float32 $base;
+
+    /**
+     * Where the skin stood and its palette's first row last frame, for the G-buffer's motion
+     * while TAA runs; `previousBase` is -1 when it was not drawn last frame.
+     */
+    public Mat4 $previousWorld;
+    public float32 $previousBase = -1.0f;
+
+    /**
+     * Seen by the camera and the water (`SkinnedModel.shown`); a skin out of view only casts.
+     */
+    public bool $shown = true;
+
+    /**
+     * So near that the shade on their own face shows every breath.
+     */
+    public bool $close = false;
+}
+
+/**
+ * A skin's last drawn world matrix and palette row, kept beside `ModelSystem.skins` (same slot)
+ * so the next frame can hand the G-buffer its motion. `frame` is the mover frame it was drawn in.
+ */
+internal struct SkinTrail
+{
+    public Mat4 $world;
+    public int32 $base;
+    public int32 $frame;
+}
+
+/**
+ * One casting mover's shadow bookkeeping: where it was when its shadows were last redrawn,
+ * and everything it swept since.
+ */
+internal struct MoverTrack
+{
+    public AABB $drawn;
+    public AABB $swept;
+    public bool $moved;
+
+    /**
+     * The update its shadows were last redrawn in.
+     */
+    public int32 $at = 0;
+
+    /**
+     * Whether `$now` lies `$metres` or more off where it was last drawn, along any side of the box.
+     */
+    public const function strayed(const AABB& $now, float32 $metres) : bool
+    {
+        Vec3 $low = $now->min - $this->drawn->min;
+        Vec3 $high = $now->max - $this->drawn->max;
+        float32 $most = std::math::max(std::math::abs($low->x), std::math::abs($high->x));
+        $most = std::math::max($most, std::math::max(std::math::abs($low->y), std::math::abs($high->y)));
+        $most = std::math::max($most, std::math::max(std::math::abs($low->z), std::math::abs($high->z)));
+        return $most >= $metres;
+    }
+}
+
+test a_breath_is_no_stray_but_a_step_is
+{
+    AABB $stood = AABB(Vec3(0.0f, 0.0f, 0.0f), Vec3(0.5f, 1.8f, 0.4f));
+    MoverTrack $track = MoverTrack($stood, $stood, false);
+    AABB $breath = AABB(Vec3(0.0f, 0.0f, -0.002f), Vec3(0.5f, 1.803f, 0.4f));
+    AABB $step = AABB(Vec3(0.02f, 0.0f, 0.0f), Vec3(0.52f, 1.8f, 0.4f));
+    assert(!$track->strayed($breath, 0.01f));
+    assert($track->strayed($step, 0.01f));
+    assert($track->strayed($stood, 0.0f), 'nothing waits at 0');
+}
+
+/**
+ * Metres from the eye within which a moving caster redraws its point-light shadows every
+ * frame it strays (`GpuScene.still`); else, every `MOVER_SHADOW_EVERY` frames, over everything it
+ * swept meanwhile. One that has not strayed, somebody who breathes, waits `MOVER_SHADOW_IDLE` frames.
+ */
+public const float32 MOVER_SHADOW_NEAR = 20.0f;
+public const int32 MOVER_SHADOW_EVERY = 4;
+public const int32 MOVER_SHADOW_IDLE = 32;
+
+/**
+ * Metres from the eye, as the lens brings them, within which somebody's lamp shadows are drawn anew at every
+ * breath: a brim that waits half a second leaves its shade behind on the face, and then it jumps.
+ */
+public const float32 PERSON_SHADOW_CLOSE = 4.0f;
+
+/**
+ * One acquired dynamic in the CPU main view's draw list: its handles, world and bounds (current
+ * while it rests, interpolated each frame while it moves), look and whether it is hidden.
+ */
+internal struct DynamicDraw
+{
+    public Entity $entity;
+    public int32 $handles;
+    public Mat4 $world;
+    public AABB $bounds;
+    public Vec4 $tint;
+    public float32 $lodBias;
+    public bool $hidden;
+}
+
+internal enum ModelKind
+{
+    case statics;
+    case dynamic;
+    case skinned;
+}
+
+/**
+ * What `ModelSystem` holds for one model entity: its GPU scene row, its model's handle slot,
+ * which kind drew it, its place in the static set or the dynamic draw list, and the update its
+ * row last moved in.
+ */
+internal struct ModelRecord
+{
+    public int32 $row;
+    public int32 $handles;
+    public ModelKind $kind;
+    public int32 $slot;
+    public uint32 $movedIn;
+    public bool $moving;
+    public bool $shown;
+
+    /**
+     * The fill a skin was last packed in; a skin that misses one leaves the scene until it is back.
+     */
+    public int32 $frame;
+
+    /**
+     * The outline style slot its row glows in, -1 for none (`highlight`).
+     */
+    public int32 $outline = -1;
+
+    /**
+     * Its entity has a parent, or is an assembly root: a move then walks the assembly. Read once at
+     * acquire; a body or a car root without either moves on the fast path.
+     */
+    public bool $linked = true;
+
+    /**
+     * An editor drag (`beginEdit`) holds its row in the active set until `endEdit`.
+     */
+    public bool $editing = false;
+
+    /**
+     * Already in `refreshes`: a burst of edits of one entity is one rewrite.
+     */
+    public bool $refreshQueued = false;
+
+    /**
+     * Its index in the moving list while `moving`, -1 otherwise.
+     */
+    public int32 $movingAt = -1;
+}
+
+/**
+ * Model arrivals `fill` acquires in one frame at most; the rest wait for the next. A map load of a
+ * few thousand is one frame; a scatter of a million ramps in over a couple of seconds.
+ */
+public const int32 MODEL_ACQUIRE_BUDGET = 8192;
+
+/**
+ * Milliseconds of a displayed frame the acquisitions may take, checked every
+ * `MODEL_ACQUIRE_CHECK` arrivals: a big scatter ramps in without a hitch. Under a pinned clock
+ * (dcapture `fixedStep`) only the count holds, so a run acquires the same rows every frame.
+ */
+public const float64 MODEL_ACQUIRE_MS = 2.0;
+internal const int32 MODEL_ACQUIRE_CHECK = 256;
+
+/**
+ * Model entities `highlight` may hold at once. An assembly root counts each part it expands to.
+ */
+public const int32 MODEL_HIGHLIGHTS = 16;
+
+/**
+ * One highlighted model entity and the outline style slot it glows in.
+ */
+internal struct ModelHighlight
+{
+    public Entity $entity;
+    public int32 $style;
+}
+
+/**
+ * Forms `preview` takes in one frame; the rest are dropped. A placement ghost is one.
+ */
+public const int32 MODEL_PREVIEWS = 32;
+
+/**
+ * One `preview` call: the form, its root in the world and the outline style slot it draws in.
+ */
+internal struct ModelPreview
+{
+    public PreviewForm $form;
+    public Mat4 $root;
+    public int32 $style;
+}
+
+/**
+ * The tables `ModelSystem` writes and its main views read: every model's handle slot (indexed by
+ * `ModelRecord.handles`), the acquired dynamics' draw list, and this frame's posed skins. A class,
+ * so the CPU views hold the same tables rather than a copy.
+ */
+internal class ModelTables
+{
+    public array<ModelHandles> $models;
+    public array<DynamicDraw> $dynamics;
+    public array<SkinDraw> $skins;
+
+    public constructor()
+    {
+        $this->models = array<ModelHandles>();
+        $this->dynamics = array<DynamicDraw>();
+        $this->skins = array<SkinDraw>();
+    }
+}

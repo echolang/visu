@@ -1,0 +1,96 @@
+/**
+ * A file read as memory, for large tables that are only looked things up in: nothing is copied, its
+ * pages come off the disk as they are touched, and as they can be read again the system takes them
+ * back whenever it needs the room. Ask `willNeed` at a load step for what a frame will read.
+ * The file may be replaced meanwhile (written aside and renamed), never written into.
+ */
+
+namespace visu::os;
+
+internal extern {
+    function visu_map_file(ptr<const uint8> $path, ptr<uint64> $bytes) : ptr<uint8>;
+    function visu_unmap_file(ptr<uint8> $at, uint64 $bytes) : void;
+    function visu_want_file(ptr<uint8> $at, uint64 $bytes) : void;
+}
+
+public enum MapError
+{
+    /**
+     * There is no such file, it is empty, or it may not be read.
+     */
+    case unreadable(string $path);
+
+    public const function message() : string
+    {
+        return match ($this) {
+            MapError::unreadable($path) => "{$path} cannot be read",
+        };
+    }
+}
+
+public class MappedFile
+{
+    public const uint64 $size;
+    private ptr<uint8> $at;
+
+    public constructor(ptr<uint8> $at, uint64 $size)
+    {
+        $this->size = $size;
+        $this->at:$ = $at:$;
+    }
+
+    destructor()
+    {
+        visu_unmap_file($this->at, $this->size);
+    }
+
+    public static function open(const string& $path) : result<MappedFile, MapError>
+    {
+        uint64 $size = 0;
+        string $name = $path;
+        ptr<uint8> $at = visu_map_file($name->cstr(), &$size);
+        if ($at:$ == null) {
+            return .error(.unreadable($path));
+        }
+
+        return .ok(MappedFile($at, $size));
+    }
+
+    /**
+     * Have it read off the disk now, without waiting for it.
+     */
+    public const function willNeed() : void
+    {
+        visu_want_file($this->at, $this->size);
+    }
+
+    /**
+     * Its bytes as whole little-endian words, a rest of up to three bytes left out. Good while the file
+     * is held.
+     */
+    public const function words() : slice<const uint32>
+    {
+        ptr<const uint32> $first = ptr<const uint32>($this->at:$);
+        unsafe {
+            return slice<const uint32>($first, ($this->size / 4) as usize);
+        }
+    }
+}
+
+test a_mapped_file_reads_as_its_words
+{
+    std::fs::path $path = std::fs::path('/tmp/visu_mapped.bin');
+    string $bytes = '';
+    foreach ([1, 0, 0, 0, 0, 1, 0, 0, 9] as $b) {
+        $bytes->push($b as uint8);
+    }
+    guard std::fs::writefile($path, $bytes);
+    MappedFile $file = guard MappedFile::open("{$path}");
+    $file->willNeed();
+    slice<const uint32> $words = $file->words();
+    assert($file->size == 9);
+    assert($words->count() == 2);
+    assert($words[0] == 1 && $words[1] == 256);
+    guard std::fs::remove($path);
+    assert(MappedFile::open("{$path}")->failed());
+}

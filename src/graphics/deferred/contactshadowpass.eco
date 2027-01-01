@@ -1,0 +1,64 @@
+/**
+ * Lays `ContactShadows` over the share of the key light the clouds hold back, in the alpha of the
+ * G-buffer's normal, which the light pass reads anyway. After the clouds, before whoever reads it.
+ */
+
+namespace visu::graphics;
+
+public class ContactShadowPass : Pass
+{
+    private DeferredGpu $gpu;
+    private ContactShadows $contact;
+    private const DirectionalLight $key;
+
+    public constructor(DeferredGpu $gpu, ContactShadows $contact, const DirectionalLight& $key)
+    {
+        $this->gpu = $gpu;
+        $this->contact = $contact;
+        $this->key = $key;
+    }
+
+    public function name() : string
+    {
+        return 'deferred.contact';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        GBufferData $gbuffer = $frame->get<GBufferData>();
+        $io->reads($gbuffer->position);
+        $io->reads($gbuffer->id);
+        // a write alone, though it blends: see `CloudShadePass`
+        $io->writes($gbuffer->normal);
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        GBufferData $gbuffer = $ctx->frame->get<GBufferData>();
+        ShaderProgram $program = guard $this->gpu->shaders->program('contact') else ($e) {
+            return .error(.shader($e));
+        }
+        Texture $normal = guard $ctx->pool->getTexture($gbuffer->normal) else ($e) {
+            return .error(.pool($e));
+        }
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->colors[] = ColorTarget($normal);
+        RenderEncoder $enc = $ctx->device->beginRender($desc);
+        Raster $raster = Raster::none();
+        $raster->blend = .cover;
+        $this->gpu->quadPass($program, $raster)->bind($enc);
+        $this->gpu->camera->bind($enc);
+        $enc->upload($this->contact->uniforms($this->key), slot: 0);
+        guard bindPooled($ctx, $enc, 0, $gbuffer->position, $this->gpu->point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        guard bindPooled($ctx, $enc, 1, $gbuffer->id, $this->gpu->point) else ($e) {
+            $enc->endRender();
+            return .error($e);
+        }
+        $this->gpu->quad->draw($enc);
+        $enc->endRender();
+        return .ok;
+    }
+}

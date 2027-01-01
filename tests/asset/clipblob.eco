@@ -1,0 +1,93 @@
+/**
+ * Clips go into bytes and come back within what was asked.
+ */
+
+use std::math::{cos, sin};
+use visu::animation::{AnimTrack, CLIP_TIP, Clip, ClipMark, ClipRig, ClipSet, clipStray};
+use visu::asset::{Assembly, AssemblyNode, AssemblyPart, encodeAssembly, packClip, readAssembly};
+use visu::math::{Quat, Vec3};
+
+private function clipRig() : ClipRig
+{
+    return ClipRig(
+        ['hip', 'knee', 'foot'], [-1, 0, 1],
+        [Vec3(0.0f, 1.0f, 0.0f), Vec3(0.0f, -0.45f, 0.0f), Vec3(0.0f, -0.45f, 0.0f)],
+        [Quat(), Quat(), Quat()], [Vec3(1.0f), Vec3(1.0f), Vec3(1.0f)], [CLIP_TIP, CLIP_TIP, CLIP_TIP]
+    );
+}
+
+/**
+ * A step a second at 60 keys: turns that go right round, so every part of one is the largest at some time.
+ */
+private function clipStep() : Clip
+{
+    array<float32> $times = array<float32>();
+    array<float32> $turns = array<float32>();
+    array<float32> $places = array<float32>();
+    for (int32 $i = 0; $i <= 60; $i++) {
+        float32 $t = ($i as float32) / 60.0f;
+        $times[] = $t;
+        float32 $half = $t * 3.0f;
+        foreach ([sin($half) * 0.6f, sin($half) * 0.8f, 0.0f, cos($half)] as $v) {
+            $turns[] = $v;
+        }
+        foreach ([0.0f, 1.0f + sin($t * 6.0f) * 0.04f, 0.02f] as $v) {
+            $places[] = $v;
+        }
+    }
+    Clip $clip = Clip('step', 1.0f, [
+        AnimTrack('hip', .translation, .linear, $times, $places),
+        AnimTrack('hip', .rotation, .linear, $times, $turns),
+        AnimTrack('knee', .rotation, .linear, $times, $turns),
+        AnimTrack('foot', .scale, .step, [0.0f, 0.5f], [1.0f, 1.0f, 1.0f, 2.0f, 1.0f, 1.0f])
+    ]);
+    $clip->speed = 1.4f;
+    $clip->marks = [ClipMark('right', 0.25f)];
+    return $clip;
+}
+
+private function clipHolder(Clip $clip) : Assembly
+{
+    AssemblyPart $part = AssemblyPart();
+    $part->name = 'leg';
+    $part->model = 'x/leg';
+    AssemblyNode $node = AssemblyNode();
+    $node->name = 'leg';
+    $node->part = 'leg';
+    return Assembly('x', 0.0f, '', 0.0f, [$part], [$node], ClipSet([$clip]));
+}
+
+test a_packed_clip_stays_within_its_error
+{
+    Clip $clip = clipStep();
+    ClipRig $rig = clipRig();
+    foreach ([0.0002f, 0.002f] as $error) {
+        Assembly $back = guard readAssembly('x', encodeAssembly(clipHolder($clip), [packClip($clip, $rig, $error)])->bytes);
+        Clip $got = $back->clips->all[0];
+        float32 $off = clipStray($clip, $got, $rig);
+        assert($off > 0.0f && $off <= $error, 'within the error');
+        assert($got->name == 'step' && $got->duration == 1.0f && $got->speed == 1.4f);
+        assert(($got->mark('right') ?? 0.0f) == 0.25f, 'marks come along');
+        assert($got->tracks[3]->values[3] == 2.0f, 'steps stay');
+    }
+    assert(packClip($clip, $rig, 0.002f)->size() < packClip($clip, $rig, 0.0002f)->size(), 'more error, fewer bytes');
+}
+
+test a_clip_no_packing_is_good_enough_for_is_kept_plain
+{
+    Clip $clip = clipStep();
+    ClipRig $rig = clipRig();
+    Assembly $back = guard readAssembly('x', encodeAssembly(clipHolder($clip), [packClip($clip, $rig, 0.0000000001f)])->bytes);
+    assert(clipStray($clip, $back->clips->all[0], $rig) == 0.0f);
+    Assembly $plain = guard readAssembly('x', encodeAssembly(clipHolder($clip))->bytes);
+    assert($plain->clips->all[0]->tracks[1]->keys() == 61, 'without packing every key stays');
+}
+
+test a_cut_off_clip_is_refused
+{
+    string $bytes = encodeAssembly(clipHolder(clipStep()), [packClip(clipStep(), clipRig(), 0.0002f)])->bytes;
+    usize $sheet = encodeAssembly(clipHolder(clipStep()), [''])->bytes->size();
+    for (usize $n = $sheet; $n < $bytes->size(); $n = $n + 7) {
+        assert(readAssembly('x', $bytes->sub(0, $n))->failed(), 'not whole');
+    }
+}

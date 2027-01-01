@@ -1,0 +1,53 @@
+/**
+ * The verbs that reach into the world: bodies, animations, the camera.
+ */
+
+use visu::animation::{AnimTrack, AnimationPlayer, Clip, ClipSet};
+use visu::console::{AnimConsole, CameraConsole, PhysicsConsole};
+use visu::ecs::{Entities, Entity};
+use visu::physics::PhysicsWorld;
+use visu::system::CameraSystem;
+use visu::os::{Window, WindowHints};
+use visu::os::input::InputHub;
+use visu::runtime::DebugConsole;
+use visu::signal::Dispatcher;
+
+internal function worldVerbs(Entities $w, PhysicsWorld $p, CameraSystem $cameras) : DebugConsole
+{
+    Dispatcher $d = Dispatcher();
+    DebugConsole $c = DebugConsole($d, InputHub(Window('verbs', 64, 64, WindowHints()), $d));
+    $c->declare(AnimConsole($w));
+    $c->declare(CameraConsole($cameras));
+    $c->declare(PhysicsConsole($p, $w));
+    return $c;
+}
+
+test a_clip_is_played_by_name
+{
+    Entities $w = Entities();
+    DebugConsole $c = worldVerbs($w, PhysicsWorld(), CameraSystem());
+    assert($c->run('anim play')[0]->starts('! '), 'nobody there');
+    Entity $e = $w->create();
+    $w->attach<AnimationPlayer>($e, AnimationPlayer(ClipSet([Clip('walk', 2.0f, array<AnimTrack>()), Clip('run', 1.0f, array<AnimTrack>())])));
+    $c->submit('anim play run');
+    $c->submit('anim speed -2');
+    AnimationPlayer& $player = $w->get<AnimationPlayer>($e);
+    assert($player->playing && $player->index == 1 && $player->speed == -2.0f);
+    assert($c->run('anim play swim')[0]->starts('! '));
+}
+
+test bodies_drop_and_are_taken_back
+{
+    Entities $w = Entities();
+    PhysicsWorld $p = PhysicsWorld();
+    CameraSystem $cameras = CameraSystem();
+    DebugConsole $c = worldVerbs($w, $p, $cameras);
+    $c->submit('physics gravity 0 -5 0');
+    $c->submit('physics drop box 1 0 0');
+    $c->submit('physics debug on');
+    $c->submit('camera freeze on');
+    assert($p->gravity()->y == -5.0f && $p->debugging && $cameras->frozen());
+    assert($c->run('physics clear')[0] == 'physics cleared 1');
+    assert($c->run('physics drop cone 1 0 0')[0]->starts('! '));
+    assert($c->run('physics stress 0 box 1 0 0')[0]->starts('! '));
+}

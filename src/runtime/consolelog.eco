@@ -1,0 +1,188 @@
+/**
+ * What the console has printed. Lines are wrapped once, when they arrive or when the width
+ * changes, so painting reads the rows on screen and nothing else.
+ */
+
+namespace visu::runtime;
+
+internal const int32 LOG_LIMIT = 2000;
+
+/**
+ * Lines dropped at once when the log is full: each drop moves all that stay.
+ */
+internal const int32 LOG_DROP = 200;
+internal const int32 LOG_COLUMNS = 160;
+
+public class ConsoleLog
+{
+    private array<ConsoleLogLine> $lines;
+    private array<ConsoleLogLine> $rows;
+    private int32 $columns;
+    private string $filter;
+
+    /**
+     * Rows scrolled up from the newest.
+     */
+    private int32 $offset;
+
+    public constructor()
+    {
+        $this->lines = array<ConsoleLogLine>();
+        $this->rows = array<ConsoleLogLine>();
+        $this->columns = LOG_COLUMNS;
+        $this->filter = '';
+        $this->offset = 0;
+    }
+
+    /**
+     * A log that is scrolled up stays on the rows it shows.
+     */
+    internal function push(const string& $text, ConsoleLogKind $kind) : void
+    {
+        $this->lines[] = ConsoleLogLine($text, $kind);
+        usize $before = $this->rows->count();
+        $this->wrap($this->lines[$this->lines->count() - 1]);
+        if ($this->offset > 0) {
+            $this->offset = $this->offset + (($this->rows->count() - $before) as int32);
+        }
+
+        if (($this->lines->count() as int32) > LOG_LIMIT) {
+            array<ConsoleLogLine> $kept = array<ConsoleLogLine>();
+            for (usize $i = LOG_DROP as usize; $i < $this->lines->count(); $i = $i + 1) {
+                $kept[] = $this->lines[$i];
+            }
+            $this->lines = $kept;
+            $this->reflow();
+        }
+    }
+
+    public function clear() : void
+    {
+        $this->lines->clear();
+        $this->rows->clear();
+        $this->offset = 0;
+    }
+
+    /**
+     * Wrap for `$columns`. The same width again costs nothing.
+     */
+    public function fit(int32 $columns) : void
+    {
+        if ($columns == $this->columns) {
+            return;
+        }
+
+        $this->columns = $columns;
+        $this->reflow();
+    }
+
+    /**
+     * Show only lines that hold `$text`, whatever its case. Empty shows all.
+     */
+    public function find(const string& $text) : void
+    {
+        $this->filter = str::lower($text);
+        $this->offset = 0;
+        $this->reflow();
+    }
+
+    /**
+     * Positive scrolls toward older rows.
+     */
+    public function scroll(int32 $rows) : void
+    {
+        $this->offset = $this->offset + $rows;
+        $this->clamp();
+    }
+
+    public function toEnd() : void
+    {
+        $this->offset = 0;
+    }
+
+    public const function scrolled() : int32
+    {
+        return $this->offset;
+    }
+
+    public const function rowCount() : int32
+    {
+        return $this->rows->count() as int32;
+    }
+
+    internal const function row(int32 $i) : ConsoleLogLine
+    {
+        return $this->rows[$i as usize];
+    }
+
+    /**
+     * Copy of the lines, unwrapped and unfiltered.
+     */
+    public const function texts() : array<string>
+    {
+        array<string> $out = array<string>();
+        foreach ($this->lines as const &$line) {
+            $out[] = $line->text;
+        }
+
+        return $out;
+    }
+
+    /**
+     * What the last command printed, line by line, without the command.
+     */
+    public const function lastOutput() : string
+    {
+        usize $from = 0;
+        for (usize $i = 0; $i < $this->lines->count(); $i = $i + 1) {
+            if ($this->lines[$i]->kind == ConsoleLogKind::input) {
+                $from = $i + 1;
+            }
+        }
+
+        string $out = '';
+        for (usize $i = $from; $i < $this->lines->count(); $i = $i + 1) {
+            if (!$out->empty()) {
+                $out->append("\n");
+            }
+
+            $out->append($this->lines[$i]->text);
+        }
+
+        return $out;
+    }
+
+    private function reflow() : void
+    {
+        $this->rows->clear();
+        foreach ($this->lines as const &$line) {
+            $this->wrap($line);
+        }
+
+        $this->clamp();
+    }
+
+    private function wrap(ConsoleLogLine $line) : void
+    {
+        if (!$this->filter->empty() && !str::lower($line->text)->contains($this->filter)) {
+            return;
+        }
+
+        array<string> $pieces = wrapPlain($line->text, $this->columns);
+        foreach ($pieces as const &$piece) {
+            $this->rows[] = ConsoleLogLine($piece, $line->kind);
+        }
+    }
+
+    private function clamp() : void
+    {
+        int32 $most = ($this->rows->count() as int32) - 1;
+        if ($this->offset > $most) {
+            $this->offset = $most;
+        }
+
+        if ($this->offset < 0) {
+            $this->offset = 0;
+        }
+    }
+}

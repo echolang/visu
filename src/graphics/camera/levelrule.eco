@@ -1,0 +1,79 @@
+/**
+ * How far off a level of detail may look before a finer one is drawn (`LensView` works it out for a view).
+ * A renderer has one (`DeferredRenderer.levels`), which `applyQuality` writes; hand it to the
+ * `CameraSystem` that publishes the renderer's view.
+ */
+
+namespace visu::graphics;
+
+use visu::app::flags;
+use visu::asset::{LEVEL_FOCAL, LEVEL_LINES};
+
+/**
+ * The least and the most `error` and `coarsest` go to.
+ */
+public const float32 LEVEL_ERROR_LEAST = 0.1f;
+public const float32 LEVEL_COARSEST_MOST = 4.0f;
+
+public class LevelRule
+{
+    /**
+     * Whether what the camera shows counts at all. Off, levels go by plain metres, as at the reference (flag `lod.lens`).
+     */
+    public bool $on;
+
+    /**
+     * Whether more lines than the reference has ask for finer levels (flag `lod.lines`).
+     */
+    public bool $lines;
+
+    /**
+     * Pixels a level may be off. 1 is what models are made for, under it everything is finer (flag `lod.error`,
+     * which holds against a quality).
+     */
+    public float32 $error;
+
+    /**
+     * How many times nearer than at the reference a level may take over where the picture is too small to
+     * show it: 1 never gives up anything (flag `lod.coarsest`, which holds against a quality).
+     */
+    public float32 $coarsest;
+
+    public constructor()
+    {
+        $bag = flags();
+        $this->on = $bag->bool('lod.lens', true);
+        $this->lines = $bag->bool('lod.lines', true);
+        $this->error = std::math::clamp($bag->float('lod.error', 1.0) as float32, LEVEL_ERROR_LEAST, 1.0f);
+        $this->coarsest = std::math::clamp($bag->float('lod.coarsest', 1.0) as float32, 1.0f, LEVEL_COARSEST_MOST);
+    }
+
+    /**
+     * What a settings screen chose. A flag wins.
+     */
+    public function choose(float32 $error, float32 $coarsest) : void
+    {
+        $bag = flags();
+        if (!$bag->has('lod.error')) {
+            $this->error = std::math::clamp($error, LEVEL_ERROR_LEAST, 1.0f);
+        }
+
+        if (!$bag->has('lod.coarsest')) {
+            $this->coarsest = std::math::clamp($coarsest, 1.0f, LEVEL_COARSEST_MOST);
+        }
+    }
+
+    /**
+     * Pixels a metre a metre away has to cover for metres to count whole, in a picture of `$height` lines. Fewer
+     * lines than the reference has ask for fewer of them: they never undo what a long lens asks for, that is up
+     * to `coarsest` alone.
+     */
+    internal const function focal(float32 $height) : float32
+    {
+        if ($this->lines && $height >= LEVEL_LINES) {
+            return LEVEL_FOCAL * $this->error;
+        }
+
+        return LEVEL_FOCAL * $this->error * $height / LEVEL_LINES;
+    }
+}

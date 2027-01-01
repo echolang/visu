@@ -1,0 +1,78 @@
+/**
+ * What somebody carries: a model that hangs from a joint of a skin, a can in a hand or a lantern
+ * on a belt. `ModelSystem` puts it there every frame, after the skin was posed, and draws it with
+ * the skin: gone while the skin is, out of the camera while the skin is only a shadow.
+ *
+ * It hangs upright however the joint turns, and looks where its bearer does. The entity needs a
+ * `DynamicModel` and a `Transform` the renderer leaves alone; `DynamicModel.hidden` puts it away
+ * (report the change with `Entities.changed<DynamicModel>`).
+ */
+
+namespace visu::components;
+
+use visu::ecs::Entity;
+use visu::math::{Mat4, Vec3, Vec4, rotateX, rotateY, translate};
+
+public struct Carried
+{
+    /**
+     * The entity with the `SkinnedModel`, and the joint of its skeleton.
+     */
+    public Entity $skin;
+    public int32 $joint;
+
+    /**
+     * Where it is held: in the joint's own space, and on the model.
+     */
+    public Vec3 $palm;
+    public Vec3 $grip;
+
+    /**
+     * Turned about the grip, radians: forward and down like a can that pours, and sideways away
+     * from where the bearer looks. Read every frame.
+     */
+    public float32 $tip = 0.0f;
+    public float32 $turn = 0.0f;
+
+    /**
+     * Where `ModelSystem` drew it last and in which of its frames, for the G-buffer's motion.
+     */
+    public Mat4 $stood = Mat4();
+    public int32 $seen = -1;
+
+    public constructor(Entity $skin, int32 $joint, Vec3 $palm, Vec3 $grip)
+    {
+        $this->skin = $skin;
+        $this->joint = $joint;
+        $this->palm = $palm;
+        $this->grip = $grip;
+    }
+}
+
+/**
+ * Where what is carried stands while its bearer stands at `$body` with the joint at `$joint` in the
+ * skeleton's space: its grip in the palm, upright, looking where the bearer does.
+ */
+public function carriedAt(const Carried& $what, const Mat4& $body, const Mat4& $joint) : Mat4
+{
+    Vec4 $hand = $body * ($joint * Vec4($what->palm, 1.0f));
+    float32 $yaw = std::math::atan2($body->c2->x, $body->c2->z);
+    Mat4 $turned = rotateY($yaw + $what->turn) * rotateX($what->tip);
+    return translate(Vec3($hand->x, $hand->y, $hand->z)) * $turned * translate(Vec3(0.0f) - $what->grip);
+}
+
+test what_is_carried_hangs_upright_from_the_hand
+{
+    Carried $can = Carried(Entity::none(), 0, Vec3(0.0f, 0.1f, 0.0f), Vec3(0.0f, 0.3f, 0.0f));
+    // a quarter turn to the left, and a hand that lies on its side
+    Mat4 $body = translate(Vec3(5.0f, 1.0f, 2.0f)) * rotateY(1.5707964f);
+    Mat4 $joint = translate(Vec3(0.0f, 0.8f, 0.0f)) * rotateX(1.5707964f);
+    Mat4 $at = carriedAt($can, $body, $joint);
+    Vec4 $grip = $at * Vec4(0.0f, 0.3f, 0.0f, 1.0f);
+    assert(std::math::abs($grip->x - 5.1f) < 0.001f && std::math::abs($grip->y - 1.8f) < 0.001f && std::math::abs($grip->z - 2.0f) < 0.001f);
+    assert($at->c1->y > 0.999f);
+    assert($at->c2->x > 0.999f);
+    // tipped, its front goes down
+    $can->tip = 0.5f;
+    assert(carriedAt($can, $body, $joint)->c2->y < -0.4f);
+}

@@ -1,0 +1,165 @@
+/**
+ * Makes this frame's occlusion pyramid (`Occlusion`) ahead of the scene's cull: finds the occluders
+ * round the eye, draws them with the camera's jittered projection into a depth of half its size, and
+ * reduces that to the farthest depth, level by level. From that it finds out whether the water that
+ * mirrors shows and what the sun's first cascades may leave out (`ReceiverMask`). dcapture: `pool:occlusion.attachment.depth`,
+ * `pool:occlusion.pyramid.attachment.color_far`.
+ */
+
+namespace visu::graphics;
+
+/**
+ * This frame's pyramid, for the passes that ask it.
+ */
+internal class OcclusionData
+{
+    public const TextureRef $pyramid;
+
+    public constructor(TextureRef $pyramid)
+    {
+        $this->pyramid = $pyramid;
+    }
+}
+
+public class OcclusionPass : Pass
+{
+    private GpuScene $scene;
+    private CameraData $camera;
+    private OcclusionLevelParams $size;
+
+    /**
+     * The water this frame mirrors, and the meshes the mirror's light and sky are drawn with.
+     */
+    private WaterFrame? $water;
+    private DeferredGpu $gpu;
+    private TargetRef? $target = null;
+    private TargetRef? $pyramid = null;
+
+    public constructor(GpuScene $scene, CameraData $camera, WaterFrame? $water, DeferredGpu $gpu)
+    {
+        $this->scene = $scene;
+        $this->water = $water;
+        $this->gpu = $gpu;
+        $this->camera = $camera;
+        int32 $width = std::math::max(($camera->renderWidth + 1) / 2, 1);
+        int32 $height = std::math::max(($camera->renderHeight + 1) / 2, 1);
+        $this->size = OcclusionLevelParams($width, $height, occlusionLevels($width, $height));
+    }
+
+    public function name() : string
+    {
+        return 'deferred.occluders';
+    }
+
+    public function setup(Pipeline $pipeline, Frame $frame, IoSink $io) : void
+    {
+        OcclusionLevelParams $s = $this->size;
+        TargetRef $target = $pipeline->createTarget('occlusion', $s->width, $s->height);
+        $pipeline->createDepth($target, TextureOptions::depth());
+        $io->writes($target);
+        $this->target = $target;
+
+        int32 $wide = occlusionLevelSize($s->width, 0) + occlusionLevelSize($s->width, 1);
+        TargetRef $pyramid = $pipeline->createTarget('occlusion.pyramid', $wide, occlusionStackHeight($s->height, $s->levels));
+        $options = TextureOptions($format: .r32f);
+        $options->storage = true;
+        TextureRef $far = $pipeline->createColor($pyramid, 'far', $options);
+        $io->writes($pyramid);
+        $this->pyramid = $pyramid;
+        $frame->set(OcclusionData($far));
+    }
+
+    public function execute(RenderContext $ctx) : status<PipelineError>
+    {
+        if (!$this->scene->findOccluders($ctx, $this->camera)) {
+            return .ok;
+        }
+
+        TargetRef $target = guard $this->target;
+        RenderTarget $drawn = guard $ctx->pool->getTarget($target) else ($e) {
+            return .error(.pool($e));
+        }
+        Texture $depth = guard $drawn->depth;
+        CameraUniforms $eye = $this->camera->uniforms();
+        visu::profile::begin('draw');
+        DepthTarget $slot = DepthTarget($depth);
+        $slot->load = .clear;
+        $slot->store = .store;
+        $slot->clearDepth = 1.0f;
+        RenderPassDesc $desc = RenderPassDesc();
+        $desc->depth = $slot;
+        RenderEncoder $enc = $ctx->device->beginRender($desc);
+        $enc->upload($eye, slot: 1);
+        $this->scene->drawOccluders($enc);
+        $enc->endRender();
+        $ctx->device->transitionTexture($depth, .shaderRead);
+        visu::profile::end();
+
+        TargetRef $levels = guard $this->pyramid;
+        RenderTarget $made = guard $ctx->pool->getTarget($levels) else ($e) {
+            return .error(.pool($e));
+        }
+        visu::profile::begin('pyramid');
+        Texture $far = $made->colors[0];
+        $this->reduce($ctx, $depth, $far);
+        visu::profile::end();
+        $this->scene->occlusion->publish($far, $eye->projectionView, $this->size);
+        WaterDraw? $mirror = $this->mirror();
+        if ($mirror != null) {
+            WaterDraw $held = guard $mirror;
+            $this->scene->occlusion->askWater($ctx, $held->bounds, $this->gpu->quad->vertexCount, $this->gpu->skyCube->vertexCount);
+        }
+
+        ShadowMapData? $shadows = $ctx->frame->find<ShadowMapData>();
+        if ($shadows != null && $this->scene->receivers->enabled) {
+            ShadowMapData $cascades = guard $shadows;
+            visu::profile::begin('receivers');
+            $this->scene->receivers->make($ctx, $this->camera, $cascades, $this->size, $this->scene->occlusion->tailBuffer(), $mirror);
+            visu::profile::end();
+        }
+
+        return .ok;
+    }
+
+    /**
+     * The water that mirrors this frame.
+     */
+    private const function mirror() : WaterDraw?
+    {
+        WaterFrame $water = guard $this->water else {
+            return null;
+        }
+        if (!$water->active || !$water->mirror || $water->mirrorIndex < 0) {
+            return null;
+        }
+
+        return $water->draws[$water->mirrorIndex as usize];
+    }
+
+    private function reduce(RenderContext $ctx, Texture $depth, Texture $far) : void
+    {
+        Device $device = $ctx->device;
+        Buffer $tail = $this->scene->occlusion->tailBuffer();
+        $device->transitionTexture($far, .storage);
+        ComputeEncoder $enc = $ctx->beginCompute();
+        $enc->setKernel(sceneKernel($device, $device->gpuShaders, 'occlusion_pyramid'));
+        $enc->upload($this->size, slot: 0);
+        $enc->bindTexture(0, $depth, $this->scene->occlusion->texels());
+        $enc->bindStorageTexture(0, $far);
+        $enc->bindStorage(0, $tail);
+        // whole workgroups: each one's levels are made of all its texels
+        int32 $last = OCCLUSION_GROUP_LEVELS - 1;
+        $enc->dispatch((occlusionLevelSize($this->size->width, $last) * 16) as uint32, (occlusionLevelSize($this->size->height, $last) * 16) as uint32);
+        if ($this->size->levels > OCCLUSION_GROUP_LEVELS) {
+            $enc->barrier();
+            $enc->setKernel(sceneKernel($device, $device->gpuShaders, 'occlusion_tail'));
+            $enc->upload($this->size, slot: 0);
+            $enc->bindStorageTexture(0, $far);
+            $enc->bindStorage(0, $tail);
+            $enc->dispatch(64);
+        }
+
+        $enc->endCompute();
+        $device->transitionTexture($far, .shaderRead);
+    }
+}

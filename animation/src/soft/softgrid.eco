@@ -1,0 +1,226 @@
+/**
+ * What of a skin swings: a skirt, a head of long hair. A coarse sheet of points, `columns` round the
+ * body and `rows` down from where it hangs, each a joint the fine vertices are bound to. At rest the
+ * bones carry every point as they would carry the cloth itself (`joints`, `weights`), so a body that
+ * does not simulate looks as if it had no soft parts.
+ */
+
+namespace visu::animation;
+
+use std::math;
+use visu::math::{Vec3, distance, dot, length};
+
+public class SoftGrid
+{
+    public const int32 $columns;
+    public const int32 $rows;
+
+    /**
+     * Whether the last column hangs beside the first.
+     */
+    public const bool $ring;
+
+    /**
+     * The column of a ring where it is open, as a coat is in front, -1 when it goes all round. The next
+     * column begins at the same spot: the other edge. A ring so has one column more than it has places round.
+     */
+    public int32 $slit = -1;
+
+    /**
+     * Where each point is in the rest pose, model space, row after row in every column. Call
+     * `settle` after a change.
+     */
+    public array<Vec3> $place;
+
+    /**
+     * Four joints and four shares of a point, a byte each.
+     */
+    public array<uint32> $joints;
+    public array<uint32> $weights;
+
+    /**
+     * How strongly a point is drawn back to where the bones want it, per second squared: at the
+     * second row and at the last. Then how fast its own swing dies, and how much the air holds it,
+     * per second.
+     */
+    public float32 $firm = 60.0f;
+    public float32 $loose = 22.0f;
+    public float32 $calm = 4.0f;
+    public float32 $air = 0.8f;
+
+    /**
+     * The least and the most two neighbours of a row may stand apart, shares of their rest.
+     */
+    public float32 $least = 0.6f;
+    public float32 $most = 1.3f;
+
+    /**
+     * The share of a limb's width a point keeps to even where it rests closer: legs in a narrow skirt
+     * push it out, hair may lie on a shoulder.
+     */
+    public float32 $keep = 0.0f;
+
+    /**
+     * What else lies on a limb that moves, metres: trousers under a coat.
+     */
+    public float32 $padding = 0.0f;
+
+    /**
+     * The capsules it stays out of, of `Skeleton.capsules`.
+     */
+    public int32 $firstLimb = 0;
+    public int32 $limbs = 0;
+
+    /**
+     * Metres: from each point up to the one above it, down the column from the top, and to the next
+     * column.
+     */
+    public array<float32> $up;
+    public array<float32> $long;
+    public array<float32> $across;
+
+    /**
+     * How near each point may come to every capsule: the capsule's width, or less for a point that
+     * rests closer.
+     */
+    public array<float32> $clear;
+
+    public constructor(int32 $columns, int32 $rows, bool $ring)
+    {
+        $this->columns = $columns;
+        $this->rows = $rows;
+        $this->ring = $ring;
+        usize $n = ($columns * $rows) as usize;
+        $this->place = arr::room<Vec3>($n);
+        $this->joints = arr::room<uint32>($n);
+        $this->weights = arr::room<uint32>($n);
+        $this->up = array<float32>();
+        $this->long = array<float32>();
+        $this->across = array<float32>();
+        $this->clear = array<float32>();
+    }
+
+    public const function points() : int32
+    {
+        return $this->columns * $this->rows;
+    }
+
+    /**
+     * The point beside column `$c`, itself at an open edge.
+     */
+    public const function beside(int32 $c, int32 $by) : int32
+    {
+        int32 $at = $c + $by;
+        if ($this->slit >= 0 && (($c == $this->slit && $by > 0) || ($c == $this->slit + 1 && $by < 0))) {
+            return $c;
+        }
+        if ($this->ring) {
+            return ($at + $this->columns) % $this->columns;
+        }
+        return math::max(0, math::min($at, $this->columns - 1));
+    }
+
+    /**
+     * How many places round a ring has.
+     */
+    public const function around() : int32
+    {
+        if ($this->slit >= 0) {
+            return $this->columns - 1;
+        }
+        return $this->columns;
+    }
+
+    /**
+     * The column across the ring from `$c`: place 0 is the middle of the back.
+     */
+    public const function opposite(int32 $c) : int32
+    {
+        int32 $round = $this->around();
+        int32 $at = $c;
+        if ($this->slit >= 0 && $c > $this->slit) {
+            $at = $c - 1;
+        }
+        int32 $other = ($round / 2 - $at + $round) % $round;
+        if ($this->slit >= 0 && $other > $this->slit) {
+            return $other + 1;
+        }
+        return $other;
+    }
+
+    /**
+     * Measure the sheet as `place` has it, against `$capsules`. O(points x capsules), when a body
+     * changes its shape.
+     */
+    public function settle(const array<SoftCapsule>& $capsules) : void
+    {
+        $this->up->clear();
+        $this->long->clear();
+        $this->across->clear();
+        $this->clear->clear();
+        for (int32 $c = 0; $c < $this->columns; $c++) {
+            float32 $down = 0.0f;
+            for (int32 $r = 0; $r < $this->rows; $r++) {
+                Vec3 $p = $this->place[($c * $this->rows + $r) as usize];
+                float32 $step = 0.0f;
+                if ($r > 0) {
+                    $step = distance($p, $this->place[($c * $this->rows + $r - 1) as usize]);
+                }
+                $down = $down + $step;
+                $this->up[] = $step;
+                $this->long[] = $down;
+                $this->across[] = distance($p, $this->place[($this->beside($c, 1) * $this->rows + $r) as usize]);
+                for (int32 $k = 0; $k < $this->limbs; $k++) {
+                    const SoftCapsule& $limb = $capsules->at(($this->firstLimb + $k) as usize);
+                    float32 $t = alongLimb($limb->a, $limb->b, $p);
+                    float32 $away = distance($p, $limb->a + ($limb->b - $limb->a) * $t);
+                    float32 $wide = $limb->wide + ($limb->narrow - $limb->wide) * $t;
+                    $this->clear[] = math::max(math::min($wide, $away - 0.002f), $wide * $this->keep);
+                }
+            }
+        }
+    }
+}
+
+/**
+ * How far along from `$a` to `$b` the nearest place to `$p` is, 0 to 1.
+ */
+internal function alongLimb(Vec3 $a, Vec3 $b, Vec3 $p) : float32
+{
+    Vec3 $way = $b - $a;
+    float32 $long = dot($way, $way);
+    if ($long < 0.000001f) {
+        return 0.0f;
+    }
+    return math::clamp(dot($p - $a, $way) / $long, 0.0f, 1.0f);
+}
+
+test a_point_that_rests_inside_a_limb_is_not_pushed_out
+{
+    SoftGrid $grid = SoftGrid(2, 2, false);
+    foreach ([Vec3(0.0f, 1.0f, 0.05f), Vec3(0.0f, 0.5f, 0.3f), Vec3(0.1f, 1.0f, 0.05f), Vec3(0.1f, 0.5f, 0.3f)] as $p) {
+        $grid->place[] = $p;
+    }
+    SoftCapsule $leg = SoftCapsule(0, 1, 0.1f, 0.1f, Vec3(0.0f), Vec3(0.0f));
+    $leg->a = Vec3(0.0f, 1.0f, 0.0f);
+    $grid->limbs = 1;
+    $grid->settle([$leg]);
+    assert(math::abs($grid->clear[0] - 0.048f) < 0.0001f);
+    assert(math::abs($grid->clear[1] - 0.1f) < 0.0001f);
+    assert(math::abs($grid->across[0] - 0.1f) < 0.0001f);
+    assert($grid->up[0] == 0.0f && $grid->long[1] > 0.5f);
+}
+
+test a_ring_with_a_slit_has_two_edges_that_nothing_joins
+{
+    SoftGrid $grid = SoftGrid(17, 2, true);
+    $grid->slit = 7;
+    assert($grid->around() == 16);
+    assert($grid->beside(7, 1) == 7);
+    assert($grid->beside(8, -1) == 8);
+    assert($grid->beside(16, 1) == 0);
+    // the middle of the front, then the two edges, which face the same spot of the back
+    assert($grid->opposite(9) == 0);
+    assert($grid->opposite(7) == 1);
+    assert($grid->opposite(8) == 1);
+}

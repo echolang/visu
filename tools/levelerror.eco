@@ -1,0 +1,141 @@
+/*
+ * Turn the metres at which a model's levels take over into the error of each level, in millimetres
+ * (visu src/asset/levelerror.eco). In a `.vmod` or a spec: `lod` becomes `error`, `distances` becomes
+ * `errors`, `lodBias` goes. A file that has none of them is left as it is, so running it twice is safe.
+ *
+ *   find assets -name '*.vmod' -print0 | xargs -0 echoc run tools/levelerror.eco --
+ */
+
+use std::env;
+
+// LEVEL_FOCAL
+const float64 FOCAL = 1738.2338;
+
+internal enum ConvertError { case shape(string $key); case bias(string $says); }
+
+extension ConvertError
+{
+    public function str::from(const ConvertError& $e) : string
+    {
+        return match ($e) {
+            .shape($key) => "{$key} is not followed by a list of numbers",
+            .bias($says) => "lodBias is {$says}: divide the metres by it first",
+        };
+    }
+}
+
+/**
+ * Four places are a tenth of a millimetre of where a level takes over.
+ */
+internal function millimetres(const string& $metres) : string?
+{
+    float64 $m = guard str::float($metres) else {
+        return null;
+    }
+    string $said = "{$m * 1000.0 / FOCAL:.4f}";
+    while ($said->ends('0')) {
+        $said = $said->sub(0, $said->size() - 1)->clone();
+    }
+    if ($said->ends('.')) {
+        $said->append('0');
+    }
+    return $said;
+}
+
+/**
+ * `$text` with every list under `$from` turned into millimetres under `$to`.
+ */
+internal function converted(const string& $text, const string& $from, const string& $to) : result<string, ConvertError>
+{
+    array<string> $parts = str::split($text, "\"{$from}\"")->owned();
+    string $out = $parts[0]->clone();
+    foreach ($parts as $k => const &$part) {
+        if ($k == 0) {
+            continue;
+        }
+
+        array<string> $cut = str::split($part, ']', 2)->owned();
+        array<string> $open = str::split($cut[0], '[', 2)->owned();
+        if ($cut->count() != 2 || $open->count() != 2 || str::trim($open[0]) != ':') {
+            return .error(.shape($from));
+        }
+
+        $out->append("\"{$to}\"{$open[0]}[");
+        array<string> $items = str::split($open[1], ',')->owned();
+        foreach ($items as $i => const &$item) {
+            if ($i > 0) {
+                $out->append(',');
+            }
+
+            string $number = str::trim($item);
+            if ($number->empty()) {
+                $out->append($item);
+                continue;
+            }
+
+            string? $said = millimetres($number);
+            string $error = guard $said else {
+                return .error(.shape($from));
+            }
+            $out->append(str::replace_first($item, $number, $error));
+        }
+        $out->append(']');
+        $out->append($cut[1]);
+    }
+    return .ok($out);
+}
+
+/**
+ * `$text` without its `lodBias` of 1.
+ */
+internal function unbiased(const string& $text) : result<string, ConvertError>
+{
+    array<string> $parts = str::split($text, '"lodBias"')->owned();
+    string $out = $parts[0]->clone();
+    foreach ($parts as $k => const &$part) {
+        if ($k == 0) {
+            continue;
+        }
+
+        array<string> $cut = str::split($part, ',', 2)->owned();
+        if ($cut->count() != 2) {
+            return .error(.shape('lodBias'));
+        }
+
+        string $says = str::trim(str::replace_first($cut[0], ':', ''));
+        float64 $bias = str::float($says) ?? 0.0;
+        if ($bias != 1.0) {
+            return .error(.bias($says));
+        }
+        $out->append(str::ltrim($cut[1]));
+    }
+    return .ok($out);
+}
+
+internal function convert(const string& $text) : result<string, ConvertError>
+{
+    string $levels = try converted($text, 'lod', 'error');
+    string $specs = try converted($levels, 'distances', 'errors');
+    string $done = try unbiased($specs);
+    return .ok($done);
+}
+
+int32 $changed = 0;
+int32 $failed = 0;
+usize $argc = env::argc();
+for (usize $i = 1; $i < $argc; $i++) {
+    string $path = str::from(env::arg($i));
+    string $text = guard std::fs::readfile($path);
+    string $done = guard convert($text) else ($e) {
+        echo "{$path}: {$e}";
+        $failed = $failed + 1;
+        continue;
+    }
+    if ($done == $text) {
+        continue;
+    }
+
+    guard std::fs::writefile($path, $done);
+    $changed = $changed + 1;
+}
+echo "{$changed} files changed, {$failed} left alone, of {$argc - 1}";

@@ -1,0 +1,76 @@
+#version 450
+
+// visu::graphics::LightGrid: which lamps reach each cell of a grid round the eye, for light that is
+// asked for away from the screen. A cell keeps the strongest ones it has room for, in table order
+// where they are alike, so the lists come out the same every run
+layout(local_size_x = 64) in;
+
+#include "visu/light_gpu.glsl"
+
+layout(std140, set = 0, binding = 0) uniform GridParams {
+    // xyz the grid's low corner, w metres a cell
+    vec4 u_corner;
+    // xyz its cells, w lamps near it
+    uvec4 u_size;
+};
+
+layout(std430, set = 2, binding = 0) readonly buffer Lights {
+    LightGpu u_lights[];
+};
+
+layout(std430, set = 2, binding = 1) writeonly buffer Cells {
+    uint u_cells[];
+};
+
+layout(std430, set = 2, binding = 2) readonly buffer Near {
+    uint u_near[];
+};
+
+#define CELL_WORDS 16u
+
+void main()
+{
+    uint cell = gl_GlobalInvocationID.x;
+    if (cell >= u_size.x * u_size.y * u_size.z) {
+        return;
+    }
+
+    uvec3 c = uvec3(cell % u_size.x, (cell / u_size.x) % u_size.y, cell / (u_size.x * u_size.y));
+    vec3 lo = u_corner.xyz + vec3(c) * u_corner.w;
+    vec3 hi = lo + u_corner.w;
+    uint slots[CELL_WORDS - 1u];
+    float strong[CELL_WORDS - 1u];
+    uint count = 0u;
+    for (uint i = 0u; i < u_size.w; i++) {
+        LightGpu l = u_lights[u_near[i]];
+        vec3 at = l.position_radius.xyz;
+        float dist = distance(clamp(at, lo, hi), at);
+        if (dist >= l.position_radius.w) {
+            continue;
+        }
+        vec3 light = l.color_intensity.rgb * l.color_intensity.w * point_atten(dist, l.position_radius.w);
+        float w = max(light.r, max(light.g, light.b));
+        uint to = count;
+        if (count == CELL_WORDS - 1u) {
+            if (w <= strong[count - 1u]) {
+                continue;
+            }
+            to = count - 1u;
+        } else {
+            count++;
+        }
+        while (to > 0u && strong[to - 1u] < w) {
+            slots[to] = slots[to - 1u];
+            strong[to] = strong[to - 1u];
+            to--;
+        }
+        slots[to] = u_near[i];
+        strong[to] = w;
+    }
+
+    uint word = cell * CELL_WORDS;
+    u_cells[word] = count;
+    for (uint i = 0u; i < count; i++) {
+        u_cells[word + 1u + i] = slots[i];
+    }
+}

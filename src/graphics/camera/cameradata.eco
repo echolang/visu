@@ -8,7 +8,7 @@
 namespace visu::graphics;
 
 use visu::geo::{Frustum, Ray};
-use visu::math::{Mat4, Vec2, Vec3, Vec4, normalize};
+use visu::math::{Mat4, Vec2, Vec3, Vec4, normalize, translate};
 
 public class CameraData
 {
@@ -40,6 +40,25 @@ public class CameraData
     public const float32 $compensation;
     public const int32 $resolutionX;
     public const int32 $resolutionY;
+
+    /**
+     * The pixels the scene is shaded at, below the resolution while the renderer scales it up. Shaders
+     * and whatever sizes itself by a pixel's footprint take these; picks and the UI the resolution.
+     */
+    public int32 $renderWidth;
+    public int32 $renderHeight;
+
+    /**
+     * This view has nothing to do with the last frame's: a cut of a film, a jump. Whatever keeps a
+     * picture over frames drops it. `CameraSystem.cut` sets it.
+     */
+    public bool $cut = false;
+
+    /**
+     * How near its lens brings what it looks at: whoever fades or picks a level by metres asks it.
+     * `CameraSystem` sets it; any other view leaves metres as they are.
+     */
+    public LensView $lens;
     public const float32 $contentScaleX;
     public const float32 $contentScaleY;
 
@@ -48,6 +67,19 @@ public class CameraData
      */
     public const Viewport $viewport;
     public const bool $hasViewport;
+
+    /**
+     * The renderer's sub-pixel shift of the projection this frame, in NDC, while it runs TAA;
+     * zero otherwise. Only `uniforms()` applies it, so culling, picks, `project` and every CPU
+     * matrix here stay on the unjittered camera.
+     */
+    private Vec2 $jitter;
+
+    /**
+     * Last frame's unjittered projection-view while the renderer keeps a history, this frame's
+     * otherwise. The GPU reads it for reprojection.
+     */
+    private Mat4 $previousProjectionView;
 
     public constructor(
         Mat4 $projection,
@@ -76,6 +108,8 @@ public class CameraData
         $this->compensation = $compensation;
         $this->resolutionX = $resolutionX;
         $this->resolutionY = $resolutionY;
+        $this->renderWidth = $resolutionX;
+        $this->renderHeight = $resolutionY;
         $this->contentScaleX = $contentScaleX;
         $this->contentScaleY = $contentScaleY;
         $this->viewport = $viewport;
@@ -84,6 +118,9 @@ public class CameraData
         $this->cullPosition = $position;
         $this->cullInverseProjectionView = $inverseProjectionView;
         $this->cullFrozen = false;
+        $this->lens = LensView($position);
+        $this->jitter = Vec2(0.0f, 0.0f);
+        $this->previousProjectionView = $projectionView;
     }
 
     /**
@@ -102,6 +139,10 @@ public class CameraData
         $this->compensation = $render->compensation;
         $this->resolutionX = $render->resolutionX;
         $this->resolutionY = $render->resolutionY;
+        $this->renderWidth = $render->renderWidth;
+        $this->renderHeight = $render->renderHeight;
+        $this->cut = $render->cut;
+        $this->lens = $render->lens;
         $this->contentScaleX = $render->contentScaleX;
         $this->contentScaleY = $render->contentScaleY;
         $this->viewport = $render->viewport;
@@ -110,6 +151,8 @@ public class CameraData
         $this->cullPosition = $cull->position;
         $this->cullInverseProjectionView = $cull->inverseProjectionView;
         $this->cullFrozen = true;
+        $this->jitter = $render->jitter;
+        $this->previousProjectionView = $render->previousProjectionView;
     }
 
     /**
@@ -150,6 +193,15 @@ public class CameraData
     }
 
     /**
+     * The ray under the pointer, as `InputHub.normalizedPointer` gives it: -1..1 from the
+     * window's top-left, y down. `ray` takes y up.
+     */
+    public const function pointerRay(Vec2 $pointer) : Ray
+    {
+        return $this->ray(Vec2($pointer->x, -$pointer->y));
+    }
+
+    /**
      * Where a world point lands on screen: x and y in 0..1 from the top-left corner, z the 0..1
      * depth. Null behind the eye. A point beside the frustum still projects, outside 0..1, so a
      * caller can clamp or drop it. The inverse of `ray`.
@@ -179,21 +231,48 @@ public class CameraData
     }
 
     /**
-     * Slot 1 payload for the camera uniform block. std140 needs mat4 and vec4 only.
+     * Shift this frame's uniforms by `$ndc` and hand the GPU `$previousProjectionView`, last
+     * frame's unjittered camera, to reproject with. The renderer calls it before any pass
+     * uploads the camera.
+     */
+    internal function jitterBy(Vec2 $ndc, Mat4 $previousProjectionView) : void
+    {
+        $this->jitter = $ndc;
+        $this->previousProjectionView = $previousProjectionView;
+    }
+
+    /**
+     * Slot 1 payload for the camera uniform block. std140 needs mat4 and vec4 only. With a
+     * jitter the projection, the projection-view and both inverses carry it; without one the
+     * matrices are this fact's own, bit for bit.
      */
     public const function uniforms() : CameraUniforms
     {
-        float32 $w = $this->resolutionX as float32;
-        float32 $h = $this->resolutionY as float32;
-        return CameraUniforms(
+        float32 $w = $this->renderWidth as float32;
+        float32 $h = $this->renderHeight as float32;
+        CameraUniforms $u = CameraUniforms(
             $this->projection,
             $this->view,
             $this->projectionView,
             $this->inverseProjection,
             $this->inverseProjectionView,
-            Vec4($this->position->x, $this->position->y, $this->position->z, 1.0f),
-            Vec4($w, $h, 1.0f / $w, 1.0f / $h)
+            Vec4($this->position, 1.0f),
+            Vec4($w, $h, 1.0f / $w, 1.0f / $h),
+            $this->previousProjectionView,
+            Vec4($this->jitter->x, $this->jitter->y, $w / $this->resolutionX as float32 - 1.0f, $this->lens->factor - 1.0f)
         );
+        if ($this->jitter->x == 0.0f && $this->jitter->y == 0.0f) {
+            return $u;
+        }
+
+        // a shift in NDC after the projection: x' = x + jx * w, so the matrix is T * P
+        Mat4 $shift = translate(Vec3($this->jitter->x, $this->jitter->y, 0.0f));
+        Mat4 $unshift = translate(Vec3(-$this->jitter->x, -$this->jitter->y, 0.0f));
+        $u->projection = $shift * $this->projection;
+        $u->projectionView = $shift * $this->projectionView;
+        $u->inverseProjection = $this->inverseProjection * $unshift;
+        $u->inverseProjectionView = $this->inverseProjectionView * $unshift;
+        return $u;
     }
 }
 
@@ -209,6 +288,17 @@ public struct CameraUniforms
     public Mat4 $inverseProjectionView;
     public Vec4 $position;
     public Vec4 $resolution;
+
+    /**
+     * Last frame's unjittered projection-view, for reprojection (this frame's without a history).
+     */
+    public Mat4 $previousProjectionView = Mat4();
+
+    /**
+     * The projection's sub-pixel shift in NDC (xy); zero without TAA. z is the render scale less one, w
+     * `LensView.factor` less one.
+     */
+    public Vec4 $jitter = Vec4(0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 internal function cameraUnprojectCorners(const Mat4& $invPV) : Vec3[8]

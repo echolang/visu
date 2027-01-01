@@ -1,0 +1,183 @@
+/**
+ * A number one drags sideways, or clicks and types.
+ */
+
+namespace visu::ui;
+
+use visu::math::Vec2;
+use visu::os::CursorShape;
+use visu::os::input::{MOD_ALT, MOD_SHIFT};
+use visu::vg::Color;
+
+/**
+ * How a number is shown and how far it goes.
+ */
+public struct NumberLook
+{
+    /**
+     * How much a point of the pointer is, and what values are rounded to.
+     */
+    public float32 $step = 0.01f;
+    public int32 $decimals = 2;
+    public float32 $min = -1000000.0f;
+    public float32 $max = 1000000.0f;
+    public string $unit = '';
+}
+
+public enum NumberEdit
+{
+    case none;
+    case to(float32 $value);
+
+    /**
+     * That much more since the last frame.
+     */
+    case by(float32 $value);
+}
+
+private const float32 NUMBER_HIGH = 22.0f;
+private const float32 NUMBER_BOX = 92.0f;
+
+internal function uiDragNumber(
+    Ui $ui,
+    const string& $label,
+    float32 $value,
+    const string& $id,
+    const NumberLook& $look,
+    float32? $usual,
+    bool $mixed
+) : NumberEdit
+{
+    Board $b = uiBoard($ui, $id, Vec2(0.0f, NUMBER_HIGH));
+    uint64 $wid = $ui->nodes[$ui->nodes->count() - 1]->id;
+    float32 $from = 0.0f;
+    if (!$label->empty()) {
+        $from = std::math::max($b->size->x - NUMBER_BOX, 0.0f);
+    }
+
+    Vec2 $at = Vec2($from, 1.0f);
+    Vec2 $size = Vec2(std::math::max($b->size->x - $from, 1.0f), NUMBER_HIGH - 2.0f);
+    bool $over = $b->on($at, $size);
+    bool $kept = false;
+    NumberEdit $out = .none;
+    if (typeOn($ui, $b, $wid, $kept) && $kept) {
+        float64? $typed = str::float($b->typing->text);
+        if ($typed != null) {
+            $out = .to(bounded($look, ($typed ?? 0.0) as float32));
+        }
+    }
+
+    if ($b->pressed && $b->pressedAt->x >= $from) {
+        $b->taken = $value;
+        $b->slid = 0.0f;
+        if ($b->doubled && $usual != null) {
+            $b->typing->on = false;
+            $ui->focusId = 0 as uint64;
+            $out = .to($usual ?? 0.0f);
+        }
+    }
+
+    bool $mine = $b->pressedAt->x >= $from && !$b->typing->on;
+    if ($mine && ($b->held || $b->released) && $b->dragged) {
+        $out = slide($ui, $b, $look, $value, $mixed);
+    }
+
+    if ($mine && $b->clicked && !$b->doubled) {
+        string $text = '';
+        if (!$mixed) {
+            appendFixed($text, $value, $look->decimals);
+        }
+
+        beginTyping($ui, $b, $wid, $text);
+    }
+
+    drawNumber($ui, $b, $label, $value, $look, $mixed, $at, $size, $over);
+    return $out;
+}
+
+private function bounded(const NumberLook& $look, float32 $x) : float32
+{
+    return std::math::min(std::math::max($x, $look->min), $look->max);
+}
+
+private function slide(Ui $ui, Board $b, const NumberLook& $look, float32 $value, bool $mixed) : NumberEdit
+{
+    float32 $step = $look->step;
+    if (($ui->io->mods & MOD_SHIFT) != 0) {
+        $step = $step * 10.0f;
+    } else if (($ui->io->mods & MOD_ALT) != 0) {
+        $step = $step * 0.1f;
+    }
+
+    // counted frame by frame, so a key that comes down on the way changes only what follows
+    float32 $x = $b->pointer->x - $b->pressedAt->x;
+    float32 $by = ($x - $b->slid) * $step;
+    $b->slid = $x;
+    if ($by == 0.0f) {
+        return .none;
+    }
+
+    if ($mixed) {
+        return .by($by);
+    }
+
+    $b->taken = bounded($look, $b->taken + $by);
+    float32 $to = $b->taken;
+    if ($step >= $look->step) {
+        $to = std::math::round($to / $look->step) * $look->step;
+    }
+
+    if ($to == $value) {
+        return .none;
+    }
+
+    return .to($to);
+}
+
+private function drawNumber(
+    Ui $ui,
+    Board $b,
+    const string& $label,
+    float32 $value,
+    const NumberLook& $look,
+    bool $mixed,
+    Vec2 $at,
+    Vec2 $size,
+    bool $over
+) : void
+{
+    Color $ink = $ui->theme->textColor;
+    float32 $font = $ui->theme->fontSize;
+    float32 $mid = NUMBER_HIGH * 0.5f;
+    if (!$label->empty()) {
+        $b->within(Vec2(0.0f), Vec2(std::math::max($at->x - 4.0f, 1.0f), NUMBER_HIGH));
+        $b->text(Vec2(0.0f, $mid), $label, $ui->theme->labelTextColor, size: $font - 0.5f);
+        $b->whole();
+    }
+
+    $b->box($at, $size, $ui->theme->field->bg, radius: 3.0f);
+    if ($b->typing->on) {
+        $b->ring($at, $size, $ui->theme->accent, radius: 3.0f);
+        drawTyping($ui, $b, Vec2($at->x + 7.0f, $mid), $size->x - 12.0f, $font, $ink);
+        $b->pointed(CursorShape::text);
+        return;
+    }
+
+    if ($over || $b->held) {
+        $b->ring($at, $size, $ink->withAlpha(0.3f), radius: 3.0f);
+        $b->pointed(CursorShape::sideways);
+    }
+
+    if ($mixed) {
+        $b->text(Vec2($at->x + 7.0f, $mid), 'mixed', $ink->withAlpha(0.55f), size: $font);
+        return;
+    }
+
+    string $text = '';
+    appendFixed($text, $value, $look->decimals);
+    $b->text(Vec2($at->x + 7.0f, $mid), $text, $ink, size: $font);
+    if (!$look->unit->empty()) {
+        float32 $x = $at->x + $size->x - 7.0f - $ui->measureText($look->unit, $font - 1.5f, false)->x;
+        $b->text(Vec2($x, $mid), $look->unit, $ink->withAlpha(0.45f), size: $font - 1.5f);
+    }
+}

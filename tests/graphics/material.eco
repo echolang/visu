@@ -15,13 +15,13 @@ use visu::math::equal;
 function matTmp(string $tag) : string
 {
     $tmp = env::tmp();
-    string $ds = env::DS;
+    string $ds = std::fs::DS;
     return "{$tmp}{$ds}visu-mat-{$tag}";
 }
 
 function mkdirMat(string $dir) : void
 {
-    guard io::mkdir($dir) else ($e) {
+    guard std::fs::mkdir($dir) else ($e) {
         if ($e->exists()) {
             return;
         }
@@ -73,12 +73,12 @@ test material_load_convention_binds
 {
     string $src = matTmp('conv-src');
     mkdirMat($src);
-    string $ds = env::DS;
+    string $ds = std::fs::DS;
     string $folder = "{$src}{$ds}rock";
     mkdirMat($folder);
     writeMatDot("{$folder}{$ds}albedo.png", 1, 1);
     writeMatDot("{$folder}{$ds}normal.png", 1, 1);
-    guard io::writefile(
+    guard std::fs::writefile(
         "{$folder}{$ds}rock.vmat",
         '{"shader":"pbr","textureScale":0.05,"fallback":[0.22,0.38,0.16],"albedo":"albedo","normal":"normal"}'
     ) else ($e) {
@@ -111,19 +111,19 @@ test material_load_convention_binds
     assert(equal($mat->diffuseColor->x, 0.22f), 'fallback r');
     assert(equal($mat->diffuseColor->y, 0.38f), 'fallback g');
     assert(equal($mat->diffuseColor->z, 0.16f), 'fallback b');
-    assert(($mat->sheet->root['shader']->asStr() ?? '')->equals('pbr'), 'shader stays');
+    assert(($mat->root->get('shader')?->asStr() ?? '')->equals('pbr'), 'shader stays');
 }
 
 test material_roughness_stem
 {
     string $src = matTmp('rough-src');
     mkdirMat($src);
-    string $ds = env::DS;
+    string $ds = std::fs::DS;
     string $folder = "{$src}{$ds}dirt";
     mkdirMat($folder);
     writeMatDot("{$folder}{$ds}albedo.png", 1, 1);
     writeMatDot("{$folder}{$ds}roughness.png", 1, 1);
-    guard io::writefile("{$folder}{$ds}dirt.vmat", '{"albedo":"albedo","rough":"roughness"}') else ($e) {
+    guard std::fs::writefile("{$folder}{$ds}dirt.vmat", '{"albedo":"albedo","rough":"roughness"}') else ($e) {
         die($e->message());
     }
 
@@ -150,7 +150,7 @@ test material_overlay_maps
 {
     string $src = matTmp('ovl-src');
     mkdirMat($src);
-    string $ds = env::DS;
+    string $ds = std::fs::DS;
     string $folder = "{$src}{$ds}rock";
     mkdirMat($folder);
     writeMatDot("{$folder}{$ds}albedo.png", 1, 1);
@@ -158,7 +158,7 @@ test material_overlay_maps
     writeMatDot("{$folder}{$ds}ao.png", 1, 1);
     writeMatDot("{$folder}{$ds}height.png", 1, 1);
     writeMatDot("{$folder}{$ds}roughness.png", 1, 1);
-    guard io::writefile(
+    guard std::fs::writefile(
         "{$folder}{$ds}rock.vmat",
         '{"albedo":"albedo","normal":"normal","ao":"ao","height":"height","rough":"roughness"}'
     ) else ($e) {
@@ -199,17 +199,20 @@ test material_parallax_defaults
     assert(equal($mat->parallaxSteps, 16.0f), 'default steps');
     assert(equal($mat->parallaxFade, 30.0f), 'default fade');
     assert(!$mat->parallax(), 'off without relief');
+    assert(equal($mat->parallaxShadow, 1.0f), 'its heights throw shadows');
 }
 
 test material_parallax_needs_height
 {
-    json::Value $root = guard json::parse('{"parallaxDepth":0.02,"parallaxSteps":24,"parallaxFade":12}') else {
+    json::Value $root = guard json::parse('{"parallaxDepth":0.02,"parallaxSteps":24,"parallaxFade":12,"parallaxShadow":0.4,"parallaxMiddle":0.8}') else {
         die('json');
     }
     Material $mat = Material(Vmat('flat/flat', $root));
     assert(equal($mat->parallaxDepth, 0.02f), 'depth');
     assert(equal($mat->parallaxSteps, 24.0f), 'steps');
     assert(equal($mat->parallaxFade, 12.0f), 'fade');
+    assert(equal($mat->parallaxShadow, 0.4f), 'shadow');
+    assert(equal($mat->parallaxMiddle, 0.8f), 'what lies on the mesh');
     assert(!$mat->parallax(), 'no height map, no march');
 }
 
@@ -217,12 +220,12 @@ test material_parallax_with_height
 {
     string $src = matTmp('pom-src');
     mkdirMat($src);
-    string $ds = env::DS;
+    string $ds = std::fs::DS;
     string $folder = "{$src}{$ds}cobble";
     mkdirMat($folder);
     writeMatDot("{$folder}{$ds}albedo.png", 1, 1);
     writeMatDot("{$folder}{$ds}height.png", 1, 1);
-    guard io::writefile(
+    guard std::fs::writefile(
         "{$folder}{$ds}cobble.vmat",
         '{"albedo":"albedo","height":"height","parallaxDepth":0.03}'
     ) else ($e) {
@@ -266,4 +269,21 @@ test material_casts_and_is_unbiased_by_default
     Material $mat = Material(Vmat('props/crate', $root));
     assert($mat->castShadow, 'casts');
     assert(!$mat->biased(), 'unbiased');
+}
+
+test material_reads_an_impostor_and_its_shadow
+{
+    json::Value $root = guard json::parse('{"impostor":8,"shadow":false}') else {
+        die('json');
+    }
+    Material $card = Material(Vmat('trees/oak_card', $root));
+    assert($card->impostor == 8, 'pictures a side');
+    assert(!$card->shadowOnly, 'seen');
+    json::Value $solid = guard json::parse('{"shadowOnly":true}') else {
+        die('json');
+    }
+    Material $shade = Material(Vmat('trees/oak_shade', $solid));
+    assert($shade->shadowOnly, 'never seen');
+    assert($shade->castShadow, 'casts');
+    assert($shade->impostor == 0, 'a plain solid');
 }

@@ -1,0 +1,89 @@
+/**
+ * The hours of a day on a band: night, dusk and day in their colours, and a mark to drag.
+ */
+
+namespace visu::ui;
+
+use visu::math::Vec2;
+use visu::os::CursorShape;
+use visu::os::input::MOD_SHIFT;
+use visu::vg::Color;
+
+private const float32 DAY_HIGH = 34.0f;
+private const float32 BAND_HIGH = 16.0f;
+private const int32 DAY_PIECES = 48;
+
+/**
+ * Hours round sunrise and sunset that are neither day nor night, and what a drag is rounded to.
+ */
+private const float32 DUSK = 1.3f;
+private const float32 DAY_STEP = 0.1f;
+
+internal function uiDayBar(Ui $ui, float32& $hour, const string& $id, float32 $rise, float32 $set) : bool
+{
+    Board $b = uiBoard($ui, $id, Vec2(0.0f, DAY_HIGH));
+    float32 $wide = std::math::max($b->size->x, 1.0f);
+    float32 $piece = $wide / DAY_PIECES as float32;
+    for (int32 $i = 0; $i < DAY_PIECES; $i++) {
+        float32 $at = ($i as float32 + 0.5f) * 24.0f / DAY_PIECES as float32;
+        $b->box(Vec2($i as float32 * $piece, 0.0f), Vec2($piece + 0.5f, BAND_HIGH), dayColor($at, $rise, $set));
+    }
+
+    Color $ink = $ui->theme->textColor;
+    for (int32 $h = 0; $h <= 24; $h = $h + 6) {
+        float32 $x = $wide * $h as float32 / 24.0f;
+        string $text = "{$h}";
+        float32 $half = $ui->measureText($text, 9.0f, false)->x * 0.5f;
+        $x = std::math::min(std::math::max($x, $half), $wide - $half);
+        $b->text(Vec2($x, BAND_HIGH + 10.0f), $text, $ink->withAlpha(0.5f), size: 9.0f, center: true);
+    }
+
+    bool $changed = false;
+    if ($b->held) {
+        float32 $step = DAY_STEP;
+        if (($ui->io->mods & MOD_SHIFT) != 0) {
+            $step = 0.01f;
+        }
+
+        float32 $to = std::math::min(std::math::max($b->pointer->x / $wide, 0.0f), 0.9999f) * 24.0f;
+        $to = std::math::round($to / $step) * $step;
+        $changed = $to != $hour;
+        $hour = $to;
+    }
+
+    float32 $x = $hour / 24.0f * $wide;
+    $b->line(Vec2($x, -1.0f), Vec2($x, BAND_HIGH + 1.0f), Color::black()->withAlpha(0.6f), wide: 5.0f);
+    $b->line(Vec2($x, 0.0f), Vec2($x, BAND_HIGH), Color::white(), wide: 2.0f);
+    $b->pointed(CursorShape::sideways);
+    return $changed;
+}
+
+/**
+ * What the sky is like at `$hour`.
+ */
+internal function dayColor(float32 $hour, float32 $rise, float32 $set) : Color
+{
+    Color $night = Color(0.10f, 0.13f, 0.24f, 1.0f);
+    Color $dusk = Color(0.80f, 0.46f, 0.26f, 1.0f);
+    Color $day = Color(0.46f, 0.66f, 0.86f, 1.0f);
+    // hours the sun is up, below zero as long as it is down
+    float32 $up = std::math::min($hour - $rise, $set - $hour);
+    if ($up <= 0.0f - DUSK) {
+        return $night;
+    }
+
+    if ($up >= DUSK) {
+        return $day;
+    }
+
+    if ($up < 0.0f) {
+        return between($night, $dusk, 1.0f + $up / DUSK);
+    }
+
+    return between($dusk, $day, $up / DUSK);
+}
+
+private function between(Color $a, Color $b, float32 $t) : Color
+{
+    return Color($a->r + ($b->r - $a->r) * $t, $a->g + ($b->g - $a->g) * $t, $a->b + ($b->b - $a->b) * $t, 1.0f);
+}

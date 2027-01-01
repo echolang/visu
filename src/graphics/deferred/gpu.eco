@@ -16,12 +16,14 @@ internal class DeferredCache
 {
     private BakedShaderCache $programs;
     private FullscreenTextureRenderer? $blit;
+    private SmaaTables? $smaa;
     private bool $warmed;
 
     public constructor()
     {
         $this->programs = BakedShaderCache();
         $this->blit = null;
+        $this->smaa = null;
         $this->warmed = false;
     }
 
@@ -30,6 +32,21 @@ internal class DeferredCache
         $this->programs->drop();
         $this->warmed = false;
         $this->dropBlit();
+        $this->smaa?->destroy();
+        $this->smaa = null;
+    }
+
+    /**
+     * SMAA's tables, decoded and uploaded by the first renderer that loads.
+     */
+    public function smaaTables(Device $device) : SmaaTables
+    {
+        SmaaTables $have = guard $this->smaa else {
+            SmaaTables $fresh = SmaaTables($device);
+            $this->smaa = $fresh;
+            return $fresh;
+        }
+        return $have;
     }
 
     public function shaders(Device $device) : result<BakedShaders, ShaderError>
@@ -70,92 +87,94 @@ internal class DeferredCache
         BakedShaders $shaders = $this->programs->shaders($device, function(string $name, ShaderKind $kind) : string? {
             return pbrBytes($name, $kind);
         });
-        guard $shaders->program('gbuffer_instanced') else ($e) {
-            $this->programs->drop();
-            return .error($e);
+        // every baked program, so none links on its first frame: the outline when something is
+        // first hovered, a spot variant when a car's headlamps first light at dusk, the shaft and
+        // tone-map stages when a setting or a console verb asks for them mid-play
+        array<string> $programs = pbrPrograms();
+        bool $rays = $device->limits()->rayQuery;
+        foreach ($programs as $name) {
+            if (!$rays && rayTraced($name)) {
+                continue;
+            }
+
+            guard $shaders->program($name) else ($e) {
+                $this->programs->drop();
+                return .error($e);
+            }
         }
-        guard $shaders->program('lightpass') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        guard $shaders->program('water') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        guard $shaders->program('debug_view') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        guard $shaders->program('model') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        guard $shaders->program('model+parallax') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        guard $shaders->program('model+skinned_parallax') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        guard $shaders->program('debug_lines') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        guard $shaders->program('shadow') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        // the outline programs first run when something is hovered; compiling them there would
-        // hitch that frame
-        guard $shaders->program('outline_mask') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        guard $shaders->program('outline_mask+skinned') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        guard $shaders->program('outline') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        // the shaft passes first run at the first sunset with god rays on
-        guard $shaders->program('godrays') else ($e) {
-            $this->programs->drop();
-            return .error($e);
-        }
-        guard $shaders->program('godrays_resolve') else ($e) {
+
+        // the GPU-driven kernels and depth programs, which the first lamp, shadow page or
+        // scene cull would otherwise compile mid-frame
+        guard $device->gpuShaders->warm($device) else ($e) {
             $this->programs->drop();
             return .error($e);
         }
         $this->warmed = true;
+        $shaders->warmed = true;
         return .ok($shaders);
     }
 }
 
-internal class DeferredGpu
+/**
+ * What the passes of a renderer share: samplers, a white pixel, the camera's uniforms, the fullscreen quad and the passes
+ * that draw it. A `RenderFeature` gets it with every frame.
+ */
+public class DeferredGpu
 {
     public Device $device;
-    public BakedShaders $shaders;
+    internal BakedShaders $shaders;
     public UniformBuffer $camera;
-    public FullscreenTextureRenderer $blit;
+    internal FullscreenTextureRenderer $blit;
     public Texture $white;
-    public Texture $noise;
+    internal Texture $noise;
     public Sampler $point;
     public Sampler $linear;
-    public Sampler $noiseRepeat;
-    public Sampler $cube;
-    public Sampler $shadow;
-    public Texture $shadowDummy;
+    internal Sampler $noiseRepeat;
+    internal Sampler $cube;
 
     /**
-     * 1x1 r8 the light pass binds when no lamp is on screen.
+     * The sky-view table: linear, wrapped around the azimuth, clamped at the zenith and nadir.
      */
-    public Texture $pointTileDummy;
-    public array<Vec4> $kernel;
+    internal Sampler $skyView;
+    internal Sampler $shadow;
+    internal Texture $shadowDummy;
 
-    public static function load(Device $device) : result<DeferredGpu, ShaderError>
+    /**
+     * Zeroed storage the light and water passes bind at every point-light slot before the
+     * frame's clusters, so a frame without point lights never draws with one unbound.
+     */
+    internal Buffer $noLights;
+
+    /**
+     * A black cube where a frame has no probe.
+     */
+    internal Texture $noCube;
+    internal array<Vec4> $kernel;
+
+    /**
+     * The fullscreen quad and the sky cube (`skyCube`) every pass draws, built once.
+     */
+    public Mesh $quad;
+    internal Mesh $skyCube;
+
+    /**
+     * The water surface's quad (`waterQuad`).
+     */
+    internal Mesh $waterSurface;
+
+    /**
+     * Each program's pass over `quad` / `cube`, built the first frame it draws: a GpuPass
+     * builds its pipeline key string, so a pass that draws every frame takes it from here.
+     */
+    private map<uint32, GpuPass> $quadPasses = map<uint32, GpuPass>();
+    private map<uint32, GpuPass> $cubePasses = map<uint32, GpuPass>();
+
+    /**
+     * The light programs whose twin, with or without spots, has its pipeline (`firstLight`).
+     */
+    private array<uint32> $lit = arr::room<uint32>(24);
+
+    internal static function load(Device $device) : result<DeferredGpu, ShaderError>
     {
         BakedShaders $shaders = guard $device->deferred->shaders($device) else ($e) {
             return .error($e);
@@ -183,17 +202,22 @@ internal class DeferredGpu
                 $wrapT: .repeat
             )),
             $device->createSampler($cubeDesc),
+            $device->createSampler(SamplerDesc($wrapS: .repeat)),
             $device->createSampler(SamplerDesc()),
             shadowDummy($device),
-            pointTileDummy($device),
-            ssaoKernel(SSAO_MAX_SAMPLES)
+            noLightsBuffer($device),
+            blackCube($device),
+            ssaoKernel(SSAO_MAX_SAMPLES),
+            Mesh::quad($device),
+            Mesh::cube($device),
+            waterQuad($device)
         ));
     }
 
     /**
      * Packs SSAO uniforms for this resolution. The kernel is built once; only the screen size changes.
      */
-    public const function ssaoUniforms(const SsaoQuality& $quality, int32 $width, int32 $height) : SsaoUniforms
+    internal const function ssaoUniforms(const SsaoQuality& $quality, int32 $width, int32 $height) : SsaoUniforms
     {
         SsaoUniforms $uniforms = SsaoUniforms();
         int32 $count = $quality->samples;
@@ -224,13 +248,98 @@ internal class DeferredGpu
         return $uniforms;
     }
 
-    public function destroy() : void
+    /**
+     * `$program` over the fullscreen quad with `$raster`.
+     */
+    public function quadPass(ShaderProgram $program, Raster $raster) : GpuPass
     {
+        return keptPass($this->quadPasses, $program, VertexLayout::pos3uv2(), $raster);
+    }
+
+    /**
+     * `$program` without a vertex buffer: the shader places what it draws.
+     */
+    public function barePass(ShaderProgram $program, Raster $raster) : GpuPass
+    {
+        return keptPass($this->quadPasses, $program, VertexLayout::none(), $raster);
+    }
+
+    /**
+     * True once for a light program: the first time it draws. A driver builds a pipeline when it is
+     * first bound to a target, which for the one with spots was the frame the first lamp came on at
+     * dusk, 100 ms on a machine that had never seen it.
+     */
+    internal function firstLight(ShaderProgram $program) : bool
+    {
+        foreach ($this->lit as $id) {
+            if ($id == $program->id) {
+                return false;
+            }
+        }
+
+        $this->lit[] = $program->id;
+        return true;
+    }
+
+    /**
+     * `$program` over a mesh of running water (`runningWaterLayout`).
+     */
+    internal function streamPass(ShaderProgram $program) : GpuPass
+    {
+        return keptPass($this->quadPasses, $program, runningWaterLayout(), Raster::opaque());
+    }
+
+    /**
+     * `$program` over the sky cube with `$raster`.
+     */
+    internal function cubePass(ShaderProgram $program, Raster $raster) : GpuPass
+    {
+        return keptPass($this->cubePasses, $program, VertexLayout::pos3(), $raster);
+    }
+
+    internal function destroy() : void
+    {
+        $this->quad->destroy();
+        $this->skyCube->destroy();
+        $this->waterSurface->destroy();
         $this->white->destroy();
         $this->noise->destroy();
         $this->shadowDummy->destroy();
-        $this->pointTileDummy->destroy();
+        $this->noLights->destroy();
+        $this->noCube->destroy();
     }
+}
+
+/**
+ * The pass `$kept` holds for `$program`, or a fresh one when it has none or holds another raster.
+ * The layout is only read on a miss.
+ */
+internal function keptPass(map<uint32, GpuPass>& $kept, ShaderProgram $program, VertexLayout $layout, Raster $raster) : GpuPass
+{
+    if ($kept->has($program->id)) {
+        GpuPass $have = $kept[$program->id];
+        if (sameRaster($have->raster, $raster)) {
+            return $have;
+        }
+    }
+
+    GpuPass $made = GpuPass($program, $layout, $raster);
+    $kept[$program->id] = $made;
+    return $made;
+}
+
+internal function sameRaster(const Raster& $a, const Raster& $b) : bool
+{
+    return $a->depthTest == $b->depthTest
+        && $a->depthWrite == $b->depthWrite
+        && $a->depthCompare == $b->depthCompare
+        && $a->cull == $b->cull
+        && $a->fill == $b->fill
+        && $a->front == $b->front
+        && $a->blend == $b->blend
+        && $a->colorWrite == $b->colorWrite
+        && $a->depthBias == $b->depthBias
+        && $a->depthSlope == $b->depthSlope;
 }
 
 /**
@@ -255,14 +364,30 @@ internal function whitePixel(Device $device) : Texture
     return Texture($device, 'deferred.white', Pixels(1, 1, $rgba));
 }
 
-internal function pointTileDummy(Device $device) : Texture
+public function blackCube(Device $device) : Texture
 {
-    TextureDesc $desc = TextureDesc($format: .r8, $width: 1, $height: 1);
-    $desc->label = 'deferred.pointTiles';
-    Texture $tex = Texture($device, 'deferred.pointTiles', $desc);
-    array<uint8> $zero = [0];
-    $tex->upload(0, ptr<const uint8>(&$zero[0]), 1, 1);
+    TextureDesc $desc = TextureDesc($format: .rgba8, $width: 1, $height: 1);
+    $desc->kind = .cube;
+    $desc->usage = TEXTURE_SAMPLED | TEXTURE_TRANSFER_DST;
+    $desc->label = 'deferred.blackCube';
+    Texture $tex = Texture($device, 'deferred.blackCube', $desc);
+    array<uint8> $black = [0, 0, 0, 255];
+    for (int32 $face = 0; $face < 6; $face++) {
+        $tex->upload(face: $face, 0, ptr<const uint8>(&$black[0]), 4, 4);
+    }
+
     return $tex;
+}
+
+internal function noLightsBuffer(Device $device) : Buffer
+{
+    array<uint8> $zero = arr::room<uint8>(64);
+    int32 $i = 0;
+    while ($i < 64) {
+        $zero[] = 0;
+        $i = $i + 1;
+    }
+    return Buffer($device, BUFFER_STORAGE, ptr<const uint8>(&$zero[0]), 64 as uint64);
 }
 
 internal function shadowDummy(Device $device) : Texture

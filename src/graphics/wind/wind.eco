@@ -1,0 +1,316 @@
+/**
+ * The one wind of a scene (`DeferredRenderer.wind`). Everything that moves in it reads the same
+ * gusts, so a front that bends a meadow reaches the tree behind it: an app's grass through
+ * `visu/wind.glsl`, models through their `sway` and leaf materials, which `GpuScene` reads while it
+ * culls, and the CPU through `gustAt`. It runs on the presentation clock, stepped once a frame by
+ * whoever asks first. Calm until an app gives it a strength.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec2, Vec3, Vec4, radians};
+
+/**
+ * Strength past which nothing leans further.
+ */
+public const float32 WIND_MOST = 4.0f;
+
+/**
+ * Metres a second a gust front travels at strength 1.
+ */
+public const float32 WIND_SPEED = 3.0f;
+
+/**
+ * Turns a second of the flutter phase short things share.
+ */
+internal const float64 WIND_FLUTTER_HZ = 0.9;
+
+/**
+ * Seconds after which every swing starts over. A swing is a whole number of cycles in it, so the
+ * clock can wrap without a jump and a shader never sees a big number.
+ */
+public const float32 WIND_ROUND = 64.0f;
+
+/**
+ * Longest step the wind takes, so a hitch or a return from a modal does not jump the gusts.
+ */
+internal const float64 WIND_STEP_MOST = 0.1;
+
+/**
+ * Metres from the eye over which the sway of a model fades out: past it a top moves by less than
+ * a pixel.
+ */
+public const float32 WIND_FADE_FROM = 250.0f;
+public const float32 WIND_FADE_TO = 400.0f;
+
+/**
+ * Mirrors WindUniforms in resources/shaders/include/visu/wind.glsl (std140, vec4 rows only).
+ */
+public struct WindUniforms
+{
+    /**
+     * xy the unit direction it blows toward along x and z, z the strength, w seconds since the last
+     * frame's wind.
+     */
+    public Vec4 $wind = Vec4(1.0f, 0.0f, 0.0f, 0.0f);
+
+    /**
+     * xy how far the tile has scrolled in tiles, z one over its metres, w the flutter phase in radians.
+     */
+    public Vec4 $tile = Vec4(0.0f, 0.0f, 1.0f / WIND_TILE, 0.0f);
+
+    /**
+     * xy last frame's scroll; z this frame's place in `WIND_ROUND`, 0 to 1, and w last frame's.
+     */
+    public Vec4 $before = Vec4(0.0f);
+}
+
+public class Wind
+{
+    /**
+     * Off, nothing moves.
+     */
+    public bool $enabled = true;
+
+    /**
+     * 0 is calm, 1 a fresh summer wind, `WIND_MOST` the most that counts.
+     */
+    public float32 $strength = 0.0f;
+
+    /**
+     * Where it blows toward, degrees from +x toward +z.
+     */
+    public float32 $heading = 19.0f;
+
+    private float64 $seconds = -1.0;
+    private float64 $since = 0.0;
+    private float64 $scrollU = 0.0;
+    private float64 $scrollV = 0.0;
+    private float64 $wasU = 0.0;
+    private float64 $wasV = 0.0;
+    private float64 $phase = 0.0;
+    private float64 $round = 0.0;
+    private float64 $wasRound = 0.0;
+    private uint64 $frame = 0;
+    private bool $stepped = false;
+
+    /**
+     * The noise's bytes, kept for `gustAt`; empty before `load`.
+     */
+    private array<uint8> $noise = array<uint8>();
+    private Texture? $map = null;
+    private Sampler? $sampler = null;
+
+    public constructor(bool $enabled = true, float32 $strength = 0.0f, float32 $heading = 19.0f)
+    {
+        $this->enabled = $enabled;
+        $this->strength = $strength;
+        $this->heading = $heading;
+    }
+
+    /**
+     * The strength that counts: 0 while off, held to `WIND_MOST`.
+     */
+    public const function force() : float32
+    {
+        if (!$this->enabled) {
+            return 0.0f;
+        }
+        return std::math::clamp($this->strength, 0.0f, WIND_MOST);
+    }
+
+    /**
+     * The unit direction it blows toward, along x and z.
+     */
+    public const function direction() : Vec2
+    {
+        float64 $a = radians($this->heading) as float64;
+        return Vec2(std::math::cos($a) as float32, std::math::sin($a) as float32);
+    }
+
+    /**
+     * Build the noise and its texture: a load step.
+     */
+    public function load(Device $device) : void
+    {
+        if ($this->map != null) {
+            return;
+        }
+
+        visu::profile::begin('wind/noise');
+        Pixels $noise = windNoisePixels(WIND_TEXELS, WIND_SEED);
+        $this->map = Texture($device, 'wind', $noise);
+        $this->noise = $noise->rgba;
+        SamplerDesc $desc = SamplerDesc();
+        $desc->min = .linear;
+        $desc->mag = .linear;
+        $desc->wrapS = .repeat;
+        $desc->wrapT = .repeat;
+        $this->sampler = $device->createSampler($desc);
+        visu::profile::end();
+    }
+
+    public function destroy() : void
+    {
+        $this->map?->destroy();
+        $this->map = null;
+        $this->sampler = null;
+    }
+
+    /**
+     * Move on to displayed frame `$frame`. The first caller of a frame steps, the rest find it done.
+     */
+    public function step(uint64 $frame) : void
+    {
+        if ($this->stepped && $this->frame == $frame) {
+            return;
+        }
+
+        $this->stepped = true;
+        $this->frame = $frame;
+        float64 $now = visu::runtime::seconds();
+        float64 $dt = 0.0;
+        if ($this->seconds >= 0.0) {
+            $dt = std::math::clamp($now - $this->seconds, 0.0, WIND_STEP_MOST);
+        }
+
+        $this->seconds = $now;
+        $this->advance($dt);
+    }
+
+    /**
+     * Blow for `$dt` seconds. The tile slides with the wind, so a gust front travels downwind.
+     */
+    internal function advance(float64 $dt) : void
+    {
+        $this->since = $dt;
+        $this->wasU = $this->scrollU;
+        $this->wasV = $this->scrollV;
+        $this->wasRound = $this->round;
+        Vec2 $way = $this->direction();
+        float64 $step = $dt * (WIND_SPEED as float64) * ($this->force() as float64) / (WIND_TILE as float64);
+        $this->scrollU = windTurn($this->scrollU + ($way->x as float64) * $step);
+        $this->scrollV = windTurn($this->scrollV + ($way->y as float64) * $step);
+        float64 $turn = std::math::TAU;
+        $this->phase = $this->phase + $dt * WIND_FLUTTER_HZ * $turn;
+        $this->phase = $this->phase - std::math::floor($this->phase / $turn) * $turn;
+        $this->round = windTurn($this->round + $dt / (WIND_ROUND as float64));
+    }
+
+    public const function uniforms() : WindUniforms
+    {
+        Vec2 $way = $this->direction();
+        return WindUniforms(
+            $wind: Vec4($way->x, $way->y, $this->force(), $this->since as float32),
+            $tile: Vec4($this->scrollU as float32, $this->scrollV as float32, 1.0f / WIND_TILE, $this->phase as float32),
+            $before: Vec4($this->wasU as float32, $this->wasV as float32, $this->round as float32, $this->wasRound as float32)
+        );
+    }
+
+    /**
+     * Hand a kernel the wind: its uniform at `$slot` and its noise at texture `$map`. `$still` is the
+     * same with no strength, for views that keep what they drew.
+     */
+    public function bind(ComputeEncoder $enc, uint32 $slot, uint32 $map, bool $still = false) : void
+    {
+        WindUniforms $u = $this->uniforms();
+        if ($still) {
+            $u->wind->z = 0.0f;
+        }
+
+        $enc->upload($u, slot: $slot);
+        Texture $noise = guard $this->map;
+        Sampler $sampler = guard $this->sampler;
+        $enc->bindTexture($map, $noise, $sampler);
+    }
+
+    /**
+     * How much of a gust stands at world `$x`, `$z` now, 0 to 1, as a crown there feels it. Needs
+     * `load`.
+     */
+    public const function gustAt(float32 $x, float32 $z) : float32
+    {
+        if ($this->noise->empty()) {
+            return 0.0f;
+        }
+
+        float32 $side = WIND_TEXELS as float32;
+        float32 $u = windTurn(($x / WIND_TILE) as float64 - $this->scrollU) as float32 * $side - 0.5f;
+        float32 $v = windTurn(($z / WIND_TILE) as float64 - $this->scrollV) as float32 * $side - 0.5f;
+        float32 $fu = std::math::floor($u);
+        float32 $fv = std::math::floor($v);
+        int32 $x0 = $fu as int32;
+        int32 $z0 = $fv as int32;
+        float32 $tu = $u - $fu;
+        float32 $tv = $v - $fv;
+        float32 $near = windCrown($this->noise, $x0, $z0) * (1.0f - $tu) + windCrown($this->noise, $x0 + 1, $z0) * $tu;
+        float32 $far = windCrown($this->noise, $x0, $z0 + 1) * (1.0f - $tu) + windCrown($this->noise, $x0 + 1, $z0 + 1) * $tu;
+        return $near * (1.0f - $tv) + $far * $tv;
+    }
+
+    /**
+     * Metres something rooted at `$root` leans along x and z per metre of its height, as `wind_lean`
+     * has it near the eye: `$sway` its share of height in a full gust, `$height` its metres.
+     */
+    public const function leanAt(Vec3 $root, float32 $sway, float32 $height) : Vec2
+    {
+        float32 $gust = $this->gustAt($root->x, $root->z);
+        float32 $own = windFract($root->x * 0.1731f + $root->z * 0.3179f);
+        float32 $cycles = windCycles($height) as float32;
+        float32 $swing = 0.4f + 0.6f * $gust;
+        float32 $along = 0.25f + 0.5f * $gust + 0.25f * $swing * windSine($cycles * ($this->round as float32) + $own);
+        float32 $across = 0.15f * $swing * windSine(($cycles + 5.0f) * ($this->round as float32) + $own * 7.0f);
+        float32 $most = windSwayShare(windSwayCode($sway)) * $this->force();
+        Vec2 $way = $this->direction();
+        return Vec2(($way->x * $along - $way->y * $across) * $most, ($way->y * $along + $way->x * $across) * $most);
+    }
+}
+
+/**
+ * The share of a sway a lean reaches at the very most, its two parts together.
+ */
+internal const float32 WIND_LEAN_REACH = 1.02f;
+
+/**
+ * A model's `sway` in the thousandths an instance's flags hold, 8 bits.
+ */
+internal function windSwayCode(float32 $sway) : uint32
+{
+    return std::math::round(std::math::clamp($sway, 0.0f, 0.255f) * 1000.0f) as uint32;
+}
+
+internal function windSwayShare(uint32 $code) : float32
+{
+    return ($code as float32) / 1000.0f;
+}
+
+/**
+ * How often something `$height` metres tall swings in `WIND_ROUND`, 8 bits: a shrub about once a
+ * second, a tall tree in two to three.
+ */
+internal function windCycles(float32 $height) : uint32
+{
+    float32 $hz = std::math::clamp(1.5f / std::math::sqrt(std::math::max($height, 0.5f)), 0.2f, 1.6f);
+    return std::math::round($hz * WIND_ROUND) as uint32;
+}
+
+private function windCrown(const array<uint8>& $noise, int32 $x, int32 $z) : float32
+{
+    int32 $at = (windWrap($z, WIND_TEXELS) * WIND_TEXELS + windWrap($x, WIND_TEXELS)) * 4 + 3;
+    return ($noise[$at as usize] as float32) / 255.0f;
+}
+
+private function windSine(float32 $turns) : float32
+{
+    return std::math::sin((windFract($turns) as float64) * std::math::TAU) as float32;
+}
+
+private function windFract(float32 $v) : float32
+{
+    return $v - std::math::floor($v);
+}
+
+internal function windTurn(float64 $v) : float64
+{
+    return $v - std::math::floor($v);
+}

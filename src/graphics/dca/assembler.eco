@@ -49,6 +49,11 @@ public class DrawCallAssembler<P>
     private array<uint32> $visible;
     private array<uint64> $keys;
     private array<uint32> $sortScratch;
+
+    /**
+     * Per mesh slot: the visible count, then the next write position. `bucket` scratch.
+     */
+    private array<uint32> $meshAt;
     private int32 $culled;
 
     /**
@@ -70,6 +75,7 @@ public class DrawCallAssembler<P>
         $this->visible = array<uint32>();
         $this->keys = array<uint64>();
         $this->sortScratch = array<uint32>();
+        $this->meshAt = array<uint32>();
         $this->culled = 0;
         ptr<uint8> $none;
         $none:$ = null;
@@ -195,12 +201,20 @@ public class DrawCallAssembler<P>
         $this->keys->reserve($n);
         usize $i = 0;
 
+        // the centre only feeds the cull and the depth key; a depth-map list wants neither
+        bool $centred = $this->cull || $this->sortFrontToBack;
+        Vec3 $centre = Vec3(0.0f);
         while ($i < $n) {
-            Submission<P> $sub = $this->pending[$i];
-            RegisteredMesh $mesh = $this->table->get($sub->mesh);
-            Vec3 $centre = worldPoint($sub->model, $mesh->centre);
+            const Submission<P>& $sub = $this->pending[$i];
+            const RegisteredMesh& $mesh = $this->table->at($sub->mesh);
+            if ($centred) {
+                $centre = worldPoint($sub->model, $mesh->centre);
+            }
+
             // one key per submission, culled included: sortByKey looks them up by submission index, not by position in $visible
-            $this->keys[] = sortKey($mesh->material, $sub->mesh, $this->depthBucket($centre, $cameraPosition, $sub->sortBias));
+            if ($this->sortFrontToBack) {
+                $this->keys[] = sortKey($mesh->material, $sub->mesh, $this->depthBucket($centre, $cameraPosition, $sub->sortBias));
+            }
 
             if ($this->cull) {
                 float32 $radius = $mesh->radius * maxAxisScale($sub->model);
@@ -220,7 +234,12 @@ public class DrawCallAssembler<P>
             return 0;
         }
 
-        sortByKey($this->visible, $this->keys, $this->sortScratch);
+        if ($this->sortFrontToBack) {
+            sortByKey($this->visible, $this->keys, $this->sortScratch);
+        } else {
+            bucketByMesh($this->visible, $this->pending, $this->table->order(), $this->meshAt, $this->sortScratch);
+        }
+
         $this->merge();
         return $this->commands->count() as int32;
     }
@@ -258,8 +277,7 @@ public class DrawCallAssembler<P>
         if (!$this->streamUploaded) {
             uint64 $bytes = ($this->stream->count() as uint64) * $stride;
             TransientSlice $fresh = $this->device->allocTransient($bytes, 16);
-            ptr<const uint8> $src = ptr<const uint8>(&$this->stream[0]);
-            mem::copy<uint8>(ptr<uint8>($fresh->data:$), ptr<uint8>($src:$), $bytes);
+            $fresh->write<Instance<P>>(ptr<const Instance<P>>(&$this->stream[0]), $this->stream->count());
             $this->streamSlice = $fresh;
             $this->streamUploaded = true;
         }
@@ -340,11 +358,11 @@ public class DrawCallAssembler<P>
         usize $i = 0;
 
         while ($i < $n) {
-            Submission<P> $base = $this->pending[$this->visible[$i] as usize];
+            const Submission<P>& $base = $this->pending[$this->visible[$i] as usize];
             usize $start = $i;
 
             while ($i < $n) {
-                Submission<P> $next = $this->pending[$this->visible[$i] as usize];
+                const Submission<P>& $next = $this->pending[$this->visible[$i] as usize];
 
                 if ($next->mesh != $base->mesh) {
                     break;
@@ -354,7 +372,7 @@ public class DrawCallAssembler<P>
                 $i = $i + 1;
             }
 
-            RegisteredMesh $mesh = $this->table->get($base->mesh);
+            const RegisteredMesh& $mesh = $this->table->at($base->mesh);
             $this->commands[] = DrawCommand(
                 $base->mesh,
                 $mesh->material,
@@ -485,6 +503,75 @@ internal function sortByKey(array<uint32>& $values, const array<uint64>& $keys, 
 
     $i = 0;
 
+    while ($i < $n) {
+        $values[$i] = $scratch[$i];
+        $i = $i + 1;
+    }
+}
+
+/**
+ * The order `sortByKey` gives a list without depth, in linear time. Every key is then
+ * (material, mesh), so a stable counting sort over the mesh slots, walked in `$order` (every
+ * slot in key order), puts each submission exactly where the merge sort would.
+ * `$meshAt` and `$scratch` are the caller's, so a frame only allocates when a count outgrows them.
+ */
+internal function bucketByMesh<P>(
+    array<uint32>& $values,
+    const array<Submission<P>>& $pending,
+    const array<uint32>& $order,
+    array<uint32>& $meshAt,
+    array<uint32>& $scratch
+) : void
+{
+    usize $n = $values->count();
+    if ($n < 2) {
+        return;
+    }
+
+    usize $meshes = $order->count();
+    $meshAt->clear();
+    $meshAt->reserve($meshes);
+    $meshAt->commit($meshes);
+    usize $m = 0;
+    while ($m < $meshes) {
+        $meshAt[$m] = 0;
+        $m = $m + 1;
+    }
+
+    usize $i = 0;
+    while ($i < $n) {
+        const Submission<P>& $sub = $pending[$values[$i] as usize];
+        usize $slot = $sub->mesh as usize;
+        assert($slot < $meshes, 'bucketByMesh: every slot is in the order');
+        $meshAt[$slot] = $meshAt[$slot] + 1;
+        $i = $i + 1;
+    }
+
+    // counts become each slot's first write position, slots laid out in key order
+    uint32 $run = 0;
+    $m = 0;
+    while ($m < $meshes) {
+        usize $slot = $order[$m] as usize;
+        uint32 $count = $meshAt[$slot];
+        $meshAt[$slot] = $run;
+        $run = $run + $count;
+        $m = $m + 1;
+    }
+
+    $scratch->clear();
+    $scratch->reserve($n);
+    $scratch->commit($n);
+    $i = 0;
+    while ($i < $n) {
+        uint32 $value = $values[$i];
+        const Submission<P>& $sub = $pending[$value as usize];
+        usize $slot = $sub->mesh as usize;
+        $scratch[$meshAt[$slot] as usize] = $value;
+        $meshAt[$slot] = $meshAt[$slot] + 1;
+        $i = $i + 1;
+    }
+
+    $i = 0;
     while ($i < $n) {
         $values[$i] = $scratch[$i];
         $i = $i + 1;

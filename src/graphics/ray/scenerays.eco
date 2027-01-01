@@ -1,0 +1,204 @@
+/**
+ * The GPU scene as a ray scene source: its casters within the reach ball become top-level rows,
+ * walked and written by `scene_rays.comp` over the scene's own chunk, instance, model and pose
+ * tables. `RayTracing` adds it first, so the scene's rows come before the app's.
+ */
+
+namespace visu::graphics;
+
+use visu::math::{Vec3, Vec4};
+
+/**
+ * Top-level rows the scene's casters may take in a frame.
+ */
+public const int32 SCENE_RAY_ROWS = 65536;
+
+/**
+ * `scene_rays.comp`'s uniform (std140 `SceneRayParams`).
+ */
+internal struct SceneRayParams
+{
+    public Vec4 $eye;
+    public Vec4 $reach;
+    public Vec4 $grid;
+    public uint32 $windowX;
+    public uint32 $windowZ;
+    public uint32 $side;
+    public uint32 $cols;
+    public uint32 $rows;
+    public uint32 $active;
+    public uint32 $mode;
+    public uint32 $layout;
+    public uint32 $capacity;
+    public uint32 $mask;
+    public uint32 $leaves;
+    public uint32 $pad1 = 0;
+    public SceneLodStep $lod;
+    public uint32 $lodFrame;
+    public uint32 $pad2 = 0;
+    public uint32 $pad3 = 0;
+    public uint32 $pad4 = 0;
+    public LensGpu $lens = LensGpu();
+}
+
+internal class SceneRays : RaySource
+{
+    private GpuScene $scene;
+    private Device $device;
+
+    /**
+     * What a model with leaves writes a row for: itself, alpha tested, and its solid stand-in.
+     */
+    public bool $masked = true;
+    public bool $solid = false;
+
+    /**
+     * The per-workgroup counts `scene_rays` scans, grown with the window it walks.
+     */
+    private Buffer? $counts;
+
+    public constructor(GpuScene $scene)
+    {
+        $this->scene = $scene;
+        $this->device = $scene->device;
+        $this->counts = null;
+    }
+
+    public function rayRows() : int32
+    {
+        return SCENE_RAY_ROWS;
+    }
+
+    public function prepareRays(RenderContext $ctx) : bool
+    {
+        return $this->scene->prepare($ctx);
+    }
+
+    /**
+     * The casters within the reach ball as top-level rows, at the level the cull would draw
+     * them: `scene_rays` over the grid cells of the window round the ball and the active set's
+     * blocks, counted, scanned and written in member order. O(cells in reach + their members).
+     */
+    public function writeRays(RenderContext $ctx, ComputeEncoder $enc, RayWrite $write) : void
+    {
+        ModelBank $bank = guard $this->scene->bank else {
+            return;
+        }
+        RayBank $rays = guard $bank->rays else {
+            return;
+        }
+        if ($rays->empty()) {
+            return;
+        }
+
+        visu::profile::begin('scene');
+        SceneChunks $chunks = $this->scene->chunks;
+        Vec4 $reach = $write->reach;
+        float32 $spread = $reach->w + $chunks->overhang;
+        Vec3 $origin = $chunks->origin();
+        float32 $metres = $chunks->metres;
+        int32 $x0 = chunkCell($reach->x - $spread - $origin->x, $metres, $chunks->cols);
+        int32 $x1 = chunkCell($reach->x + $spread - $origin->x, $metres, $chunks->cols);
+        int32 $z0 = chunkCell($reach->z - $spread - $origin->z, $metres, $chunks->rows);
+        int32 $z1 = chunkCell($reach->z + $spread - $origin->z, $metres, $chunks->rows);
+        int32 $side = std::math::max($x1 - $x0, $z1 - $z0) + 1;
+        int32 $active = $this->scene->activeCount();
+        int32 $blocks = ($active + SCENE_ACTIVE_BLOCK_ROWS - 1) / SCENE_ACTIVE_BLOCK_ROWS;
+        int32 $groups = $side * $side + $blocks;
+        Buffer $counts = $this->ensureCounts($groups + 1);
+        GpuScan $scan = $this->scene->ensureScan($groups + 1);
+        ComputeProgram $kernel = sceneKernel($this->device, $this->device->gpuShaders, 'scene_rays');
+        uint32 $leaves = 0;
+        if ($this->masked) {
+            $leaves = 1;
+        }
+
+        if ($this->solid) {
+            $leaves = $leaves | 2;
+        }
+
+        SceneRayParams $params = SceneRayParams(
+            $eye: Vec4($write->eye, $this->scene->lodBias),
+            $reach: $reach,
+            $grid: Vec4($origin->x, $origin->z, $metres, $chunks->overhang),
+            $windowX: $x0 as uint32,
+            $windowZ: $z0 as uint32,
+            $side: $side as uint32,
+            $cols: $chunks->cols as uint32,
+            $rows: $chunks->rows as uint32,
+            $active: $active as uint32,
+            $mode: 0,
+            $layout: $write->layout,
+            $capacity: $write->capacity,
+            $mask: RAY_MASK_OPAQUE,
+            $leaves: $leaves,
+            $lod: $this->scene->lodStep,
+            $lodFrame: $this->scene->lodFrame,
+            $lens: $this->scene->lens->gpu()
+        );
+        uint32 $threads = ($groups * 64) as uint32;
+        $this->stage($enc, $kernel, $params, $counts, $rays, $write);
+        $enc->dispatch($threads);
+        $enc->barrier();
+        $scan->scan($enc, $counts, 0, ($groups + 1) as uint32);
+        $enc->barrier();
+        $params->mode = 1;
+        $this->stage($enc, $kernel, $params, $counts, $rays, $write);
+        $enc->dispatch($threads);
+        $write->advance($enc, $counts, $groups as uint32);
+        visu::profile::end();
+    }
+
+    private function stage(
+        ComputeEncoder $enc,
+        ComputeProgram $kernel,
+        SceneRayParams $params,
+        Buffer $counts,
+        RayBank $rays,
+        RayWrite $write
+    ) : void
+    {
+        $enc->setKernel($kernel);
+        $enc->upload($params, slot: 0);
+        $enc->bindStorage(0, $this->scene->chunks->table->buffer());
+        $enc->bindStorage(1, $this->scene->chunks->list->buffer());
+        $enc->bindStorage(2, $this->scene->instances->buffer());
+        $enc->bindStorage(3, $this->scene->models->buffer());
+        $enc->bindStorage(4, $this->scene->poses->buffer());
+        $enc->bindStorage(5, $rays->bottomBuffer());
+        $enc->bindStorage(6, $counts);
+        $enc->bindStorage(7, $write->rows);
+        $enc->bindStorage(8, $write->count);
+        $enc->bindStorage(9, $this->scene->levelBuffer());
+        $this->scene->wind->bind($enc, 1, 6);
+    }
+
+    /**
+     * Room for `$words` workgroup counts, doubled when the window grows (a range change).
+     */
+    private function ensureCounts(int32 $words) : Buffer
+    {
+        Buffer? $have = $this->counts;
+        if ($have != null) {
+            Buffer $held = guard $have;
+            if ($held->handle->bytes >= (($words * 4) as uint64)) {
+                return $held;
+            }
+        }
+
+        int32 $room = 1024;
+        while ($room < $words) {
+            $room = $room * 2;
+        }
+
+        $this->counts = dropBuffer($this->counts);
+        Buffer $fresh = Buffer($this->device, BufferDesc(BUFFER_STORAGE, ($room * 4) as uint64, 'scene.rays.counts'));
+        $this->counts = $fresh;
+        return $fresh;
+    }
+
+    public function destroy() : void
+    {
+        $this->counts = dropBuffer($this->counts);
+    }
+}

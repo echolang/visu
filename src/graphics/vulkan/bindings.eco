@@ -13,10 +13,19 @@ internal struct VkBindings
     public SamplerHandle[16] $sampHandles;
     public bool[16] $texSet;
     public bool $texturesDirty;
-    public vk::Buffer[8] $storage;
-    public uint64[8] $storageOff;
-    public bool[8] $storageSet;
+    public vk::Buffer[12] $storage;
+    public uint64[12] $storageOff;
+    public bool[12] $storageSet;
     public bool $storageDirty;
+
+    /**
+     * The writable images and the acceleration structure bound since the last flush; they mint
+     * set 2 with the storage buffers.
+     */
+    public TextureHandle[4] $images;
+    public bool[4] $imageSet;
+    public vk::AccelerationStructureKHR $accel;
+    public bool $accelSet;
 
     public constructor()
     {
@@ -37,9 +46,9 @@ internal struct VkBindings
         $this->texHandles = mv $texes;
         $this->sampHandles = mv $samps;
         $this->texSet = mv $bound;
-        vk::Buffer[8] $bufs;
-        uint64[8] $offs;
-        bool[8] $used;
+        vk::Buffer[12] $bufs;
+        uint64[12] $offs;
+        bool[12] $used;
         $i = 0;
 
         while ($i < STORAGE_SLOTS) {
@@ -52,6 +61,48 @@ internal struct VkBindings
         $this->storage = mv $bufs;
         $this->storageOff = mv $offs;
         $this->storageSet = mv $used;
+        TextureHandle[4] $imgs;
+        bool[4] $imgUsed;
+        $i = 0;
+
+        while ($i < STORAGE_TEXTURE_SLOTS) {
+            $imgs[$i] = TextureHandle::none();
+            $imgUsed[$i] = false;
+            $i = $i + 1;
+        }
+
+        $this->images = mv $imgs;
+        $this->imageSet = mv $imgUsed;
+        $this->accel = vk::AccelerationStructureKHR::none();
+        $this->accelSet = false;
+    }
+
+    public function image(uint32 $slot, Texture $texture) : void
+    {
+        assert($slot < STORAGE_TEXTURE_SLOTS, 'storage texture slot');
+        assert(($texture->desc->usage & TEXTURE_STORAGE) != 0, 'bindStorageTexture: made without TEXTURE_STORAGE');
+        if ($texture->state != ResourceState::storage) {
+            die("bindStorageTexture: '{$texture->desc->label}' is not in the storage state");
+        }
+        if ($this->imageSet[$slot] && $this->images[$slot]->view->handle == $texture->handle->view->handle) {
+            return;
+        }
+
+        $this->images[$slot] = $texture->handle;
+        $this->imageSet[$slot] = true;
+        $this->storageDirty = true;
+    }
+
+    public function structure(AccelStructure $accel) : void
+    {
+        assert($accel->kind == AccelKind::top, 'bindAccel takes a top level');
+        if ($this->accelSet && $this->accel->handle == $accel->handle->accel->handle) {
+            return;
+        }
+
+        $this->accel = $accel->handle->accel;
+        $this->accelSet = true;
+        $this->storageDirty = true;
     }
 
     public function texture(uint32 $slot, Texture $texture, Sampler $sampler) : void
@@ -75,8 +126,12 @@ internal struct VkBindings
 
     public function buffer(uint32 $slot, Buffer $buffer, uint64 $offset) : void
     {
+        $this->ring($slot, $buffer->handle->buffer, $offset);
+    }
+
+    public function ring(uint32 $slot, vk::Buffer $buf, uint64 $offset) : void
+    {
         assert($slot < STORAGE_SLOTS, 'storage slot');
-        vk::Buffer $buf = $buffer->handle->buffer;
         if ($this->storageSet[$slot]
             && $this->storage[$slot]->handle == $buf->handle
             && $this->storageOff[$slot] == $offset) {

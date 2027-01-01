@@ -1,6 +1,7 @@
 /**
  * Application filesystem roots.
- * Replaces VISU_PATH_* constants; derived from one root.
+ * Replaces VISU_PATH_* constants; derived from the root the app is read from and, for an installed
+ * app, the folder its user's own files are kept in.
  */
 
 namespace visu::app;
@@ -12,24 +13,120 @@ public class Paths
 {
     public const string $root;
     public const string $cache;
+
+    /**
+     * What belongs to the user: settings, saves, whatever they make. `var/storage` under the root, or
+     * the folder an installed app names (`userDataDir`), as it may not write beside itself.
+     */
     public const string $store;
     public const string $resources;
     public const string $resourcesShader;
     public const string $resourcesFont;
-    public const string $resourcesSource;
-    public const string $resourcesPack;
 
-    public constructor(root: string $root)
-    {
-        $ds = env::DS;
+    /**
+     * What the kitchen cooks; a path under it is an asset's id.
+     */
+    public const string $assetsCook;
+
+    /**
+     * What the app reads as it is, and ships as it is.
+     */
+    public const string $assetsData;
+    public const string $pack;
+
+    /**
+     * The layers the app is made of, the lowest first and the app itself last. The paths above are the
+     * app's: whatever is written goes there.
+     */
+    public const array<Mount> $mounts;
+
+    /**
+     * `$under` are the layers the app stands on, the lowest first. `$covers` are their assets it replaces.
+     */
+    public constructor(
+        root: string $root,
+        user: string? $user = null,
+        under: array<Mount> $under = array<Mount>(),
+        covers: array<string> $covers = array<string>()
+    ) {
+        $ds = std::fs::DS;
+        array<Mount> $mounts = $under;
+        $mounts[] = Mount(name: 'app', root: $root, covers: $covers);
+        $this->mounts = $mounts;
         $this->root = $root;
         $this->cache = "{$root}{$ds}var{$ds}cache";
-        $this->store = "{$root}{$ds}var{$ds}storage";
+        $this->store = $user ?? "{$root}{$ds}var{$ds}storage";
         $this->resources = "{$root}{$ds}resources";
         $this->resourcesShader = "{$root}{$ds}resources{$ds}shader";
         $this->resourcesFont = "{$root}{$ds}resources{$ds}font";
-        $this->resourcesSource = "{$root}{$ds}resources{$ds}source";
-        $this->resourcesPack = "{$root}{$ds}resources{$ds}pack";
+        $this->assetsCook = "{$root}{$ds}assets{$ds}cook";
+        $this->assetsData = "{$root}{$ds}assets{$ds}data";
+        $this->pack = "{$root}{$ds}pack";
+    }
+
+    /**
+     * The file or folder `$rel` of `assets/data`, from the topmost layer that has it. The app's own path when
+     * none has, for the reader to say that it is missing. Looks at the disk: for constructors and load steps.
+     */
+    public const function data(const string& $rel) : string
+    {
+        $ds = std::fs::DS;
+        array<string> $found = $this->dataAll($rel);
+        if ($found->empty()) {
+            return "{$this->assetsData}{$ds}{$rel}";
+        }
+
+        return $found[$found->count() - 1];
+    }
+
+    /**
+     * `$rel` of `assets/data` in every layer that has it, the lowest first, for what adds up.
+     */
+    public const function dataAll(const string& $rel) : array<string>
+    {
+        $ds = std::fs::DS;
+        array<string> $out = array<string>();
+        foreach ($this->mounts as const &$mount) {
+            string $path = "{$mount->data}{$ds}{$rel}";
+            if (onDisk($path)) {
+                $out[] = $path;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * The font file `$name` from the topmost layer that has it, else the app's own path.
+     */
+    public const function font(const string& $name) : string
+    {
+        $ds = std::fs::DS;
+        string $path = "{$this->resourcesFont}{$ds}{$name}";
+        foreach ($this->mounts as const &$mount) {
+            string $here = "{$mount->font}{$ds}{$name}";
+            if (onDisk($here)) {
+                $path = $here;
+            }
+        }
+
+        return $path;
+    }
+
+    /**
+     * The folder with the UI's fonts, from the topmost layer that has `$name`, else the app's own.
+     */
+    public const function fontDir(with: const string& $name) : string
+    {
+        $ds = std::fs::DS;
+        string $dir = $this->resourcesFont;
+        foreach ($this->mounts as const &$mount) {
+            if (onDisk("{$mount->font}{$ds}{$name}")) {
+                $dir = $mount->font;
+            }
+        }
+
+        return $dir;
     }
 
     /**
@@ -49,7 +146,7 @@ public class Paths
 
             if ($boundary) {
                 string $prefix = $dir->sub(0, $i)->clone();
-                $made = io::mkdir($prefix);
+                $made = std::fs::mkdir($prefix);
 
                 if ($made->failed() && !$made->failure()->exists()) {
                     return .error($made->failure());
@@ -86,4 +183,46 @@ public class Paths
         string $dir = $path->sub(0, $cut)->clone();
         return Paths::ensureDir($dir);
     }
+}
+
+/**
+ * A path that cannot be looked at is as good as none.
+ */
+internal function onDisk(const string& $path) : bool
+{
+    return std::fs::exists($path)->or(false);
+}
+
+/**
+ * Where the operating system wants the files of `$app`'s user: `~/Library/Application Support/<app>`
+ * on macOS, `%APPDATA%\<app>` on Windows, `$XDG_DATA_HOME/<app>` or `~/.local/share/<app>` elsewhere.
+ * Null when the environment names no home.
+ */
+public function userDataDir(const string& $app) : string?
+{
+    $ds = std::fs::DS;
+    #[if: os == windows]
+    string $roaming = string(env::var('APPDATA', ''));
+    if ($roaming->empty()) {
+        return null;
+    }
+
+    return "{$roaming}{$ds}{$app}";
+    #[else]
+    #[if: os != darwin && os != ios]
+    string $shared = string(env::var('XDG_DATA_HOME', ''));
+    if (!$shared->empty()) {
+        return "{$shared}{$ds}{$app}";
+    }
+    #[end]
+
+    std::fs::path $home = guard env::home() else {
+        return null;
+    }
+    #[if: os == darwin || os == ios]
+    return "{$home->string()}{$ds}Library{$ds}Application Support{$ds}{$app}";
+    #[else]
+    return "{$home->string()}{$ds}.local{$ds}share{$ds}{$app}";
+    #[end]
+    #[end]
 }

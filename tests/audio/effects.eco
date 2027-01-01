@@ -1,0 +1,92 @@
+/**
+ * Loops run only while they are heard, a shot takes its voices in turn, and one volume rules all.
+ * An offline engine is read by hand, so what would reach the speakers can be measured.
+ */
+
+use visu::audio::{EffectLoop, EffectShot, Effects};
+
+internal function effectsEngine() : ma::Engine
+{
+    ma::EngineConfig $cfg = ma::EngineConfig($noDevice: true, $channels: 2, $sampleRate: 48000);
+    ma::Engine $engine = guard ma::Engine::create($cfg);
+    return $engine;
+}
+
+/**
+ * The loudest sample of the next tenth of a second.
+ */
+internal function heard(ma::Engine $engine) : float32
+{
+    array<float32> $out = guard $engine->read(4800);
+    float32 $most = 0.0f;
+    foreach ($out as $x) {
+        $most = std::math::max($most, std::math::abs($x));
+    }
+    return $most;
+}
+
+test a_loop_runs_only_while_it_is_heard
+{
+    ma::Engine $engine = effectsEngine();
+    Effects $effects = guard Effects::create($engine) else { die('effects'); }
+    EffectLoop $loop = guard $effects->loop('tests/audio/resources/sine.wav') else { die('loop'); }
+    assert(!$loop->playing());
+    assert(heard($engine) == 0.0f);
+
+    $loop->set(0.8f, 1.5f);
+    assert($loop->playing());
+    assert(heard($engine) > 0.05f);
+
+    $loop->set(0.0f);
+    assert(!$loop->playing());
+    heard($engine);
+    assert(heard($engine) == 0.0f);
+}
+
+test one_volume_and_a_hold_rule_every_effect
+{
+    ma::Engine $engine = effectsEngine();
+    Effects $effects = guard Effects::create($engine) else { die('effects'); }
+    EffectLoop $loop = guard $effects->loop('tests/audio/resources/sine.wav') else { die('loop'); }
+    $loop->set(1.0f);
+    heard($engine);
+    float32 $whole = heard($engine);
+    $effects->setVolume(0.25f);
+    heard($engine);
+    assert(heard($engine) < $whole * 0.4f);
+
+    $effects->hold(true);
+    heard($engine);
+    assert(heard($engine) < 0.001f);
+    $effects->hold(false);
+    heard($engine);
+    assert(heard($engine) > 0.01f);
+}
+
+test a_shot_plays_and_plays_again
+{
+    ma::Engine $engine = effectsEngine();
+    Effects $effects = guard Effects::create($engine) else { die('effects'); }
+    EffectShot $shot = guard $effects->shot('tests/audio/resources/click.wav') else { die('shot'); }
+    for (int32 $i = 0; $i < 5; $i++) {
+        $shot->play();
+        assert(heard($engine) > 0.001f);
+    }
+}
+
+test a_shot_can_come_from_memory
+{
+    ma::Engine $engine = effectsEngine();
+    Effects $effects = guard Effects::create($engine) else { die('effects'); }
+    string $bytes = guard std::fs::readfile('tests/audio/resources/click.wav') else { die('click'); }
+    EffectShot $shot = guard $effects->shot(memory: $bytes) else { die('shot'); }
+    $shot->play();
+    assert(heard($engine) > 0.001f);
+    assert($effects->shot(memory: 'no sound')->failed());
+}
+
+test a_missing_file_is_an_error
+{
+    Effects $effects = guard Effects::create(effectsEngine()) else { die('effects'); }
+    assert($effects->loop('tests/audio/resources/none.wav')->failed());
+}

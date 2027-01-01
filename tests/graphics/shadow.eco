@@ -4,8 +4,9 @@
 
 use visu::geo::Transform;
 use visu::graphics::{
-    Camera, CameraData, DirectionalLight, LightUniforms, PointGpu, SHADOW_CASCADES, ShadowCascade, ShadowQuality,
-    shadowCascadeFars, shadowCascades, shadowSplitsIncrease
+    Camera, CameraData, DirectionalLight, LightUniforms, SHADOW_CASCADES, ShadowCascade, ShadowQuality,
+    shadowCascadeFars, shadowCascades, shadowCovers, shadowSplitsIncrease,
+    LightGpu, ModelMaterialGpu, SceneChunkGpu, SceneMeshletGpu, SceneRunGpu, SceneInstanceGpu, SceneModelGpu, ScenePoseGpu, SceneViewGpu
 };
 use visu::math::{Mat4, Vec3, Vec4, equal, radians};
 
@@ -22,9 +23,8 @@ function testView() : CameraData
 
 test light_uniforms_std140_size
 {
-    // sun block 400, head 16, 64 lamps * 48, 24 face mat4s, moon block 48
-    assert(mem::size<LightUniforms>() == 5072, 'sun block + point lamps + face matrices + moon block');
-    assert(mem::size<PointGpu>() == 48, 'three vec4s');
+    // sun block 400, moon block 48, clustered block 48, shading switches 16, clouds 32
+    assert(mem::size<LightUniforms>() == 560, 'sun, moon, clustered, switches, clouds and traced light');
 }
 
 test shadow_quality_defaults
@@ -162,4 +162,55 @@ test shadow_fov_extract_matches_lens
     }
 
     assert($delta < 0.0001f, 'fov from c1.y');
+}
+
+test gpu_scene_rows_match_their_glsl_structs
+{
+    // visu/scene.glsl, visu/light_gpu.glsl: whole vec4 rows, no implicit padding
+    assert(mem::size<SceneInstanceGpu>() == 64, 'lo, hi, uvec4 meta, uvec4 extra');
+    assert(mem::size<ScenePoseGpu>() == 48, 'three affine rows');
+    assert(mem::size<SceneModelGpu>() == 96, 'head, bias, eight distances, eight starts');
+    assert(mem::size<SceneViewGpu>() == 160, 'six planes, uvec4 meta, clip, sphere and eye');
+    assert(mem::size<SceneChunkGpu>() == 48, 'lo, hi and uvec4 range');
+    assert(mem::size<ModelMaterialGpu>() == 128, 'six vectors and two uvec4 of map slots');
+    assert(mem::size<SceneMeshletGpu>() == 64, 'sphere, cone, range and material');
+    assert(mem::size<SceneRunGpu>() == 16, 'one uvec4');
+    assert(mem::size<LightGpu>() == 80, 'five vec4s');
+}
+
+test a_kept_cascade_covers_its_slice_until_the_view_leaves_it
+{
+    CameraData $view = testView();
+    DirectionalLight $sun = DirectionalLight();
+    $sun->direction = Vec3(0.3f, -1.0f, 0.2f);
+    ShadowQuality $q = ShadowQuality();
+    $q->splits = [50.0f, 200.0f, 500.0f, 2000.0f, 5000.0f];
+    ShadowCascade[5] $held = shadowCascades($view, $sun, $q, roomyFrom: 2, room: 1.08f);
+    int32 $i = 0;
+    while ($i < SHADOW_CASCADES) {
+        assert(shadowCovers($held[$i], $held[$i], $view), 'a cascade covers the slice it was fitted to');
+        $i = $i + 1;
+    }
+
+    // a walk of a metre and a turn of a degree stay inside the room of a far one
+    Camera $lens = Camera(.perspective);
+    $lens->fov = 60.0f;
+    $lens->near = 0.5f;
+    $lens->far = 800.0f;
+    Transform $pose = Transform();
+    $pose->position = Vec3(1.0f, 10.0f, 20.0f);
+    $pose->orientation = visu::math::Quat(angleAxis: radians(1.0f), Vec3(0.0f, 1.0f, 0.0f));
+    CameraData $moved = $lens->data($pose->mix(0.0f), 1280, 720, 1.0f, 1.0f, 0.0f);
+    ShadowCascade[5] $now = shadowCascades($moved, $sun, $q, roomyFrom: 2, room: 1.08f);
+    assert(shadowCovers($held[3], $now[3], $moved), 'a small turn is covered');
+
+    $pose->orientation = visu::math::Quat(angleAxis: radians(60.0f), Vec3(0.0f, 1.0f, 0.0f));
+    CameraData $turned = $lens->data($pose->mix(0.0f), 1280, 720, 1.0f, 1.0f, 0.0f);
+    ShadowCascade[5] $far = shadowCascades($turned, $sun, $q, roomyFrom: 2, room: 1.08f);
+    assert(!shadowCovers($held[3], $far[3], $turned), 'a large one is not');
+}
+
+test the_empty_frustum_holds_nothing
+{
+    assert(!visu::geo::Frustum::nothing()->contains(Vec3(0.0f), 100000.0f));
 }
